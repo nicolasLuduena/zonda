@@ -254,7 +254,13 @@ def verify(run, project):
         if path.endswith("snapshot"):
             expect(answer["project"] == disk and answer["revision"] == model.revision, "the daemon does not have what is on disk")
         else:
-            expect({s["snapshot_id"]: s["revision"] for s in answer["snapshots"]} == project.snapshots, "the list of snapshots is another one")
+            # Restoring a snapshot automatically preserves the prior state as a `kind == "auto"`
+            # snapshot (`by == "zonda"`); verify all manual snapshots match `project.snapshots`
+            # and no unexpected auto snapshots were created.
+            manual = {s["snapshot_id"]: s["revision"] for s in answer["snapshots"] if s.get("kind") != "auto"}
+            auto = [s for s in answer["snapshots"] if s.get("kind") == "auto"]
+            expect(manual == project.snapshots, "the list of snapshots is another one")
+            expect(all(s.get("by") == "zonda" for s in auto), "an unexpected auto snapshot appeared")
     return len(edits)
 
 

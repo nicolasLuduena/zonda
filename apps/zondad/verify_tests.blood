@@ -1,0 +1,518 @@
+// Verification suite adopting `vendor/blood/pkg/verify` (`verify.spec`, `Spec.explore`,
+// `Spec.linearizable`, `verify.breaks`, `verify.property`, and `verify.compare`) to verify
+// Zonda daemon command/revision invariants, per-project edit-queue serialization, and event ring parity.
+namespace zondad
+
+// ---------------------------------------------------------------------------
+// 1. Daemon project revision & undo/redo state machine (`verify.spec` + `Spec.linearizable`)
+// ---------------------------------------------------------------------------
+
+/// Finite state of a project's daemon revision, undo/redo depth, and active title version.
+/// `slots` encodes the title version stack packed 2 bits per slot (values 0..3, up to 8 entries).
+@derive(Copy, Eq, Hash, Show)
+priv struct DaemonRevState {
+    rev: u64,
+    undo_len: u64,
+    redo_len: u64,
+    title_ver: u64,
+    undo_packed: u64,
+    redo_packed: u64,
+}
+
+/// Daemon client operations carrying the observed answer for linearizability checking.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum DaemonRevOp {
+    Commit { title_ver: u64, got_rev: u64 },
+    Undo { got_rev: u64 },
+    Redo { got_rev: u64 },
+    Snapshot { got_rev: u64, got_title: u64 },
+}
+
+@derive(Copy)
+priv struct DaemonRevModel {
+    max_rev: u64,
+    bug_non_monotonic_undo: bool = false,
+}
+
+priv fn pack_push(packed: u64, len: u64, val: u64) -> u64 {
+    packed | ((val & 3u64) << (2u64 * len))
+}
+
+priv fn pack_top(packed: u64, len: u64) -> u64 {
+    (packed >> (2u64 * (len - 1u64))) & 3u64
+}
+
+priv fn pack_pop(packed: u64, len: u64) -> u64 {
+    packed & ((3u64 << (2u64 * (len - 1u64))) ^ std.u64.MAX)
+}
+
+impl verify.Model<DaemonRevState, DaemonRevOp> for DaemonRevModel {
+    fn init(_m: Self, mut out: Vec<DaemonRevState>) {
+        out.push(DaemonRevState {
+            rev: 0u64,
+            undo_len: 0u64,
+            redo_len: 0u64,
+            title_ver: 0u64,
+            undo_packed: 0u64,
+            redo_packed: 0u64,
+        })
+    }
+
+    fn actions(m: Self, s: DaemonRevState, mut out: Vec<DaemonRevOp>) {
+        out.push(DaemonRevOp.Snapshot { got_rev: s.rev, got_title: s.title_ver })
+        if s.rev < m.max_rev {
+            if s.undo_len < 8u64 {
+                for next_title in 1u64..3u64 {
+                    out.push(DaemonRevOp.Commit { title_ver: next_title, got_rev: s.rev + 1u64 })
+                }
+            }
+            if s.undo_len > 0u64 {
+                let target_rev = if m.bug_non_monotonic_undo && s.rev > 0u64 { s.rev - 1u64 } else { s.rev + 1u64 }
+                out.push(DaemonRevOp.Undo { got_rev: target_rev })
+            }
+            if s.redo_len > 0u64 {
+                out.push(DaemonRevOp.Redo { got_rev: s.rev + 1u64 })
+            }
+        }
+    }
+
+    fn step(m: Self, s: DaemonRevState, a: DaemonRevOp) -> Option<DaemonRevState> {
+        match a {
+            .Snapshot { got_rev, got_title } => {
+                if got_rev == s.rev && got_title == s.title_ver { .Some(s) } else { .None }
+            },
+            .Commit { title_ver, got_rev } => {
+                if s.rev >= m.max_rev || s.undo_len >= 8u64 || got_rev != s.rev + 1u64 {
+                    return .None
+                }
+                .Some(DaemonRevState {
+                    rev: got_rev,
+                    undo_len: s.undo_len + 1u64,
+                    redo_len: 0u64,
+                    title_ver,
+                    undo_packed: pack_push(s.undo_packed, s.undo_len, s.title_ver),
+                    redo_packed: 0u64,
+                })
+            },
+            .Undo { got_rev } => {
+                let want_rev = if m.bug_non_monotonic_undo && s.rev > 0u64 { s.rev - 1u64 } else { s.rev + 1u64 }
+                if s.rev >= m.max_rev || s.undo_len == 0u64 || got_rev != want_rev {
+                    return .None
+                }
+                let prev_title = pack_top(s.undo_packed, s.undo_len)
+                .Some(DaemonRevState {
+                    rev: got_rev,
+                    undo_len: s.undo_len - 1u64,
+                    redo_len: s.redo_len + 1u64,
+                    title_ver: prev_title,
+                    undo_packed: pack_pop(s.undo_packed, s.undo_len),
+                    redo_packed: pack_push(s.redo_packed, s.redo_len, s.title_ver),
+                })
+            },
+            .Redo { got_rev } => {
+                if s.rev >= m.max_rev || s.redo_len == 0u64 || got_rev != s.rev + 1u64 {
+                    return .None
+                }
+                let next_title = pack_top(s.redo_packed, s.redo_len)
+                .Some(DaemonRevState {
+                    rev: got_rev,
+                    undo_len: s.undo_len + 1u64,
+                    redo_len: s.redo_len - 1u64,
+                    title_ver: next_title,
+                    undo_packed: pack_push(s.undo_packed, s.undo_len, s.title_ver),
+                    redo_packed: pack_pop(s.redo_packed, s.redo_len),
+                })
+            },
+        }
+    }
+
+    fn check(m: Self, s: DaemonRevState, mut broken: Vec<verify.FailureId>) {
+        if s.undo_len > 0u64 && s.rev == 0u64 {
+            broken.push(verify.FailureId.invariant("state", .Custom("undo_at_rev_zero")))
+        }
+        if s.redo_len > 0u64 && s.rev < 2u64 {
+            broken.push(verify.FailureId.invariant("state", .Custom("redo_before_rev_two")))
+        }
+        if s.undo_len == 0u64 && s.title_ver != 0u64 {
+            broken.push(verify.FailureId.invariant("state", .Custom("root_title_drifted")))
+        }
+        if s.rev > m.max_rev {
+            broken.push(verify.FailureId.invariant("state", .Custom("rev_exceeded_bound")))
+        }
+    }
+}
+
+impl verify.Named<DaemonRevOp> for DaemonRevModel {
+    fn action_name(_m: Self, a: DaemonRevOp) -> str {
+        match a {
+            .Commit { title_ver, got_rev } => "commit(v=${title_ver})->r${got_rev}",
+            .Undo { got_rev } => "undo->r${got_rev}",
+            .Redo { got_rev } => "redo->r${got_rev}",
+            .Snapshot { got_rev, got_title } => "snapshot->r${got_rev}/v${got_title}",
+        }
+    }
+}
+
+priv fn rev_spec(max_rev: u64) -> verify.Spec<DaemonRevModel, DaemonRevState, DaemonRevOp, verify.Exact<DaemonRevModel, DaemonRevState>> {
+    verify.spec<DaemonRevModel, DaemonRevState, DaemonRevOp>(DaemonRevModel { max_rev })
+}
+
+test "verify.spec exhaustively proves daemon revision/undo invariants and catches non-monotonic mutant" {
+    let sp = rev_spec(4u64)
+    let explored = sp.try_explore(.{ name: "zondad_rev_explore", deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() > 10u64
+
+    // Fail-first mutation gate: an Undo that rolls back revision violates `undo_at_rev_zero` / `redo_before_rev_two`.
+    let mutant = verify.spec<DaemonRevModel, DaemonRevState, DaemonRevOp>(
+        DaemonRevModel { max_rev: 4u64, bug_non_monotonic_undo: true },
+    ).try_explore(.{ name: "zondad_rev_mutant", deadlock: false }).verdict
+    verify.assert_all_break([
+        verify.breaks("undo_rolls_back_rev", mutant, op: .Some("state"), kind: .Some(.Custom("redo_before_rev_two"))),
+    ])
+}
+
+/// Parses `"revision":<u64>` from a daemon JSON response body.
+priv fn parse_json_revision(body: str) -> Option<u64> {
+    let marker = "\"revision\":"
+    let idx = try { std.text.find(body, marker)? } catch { std.NotFound { .. } => return .None }
+    let pos = idx + marker.len()
+    let bs: [u8] = body
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while pos < bs.len() {
+        let b = bs[pos]
+        if b < 48u8 || b > 57u8 { break }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        digits += 1u64
+        pos += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(val) }
+}
+
+priv fn rename_page_tx(label: str, page_name: str) -> str {
+    "{\"label\":${quoted(label)},\"commands\":[{\"type\":\"rename_page\",\"composition_id\":\"c\",\"page_id\":\"p\",\"name\":${quoted(page_name)}}]}"
+}
+
+priv fn static_verify_project(root: str, name: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let folder = init_project_in(root, name, NOW)?.folder
+    let text = "{\"schema_version\":1,\"title\":\"${name}\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p\",\"name\":\"v0\",\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]}}},\"ext\":{}}"
+    let project = try { zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))? } catch { e => fail EditError.Doc(e) }
+    let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+    folder
+}
+
+test "verify.Spec.linearizable proves real zondad Desk tx/undo/redo/snapshot history and rejects stale reads" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_verify_lin_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder_a = static_verify_project(td.path(), "proj-a")?
+        let folder_b = static_verify_project(td.path(), "proj-b")?
+        let desk_a = desk_for(folder_a)?
+        let desk_b = desk_for(folder_b)?
+
+        let history: Vec<verify.Call<DaemonRevOp>> = []
+
+        // Key 0 (proj-a): Commit v1 -> Snapshot -> Commit v2 -> Undo -> Snapshot -> Redo -> Snapshot
+        let (r1, c1) = desk_a.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder_a)},\"transaction\":${rename_page_tx("Set v1", "v1")}}")?
+        assert r1.status == 200 && c1 is .Some(ch) && ch.base == 0u64 && ch.revision == 1u64
+        let rev1 = parse_json_revision(r1.body) ?? 999u64
+        history.push(verify.Call.completed<DaemonRevOp>(0u16, 0u64, 10u64, 0u64, .Commit { title_ver: 1u64, got_rev: rev1 }))
+
+        let (s1, _) = desk_a.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder_a)}}")?
+        assert s1.status == 200 && s1.body.contains("\"name\":\"v1\"")
+        let srev1 = parse_json_revision(s1.body) ?? 999u64
+        history.push(verify.Call.completed<DaemonRevOp>(1u16, 5u64, 15u64, 0u64, .Snapshot { got_rev: srev1, got_title: 1u64 }))
+
+        let (r2, c2) = desk_a.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder_a)},\"transaction\":${rename_page_tx("Set v2", "v2")}}")?
+        assert r2.status == 200 && c2 is .Some(ch) && ch.base == 1u64 && ch.revision == 2u64
+        let rev2 = parse_json_revision(r2.body) ?? 999u64
+        history.push(verify.Call.completed<DaemonRevOp>(0u16, 12u64, 22u64, 0u64, .Commit { title_ver: 2u64, got_rev: rev2 }))
+
+        let (u1, _) = desk_a.told("/v1/projects/undo", "{\"project_dir\":${quoted(folder_a)}}")?
+        assert u1.status == 200
+        let urev1 = parse_json_revision(u1.body) ?? 999u64
+        history.push(verify.Call.completed<DaemonRevOp>(2u16, 23u64, 30u64, 0u64, .Undo { got_rev: urev1 }))
+
+        let (s2, _) = desk_a.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder_a)}}")?
+        assert s2.status == 200 && s2.body.contains("\"name\":\"v1\"")
+        let srev2 = parse_json_revision(s2.body) ?? 999u64
+        history.push(verify.Call.completed<DaemonRevOp>(1u16, 25u64, 35u64, 0u64, .Snapshot { got_rev: srev2, got_title: 1u64 }))
+
+        let (rd1, _) = desk_a.told("/v1/projects/redo", "{\"project_dir\":${quoted(folder_a)}}")?
+        assert rd1.status == 200
+        let rdrev1 = parse_json_revision(rd1.body) ?? 999u64
+        history.push(verify.Call.completed<DaemonRevOp>(0u16, 36u64, 42u64, 0u64, .Redo { got_rev: rdrev1 }))
+
+        // Key 1 (proj-b): Independent project progresses concurrently without interference.
+        let (b1, _) = desk_b.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder_b)},\"transaction\":${rename_page_tx("B v2", "v2")}}")?
+        assert b1.status == 200
+        let brev1 = parse_json_revision(b1.body) ?? 999u64
+        history.push(verify.Call.completed<DaemonRevOp>(3u16, 1u64, 18u64, 1u64, .Commit { title_ver: 2u64, got_rev: brev1 }))
+
+        let (bs1, _) = desk_b.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder_b)}}")?
+        assert bs1.status == 200 && bs1.body.contains("\"name\":\"v2\"")
+        let bsrev1 = parse_json_revision(bs1.body) ?? 999u64
+        history.push(verify.Call.completed<DaemonRevOp>(2u16, 19u64, 24u64, 1u64, .Snapshot { got_rev: bsrev1, got_title: 2u64 }))
+
+        assert desk_a.is_as_it_left_it()?
+        assert desk_b.is_as_it_left_it()?
+
+        let proved = rev_spec(8u64).try_linearizable(history, .{ name: "zondad_desk_linearizable" })
+        proved.assert_proved()
+
+        // Negative check 1: stale read after a completed commit is rejected as non-linearizable.
+        let stale: Vec<verify.Call<DaemonRevOp>> = [
+            verify.Call.completed<DaemonRevOp>(0u16, 0u64, 10u64, 0u64, .Commit { title_ver: 1u64, got_rev: 1u64 }),
+            verify.Call.completed<DaemonRevOp>(1u16, 11u64, 20u64, 0u64, .Snapshot { got_rev: 0u64, got_title: 0u64 }),
+        ]
+        let stale_proof = rev_spec(8u64).try_linearizable(stale, .{ name: "zondad_stale_read" })
+        verify.breaks("stale_snapshot_after_commit", stale_proof, kind: .Some(.Linearizability)).assert_caught()
+
+        // Negative check 2: lost update (two concurrent commits claiming revision 1) is rejected.
+        let lost_update: Vec<verify.Call<DaemonRevOp>> = [
+            verify.Call.completed<DaemonRevOp>(0u16, 0u64, 10u64, 0u64, .Commit { title_ver: 1u64, got_rev: 1u64 }),
+            verify.Call.completed<DaemonRevOp>(1u16, 2u64, 12u64, 0u64, .Commit { title_ver: 2u64, got_rev: 1u64 }),
+        ]
+        let lost_proof = rev_spec(8u64).try_linearizable(lost_update, .{ name: "zondad_lost_update" })
+        verify.breaks("duplicate_revision_lost_update", lost_proof, kind: .Some(.Linearizability)).assert_caught()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Per-project serialization & FIFO ordering of `zondad.Edits` (`verify.property`)
+// ---------------------------------------------------------------------------
+
+priv fn dummy_edit_work(turn: u64) -> EditWork {
+    EditWork {
+        who: turn,
+        turn,
+        request: Request {
+            method: .Post,
+            path: "/v1/projects/tx",
+            query: "",
+            socket_key: "",
+            body: std.bytes.Bytes.new(),
+        },
+        facts: Facts { pid: 1u32, stopping: false },
+    }
+}
+
+test "verify.property proves Edits enforces single-writer FIFO per project across concurrent queues" {
+    verify.property(.{ name: "zondad_edits_fifo", seed: 2026122721u64, trials: 128u64 }) { mut t =>
+        let projects: Vec<str> = ["/p/alpha", "/p/beta", "/p/gamma"]
+        let edits = Edits {}
+        let active: Vec<Option<u64>> = [.None, .None, .None]
+        let expected_fifo: Vec<Vec<u64>> = [[], [], []]
+        let next_turn: u64 = 1u64
+        let steps = t.uint_span(4u64, 48u64)
+
+        let ok = true
+        for _ in 0u64..steps {
+            let op = t.pick(3u64)
+            let p_idx = t.pick(3u64)
+            let proj = projects[p_idx]
+
+            if op < 2u64 {
+                // Enqueue new work for project `p_idx`.
+                let turn = next_turn
+                next_turn += 1u64
+                expected_fifo[p_idx].push(turn)
+                edits.add(proj, dummy_edit_work(turn))
+
+                // Drain newly ready jobs into our active worker slots.
+                let ready = std.mem.take(mut edits.jobs)
+                for job in move ready {
+                    let j_idx: u64 = if job.project == "/p/alpha" { 0u64 } else if job.project == "/p/beta" { 1u64 } else { 2u64 }
+                    // Invariant: at most one job may ever be in flight for a project.
+                    if active[j_idx] is .Some(_) { ok = false }
+                    // Invariant: dispatched turn must match the FIFO head for that project.
+                    let head = expected_fifo[j_idx].remove(0u64) ?? 0u64
+                    if job.work.turn != head { ok = false }
+                    active[j_idx] = .Some(job.work.turn)
+                }
+            } else if active[p_idx] is .Some(_) {
+                // Complete the active worker job for `p_idx` and let `Edits.next` dispatch the next queued one.
+                active[p_idx] = .None
+                let s = edits.take(proj)
+                if !s.working { ok = false }
+                s.working = false
+                edits.keep(proj, move s)
+                edits.next(proj)
+
+                let ready = std.mem.take(mut edits.jobs)
+                for job in move ready {
+                    let j_idx: u64 = if job.project == "/p/alpha" { 0u64 } else if job.project == "/p/beta" { 1u64 } else { 2u64 }
+                    if active[j_idx] is .Some(_) { ok = false }
+                    let head = expected_fifo[j_idx].remove(0u64) ?? 0u64
+                    if job.work.turn != head { ok = false }
+                    active[j_idx] = .Some(job.work.turn)
+                }
+            }
+        }
+
+        // Drain every remaining active & queued job and verify complete FIFO delivery.
+        let guard: u64 = 0u64
+        while guard < 128u64 {
+            guard += 1u64
+            let progressed = false
+            for p_idx in 0u64..3u64 {
+                if active[p_idx] is .Some(_) {
+                    progressed = true
+                    active[p_idx] = .None
+                    let proj = projects[p_idx]
+                    let s = edits.take(proj)
+                    s.working = false
+                    edits.keep(proj, move s)
+                    edits.next(proj)
+                    let ready = std.mem.take(mut edits.jobs)
+                    for job in move ready {
+                        let j_idx: u64 = if job.project == "/p/alpha" { 0u64 } else if job.project == "/p/beta" { 1u64 } else { 2u64 }
+                        if active[j_idx] is .Some(_) { ok = false }
+                        let head = expected_fifo[j_idx].remove(0u64) ?? 0u64
+                        if job.work.turn != head { ok = false }
+                        active[j_idx] = .Some(job.work.turn)
+                    }
+                }
+            }
+            if !progressed { break }
+        }
+
+        for p_idx in 0u64..3u64 {
+            if !expected_fifo[p_idx].is_empty() || active[p_idx] is .Some(_) { ok = false }
+        }
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Differential verification of `zondad.Ring` vs reference oracle (`verify.compare`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum RingStep {
+    Push { size: u64, tag: u8 },
+    Release { from: u64 },
+    Query { at: u64 },
+}
+
+priv fn make_ring_payload(size: u64, tag: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(size)
+    if size > 0u64 {
+        b.push_byte(tag)
+        let i: u64 = 1u64
+        while i < size {
+            b.push_byte(46u8)
+            i += 1u64
+        }
+    }
+    b
+}
+
+priv fn run_ring_fast(steps: Vec<RingStep>) -> Vec<str> {
+    let r = Ring.new()
+    let out: Vec<str> = []
+    for st in steps {
+        match st {
+            .Push { size, tag } => {
+                r.push(make_ring_payload(size, tag))
+                out.push("p:${r.end()}:${r.held()}")
+            },
+            .Release { from } => {
+                r.release(from)
+                out.push("r:${r.held()}")
+            },
+            .Query { at } => {
+                match r.next_for(at) {
+                    .Wait => out.push("w"),
+                    .Missed { from } => out.push("m:${from}"),
+                    .Event { at: pos } => {
+                        let buf = std.bytes.Bytes.new()
+                        r.read(pos, mut buf)
+                        let first_b: u64 = if buf.len() > 0u64 { buf.view_of()[0u64].to_u64() } else { 0u64 }
+                        out.push("e:${pos}:${buf.len()}:${first_b}")
+                    },
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn run_ring_oracle(steps: Vec<RingStep>) -> Vec<str> {
+    // Simple reference model storing (index, size, tag) linearly.
+    let items: Vec<(u64, u64, u8)> = []
+    let next: u64 = 0u64
+    let held: u64 = 0u64
+    let out: Vec<str> = []
+    for st in steps {
+        match st {
+            .Push { size, tag } => {
+                if items.len() == RING_EVENTS {
+                    let dropped = items.remove(0u64) ?? (0u64, 0u64, 0u8)
+                    held -= dropped.1
+                }
+                items.push((next, size, tag))
+                held += size
+                next += 1u64
+                while held > RING_BYTES && items.len() > 1u64 {
+                    let dropped = items.remove(0u64) ?? (0u64, 0u64, 0u8)
+                    held -= dropped.1
+                }
+                out.push("p:${next}:${held}")
+            },
+            .Release { from } => {
+                while !items.is_empty() && items[0u64].0 < from {
+                    let dropped = items.remove(0u64) ?? (0u64, 0u64, 0u8)
+                    held -= dropped.1
+                }
+                out.push("r:${held}")
+            },
+            .Query { at } => {
+                let first = if items.is_empty() { next } else { items[0u64].0 }
+                if at >= next {
+                    out.push("w")
+                } else if at < first {
+                    out.push("m:${first}")
+                } else {
+                    let item = items[at - first]
+                    let first_b: u64 = if item.1 > 0u64 { item.2.to_u64() } else { 0u64 }
+                    out.push("e:${at}:${item.1}:${first_b}")
+                }
+            },
+        }
+    }
+    out
+}
+
+test "verify.compare proves Ring matches reference oracle under varied payloads and evictions" {
+    verify.compare<Vec<RingStep>, Vec<str>>(
+        .{ name: "zondad_ring_oracle", seed: 2026122722u64, trials: 32u64, shrink_replays: 128u64 },
+        |mut t: std.Tape| -> Vec<RingStep> {
+            t.vec<RingStep>(16u64, |mut inner: std.Tape| -> RingStep {
+                let k = inner.pick(4u64)
+                if k < 2u64 {
+                    let size: u64 = match inner.pick(16u64) {
+                        0u64 => 0u64,
+                        1u64 => RING_BYTES / 2u64 + 1u64,
+                        2u64 => RING_BYTES + 8u64,
+                        _ => inner.uint_span(1u64, 64u64),
+                    }
+                    let tag = inner.uint_span(65u64, 90u64).to_u8()
+                    RingStep.Push { size, tag }
+                } else if k == 2u64 {
+                    RingStep.Release { from: inner.uint_span(0u64, 20u64) }
+                } else {
+                    RingStep.Query { at: inner.uint_span(0u64, 20u64) }
+                }
+            })
+        },
+        |xs: Vec<RingStep>| -> Vec<str> { run_ring_fast(xs) },
+        |xs: Vec<RingStep>| -> Vec<str> { run_ring_oracle(xs) },
+    )
+}

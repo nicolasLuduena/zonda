@@ -1,0 +1,325 @@
+// Property tests for `zonda.engine.CommandBus` undo/redo invertibility, revision monotonicity,
+// and failed-transaction atomicity across randomized edit sequences.
+namespace zonda.engine
+
+priv struct UpState {
+    project_json: str
+    copy_docs: Map<str, str>
+}
+
+priv fn up_snapshot(bus: CommandBus) -> UpState fails { zonda.doc.DocError } {
+    UpState { project_json: bus.project().to_json_pretty()?, copy_docs: bus.copy_docs() }
+}
+
+priv fn up_same(bus: CommandBus, expected: UpState) -> bool fails { zonda.doc.DocError } {
+    bus.project().to_json_pretty()? == expected.project_json && bus.copy_docs() == expected.copy_docs
+}
+
+priv fn up_seed_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let base = vc_project()?
+    let two_secs = zonda.time.Ticks.from_seconds(2i64)?
+    let one_sec = zonda.time.Ticks.from_seconds(1i64)?
+    let four_secs = zonda.time.Ticks.from_seconds(4i64)?
+    let rat_one = zonda.time.Rational.new(1i64, 1i64)?
+    base.media.insert(
+        "media-v1",
+        zonda.doc.SmartMedia {
+            id: "media-v1",
+            kind: .Video,
+            storage: .CopiedAsset,
+            asset_path: "assets/media-v1.mp4",
+            sha256: "b".repeat(64u64),
+            size_bytes: 8_192u64,
+            width: 128u32,
+            height: 96u32,
+            duration: .Some(four_secs),
+        },
+    )
+    base.compositions.insert(
+        "comp-timed",
+        zonda.doc.Composition {
+            id: "comp-timed",
+            name: "Timed",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128u32,
+                    height: 96u32,
+                    background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                    frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                    duration: four_secs,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "track-v1",
+                            name: "V1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "clip-root",
+                                    name: "Root",
+                                    media_id: "media-v1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: two_secs,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: zonda.doc.Transform2D {
+                                        x: 64.0f32,
+                                        y: 48.0f32,
+                                        scale_x: 1.0f32,
+                                        scale_y: 1.0f32,
+                                        rotation_deg: 0.0f32,
+                                    },
+                                },
+                            ],
+                        },
+                        zonda.doc.Track {
+                            id: "track-v2",
+                            name: "V2",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "clip-alt",
+                                    name: "Alt",
+                                    media_id: "media-v1",
+                                    timeline_in: one_sec,
+                                    duration: one_sec,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: zonda.doc.Transform2D {
+                                        x: 64.0f32,
+                                        y: 48.0f32,
+                                        scale_x: 1.0f32,
+                                        scale_y: 1.0f32,
+                                        rotation_deg: 0.0f32,
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    base
+}
+
+priv fn up_timestamp(step: u64) -> str {
+    let sec = step % 60u64
+    let min = (step / 60u64) % 60u64
+    let s_pad = if sec < 10u64 { "0${sec}" } else { "${sec}" }
+    let m_pad = if min < 10u64 { "0${min}" } else { "${min}" }
+    "2026-12-27T12:${m_pad}:${s_pad}Z"
+}
+
+priv fn up_pick_valid_command(bus: CommandBus, step: u64) -> zonda.proto.Command needs { std.Gen } {
+    let kind = std.Gen.below(7u64)
+    let project = bus.project()
+    match kind {
+        0u64 => {
+            let page_name = "Page-${step}-${std.Gen.below(100u64)}"
+            .RenamePage { composition_id: "comp-main", page_id: "page-1", name: page_name }
+        },
+        1u64 => {
+            let deliv_name = "Poster-${step}-${std.Gen.below(100u64)}"
+            .RenameDeliverable { deliverable_id: "d1", name: deliv_name }
+        },
+        2u64 => {
+            let visible = std.Gen.bool()
+            .SetLayerVisibility {
+                composition_id: "comp-main",
+                page_id: "page-1",
+                layer_id: "layer-title",
+                visible,
+            }
+        },
+        3u64 => {
+            let var_name = "var-${std.Gen.below(4u64)}"
+            let color = vc_color(
+                std.Gen.below(256u64).to_u8(),
+                std.Gen.below(256u64).to_u8(),
+                std.Gen.below(256u64).to_u8(),
+            )
+            if project.variable(var_name) is .Some(_) {
+                vc_set(var_name, color)
+            } else {
+                vc_define(var_name, color)
+            }
+        },
+        4u64 => {
+            let path = "docs/note-${std.Gen.below(3u64)}.md"
+            if bus.copy_doc_content(path) is .Some(_) && std.Gen.bool() {
+                vc_delete(path)
+            } else {
+                vc_upsert(path, "Draft ${step} token ${std.Gen.below(1000u64)}")
+            }
+        },
+        5u64 => {
+            // Trim clip-root within [0, 2s] with positive duration in [250ms, 2s].
+            let start_ms = std.Gen.range_i64(0i64, 500i64)
+            let dur_ms = std.Gen.range_i64(250i64, 1500i64)
+            let start = zonda.time.Ticks.new(start_ms * (zonda.time.TICKS_PER_SECOND / 1_000i64))
+            let dur = zonda.time.Ticks.new(dur_ms * (zonda.time.TICKS_PER_SECOND / 1_000i64))
+            .TrimClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-root",
+                timeline_in: start,
+                duration: dur,
+                source_in: zonda.time.ZERO,
+            }
+        },
+        _ => {
+            // Move clip-alt within track-v2 safely in [0, 2s].
+            let offset_ms = std.Gen.range_i64(0i64, 2000i64)
+            let new_in = zonda.time.Ticks.new(offset_ms * (zonda.time.TICKS_PER_SECOND / 1_000i64))
+            .MoveClip {
+                composition_id: "comp-timed",
+                track_id: "track-v2",
+                clip_id: "clip-alt",
+                target_track_id: .None,
+                new_timeline_in: new_in,
+            }
+        },
+    }
+}
+
+@trials(64)
+@seed(2026122711)
+prop "randomized commit, undo, and redo sequences preserve exact state equivalence and monotonic revisions" {
+    let bus = CommandBus.new(up_seed_project()?)?
+    let initial = up_snapshot(bus)?
+    let undo_history: Vec<UpState> = []
+    let redo_history: Vec<UpState> = []
+
+    let steps = std.Gen.range(6u64, 24u64)
+    let expected_rev: u64 = 0u64
+
+    for step in 0u64..steps {
+        let choice = std.Gen.below(10u64)
+        if choice < 5u64 {
+            // Commit a 1- or 2-command transaction.
+            let prev = up_snapshot(bus)?
+            let cmds: Vec<zonda.proto.Command> = [up_pick_valid_command(bus, step)]
+            let tx = zonda.proto.Transaction.new("Step ${step}", move cmds)?
+            let diff = bus.commit(tx, up_timestamp(step + 1u64))?
+            assert diff.base_revision == expected_rev
+            expected_rev += 1u64
+            assert diff.revision == expected_rev
+            assert diff.kind == .Commit
+            assert bus.revision() == expected_rev
+            undo_history.push(move prev)
+            redo_history.clear()
+            assert bus.undo_len() == undo_history.len()
+            assert bus.redo_len() == 0u64
+            assert bus.can_undo() && !bus.can_redo()
+        } else if choice < 8u64 {
+            // Undo (or verify NothingToUndo leaves everything unchanged).
+            if undo_history.is_empty() {
+                let before = up_snapshot(bus)?
+                let res = try bus.undo()
+                assert res is .Err(.NothingToUndo)
+                assert bus.revision() == expected_rev
+                assert up_same(bus, before)?
+            } else {
+                let current = up_snapshot(bus)?
+                let target = undo_history.pop()?
+                let diff = bus.undo()?
+                assert diff.base_revision == expected_rev
+                expected_rev += 1u64
+                assert diff.revision == expected_rev
+                assert diff.kind == .Undo
+                assert bus.revision() == expected_rev
+                assert up_same(bus, target)?
+                redo_history.push(move current)
+                assert bus.undo_len() == undo_history.len()
+                assert bus.redo_len() == redo_history.len()
+            }
+        } else {
+            // Redo (or verify NothingToRedo leaves everything unchanged).
+            if redo_history.is_empty() {
+                let before = up_snapshot(bus)?
+                let res = try bus.redo()
+                assert res is .Err(.NothingToRedo)
+                assert bus.revision() == expected_rev
+                assert up_same(bus, before)?
+            } else {
+                let current = up_snapshot(bus)?
+                let target = redo_history.pop()?
+                let diff = bus.redo()?
+                assert diff.base_revision == expected_rev
+                expected_rev += 1u64
+                assert diff.revision == expected_rev
+                assert diff.kind == .Redo
+                assert bus.revision() == expected_rev
+                assert up_same(bus, target)?
+                undo_history.push(move current)
+                assert bus.undo_len() == undo_history.len()
+                assert bus.redo_len() == redo_history.len()
+            }
+        }
+    }
+
+    // Full unwind back to revision 0's exact initial document and copy docs.
+    let before_unwind = up_snapshot(bus)?
+    let unwind_steps = bus.undo_len()
+    for _ in 0u64..unwind_steps {
+        let diff = bus.undo()?
+        assert diff.base_revision == expected_rev
+        expected_rev += 1u64
+        assert diff.revision == expected_rev
+        assert diff.kind == .Undo
+    }
+    assert !bus.can_undo() && bus.undo_len() == 0u64
+    assert up_same(bus, initial)?
+
+    // Full redo back to the exact state prior to unwinding.
+    for _ in 0u64..unwind_steps {
+        let diff = bus.redo()?
+        assert diff.base_revision == expected_rev
+        expected_rev += 1u64
+        assert diff.revision == expected_rev
+        assert diff.kind == .Redo
+    }
+    assert up_same(bus, before_unwind)?
+    assert bus.revision() == expected_rev
+}
+
+@trials(48)
+@seed(2026122712)
+prop "failed transactions are completely atomic and preserve document, revision, and stacks" {
+    let bus = CommandBus.new(up_seed_project()?)?
+    let warmup = std.Gen.range(1u64, 6u64)
+    for step in 0u64..warmup {
+        let cmd = up_pick_valid_command(bus, step)
+        let tx = zonda.proto.Transaction.new("Warmup ${step}", [move cmd])?
+        let _ = bus.commit(tx, up_timestamp(step + 1u64))?
+    }
+    if std.Gen.bool() && bus.can_undo() {
+        let _ = bus.undo()?
+    }
+
+    let snap = up_snapshot(bus)?
+    let rev_before = bus.revision()
+    let undo_before = bus.undo_len()
+    let redo_before = bus.redo_len()
+
+    // Pair a valid mutation with a guaranteed-invalid second command in the same transaction.
+    let valid_first = up_pick_valid_command(bus, 99u64)
+    let invalid_second: zonda.proto.Command = match std.Gen.below(3u64) {
+        0u64 => .RenamePage { composition_id: "comp-main", page_id: "missing-page", name: "Nope" },
+        1u64 => .RenameDeliverable { deliverable_id: "missing-deliv", name: "Nope" },
+        _ => .DeleteCopyDoc { path: "docs/does-not-exist.md" },
+    }
+    let bad_tx = zonda.proto.Transaction.new("Atomic fail", [move valid_first, move invalid_second])?
+    let res = try bus.commit(bad_tx, up_timestamp(100u64))
+    assert res is .Err(_)
+
+    // State, revision, and undo/redo stacks must be completely untouched.
+    assert bus.revision() == rev_before
+    assert bus.undo_len() == undo_before
+    assert bus.redo_len() == redo_before
+    assert up_same(bus, snap)?
+}

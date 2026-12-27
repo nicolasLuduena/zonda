@@ -1,0 +1,272 @@
+name: Nightly
+
+# Scheduled (and on-demand) deep verification for Zonda:
+#   - c-sanitizers: C ASan+LSan+UBSan & TSan suites plus Blood --guard and --asan on FFI packages
+#   - rt-scrub:     BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 across pure core packages (incl. prop tests)
+#   - soak-and-rss: multi-client daemon soak harness and GNU time peak-RSS / wall-time tracking
+#   - desk-smoke:   headless Sway + PipeWire + Mesa software Vulkan end-to-end UI flow smoke test
+#
+# Runs in its own concurrency group with `cancel-in-progress: false` so PR pushes never cancel it.
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Which nightly job to run'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - c-sanitizers
+          - rt-scrub
+          - soak-and-rss
+          - desk-smoke
+      soak_minutes:
+        description: 'Soak test duration in minutes (1..30)'
+        required: false
+        default: '3'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  c-sanitizers:
+    name: C & Blood sanitizers
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'c-sanitizers'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Install dbus-daemon for ui-dialog sanitizer suite
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq \
+            -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+          sudo apt-get install -y -qq --no-install-recommends dbus-daemon
+      - name: Put out/ on Btrfs for media_import reflink tests
+        run: |
+          set -euo pipefail
+          truncate -s 4G "$RUNNER_TEMP/btrfs"
+          mkfs.btrfs -q "$RUNNER_TEMP/btrfs"
+          mkdir -p out
+          sudo mount -o loop "$RUNNER_TEMP/btrfs" out
+          sudo chown "$USER" out
+      - name: Run C ASan+LSan+UBSan and TSan suites
+        run: |
+          set -euo pipefail
+          tools/check-c-sanitizers
+      - name: Run Blood --guard tests on FFI media and render packages
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+          BLOOD_TEST_TIMEOUT_MS: '120000'
+        run: |
+          set -euo pipefail
+          tools/blood test --guard --slowest 10 \
+            apps/media_import apps/frames apps/mix apps/encode apps/render apps/player
+      - name: Run Blood --asan tests on FFI media packages
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+          BLOOD_TEST_TIMEOUT_MS: '120000'
+        run: |
+          set -euo pipefail
+          tools/blood test --asan --slowest 10 \
+            apps/media_import apps/frames apps/mix apps/encode
+      - name: Summarize sanitizer run
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "### Nightly C & Blood sanitizers"
+            echo ""
+            echo "- C suites: \`tools/check-c-sanitizers\` (ASan+LSan+UBSan + TSan)"
+            echo "- Blood \`--guard\`: \`apps/media_import\`, \`apps/frames\`, \`apps/mix\`, \`apps/encode\`, \`apps/render\`, \`apps/player\`"
+            echo "- Blood \`--asan\`: \`apps/media_import\`, \`apps/frames\`, \`apps/mix\`, \`apps/encode\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  rt-scrub:
+    name: Runtime scrub (BLOOD_RT_SCRUB)
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'rt-scrub'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Test pure core packages under BLOOD_RT_SCRUB and BLOOD_RT_NOCACHE
+        working-directory: pkg
+        env:
+          BLOOD_RT_SCRUB: '1'
+          BLOOD_RT_NOCACHE: '1'
+          BLOOD_NO_VERDICT_CACHE: '1'
+          BLOOD_TEST_TIMEOUT_MS: '120000'
+        run: |
+          set -euo pipefail
+          ../tools/blood test --slowest 10 time doc proto engine
+      - name: Summarize runtime scrub run
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "### Nightly Runtime Scrub (\`BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1\`)"
+            echo ""
+            echo "- Workspace: \`pkg/\`"
+            echo "- Packages: \`time\`, \`doc\`, \`proto\`, \`engine\` (including \`prop\` suites)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  soak-and-rss:
+    name: Soak harness & peak RSS
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'soak-and-rss'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Install GNU time
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq \
+            -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+          sudo apt-get install -y -qq --no-install-recommends time
+      - name: Build binaries and measure peak RSS / wall time
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+          BLOOD_TEST_TIMEOUT_MS: '120000'
+        run: |
+          set -euo pipefail
+          mkdir -p out "$RUNNER_TEMP/rss"
+
+          {
+            echo "### Nightly Peak RSS & Wall Time"
+            echo ""
+            echo "| Workload | Wall (s) | Peak RSS (MiB) | Peak RSS (KiB) |"
+            echo "|---|---:|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          measure() {
+            local label="$1"
+            shift
+            local meta="$RUNNER_TEMP/rss/meta.txt"
+            rm -f "$meta"
+            echo "::group::Measure $label"
+            /usr/bin/time -f 'RSS_KB=%M\tWALL_S=%e' -o "$meta" "$@"
+            local line rss_kb wall_s rss_mib
+            line="$(cat "$meta")"
+            echo "$label: $line"
+            rss_kb="$(printf '%s\n' "$line" | sed -n 's/.*RSS_KB=\([0-9]*\).*/\1/p')"
+            wall_s="$(printf '%s\n' "$line" | sed -n 's/.*WALL_S=\([0-9.]*\).*/\1/p')"
+            rss_mib="$(awk -v kb="${rss_kb:-0}" 'BEGIN { printf "%.1f", kb / 1024.0 }')"
+            printf '| `%s` | %s | %s | %s |\n' "$label" "${wall_s:-?}" "$rss_mib" "${rss_kb:-?}" >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          }
+
+          measure "build zondad" tools/blood build zondad.main -o out/zondad
+          measure "build zonda_cli" tools/blood build zonda_cli.main -o out/zonda_cli
+          measure "build zonda_ui" tools/blood build zonda_ui.main -o out/zonda_ui
+          measure "test pkg/{time,doc,proto,engine}" bash -c 'cd pkg && ../tools/blood test time doc proto engine'
+          measure "test apps/zondad/verify_tests.blood" tools/blood test apps/zondad/verify_tests.blood
+      - name: Run daemon soak harness
+        env:
+          SOAK_MINUTES: ${{ inputs.soak_minutes || '3' }}
+        run: |
+          set -euo pipefail
+          minutes="${SOAK_MINUTES:-3}"
+          if ! [[ "$minutes" =~ ^[0-9]{1,2}$ ]]; then
+            echo "::error::soak_minutes must be an integer between 1 and 30 (got: $minutes)" >&2
+            exit 2
+          fi
+          minutes=$((10#$minutes))
+          if [ "$minutes" -lt 1 ] || [ "$minutes" -gt 30 ]; then
+            echo "::error::soak_minutes must be an integer between 1 and 30 (got: $minutes)" >&2
+            exit 2
+          fi
+          harness/soak/run check out/zondad
+          harness/soak/run soak out/zondad --minutes "$minutes" --cli out/zonda_cli
+          {
+            echo ""
+            echo "### Daemon Soak"
+            echo ""
+            echo "- \`harness/soak/run check out/zondad\`: passed"
+            echo "- \`harness/soak/run soak out/zondad --minutes ${minutes} --cli out/zonda_cli\`: passed"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  desk-smoke:
+    name: Headless Sway desk smoke
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'desk-smoke'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Install headless Sway, PipeWire, and desk helper dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq \
+            -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+          sudo apt-get install -y -qq --no-install-recommends \
+            sway pipewire pipewire-bin wireplumber dbus-daemon \
+            libwayland-bin libpng-dev libegl1 libgles2 libgl1-mesa-dri
+      - name: Build zondad and zonda_ui
+        run: |
+          set -euo pipefail
+          tools/blood build zondad.main -o out/zondad
+          tools/blood build zonda_ui.main -o out/zonda_ui
+      - name: Run copy_docs.desk under headless Sway
+        env:
+          CC: clang
+          WLR_BACKENDS: headless
+          WLR_LIBINPUT_NO_DEVICES: '1'
+          WLR_RENDERER_ALLOW_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/desk-project"
+          cp -R apps/zonda_ui/flows/copy_docs_project "$RUNNER_TEMP/desk-project"
+          tools/desk run --no-portal \
+            apps/zonda_ui/flows/copy_docs.desk \
+            --app "$PWD/out/zonda_ui" \
+            --project "$RUNNER_TEMP/desk-project" \
+            --var "ZONDAD=$PWD/out/zondad" \
+            --var "LOCALE=en" \
+            --out out/desk-smoke \
+            --json
+      - name: Upload desk-smoke screenshots and summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-desk-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/desk-smoke
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Summarize desk-smoke run
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "### Nightly Headless Sway Desk Smoke"
+            echo ""
+            echo "- Flow: \`apps/zonda_ui/flows/copy_docs.desk\` (\`--no-portal\`, Mesa software Vulkan + headless Sway)"
+            if [ -f out/desk-smoke/summary.json ]; then
+              echo "- Summary: \`out/desk-smoke/summary.json\` uploaded as artifact"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
