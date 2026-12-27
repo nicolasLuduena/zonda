@@ -289,6 +289,16 @@ pub fn State.flush_journal_if_dirty(mut s: State, desk: zonda_ui.Desk, force: bo
     s.flush_journal(desk, force, false)
 }
 
+priv fn State.flush_for_close(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs, std.sys.Clock } {
+    for attempt in 0u64..JOURNAL_CLOSE_TRIES {
+        let _ = s.flush_journal(desk, true, true)
+        if !s.journal_dirty || s.journal_busy_since_ns is .None { break }
+        if attempt + 1u64 < JOURNAL_CLOSE_TRIES {
+            std.sys.Clock.sleep(std.time.millis(JOURNAL_CLOSE_WAIT_MS))
+        }
+    }
+}
+
 /// Attempts to persist unsaved Copy Doc drafts to the recovery journal before closing the window.
 /// Returns `true` when closing cannot lose unsaved text (no own unsaved drafts, or the final
 /// durable write succeeded and marked the journal left). Returns `false` when unsaved drafts remain
@@ -309,11 +319,7 @@ pub fn State.try_close_journal(mut s: State, desk: zonda_ui.Desk) -> bool needs 
         return false
     }
     s.journal_dirty = true
-    for _ in 0u64..JOURNAL_CLOSE_TRIES {
-        let _ = s.flush_journal(desk, true, true)
-        if !s.journal_dirty || s.journal_busy_since_ns is .None { break }
-        std.sys.Clock.sleep(std.time.millis(JOURNAL_CLOSE_WAIT_MS))
-    }
+    s.flush_for_close(desk)
     if s.journal_dirty || s.journal_error is .Some(_) {
         if s.journal_busy_since_ns is .Some(_) && s.journal_error is .None {
             s.journal_error = .Some("Busy")
@@ -325,16 +331,26 @@ pub fn State.try_close_journal(mut s: State, desk: zonda_ui.Desk) -> bool needs 
     true
 }
 
+/// Best-effort, non-blocking removal of this window's own session entries from the on-disk
+/// recovery journal when the user explicitly confirmed "Discard and close". Never sleeps or
+/// blocks closing if the journal is off, locked, or unwritable.
+pub fn State.discard_journal_on_close(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs } {
+    s.journal_left = true
+    if !s.journal_has_file || s.session_id.is_empty() { return }
+    let .Some(cfg) = desk.config_dir else { return }
+    if cfg.is_empty() { return }
+    if (try save_draft_journal(cfg, [], s.session_id, s.discarded_disk_drafts, s.now_ns, false)) is .Ok(_) {
+        s.journal_dirty = false
+        s.discarded_disk_drafts.clear()
+    }
+}
+
 /// Leaves this window's drafts in the journal for the next window, which is offered them. Waits up
 /// to a second for another process that holds the journal. Nothing is written after this.
 pub fn State.close_journal(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs, std.sys.Clock } {
     if s.journal_left || !s.journal_loaded { return }
     if !s.editor.snapshot_own_unsaved_drafts().is_empty() { s.journal_dirty = true }
-    for _ in 0u64..JOURNAL_CLOSE_TRIES {
-        let _ = s.flush_journal(desk, true, true)
-        if !s.journal_dirty || s.journal_busy_since_ns is .None { break }
-        std.sys.Clock.sleep(std.time.millis(JOURNAL_CLOSE_WAIT_MS))
-    }
+    s.flush_for_close(desk)
     s.journal_left = true
 }
 
@@ -706,7 +722,7 @@ priv fn ask_for_paste(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) 
 /// real window, and forgets the focus of an editor that is no longer on screen. Says whether the
 /// window has to be drawn anew.
 pub fn State.look_after_editor(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) -> bool needs { ui.WindowHost } {
-    if desk.layout.selection.active_chat_tab != .CopyDoc || s.editor.is_preview_open() { s.editor_focused = false }
+    if desk.layout.selection.active_chat_tab != .CopyDoc || s.editor.is_preview_open() || desk.has_blocking_modal() { s.editor_focused = false }
     if !s.buf.is_unmeasured() { return false }
     if !(sh.measure_text("x", kit.TYPE_BODY_PT, kit.FACE_TEXT, "") > 0.0) { return false }
     s.buf.learn_widths(mut s.widths, MAX_MEASURED_AT_ONCE, |part| sh.measure_text(part, kit.TYPE_BODY_PT, kit.FACE_TEXT, ""))
@@ -863,6 +879,12 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.pending_select_copy_doc_id = .None
             s.pending_template_notice = .None
             sync_editor(mut s, desk, false)
+        }
+        .OverlayChanged { was: _, now } => {
+            if now is .Some(_) {
+                s.editor_focused = false
+                s.buf.composing = ""
+            }
         }
         .PluginsChanged => request_plugins(mut s, desk, mut out)
         .EventsMissed => {

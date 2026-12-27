@@ -360,20 +360,25 @@ test "real window EV_QUIT interception supports Escape, Tab, and Enter on the cl
         let _ = w.step_host(app, mut sh)
         let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
 
-        // 1. OS close request (EV_QUIT) keeps the window open and opens CloseWarning focused on Go back.
+        // 1. OS close request (EV_QUIT) keeps the window open, clears editor focus, and focuses Go back.
+        app.desk.layout.selection.active_chat_tab = .CopyDoc
+        app.panels.copy_docs.editor_focused = true
+        app.desk.typing = true
         assert sh.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
         let into1: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
         assert poll_or_ask_close(mut sh, 0u64, mut into1, mut w, mut app)
         assert app.desk.overlay == .Some(.CloseWarning)
+        assert !app.panels.copy_docs.editor_focused && !app.desk.typing
         let _ = w.step_host(app, mut sh)
         assert w.focused() == close_warning_go_back_id()
 
-        // 2. Pressing Escape dismisses the dialog and navigates to the Copy Doc tab.
+        // 2. Pressing Escape dismisses the dialog, navigates to Copy Doc tab, and leaves no ghost caret.
         assert sh.post_event(ui.engine.EV_KEY, 0u32, 27, 0)
         let into2: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
         assert poll_or_ask_close(mut sh, 0u64, mut into2, mut w, mut app)
         assert app.desk.overlay is .None
         assert app.desk.layout.selection.active_chat_tab == .CopyDoc
+        assert !app.panels.copy_docs.editor_focused
         let _ = w.step_host(app, mut sh)
 
         // 3. Another EV_QUIT re-opens CloseWarning; Tab moves focus to Discard and close, Enter closes.
@@ -390,5 +395,143 @@ test "real window EV_QUIT interception supports Escape, Tab, and Enter on the cl
         let into4: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
         assert !poll_or_ask_close(mut sh, 0u64, mut into4, mut w, mut app)
         assert app.closing
+    }
+}
+
+test "many Projects at minimum window height keep both close-warning action buttons clickable" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
+        let app = Shell.new(LaunchConfig {}, true)?
+        app.desk.config_dir = .None
+        let s = probe.Stage.open(move app, MIN_WINDOW_W, MIN_WINDOW_H)
+        for i in 0u64..40u64 {
+            let m = cw_mirror("/zonda-cw/many-$i", "Campaign Project Number $i", [
+                ("deliv-1", [("copy-1", "Caption", "docs/copy.md", "Committed $i")])
+            ])?
+            s.app.take_in(.Opened(Picture { recent: [], mirror: .Some(move m), ws_live: true, commands_json: "", enabled_commands: [] }))
+            s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Unsaved draft $i"))), mut ui.Cmds.new<Msg>())
+        }
+        s.app.errands.clear()
+        s.scene.invalidate()
+        s.pass(0.1)
+
+        assert !s.app.request_close(mut s.scene)
+        s.pass(0.1)
+        assert s.app.desk.overlay == .Some(.CloseWarning)
+        let go_rect = s.get("close-warning-go-back")?.rect
+        let disc_rect = s.get("close-warning-discard")?.rect
+        assert go_rect[1] >= 0.0 && go_rect[1] + go_rect[3] <= MIN_WINDOW_H.to_f64()
+        assert disc_rect[1] >= 0.0 && disc_rect[1] + disc_rect[3] <= MIN_WINDOW_H.to_f64()
+
+        // Both buttons are reachable by pointer click inside 860x560.
+        s.play("[{\"key\": \"close-warning-go-back\"}]")?
+        assert s.app.desk.overlay is .None
+        assert !s.app.request_close(mut s.scene)
+        s.pass(0.1)
+        s.play("[{\"key\": \"close-warning-discard\"}]")?
+        assert s.app.closing
+    }
+}
+
+test "stale CloseWarning auto-dismisses when Synced commits the last unsaved draft" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
+        let s = cw_stage(.None, .Some(cw_project_a()?))?
+        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Committed elsewhere"))), mut ui.Cmds.new<Msg>())
+        assert !s.app.request_close(mut s.scene)
+        s.pass(0.1)
+        assert s.app.desk.overlay == .Some(.CloseWarning)
+
+        // Background Synced brings the mirror up to the exact draft content -> 0 unsaved drafts.
+        let synced = cw_mirror("/zonda-cw/proj-a", "Studio A", [
+            ("deliv-1", [("copy-1", "Caption 1", "docs/copy-1.md", "Committed elsewhere"), ("copy-2", "Caption 2", "docs/copy-2.md", "Original 2")])
+            ("deliv-2", [("copy-3", "Caption 3", "docs/copy-3.md", "Original 3")])
+        ])?
+        s.app.take_in(.Synced { ours: false, history: false, picture: Picture { recent: [], mirror: .Some(move synced), ws_live: true, commands_json: "", enabled_commands: [] } })
+        assert s.app.panels.copy_docs.editor.unsaved_drafts_summary().count == 0u64
+        assert s.app.desk.overlay is .None
+        assert s.app.request_close(mut s.scene)
+    }
+}
+
+test "transient Busy lock clearing while CloseWarning is open does not persist discarded draft" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Fixed
+    } {
+        let cfg = cw_make_temp_dir("busy-clear-discard")?
+        defer cw_remove_tree(cfg)
+        let s = cw_stage(.Some(cfg.clone()), .Some(cw_project_a()?))?
+        let _ = s.app.panels.copy_docs.load_journal_if_needed(s.app.desk)
+        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Initial edit"))), mut ui.Cmds.new<Msg>())
+        let _ = s.app.panels.copy_docs.flush_journal_if_dirty(s.app.desk, true)
+        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Second edit to discard"))), mut ui.Cmds.new<Msg>())
+
+        let lock_path = "$cfg/.copy_doc_drafts.lock"
+        let refused = std.sys.Fs.with_lock(lock_path, std.os.FlockMode.ExclusiveNonBlocking) {
+            !s.app.request_close(mut s.scene)
+        }?
+        assert refused
+        s.pass(0.1)
+        assert s.app.desk.overlay == .Some(.CloseWarning)
+
+        // Lock is now free, but background pump while CloseWarning is open must NOT flush the new draft.
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "busy-clear", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer sh.close()
+        let _ = s.app.pump(orders, news, mut sh)
+        let mid = zonda_ui.panels.copy_docs.load_draft_journal(cfg)?
+        assert mid.drafts.len() == 1u64 && mid.drafts[0u64].text == "Initial edit"
+
+        // User confirms Discard and close; shutdown scrubs this session's discarded draft from disk.
+        s.play("[{\"key\": \"close-warning-discard\"}]")?
+        assert s.app.closing
+        s.app.panels.copy_docs.discard_journal_on_close(s.app.desk)
+        let after = zonda_ui.panels.copy_docs.load_draft_journal(cfg)?
+        assert after.drafts.is_empty()
+    }
+}
+
+test "renamed open Project with a kept draft shows its current title in the close warning" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
+        let s = cw_stage(.None, .Some(cw_project_a()?))?
+        s.app.on(Msg.Panel(.CopyDocs(.SelectDoc("copy-2"))), mut ui.Cmds.new<Msg>())
+        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Kept draft before rename"))), mut ui.Cmds.new<Msg>())
+        s.app.on(Msg.Panel(.CopyDocs(.SelectDoc("copy-1"))), mut ui.Cmds.new<Msg>())
+        assert !s.app.panels.copy_docs.editor.is_dirty()
+
+        let renamed = cw_mirror("/zonda-cw/proj-a", "Studio A Renamed", [
+            ("deliv-1", [("copy-1", "Caption 1", "docs/copy-1.md", "Original 1"), ("copy-2", "Caption 2", "docs/copy-2.md", "Original 2")])
+            ("deliv-2", [("copy-3", "Caption 3", "docs/copy-3.md", "Original 3")])
+        ])?
+        s.app.take_in(.Synced { ours: false, history: false, picture: Picture { recent: [], mirror: .Some(move renamed), ws_live: true, commands_json: "", enabled_commands: [] } })
+        assert s.app.panels.copy_docs.editor.unsaved_drafts_summary().projects == ["Studio A Renamed"]
+
+        assert !s.app.request_close(mut s.scene)
+        s.pass(0.1)
+        assert (s.get("close-warning-projects")?.text ?? "").contains("Studio A Renamed")
+    }
+}
+
+test "journal already failed during editing stays failed at close and shows the warning" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = cw_make_temp_dir("failed-during-edit")?
+        defer cw_remove_tree(base)
+        let blocker = "$base/not-a-dir"
+        std.sys.write_text(blocker, "file blocking config_dir")?
+        let s = cw_stage(.Some(blocker), .Some(cw_project_a()?))?
+        let _ = s.app.panels.copy_docs.load_journal_if_needed(s.app.desk)
+        s.app.on(Msg.Panel(.CopyDocs(.DraftChanged("Draft when journal already failed"))), mut ui.Cmds.new<Msg>())
+        let _ = s.app.panels.copy_docs.flush_journal_if_dirty(s.app.desk, true)
+        assert s.app.panels.copy_docs.journal_dirty
+        assert s.app.panels.copy_docs.journal_error is .Some(_)
+        assert s.app.panels.copy_docs.journal_warning is .Some(_)
+
+        assert !s.app.request_close(mut s.scene)
+        s.pass(0.1)
+        assert s.app.desk.overlay == .Some(.CloseWarning)
+        assert !s.app.panels.copy_docs.journal_left
+        assert (s.get("close-warning-body")?.text ?? "").contains("1")
+        assert (s.get("close-warning-projects")?.text ?? "").contains("Studio A")
     }
 }
