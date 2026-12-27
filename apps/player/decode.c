@@ -272,8 +272,8 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
     int64_t step = rate.num > 0 && rate.den > 0 ? av_rescale(TICKS, rate.den, rate.num) : TICKS / 30;
     if (step <= 0) step = TICKS / 30;
     // Going on from where the last job ended beats a seek when the way is short.
-    bool near = !opened && !s->drained && *last < from && from - *last < TICKS / 2;
-    bool seeked = near || ((from > 0 || !opened) && source_seek(s, from)), any = false;
+    bool is_near = !opened && !s->drained && *last < from && from - *last < TICKS / 2;
+    bool seeked = is_near || ((from > 0 || !opened) && source_seek(s, from)), any = false;
     if (!opened && !seeked) {
         source_close(s);
         if (!source_open(s, path, AVMEDIA_TYPE_VIDEO, threads)) return;
@@ -285,18 +285,18 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
         if (!f || !source_next(s, f)) {
             av_frame_free(&f);
             // The file ends before `from`: its last picture is due, and was passed already.
-            if (near && !any && !lane_gone(l, job) && source_seek(s, from)) { near = false; continue; }
+            if (is_near && !any && !lane_gone(l, job) && source_seek(s, from)) { is_near = false; continue; }
             break;
         }
         int64_t at = 0;
-        if (!frame_time(s, f, any || near, *last, step, &at)) { av_frame_free(&f); break; }
+        if (!frame_time(s, f, any || is_near, *last, step, &at)) { av_frame_free(&f); break; }
         Picture p = { .f = f, .at = at };
-        if (seeked && !any && p.at > from && !(from == 0 && !near)) { // the keyframe came too late
+        if (seeked && !any && p.at > from && !(from == 0 && !is_near)) { // the keyframe came too late
             drop(&p);
-            if (near && source_seek(s, from)) { near = false; continue; }
+            if (is_near && source_seek(s, from)) { is_near = false; continue; }
             source_close(s);
             if (!source_open(s, path, AVMEDIA_TYPE_VIDEO, threads)) return;
-            seeked = near = false;
+            seeked = is_near = false;
             continue;
         }
         *last = p.at;
