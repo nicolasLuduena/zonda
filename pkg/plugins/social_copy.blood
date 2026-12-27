@@ -257,32 +257,58 @@ pub fn count_graphemes(text: str) -> u64 {
     std.text.grapheme_count(text)
 }
 
-/// Counts social `#hashtag` tokens in Markdown copy while ignoring Markdown `# Heading` lines
-/// and URL `#fragment` anchors.
-pub fn count_hashtags(content: str) -> u64 {
-    let scalars: Vec<std.text.Char> = []
-    for cp in content.chars() {
-        scalars.push(cp)
+/// Maximum UTF-8 byte length allowed for a social copy plugin, platform guide, or template ID.
+pub const MAX_SOCIAL_COPY_ID_BYTES: u64 = 128u64
+
+/// Validates a social copy plugin, platform guide, or template identifier consistently across
+/// plugin manifests, daemon endpoints, and UI catalog parsing.
+pub fn validate_social_copy_identifier(id: str, field: str) fails { PluginError } {
+    try {
+        zonda.presets.validate_plugin_identifier(id, field)?
+    } catch {
+        e => fail from_presets_error(e),
     }
+    if id.len() > MAX_SOCIAL_COPY_ID_BYTES {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "identifier exceeds maximum length (128 bytes)",
+        }
+    }
+    if id.starts_with(".") || id.ends_with(".") {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot start or end with a dot",
+        }
+    }
+}
+
+/// Counts social `#hashtag` tokens in Markdown copy in O(1) extra memory while ignoring Markdown
+/// `# Heading` lines and URL `#fragment` anchors.
+pub fn count_hashtags(content: str) -> u64 {
     let count: u64 = 0u64
-    let n = scalars.len()
-    for i in 0u64..n {
-        if scalars[i] != std.text.Char(0x23u32) { continue }
-        let valid_before = if i == 0u64 {
-            true
-        } else {
-            let prev = scalars[i - 1u64]
-            std.text.is_whitespace(prev) || is_hashtag_boundary_punct(prev)
+    let n = content.len()
+    let at: u64 = 0u64
+    let prev: Option<std.text.Char> = .None
+    while at < n {
+        let dec = std.text.decode_char(content, at)
+        let next_at = at + dec.len
+        if dec.c == std.text.Char(0x23u32) {
+            let valid_before = match prev {
+                .None => true,
+                .Some(p) => std.text.is_whitespace(p) || is_hashtag_boundary_punct(p),
+            }
+            let valid_after = if next_at < n {
+                let next_dec = std.text.decode_char(content, next_at)
+                std.text.is_alphanumeric(next_dec.c) || next_dec.c == std.text.Char(0x5Fu32)
+            } else {
+                false
+            }
+            if valid_before && valid_after {
+                count = std.u64.saturating_add(count, 1u64)
+            }
         }
-        let valid_after = if i + 1u64 < n {
-            let next = scalars[i + 1u64]
-            std.text.is_alphanumeric(next) || next == std.text.Char(0x5Fu32)
-        } else {
-            false
-        }
-        if valid_before && valid_after {
-            count = std.u64.saturating_add(count, 1u64)
-        }
+        prev = .Some(dec.c)
+        at = next_at
     }
     count
 }
@@ -395,11 +421,47 @@ pub fn detect_cta(content: str) -> bool {
     if lower.contains("](http://") || lower.contains("](https://") {
         return true
     }
-    if lower.contains("unete") {
+    if contains_word(lower, "unete") {
         return true
     }
     for cue in CTA_CUES {
         if lower.contains(cue) { return true }
+    }
+    false
+}
+
+/// Returns `true` when `needle` appears in `haystack` bounded on both sides by non-alphanumeric
+/// characters (or string edges), preventing false positives like `"brunete"` matching `"unete"`.
+priv fn contains_word(haystack: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() { return false }
+    let from: u64 = 0u64
+    let total = haystack.len()
+    while from + needle.len() <= total {
+        let found = match (try haystack.find_from(needle, from)) {
+            .Ok(pos) => pos,
+            .Err(_) => return false,
+        }
+        let before_ok = if found == 0u64 {
+            true
+        } else {
+            let prev_start = std.text.prev_grapheme(haystack, found)
+            let last_ok = true
+            let p = prev_start
+            while p < found {
+                let d = std.text.decode_char(haystack, p)
+                last_ok = !std.text.is_alphanumeric(d.c)
+                p += d.len
+            }
+            last_ok
+        }
+        let after = found + needle.len()
+        let after_ok = if after >= total {
+            true
+        } else {
+            !std.text.is_alphanumeric(std.text.decode_char(haystack, after).c)
+        }
+        if before_ok && after_ok { return true }
+        from = found + std.text.decode_char(haystack, found).len
     }
     false
 }
@@ -459,11 +521,7 @@ pub fn PlatformCopyGuide.effective_warn_at_graphemes(g: PlatformCopyGuide) -> u6
 
 /// Validates all fields of this `PlatformCopyGuide` exhaustively.
 pub fn PlatformCopyGuide.validate(g: PlatformCopyGuide) fails { PluginError } {
-    try {
-        zonda.presets.validate_plugin_identifier(g.platform_id, "copy_guide.platform_id")?
-    } catch {
-        e => fail from_presets_error(e),
-    }
+    validate_social_copy_identifier(g.platform_id, "copy_guide.platform_id")?
     try {
         zonda.doc.validate_label(g.name, "copy_guide.name")?
     } catch {
@@ -513,11 +571,7 @@ pub fn PlatformCopyGuide.evaluate(
     content: str,
 ) -> CopyGuideEvaluation fails { PluginError } {
     g.validate()?
-    try {
-        zonda.presets.validate_plugin_identifier(plugin_id, "plugin.id")?
-    } catch {
-        e => fail from_presets_error(e),
-    }
+    validate_social_copy_identifier(plugin_id, "plugin.id")?
     try {
         zonda.doc.validate_copy_doc_content(content)?
     } catch {
@@ -659,21 +713,13 @@ pub fn CopyTemplateInstantiateOptions.validate(
 
 /// Validates all fields of this `CopyTemplate` exhaustively.
 pub fn CopyTemplate.validate(t: CopyTemplate) fails { PluginError } {
-    try {
-        zonda.presets.validate_plugin_identifier(t.id, "copy_template.id")?
-    } catch {
-        e => fail from_presets_error(e),
-    }
+    validate_social_copy_identifier(t.id, "copy_template.id")?
     try {
         zonda.doc.validate_label(t.name, "copy_template.name")?
     } catch {
         e => fail .Doc(e),
     }
-    try {
-        zonda.presets.validate_plugin_identifier(t.platform_id, "copy_template.platform_id")?
-    } catch {
-        e => fail from_presets_error(e),
-    }
+    validate_social_copy_identifier(t.platform_id, "copy_template.platform_id")?
 
     let normalized = try {
         zonda.doc.validate_copy_doc_path(t.default_path)?
@@ -1018,11 +1064,7 @@ pub fn SocialCopyManifest.validate(m: SocialCopyManifest) fails { PluginError } 
             expected: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
         }
     }
-    try {
-        zonda.presets.validate_plugin_identifier(m.id, "social_copy.id")?
-    } catch {
-        e => fail from_presets_error(e),
-    }
+    validate_social_copy_identifier(m.id, "social_copy.id")?
     try {
         zonda.doc.validate_label(m.name, "social_copy.name")?
     } catch {

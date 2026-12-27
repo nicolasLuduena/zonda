@@ -78,6 +78,23 @@ test "social copy HTTP routes instantiate update evaluate and enforce bounds" {
         )
         assert (try answer_social_copy_in_desk(mut d, no_overwrite, facts, cache)) is .Err(e) && e.to_reply().status == 400u16
 
+        // 4b. overwrite_existing = true emits UpdateCopyDoc, and Undo/Redo revert & restore atomically.
+        let upd_req = post_request(
+            "/v1/plugins/social-copy/instantiate",
+            "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"template_id\":\"tiktok-hook-caption\",\"language\":\"en\",\"overwrite_existing\":true}",
+        )
+        let (upd_reply, upd_change) = answer_social_copy_in_desk(mut d, upd_req, facts, cache)?
+        assert upd_reply.status == 200u16 && upd_change is .Some(ch) && ch.revision == 2u64
+        assert std.sys.Fs.read_text(std.path.join(folder, "docs/tiktok-caption.md"))?.contains("Stop scrolling")
+
+        let (undo_reply, undo_change) = d.change(.Undo)?
+        assert undo_reply.status == 200u16 && undo_change is .Some(ch) && ch.revision == 3u64
+        assert std.sys.Fs.read_text(std.path.join(folder, "docs/tiktok-caption.md"))?.contains("¡Deja de hacer scroll!")
+
+        let (redo_reply, redo_change) = d.change(.Redo)?
+        assert redo_reply.status == 200u16 && redo_change is .Some(ch) && ch.revision == 4u64
+        assert std.sys.Fs.read_text(std.path.join(folder, "docs/tiktok-caption.md"))?.contains("Stop scrolling")
+
         // 5. Project-local guide override is picked up after reload.
         let p_pack = std.path.join(folder, "plugins/local-copy")
         std.sys.Fs.make_dir_all(p_pack)?
@@ -95,16 +112,24 @@ test "social copy HTTP routes instantiate update evaluate and enforce bounds" {
         assert eval_local_reply.body.contains("\"guide_name\":\"Local Tiny TikTok\"")
         assert eval_local_reply.body.contains("\"status\":\"overflow\"")
 
-        // 6. Adversarial requests: missing source, conflicting sources, traversal path, unknown field, missing doc.
+        // 6. Adversarial requests: missing/conflicting sources, traversal/bad IDs, unknown/duplicate fields, missing doc.
         for bad_body in [
             "{}",
             "{\"content\":\"hi\",\"copy_doc_path\":\"docs/tiktok-caption.md\"}",
             "{\"deliverable_id\":\"deliv-1\"}",
             "{\"project_dir\":${quoted(folder)},\"copy_doc_path\":\"docs/../../etc/passwd.md\"}",
+            "{\"content\":\"hi\",\"platform_id\":\"../escape\"}",
+            "{\"content\":\"hi\",\"platform_id\":\"bad space\"}",
+            "{\"content\":\"hi\",\"platform_id\":\"\"}",
             "{\"content\":\"hi\",\"extra_field\":1}",
             "{\"content\":\"hi\",\"content\":\"dup\"}",
         ] {
             let res = try answer_social_copy_in_desk(mut d, post_request("/v1/plugins/social-copy/evaluate", bad_body), facts, cache)
+            assert res is .Err(e) && e.to_reply().status == 400u16
+        }
+        for bad_tpl in ["../escape", "bad space", ".leading", ""] {
+            let body = "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"deliv-1\",\"template_id\":${quoted(bad_tpl)}}"
+            let res = try answer_social_copy_in_desk(mut d, post_request("/v1/plugins/social-copy/instantiate", body), facts, cache)
             assert res is .Err(e) && e.to_reply().status == 400u16
         }
         let missing_doc = try answer_social_copy_in_desk(
@@ -186,5 +211,18 @@ test "MCP instantiate_copy_template evaluate_copy_guide and list_plugins social_
             == refusal("unexpected argument `bad`")
         assert rpc(call_text("evaluate_copy_guide", "{\"content\":\"hi\"}"), .Owner)
             == "queued "
+    }
+}
+
+test "social copy HTTP endpoints enforce loopback Host, Origin, and bearer token Gate checks" {
+    for path in ["/v1/plugins/social-copy/instantiate", "/v1/plugins/social-copy/evaluate"] {
+        let line = "POST ${path} HTTP/1.1"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${TOKEN}\r\n") == "owner"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\n") == "401 missing Authorization header"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${OTHER}\r\n") == "401 invalid bearer token"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${TOKEN}\r\nOrigin: https://evil.example\r\n")
+            == "403 unexpected Origin header rejected"
+        assert verdict(line, "Host: evil.example:4321\r\nAuthorization: Bearer ${TOKEN}\r\n")
+            == "403 forbidden Host header"
     }
 }

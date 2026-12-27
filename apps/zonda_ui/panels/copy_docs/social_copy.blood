@@ -1,4 +1,4 @@
-/// Social Copy Helpers UI model, live UAX #29 evaluation, localization, and template
+/// Social Copy Helpers UI model, cached live UAX #29 evaluation, localization, and template
 /// instantiation request builders for the Copy Docs panel.
 namespace zonda_ui.panels.copy_docs
 
@@ -70,7 +70,7 @@ pub struct CopyTemplateItem {
     pub id: str
     pub name: str
     pub platform_id: str
-    pub kind: str
+    pub kind: zonda.plugins.CopyTemplateKind
     pub default_path: str
     pub plugin_id: str
     pub source: SocialCopySource
@@ -100,6 +100,29 @@ pub struct LiveCopyGuideMetrics {
     pub missing_cta: bool
 }
 
+/// Memoized `LiveCopyGuideMetrics` keyed by `(draft_rev, guide)` so `view()` stays O(1) at 120 Hz.
+@derive(Eq, Show)
+pub struct CachedGuideMetrics {
+    pub draft_rev: u64
+    pub guide: CopyGuideItem
+    pub metrics: LiveCopyGuideMetrics
+    pub compute_count: u64 = 1u64
+}
+
+/// Resolves the selected platform guide from `catalog`, falling back to the first guide.
+pub fn resolve_selected_copy_guide(
+    catalog: SocialCopyCatalog,
+    selected_platform_id: str,
+) -> Option<CopyGuideItem> {
+    if catalog.copy_guides.is_empty() { return .None }
+    for g in catalog.copy_guides {
+        if g.platform_id == selected_platform_id {
+            return .Some(g.clone())
+        }
+    }
+    .Some(catalog.copy_guides[0u64].clone())
+}
+
 /// Sanitizes an arbitrary identifier into a deterministic ASCII slug for element keys and FTL IDs.
 pub fn sanitize_key_segment(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
@@ -124,16 +147,6 @@ pub fn sanitize_key_segment(raw: str) -> str {
     let end = text.len()
     while end > 0u64 && text.byte(end - 1u64) == 45u8 { end -= 1u64 }
     if end == 0u64 { "item" } else { "${text[..end]}" }
-}
-
-/// Returns the deterministic element key for a Social Copy platform guide chip.
-pub fn copy_doc_guide_chip_key(platform_id: str) -> str {
-    "copy-doc-guide-chip-${sanitize_key_segment(platform_id)}"
-}
-
-/// Returns the deterministic element key for a 1-click starter template button.
-pub fn copy_doc_template_btn_key(template_id: str) -> str {
-    "copy-doc-template-btn-${sanitize_key_segment(template_id)}"
 }
 
 /// Allocates a unique key segment across sibling controls so distinct IDs that sanitize identically
@@ -168,177 +181,9 @@ pub fn localized_template_name(desk: zonda_ui.Desk, tpl: CopyTemplateItem) -> st
     if resolved == key { tpl.name.clone() } else { resolved }
 }
 
-/// Counts social `#hashtag` tokens in Markdown copy while ignoring `# Heading` lines and URL `#fragment`s.
-pub fn count_hashtags(content: str) -> u64 {
-    let scalars: Vec<std.text.Char> = []
-    for cp in content.chars() {
-        scalars.push(cp)
-    }
-    let count: u64 = 0u64
-    let n = scalars.len()
-    for i in 0u64..n {
-        if scalars[i] != std.text.Char(0x23u32) { continue }
-        let valid_before = if i == 0u64 {
-            true
-        } else {
-            let prev = scalars[i - 1u64]
-            std.text.is_whitespace(prev) || is_ui_hashtag_boundary_punct(prev)
-        }
-        let valid_after = if i + 1u64 < n {
-            let next = scalars[i + 1u64]
-            std.text.is_alphanumeric(next) || next == std.text.Char(0x5Fu32)
-        } else {
-            false
-        }
-        if valid_before && valid_after {
-            count = std.u64.saturating_add(count, 1u64)
-        }
-    }
-    count
-}
-
-priv fn is_ui_hashtag_boundary_punct(cp: std.text.Char) -> bool {
-    cp == std.text.Char(0x28u32)
-        || cp == std.text.Char(0x5Bu32)
-        || cp == std.text.Char(0x7Bu32)
-        || cp == std.text.Char(0x22u32)
-        || cp == std.text.Char(0x27u32)
-        || cp == std.text.Char(0xA1u32)
-        || cp == std.text.Char(0xBFu32)
-        || cp == std.text.Char(0x2Cu32)
-        || cp == std.text.Char(0x3Bu32)
-}
-
-/// Measures the opening hook / lead line in Unicode extended grapheme clusters.
-pub fn measure_hook_graphemes(content: str) -> u64 {
-    let first_heading_text: Option<str> = .None
-    for raw_line in content.lines() {
-        let trimmed = "${raw_line.trim()}"
-        if trimmed.is_empty() || is_ui_horizontal_rule(trimmed) {
-            continue
-        }
-        if strip_ui_markdown_heading(trimmed) is .Some(heading_text) {
-            if first_heading_text is .None && !heading_text.is_empty() {
-                first_heading_text = .Some(heading_text)
-            }
-            continue
-        }
-        return count_graphemes(trimmed)
-    }
-    match first_heading_text {
-        .Some(heading) => count_graphemes(heading),
-        .None => 0u64,
-    }
-}
-
-priv const UI_CTA_CUES: [str; 43] = [
-    "cta:",
-    "link in bio",
-    "enlace en bio",
-    "enlace en la bio",
-    "link below",
-    "enlace abajo",
-    "comment ",
-    "comenta",
-    "save this",
-    "guarda este",
-    "guarda esta",
-    "guárdalo",
-    "guardalo",
-    "share this",
-    "comparte",
-    "subscribe",
-    "suscríbete",
-    "suscribete",
-    "follow ",
-    "síguenos",
-    "siguenos",
-    "sígueme",
-    "sigueme",
-    "download",
-    "descarga",
-    "sign up",
-    "regístrate",
-    "registrate",
-    "learn more",
-    "más información",
-    "mas informacion",
-    "cuéntanos",
-    "cuentanos",
-    "tell us",
-    "let us know",
-    "dm us",
-    "escríbenos",
-    "escribenos",
-    "try it",
-    "pruébalo",
-    "pruebalo",
-    "join us",
-    "únete",
-]
-
-/// Detects whether `content` contains a Call-To-Action (CTA) heading, link, or prompt cue.
-pub fn detect_cta(content: str) -> bool {
-    for raw_line in content.lines() {
-        let trimmed = "${raw_line.trim()}"
-        if strip_ui_markdown_heading(trimmed) is .Some(heading_text) {
-            let lower_heading = std.text.lower(heading_text)
-            if lower_heading == "cta"
-                || lower_heading.contains("call to action")
-                || lower_heading.contains("call-to-action")
-                || lower_heading.contains("llamada a la acción")
-                || lower_heading.contains("llamado a la acción")
-                || lower_heading.contains("llamada a la accion")
-                || lower_heading.contains("llamado a la accion")
-            {
-                return true
-            }
-        }
-    }
-    let lower = std.text.lower(content)
-    if lower.contains("](http://") || lower.contains("](https://") || lower.contains("unete") {
-        return true
-    }
-    for cue in UI_CTA_CUES {
-        if lower.contains(cue) { return true }
-    }
-    false
-}
-
-priv fn strip_ui_markdown_heading(trimmed: str) -> Option<str> {
-    if !trimmed.starts_with("#") { return .None }
-    let at: u64 = 0u64
-    let n = trimmed.len()
-    while at < n && trimmed.byte(at) == 0x23u8 { at += 1u64 }
-    if at == n { return .Some("") }
-    let dec = std.text.decode_char(trimmed, at)
-    if std.text.is_whitespace(dec.c) {
-        return .Some("${trimmed[at..].trim()}")
-    }
-    .None
-}
-
-priv fn is_ui_horizontal_rule(trimmed: str) -> bool {
-    let count: u64 = 0u64
-    let kind: Option<std.text.Char> = .None
-    for cp in trimmed.chars() {
-        if std.text.is_whitespace(cp) { continue }
-        if cp != std.text.Char(0x2Du32) && cp != std.text.Char(0x2Au32) && cp != std.text.Char(0x5Fu32) {
-            return false
-        }
-        match kind {
-            .None => kind = .Some(cp),
-            .Some(k) if k != cp => return false,
-            _ => (),
-        }
-        count += 1u64
-    }
-    count >= 3u64
-}
-
-/// Evaluates `content` live against `guide` using exact UAX #29 extended grapheme clusters.
+/// Evaluates `content` live against `guide` using shared `zonda.plugins` UAX #29 & lint helpers.
 pub fn evaluate_copy_guide_live(guide: CopyGuideItem, content: str) -> LiveCopyGuideMetrics {
-    let grapheme_count = count_graphemes(content)
+    let grapheme_count = zonda.plugins.count_graphemes(content)
     let utf8_byte_count = content.len()
     let limit = if guide.max_graphemes < 1u64 { 1u64 } else { guide.max_graphemes }
     let warn_at = std.num.clamp(guide.warn_at_graphemes, 1u64, limit)
@@ -354,17 +199,17 @@ pub fn evaluate_copy_guide_live(guide: CopyGuideItem, content: str) -> LiveCopyG
     }
 
     let fill_ratio = std.f32.clamp(grapheme_count.to_f32() / limit.to_f32(), 0.0f32, 1.0f32)
-    let hook_grapheme_count = measure_hook_graphemes(content)
+    let hook_grapheme_count = zonda.plugins.measure_hook_graphemes(content)
     let hook_overflow = match guide.hook_max_graphemes {
         .Some(lim) => hook_grapheme_count > lim,
         .None => false,
     }
-    let hashtag_count = count_hashtags(content)
+    let hashtag_count = zonda.plugins.count_hashtags(content)
     let hashtag_overflow = match guide.max_hashtags {
         .Some(lim) => hashtag_count > lim,
         .None => false,
     }
-    let has_cta = detect_cta(content)
+    let has_cta = zonda.plugins.detect_cta(content)
     let missing_cta = guide.recommend_cta && !has_cta
 
     LiveCopyGuideMetrics {
@@ -389,16 +234,40 @@ pub fn evaluate_copy_guide_live(guide: CopyGuideItem, content: str) -> LiveCopyG
     }
 }
 
+/// Resolves the target Copy Doc ID that instantiating `template_id` (with `default_path`) on
+/// `deliverable_id` will create or update, mirroring daemon `CopyTemplate.instantiate_commands`.
+pub fn resolve_template_target_doc_id(
+    project: zonda.doc.Project,
+    deliverable_id: str,
+    active_copy_doc_id: Option<str>,
+    template_id: str,
+    default_path: str,
+) -> str {
+    if active_copy_doc_id is .Some(active_id) {
+        return active_id.clone()
+    }
+    if project.deliverables.get_view(deliverable_id) is .Some(deliv) {
+        for doc in deliv.copy_docs {
+            if doc.id == template_id || doc.path == default_path {
+                return doc.id.clone()
+            }
+        }
+    }
+    template_id.clone()
+}
+
 /// Validates and serializes the request body for `POST /v1/plugins/social-copy/instantiate`.
+/// Returns a Fluent error message key on validation failure.
 pub fn build_instantiate_copy_template_body_json(
     project_dir: str,
     deliverable_id: str,
     template_id: str,
+    copy_doc_id: Option<str>,
     language: Option<str>,
     config_dir: Option<str>,
 ) -> Result<str, str> {
     if project_dir.is_empty() || (try zonda.doc.validate_no_traversal_str(project_dir)).is_err() {
-        return .Err("invalid project_dir")
+        return .Err("copy-doc-err-invalid-project")
     }
     if (try zonda.doc.validate_identifier(deliverable_id, "deliverable_id")).is_err()
         || deliverable_id.contains("..")
@@ -406,7 +275,12 @@ pub fn build_instantiate_copy_template_body_json(
         return .Err("copy-doc-err-invalid-deliverable")
     }
     if validate_pack_id(template_id).is_err() {
-        return .Err("invalid template_id")
+        return .Err("copy-doc-err-invalid-template")
+    }
+    if copy_doc_id is .Some(cid) {
+        if (try zonda.doc.validate_identifier(cid, "copy_doc_id")).is_err() || cid.contains("..") {
+            return .Err("copy-doc-err-invalid-tx")
+        }
     }
     let clean_lang: Option<str> = match language {
         .Some(raw) => {
@@ -427,6 +301,9 @@ pub fn build_instantiate_copy_template_body_json(
     w.field_str("project_dir", project_dir)
     w.field_str("deliverable_id", deliverable_id)
     w.field_str("template_id", template_id)
+    if copy_doc_id is .Some(cid) {
+        w.field_str("copy_doc_id", cid)
+    }
     if clean_lang is .Some(lang) {
         w.field_str("language", lang)
     }
@@ -458,7 +335,15 @@ priv fn parse_social_copy_source(val: Option<view std.json.Value>) -> SocialCopy
     }
 }
 
-priv fn bounded_social_str(raw: str, max_bytes: u64) -> Option<str> {
+priv fn bounded_social_label(raw: str, max_bytes: u64) -> Option<str> {
+    if raw.len() > max_bytes || zonda.doc.contains_nul(raw) || zonda.doc.contains_control(raw) {
+        return .None
+    }
+    if zonda.doc.is_blank(raw) { return .None }
+    .Some(raw.clone())
+}
+
+priv fn bounded_social_text(raw: str, max_bytes: u64) -> Option<str> {
     if raw.len() > max_bytes || zonda.doc.contains_nul(raw) {
         return .None
     }
@@ -474,8 +359,7 @@ priv fn parse_copy_guide_entry(entry: view std.json.Value) -> Option<CopyGuideIt
     if validate_pack_id(platform_id).is_err() { return .None }
     let .Some(name_v) = guide_obj.get_view("name") else { return .None }
     let .Some(raw_name) = name_v.as_str() else { return .None }
-    let .Some(name) = bounded_social_str(raw_name, MAX_GUIDE_NAME_BYTES) else { return .None }
-    if zonda.doc.is_blank(name) { return .None }
+    let .Some(name) = bounded_social_label(raw_name, MAX_GUIDE_NAME_BYTES) else { return .None }
     let .Some(max_v) = guide_obj.get_view("max_graphemes") else { return .None }
     let .Some(max_graphemes) = max_v.as_u64() else { return .None }
     if max_graphemes == 0u64 || max_graphemes > MAX_COPY_GUIDE_LIMIT_UI { return .None }
@@ -512,7 +396,7 @@ priv fn parse_copy_guide_entry(entry: view std.json.Value) -> Option<CopyGuideIt
     }
     let notes: Option<str> = match guide_obj.get_view("notes") {
         .Some(nv) => match nv.as_str() {
-            .Some(raw) => bounded_social_str(raw, MAX_GUIDE_NOTES_BYTES),
+            .Some(raw) => bounded_social_text(raw, MAX_GUIDE_NOTES_BYTES),
             .None => .None,
         },
         .None => .None,
@@ -549,20 +433,20 @@ priv fn parse_copy_template_entry(entry: view std.json.Value) -> Option<CopyTemp
     if validate_pack_id(id).is_err() { return .None }
     let .Some(name_v) = tpl_obj.get_view("name") else { return .None }
     let .Some(raw_name) = name_v.as_str() else { return .None }
-    let .Some(name) = bounded_social_str(raw_name, MAX_GUIDE_NAME_BYTES) else { return .None }
-    if zonda.doc.is_blank(name) { return .None }
+    let .Some(name) = bounded_social_label(raw_name, MAX_GUIDE_NAME_BYTES) else { return .None }
     let .Some(pid_v) = tpl_obj.get_view("platform_id") else { return .None }
     let .Some(platform_id) = pid_v.as_str() else { return .None }
     if validate_pack_id(platform_id).is_err() { return .None }
     let .Some(kind_v) = tpl_obj.get_view("kind") else { return .None }
-    let .Some(kind) = kind_v.as_str() else { return .None }
+    let .Some(raw_kind) = kind_v.as_str() else { return .None }
+    let .Some(kind) = zonda.plugins.CopyTemplateKind.parse(raw_kind) else { return .None }
     let .Some(path_v) = tpl_obj.get_view("default_path") else { return .None }
     let .Some(raw_path) = path_v.as_str() else { return .None }
-    let .Some(default_path) = bounded_social_str(raw_path, MAX_TEMPLATE_PATH_BYTES) else { return .None }
+    let .Some(default_path) = bounded_social_text(raw_path, MAX_TEMPLATE_PATH_BYTES) else { return .None }
     if (try zonda.doc.validate_copy_doc_path(default_path)).is_err() { return .None }
     let description: Option<str> = match tpl_obj.get_view("description") {
         .Some(dv) => match dv.as_str() {
-            .Some(raw) => bounded_social_str(raw, MAX_GUIDE_NOTES_BYTES),
+            .Some(raw) => bounded_social_text(raw, MAX_GUIDE_NOTES_BYTES),
             .None => .None,
         },
         .None => .None,
@@ -580,7 +464,7 @@ priv fn parse_copy_template_entry(entry: view std.json.Value) -> Option<CopyTemp
         id: id.clone(),
         name,
         platform_id: platform_id.clone(),
-        kind: kind.clone(),
+        kind,
         default_path,
         plugin_id,
         source,
