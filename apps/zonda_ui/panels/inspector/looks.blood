@@ -86,10 +86,25 @@ pub fn joined(project: zonda.doc.Project, on: Picked) -> Option<Joined> {
 
 priv fn named(name: str, id: str) -> str { if name.trim() == "" { id.clone() } else { name.clone() } }
 
-/// The filters on this layer or clip that work, in their order.
+/// The filters on this layer or clip that work, in their order: those that are on and are Zonda's own. Another
+/// shader is not drawn, whatever its name, and neither is one of Zonda's under the name of another a sign of that one.
 pub fn filters_on(project: zonda.doc.Project, on: Picked) -> Vec<zonda.doc.ShaderFilterBinding> {
     let .Some(all) = every_filter(project, on) else { return [] }
-    [f.clone() for f in all if f.enabled]
+    let .Ok(.Some(ext)) = (try zonda.doc.read_shader_effects_ext(project)) else { return [] }
+    [f.clone() for f in all if f.enabled && is_own_shader(ext, f.shader_id)]
+}
+
+/// Whether the shader of the project is one of Zonda's, and the one that it is named after when it has such a name.
+priv fn is_own_shader(ext: zonda.doc.AppliedShaderEffectsExt, id: str) -> bool {
+    let .Some(asset) = ext.shaders.get_view(id) else { return false }
+    let .Some(effect) = zonda.doc.classify_builtin_shader(asset) else { return false }
+    effect.name() == id || !(id == zonda.presets.SHADER_FILTER_CUBE_LUT_ID || EFFECTS.any(|e| e.0 == id))
+}
+
+/// Whether the project has a shader of somebody else under the name of one of Zonda's. It stays as it is.
+fn has_other_shader(project: zonda.doc.Project, id: str) -> bool {
+    let .Ok(.Some(ext)) = (try zonda.doc.read_shader_effects_ext(project)) else { return false }
+    ext.shaders.get_view(id) is .Some(_) && !is_own_shader(ext, id)
 }
 
 /// The color table that the filters use, as a path in the project.
@@ -99,7 +114,7 @@ pub fn lut_of(filters: [zonda.doc.ShaderFilterBinding]) -> Option<str> {
 }
 
 /// A number of a built-in filter that Edit can change. `normal` is what the filter does when nobody set it.
-struct Knob { filter: str, name: str, normal: f32, low: f32, high: f32 }
+struct Knob { filter: str, name: str, normal: f32, low: f32, high: f32, whole: bool = false }
 
 fn Dial.knob(d: Dial) -> Option<Knob> {
     let (agx, lut) = (zonda.presets.SHADER_FILTER_AGX_TONE_MAP_ID, zonda.presets.SHADER_FILTER_CUBE_LUT_ID)
@@ -109,6 +124,7 @@ fn Dial.knob(d: Dial) -> Option<Knob> {
         .Shoulder => .Some(Knob { filter: agx.clone(), name: "shoulder", normal: 0.0, low: 0.0, high: 1.0 })
         .FilmStrength => .Some(Knob { filter: agx.clone(), name: "strength", normal: 1.0, low: 0.0, high: 1.0 })
         .LutStrength => .Some(Knob { filter: lut.clone(), name: "strength", normal: 1.0, low: 0.0, high: 1.0 })
+        .Overlay(o) => .Some(o.row().knob())
         _ => .None
     }
 }
@@ -119,9 +135,16 @@ fn Knob.value(k: Knob, filters: [zonda.doc.ShaderFilterBinding]) -> Option<f32> 
     .None
 }
 
+/// The same within the bounds of the knob, as it is drawn: a file can hold any number.
+fn Knob.held(k: Knob, filters: [zonda.doc.ShaderFilterBinding]) -> Option<f32> {
+    let .Some(x) = k.value(filters) else { return .None }
+    .Some(if std.f32.is_finite(x) { std.f32.clamp(x, k.low, k.high) } else { k.normal })
+}
+
 /// Two places after the point are as fine as any of them reads, and there is no -0.
-priv fn Knob.fit(k: Knob, value: f32) -> f32 {
-    let x = std.f32.round(std.f32.clamp(value, k.low, k.high) * 100.0) / 100.0
+fn Knob.fit(k: Knob, value: f32) -> f32 {
+    let held = std.f32.clamp(value, k.low, k.high)
+    let x = if k.whole { std.f32.round(held) } else { std.f32.round(held * 100.0) / 100.0 }
     if x == 0.0 { 0.0f32 } else { x }
 }
 
@@ -157,7 +180,8 @@ priv fn change_joined(change: Change, on: Picked, project: zonda.doc.Project, de
             let filters = filters_on(project, on)
             let .Some(was) = knob.value(filters) else { return .None }
             let next = knob.fit(value)
-            if next == knob.fit(was) { return .None }
+            // One beyond the bounds comes back with any press, also with one that asks for the bound itself.
+            if next == knob.fit(was) && was >= knob.low && was <= knob.high { return .None }
             let .Some(all) = every_filter(project, on) else { return .None }
             // The first that works is the one that was read.
             for i in 0..all.len() {
@@ -195,6 +219,7 @@ priv fn update_joined(label: str, on: Picked, blend_mode: Option<zonda.doc.Blend
 
 /// Puts a built-in filter on it, with the numbers that it comes with.
 priv fn apply_filter(id: str, on: Picked, lut: Option<str>, project: zonda.doc.Project, label: str) -> Option<zonda.proto.Transaction> {
+    if has_other_shader(project, id) { return .None }
     let target: zonda.presets.ShaderFilterTarget = match on {
         .Layer(at) => .PageLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone() }
         .Clip { composition_id, track_id, clip_id } => .TrackClip { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone() }
@@ -311,7 +336,7 @@ priv fn film_rows(mut v: ui.View<Msg>, s: State, filters: [zonda.doc.ShaderFilte
 /// A knob with its slider. Exposure goes three stops each way, and further when it is set further.
 priv fn knob_row(mut v: ui.View<Msg>, s: State, dial: Dial, key: str, label: str, filters: [zonda.doc.ShaderFilterBinding], on: Picked, editable: bool, room: f32, desk: zonda_ui.Desk) {
     let .Some(knob) = dial.knob() else { return }
-    let .Some(kept) = knob.value(filters) else { return }
+    let .Some(kept) = knob.held(filters) else { return }
     let now = s.shown_value(dial, on, kept)
     let (low, high) = if dial is .Exposure { (std.num.min(-3.0f32, std.f32.floor(kept)), std.num.max(3.0f32, std.f32.ceil(kept))) } else { (knob.low, knob.high) }
     let by: f32 = if dial is .Exposure { 0.5 } else { 0.1 }

@@ -1,0 +1,176 @@
+/// The built-in overlays: streaks, light leak, grain and dust. Each is the same picture for the same tick and seed,
+/// whatever was drawn before it.
+namespace render
+
+priv const OV_W: u32 = 320
+priv const OV_H: u32 = 180
+priv const OV_SECOND: i64 = 705_600_000
+priv const OV_ALL: [BuiltinEffect; 4] = [.MotionStreaks, .LightLeak, .FilmGrain, .DustParticles]
+
+/// The numbers that the built-in shader pack gives it, with this seed.
+priv fn ov_params(eff: BuiltinEffect, seed: f32) -> [[f32; 4]; 4] {
+    let p = zero_effect_params()
+    p[0] = match eff {
+        .MotionStreaks => [0.6, 0.4, 0.5, 0.0],
+        .LightLeak => [0.6, 0.15, 0.15, 0.6],
+        .FilmGrain => [0.35, 1.5, 0.0, 0.0],
+        _ => [0.7, 0.5, 1.0, 0.0],
+    }
+    p[1] = [seed, 1.0, 0.0, 0.0]
+    p[2] = [1.0, 0.8, 0.6, 1.0]
+    p
+}
+
+priv fn ov_frame(time: i64, filters: Vec<EvaluatedShaderPass>) -> EvaluatedFrame {
+    EvaluatedFrame {
+        time, composition_id: "c", page_id: .None,
+        canvas_width: OV_W, canvas_height: OV_H, output_width: OV_W, output_height: OV_H,
+        background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [.Filtered(EvaluatedFilteredLayer {
+            source: .Some(.Image(EvaluatedImageLayer {
+                layer_id: "l", media_id: "grey", asset_path: "assets/grey.png", source_width: OV_W, source_height: OV_H,
+                transform: Transform2D { x: 160.0, y: 90.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, opacity: 1.0,
+            })),
+            filters: clone_shader_passes(filters),
+        })],
+    }
+}
+
+/// How many pixels differ.
+priv fn ov_apart(a: RgbaImageBuffer, b: RgbaImageBuffer) -> u64 {
+    let n = 0u64
+    for i in 0..a.pixels.len() / 4 {
+        let at = i * 4
+        if a.pixels[at] != b.pixels[at] || a.pixels[at + 1] != b.pixels[at + 1] || a.pixels[at + 2] != b.pixels[at + 2] || a.pixels[at + 3] != b.pixels[at + 3] { n += 1 }
+    }
+    n
+}
+
+test "the clock of an overlay comes from the whole ticks and not from the project" {
+    let pass = EvaluatedShaderPass.builtin("f", "film-grain", .FilmGrain, ov_params(.FilmGrain, 1.0))
+    // Three hours in, each grain still begins at its own tick and not one before it.
+    let grain = OV_SECOND / 24
+    for k in [0i64, 1, 23, 24, 25, 1_000, 259_199, 259_201] {
+        pass.uniform_params[3] = [9.0, 9.0, 9.0, 9.0]
+        pass.set_clock(BUILTIN_FILM_GRAIN_SHA256, k * grain)
+        assert pass.uniform_params[3] == [(k % 65_536).to_f32(), 0.0f32, 0.0, 0.0]
+        if k > 0 {
+            pass.set_clock(BUILTIN_FILM_GRAIN_SHA256, k * grain - 1)
+            assert pass.uniform_params[3][0] == ((k - 1) % 65_536).to_f32()
+        }
+    }
+    // Movement goes on at its speed, begins again after 64 turns, and holds a speed that a project made up.
+    for (eff, speed, seconds, phase) in [
+        (BuiltinEffect.MotionStreaks, 1.0f32, 3i64, 3.0f32), (.MotionStreaks, 2.0, 40, 16.0), (.MotionStreaks, 900.0, 10, 40.0), (.MotionStreaks, -5.0, 10, 0.0)
+        (.MotionStreaks, 0.0, 10, 0.0), (.DustParticles, 1.0, 6, 1.5), (.DustParticles, 1.0, 36_002, 40.5), (.LightLeak, 1.0, 5, 0.5)
+    ] {
+        let moving = EvaluatedShaderPass.builtin("f", eff.name(), eff, ov_params(eff, 1.0))
+        moving.uniform_params[1][1] = speed
+        moving.set_clock(eff.sha256(), seconds * OV_SECOND)
+        assert moving.uniform_params[3] == [phase, 0.0f32, 0.0, 0.0]
+    }
+    // No number at all stands still, and never reaches the shader.
+    for wrong in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] {
+        let moving = EvaluatedShaderPass.builtin("f", "light-leak", .LightLeak, ov_params(.LightLeak, 1.0))
+        moving.uniform_params[1][1] = wrong
+        moving.set_clock(BUILTIN_LIGHT_LEAK_SHA256, 5 * OV_SECOND)
+        assert moving.uniform_params[3] == [0.0f32, 0.0, 0.0, 0.0]
+    }
+    // The other effects keep what is in there.
+    let still = EvaluatedShaderPass.builtin("f", "vignette", .Vignette, [[1.0f32, 2.0, 3.0, 4.0], [0.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0, 0.0, 0.0], [5.0f32, 6.0, 7.0, 8.0]])
+    still.set_clock(BUILTIN_VIGNETTE_SHA256, OV_SECOND)
+    assert still.uniform_params[3] == [5.0f32, 6.0, 7.0, 8.0]
+}
+
+test "an overlay is the same for the same tick and seed, and another one for others" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = temp_test_dir("overlays")?
+        std.sys.Fs.make_dir_all("$dir/assets")?
+        std.sys.Fs.write("$dir/assets/grey.png", make_solid_png_bytes(OV_W, OV_H, [110u8, 110u8, 110u8, 255u8])?)?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let plain = gpu.render_frame_rgba(mut renderer, dir, ov_frame(0, [EvaluatedShaderPass.builtin("f", "color-grade", .ColorGrade, [[1.0f32, 1.0, 1.0, 1.0], [0.0f32, 1.0, 1.0, 0.0], [0.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0, 0.0, 0.0]])]))?
+        let at = 1_234_567_890i64
+        for eff in OV_ALL {
+            let pass = EvaluatedShaderPass.builtin("f", eff.name(), eff, ov_params(eff, 1.0))
+            let first = gpu.render_frame_rgba(mut renderer, dir, ov_frame(at, [clone_shader_pass(pass)]))?
+            assert ov_apart(first, plain) > 1_000
+            // Half a second on, back, and on another GPU that has drawn nothing yet.
+            let later = gpu.render_frame_rgba(mut renderer, dir, ov_frame(at + OV_SECOND / 2, [clone_shader_pass(pass)]))?
+            assert ov_apart(first, later) > 1_000
+            let again = gpu.render_frame_rgba(mut renderer, dir, ov_frame(at, [clone_shader_pass(pass)]))?
+            assert ov_apart(first, again) == 0
+            let fresh_gpu = OffscreenGpu.new()?
+            let fresh = SceneRenderer.new()
+            assert ov_apart(first, fresh_gpu.render_frame_rgba(mut fresh, dir, ov_frame(at, [clone_shader_pass(pass)]))?) == 0
+            fresh.release_gpu()
+            fresh_gpu.close()
+            // As the daemon hands it over: the text of the project, matched by its digest.
+            let inline = clone_shader_pass(pass)
+            inline.source = .UnverifiedInline { wgsl: eff.wgsl()? }
+            assert ov_apart(first, gpu.render_frame_rgba(mut renderer, dir, ov_frame(at, [inline]))?) == 0
+
+            let other = gpu.render_frame_rgba(mut renderer, dir, ov_frame(at, [EvaluatedShaderPass.builtin("f", eff.name(), eff, ov_params(eff, 2.0))]))?
+            assert ov_apart(first, other) > 1_000
+            let off = ov_params(eff, 1.0)
+            off[0][0] = 0.0
+            let none = gpu.render_frame_rgba(mut renderer, dir, ov_frame(at, [EvaluatedShaderPass.builtin("f", eff.name(), eff, off)]))?
+            assert compare_rgba_images(none, plain)?.max_channel_delta <= 1
+
+            // Movement begins again without a jump, after 64 turns.
+            let round: i64 = match eff { .MotionStreaks => 64, .DustParticles => 256, .LightLeak => 640, _ => 0 }
+            if round > 0 {
+                let next = gpu.render_frame_rgba(mut renderer, dir, ov_frame(at + round * OV_SECOND, [clone_shader_pass(pass)]))?
+                assert compare_rgba_images(first, next)?.max_channel_delta <= 1
+                let before = gpu.render_frame_rgba(mut renderer, dir, ov_frame(round * OV_SECOND - 1_000, [clone_shader_pass(pass)]))?
+                let after = gpu.render_frame_rgba(mut renderer, dir, ov_frame(round * OV_SECOND, [clone_shader_pass(pass)]))?
+                assert compare_rgba_images(before, after)?.max_channel_delta <= 1
+            }
+        }
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "overlays go one after the other, keep what is see-through, and bear any number" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = temp_test_dir("overlays-chain")?
+        std.sys.Fs.make_dir_all("$dir/assets")?
+        // See-through on its left half.
+        let px: Vec<u8> = []
+        for _ in 0..OV_H { for x in 0..OV_W { px.push(110u8); px.push(110u8); px.push(110u8); px.push(if x < OV_W / 2 { 0u8 } else { 255u8 }) } }
+        std.sys.Fs.write("$dir/assets/grey.png", encode_png_bytes(RgbaImageBuffer.new(OV_W, OV_H, move px)?)?)?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let chain: Vec<EvaluatedShaderPass> = [EvaluatedShaderPass.builtin("f${eff.name()}", eff.name(), eff, ov_params(eff, 5.0)) for eff in OV_ALL]
+        let one = gpu.render_frame_rgba(mut renderer, dir, ov_frame(OV_SECOND, chain))?
+        // The clock reaches the passes that are drawn on the way too.
+        let two = gpu.render_frame_rgba(mut renderer, dir, ov_frame(OV_SECOND * 2, chain))?
+        assert ov_apart(one, two) > 5_000
+        for y in 0..OV_H { for x in 0..OV_W / 2 - 1 { assert px_at(one, x, y) == [0u8, 0u8, 0u8, 255u8] } }
+
+        for eff in OV_ALL {
+            for wild in [std.f32.MAX, -std.f32.MAX, 1.0e-30f32] {
+                let p: [[f32; 4]; 4] = [[wild, wild, wild, wild], [wild, wild, wild, wild], [wild, wild, wild, wild], [wild, wild, wild, wild]]
+                let a = gpu.render_frame_rgba(mut renderer, dir, ov_frame(std.i64.MAX, [EvaluatedShaderPass.builtin("f", eff.name(), eff, p)]))?
+                assert px_at(a, 0u32, 0u32) == [0u8, 0u8, 0u8, 255u8]
+                // Light only adds to the grey, and the strongest grain takes no more than this from it.
+                let seen = px_at(a, OV_W * 3 / 4, OV_H / 2)
+                assert seen[0] >= (if eff is .FilmGrain { 30u8 } else { 109u8 }) && seen[3] == 255u8
+            }
+        }
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "a pass whose numbers are beyond an f32 is refused" {
+    for (number, taken) in [("0.5", true), ("3e38", true), ("1e40", false), ("-1e40", false)] {
+        let json = "{\"binding_id\":\"f\",\"shader_id\":\"film-grain\",\"kind\":\"filter\",\"expected_sha256\":\"$BUILTIN_FILM_GRAIN_SHA256\",\"source\":{\"storage\":\"inline\",\"wgsl\":\"\"},\"uniform_params\":[[0,0,0,0],[1,$number,0,0],[0,0,0,0],[0,0,0,0]]}"
+        let bytes = std.bytes.of_str(json)
+        let came = try parse_shader_pass_cursor(std.json.Cursor.new(bytes.view_of()))
+        if taken { assert came is .Ok(_) } else { assert came is .Err(RenderError.InvalidField { field: "shader.uniform_params", .. }) }
+    }
+}

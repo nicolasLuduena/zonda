@@ -1124,6 +1124,22 @@ test "a project that can't be deleted stays where it is and listed" {
     }
 }
 
+/// The filters that the saved project has on `clip-b`.
+priv fn filters_now(folder: str) -> Vec<zonda.doc.ShaderFilterBinding> needs { std.sys.Fs } {
+    let .Ok(project) = (try zonda.doc.load_project_dir(folder)) else { return [] }
+    let .Ok(.Some(ext)) = (try zonda.doc.read_shader_effects_ext(project)) else { return [] }
+    let .Some(tracks) = ext.clip_filters.get_view("c") else { return [] }
+    let .Some(clips) = tracks.get_view("t") else { return [] }
+    let .Some(all) = clips.get_view("clip-b") else { return [] }
+    all.to_owned()
+}
+
+/// Whether the one filter has the numbers and the color of the second call.
+priv fn is_tweaked(all: Vec<zonda.doc.ShaderFilterBinding>, id: str) -> bool {
+    all.len() == 1 && all[0].params.lookup("seed") == .Some(.Float(43.0f32)) && all[0].params.lookup("strength") == .Some(.Float(0.75f32))
+        && (id == "film-grain" || all[0].params.lookup("color") == .Some(.Color(zonda.doc.ColorRgba { r: 0.25f32, g: 0.5f32, b: 1.0f32, a: 1.0f32 })))
+}
+
 test "edits are answered with a summary, and with the diff when it is asked for" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
@@ -1162,6 +1178,27 @@ test "edits are answered with a summary, and with the diff when it is asked for"
         let _ = d.called("undo", "{}")?
         let (raw, _) = d.called_with("apply_shader_filter", "{\"shader_id\":\"vignette\",${target},\"include_diff\":true}", agent, facts, lock)?
         assert raw.contains("\"diff\":{") && raw.contains("EffectUniforms") && raw.contains("\"project_dir\":")
+
+        let _ = d.called("undo", "{}")?
+        // Overlays take their numbers, a seed among them, and no seed that is out of bounds.
+        for id in ["motion-streaks", "light-leak", "film-grain", "dust-particles"] {
+            let numbers = "\"params\":{\"strength\":{\"type\":\"float\",\"value\":0.5},\"seed\":{\"type\":\"float\",\"value\":SEED}}"
+            let (overlay, change) = d.called_with("apply_shader_filter", "{\"shader_id\":\"$id\",${target},${numbers.replace("SEED", "42")}}", agent, facts, lock)?
+            assert overlay.contains("\"shader_id\":\"$id\"") && change is .Some(_)
+            // The same call again changes the numbers of the one that is there, with a color for those that are light.
+            let color = if id == "film-grain" { "" } else { ",\"color\":{\"type\":\"color\",\"value\":{\"r\":0.25,\"g\":0.5,\"b\":1.0,\"a\":1.0}}" }
+            let (tweaked, second) = d.called_with("apply_shader_filter", "{\"shader_id\":\"$id\",${target},\"params\":{\"strength\":{\"type\":\"float\",\"value\":0.75},\"seed\":{\"type\":\"float\",\"value\":43}$color}}", agent, facts, lock)?
+            assert tweaked.contains("\"bindings\":[{\"binding_id\":\"filter-$id\",") && tweaked.split("\"binding_id\"").len() == 2 && second is .Some(_)
+            assert is_tweaked(filters_now(folder), id)
+            let (_, back) = d.called("undo", "{}")?
+            assert back is .Some(_) && filters_now(folder)[0].params.lookup("seed") == .Some(.Float(42.0f32))
+            let (_, again) = d.called("redo", "{}")?
+            assert again is .Some(_) && is_tweaked(filters_now(folder), id)
+            for _ in 0u64..2 { let (_, undone) = d.called("undo", "{}")?; assert undone is .Some(_) }
+            assert filters_now(folder).is_empty()
+            let (refused, none) = d.called_with("apply_shader_filter", "{\"shader_id\":\"$id\",${target},${numbers.replace("SEED", "70000")}}", agent, facts, lock)?
+            assert refused.contains("exceeds declared maximum") && none is .None
+        }
 
         let (preset, _) = d.called_with("apply_platform_preset", "{\"composition_id\":\"c\",\"preset_id\":\"9:16\"}", agent, facts, lock)?
         assert preset.contains("\"op\":\"composition_resized\"") && !preset.contains("old_dimensions") && preset.len() < 2_000
