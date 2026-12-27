@@ -83,17 +83,6 @@ priv fn PlacedText.row_at(p: PlacedText, y: f32) -> u64 {
     std.num.min(row, p.layout.row_count() - 1u64)
 }
 
-/// Whether `row` has right-to-left letters. Where each of those is drawn isn't known here (#274).
-fn PlacedText.is_right_to_left(p: PlacedText, row: u64) -> bool {
-    let (at, end) = p.layout.row_bytes(row)
-    while at < end {
-        let c = std.text.decode_char(p.styled.text, at)
-        if c.c >= 0x0590u32 && ui.bidi_class(c.c) is ui.tokens.BIDI_R | ui.tokens.BIDI_AL { return true }
-        at += c.len
-    }
-    false
-}
-
 /// Laid-out paragraphs, top to bottom and left to right, over boxes and rules without text.
 pub struct TextPage {
     texts: Vec<PlacedText> = []
@@ -174,28 +163,62 @@ pub fn TextPage.paint_line<Msg>(p: TextPage, mut v: ui.View<Msg>, n: u64, part: 
     if part.to < at || part.from > at + one.styled.text.len() { return }
     let (lo, hi) = (if part.from > at { part.from - at } else { 0u64 }, part.to - at)
     for row in 0u64..one.layout.row_count() {
-        let .Some((left, wide)) = one.layout.selected(row, lo, hi) else { continue }
-        // Spaces that hang over the end of a line aren't shown.
-        let w = std.num.min<f32>(wide, one.width - left)
-        if w > 0.0 {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + one.x + left, y + one.y + row.to_f32() * one.line_h, w, one.line_h), fill: t.accent_soft })
+        for (left, wide) in one.layout.selected_rects(row, lo, hi) {
+            // Spaces that hang over the end of a line aren't shown.
+            let w = std.num.min<f32>(wide, one.width - left)
+            if w > 0.0 {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + one.x + left, y + one.y + row.to_f32() * one.line_h, w, one.line_h), fill: t.accent_soft })
+            }
         }
     }
+}
+
+priv fn StyledText.run_at(s: StyledText, at: u64) -> (u64, u64, InlineKind) {
+    let start: u64 = 0u64
+    for run in s.runs {
+        if at < run.end { return (start, run.end, run.kind) }
+        start = run.end
+    }
+    let last = s.runs[s.runs.len() - 1u64]
+    (start, last.end, last.kind)
+}
+
+priv fn StyledText.is_run_boundary(s: StyledText, at: u64) -> bool {
+    let start: u64 = 0u64
+    for run in s.runs {
+        if at == start { return true }
+        if at < run.end { return false }
+        start = run.end
+    }
+    false
 }
 
 priv fn StyledText.lay_out(s: StyledText, width: f32, fonts: FontWidths, measure: |str, ui.Font| -> f32) -> TextLayout {
     let run: u64 = 0u64
     let start: u64 = 0u64
-    lay_out(s.text, width, |at| s.is_inside_chip(at)) { from, at, end =>
-        while run + 1u64 < s.runs.len() && s.runs[run].end <= at { start = s.runs[run].end; run += 1u64 }
-        let kind = s.runs[run].kind
-        let before = if from < start { at } else { from }
-        let wide = fonts.advance(s.text, before, at, end, s.font(kind), measure)
-        if kind == .Code {
-            if at == start { wide += CHIP_PAD }
-            if end >= s.runs[run].end { wide += CHIP_PAD }
+    lay_out_bidi(s.text, width, |at| s.is_inside_chip(at), |at| s.is_run_boundary(at)) { ask =>
+        match ask {
+            .Advance { from, at, end } => {
+                while run + 1u64 < s.runs.len() && s.runs[run].end <= at { start = s.runs[run].end; run += 1u64 }
+                let kind = s.runs[run].kind
+                let before = if from < start { at } else { from }
+                let wide = fonts.advance(s.text, before, at, end, s.font(kind), measure)
+                if kind == .Code {
+                    if at == start { wide += CHIP_PAD }
+                    if end >= s.runs[run].end { wide += CHIP_PAD }
+                }
+                wide
+            }
+            .Span { lo, hi } => {
+                let (r_start, r_end, kind) = s.run_at(lo)
+                let wide = measure("${s.text[lo..hi]}", s.font(kind))
+                if kind == .Code {
+                    if lo == r_start { wide += CHIP_PAD }
+                    if hi >= r_end { wide += CHIP_PAD }
+                }
+                wide
+            }
         }
-        wide
     }
 }
 
@@ -211,13 +234,53 @@ priv fn StyledText.is_inside_chip(s: StyledText, at: u64) -> bool {
 
 /// A part of one line that has one look.
 @derive(Copy)
-priv struct Piece { x: f32, w: f32, from: u64, to: u64, kind: InlineKind, is_start: bool, is_end: bool }
+priv struct Piece { x: f32, w: f32, from: u64, to: u64, kind: InlineKind, is_start: bool, is_end: bool, is_rtl: bool = false }
 
-/// The parts of line `row`, without the spaces that hang over its end.
+/// The parts of line `row`, in visual left-to-right order, without the spaces that hang over its end.
 priv fn PlacedText.pieces(p: PlacedText, row: u64) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let (from, to) = p.layout.row_bytes(row)
     let text = p.styled.text
+    if p.layout.is_bidi_row(row) {
+        // Trim trailing non-code spaces at the logical end of the row (matching LTR rows).
+        let trim_to = to
+        while trim_to > from {
+            let (_, _, kind) = p.styled.run_at(trim_to - 1u64)
+            if kind == .Code { break }
+            let b = text.byte(trim_to - 1u64)
+            if b != 32u8 && b != 9u8 { break }
+            trim_to -= 1u64
+        }
+        for vrun in p.layout.row_runs(row) {
+            let r_from = p.layout.at_byte(vrun.first)
+            let r_to = std.num.min(p.layout.at_byte(vrun.last), trim_to)
+            if r_from >= r_to { continue }
+            let segs: Vec<Piece> = []
+            let start: u64 = 0u64
+            for run in p.styled.runs {
+                let lo = std.num.max(start, r_from)
+                let hi = std.num.min(run.end, r_to)
+                if lo < hi {
+                    let d0 = p.layout.x_delta(vrun.first, lo)
+                    let d1 = p.layout.x_delta(vrun.first, hi)
+                    let x = if vrun.is_rtl() { vrun.x + vrun.w - d1 } else { vrun.x + d0 }
+                    segs.push(Piece {
+                        x, w: d1 - d0, from: lo, to: hi, kind: run.kind,
+                        is_start: lo == start, is_end: hi == run.end, is_rtl: vrun.is_rtl()
+                    })
+                }
+                start = run.end
+                if start >= r_to { break }
+            }
+            if vrun.is_rtl() {
+                let idx = segs.len()
+                while idx > 0u64 { idx -= 1u64; out.push(segs[idx]) }
+            } else {
+                for seg in segs { out.push(seg) }
+            }
+        }
+        return out
+    }
     let start: u64 = 0u64
     for run in p.styled.runs {
         let lo = std.num.max(start, from)
@@ -316,14 +379,14 @@ priv fn draw_line<Msg>(mut v: ui.View<Msg>, p: PlacedText, n: u64, row: u64, x: 
         let piece = pieces[i]
         let font = p.styled.font(piece.kind)
         let (ink, lead, drop): (ui.Color, f32, f32) = match piece.kind {
-            .Code => (t.text_primary, if piece.is_start { CHIP_PAD } else { 0.0 }, SANS_BASELINE * p.styled.pt - MONO_BASELINE * font.size_pt)
+            .Code => (t.text_primary, if (if piece.is_rtl { piece.is_end } else { piece.is_start }) { CHIP_PAD } else { 0.0 }, SANS_BASELINE * p.styled.pt - MONO_BASELINE * font.size_pt)
             .Link => (t.accent, 0.0, 0.0)
             .Del => (t.text_muted, 0.0, 0.0)
             .Plain | .Strong | .Em => (p.styled.color, 0.0, 0.0)
         }
         let left = p.x + piece.x + lead
         if left > at + 0.001 { v.spacer("gap-$n-$i", .Fixed { pt: left - at }, .Fill) }
-        let tail = if piece.kind == .Code && piece.is_end { CHIP_PAD } else { 0.0 }
+        let tail = if piece.kind == .Code && (if piece.is_rtl { piece.is_start } else { piece.is_end }) { CHIP_PAD } else { 0.0 }
         let w = piece.w - lead - tail + (if i + 1u64 == pieces.len() { std.num.clamp<f32>(p.width - piece.x - piece.w, 0.0, LINE_SLACK) } else { 0.0 })
         // The line is centred in its box, so twice the drop above it moves it down by one.
         let st = v.style(ui.Style { font, color: .Some(ink), pad: ui.Insets { top: 2.0 * std.num.max<f32>(drop, 0.0), ..ui.Insets.all(0.0) } })

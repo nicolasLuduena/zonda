@@ -147,33 +147,19 @@ priv fn TextPage.unit_at(p: TextPage, x: f32, y: f32, unit: SelectUnit) -> TextS
     let .Some((n, row)) = p.nearest_line(x, y) else { return TextSpan { from: 0u64, to: 0u64 } }
     let one = p.texts[n]
     let start = one.at ?? 0u64
+    // On an LTR line cut short with "…", clicking past the visible width reaches the hidden end.
+    let is_cut_ltr = one.layout.row_width(row) > one.width + 0.01 && !one.layout.row_base_rtl(row)
     if unit is .Letter {
-        if y >= p.top() && y < p.height && one.is_right_to_left(row) {
-            let (from, to) = one.layout.row_bytes(row)
-            return TextSpan { from: start + from, to: start + to }
-        }
         let at = if y < p.top() { 0u64 } else if y >= p.height { p.text.len() }
-            else if x - one.x >= one.width { start + one.layout.row_end(row) }
+            else if is_cut_ltr && x - one.x >= one.width { start + one.layout.row_end(row) }
             else { start + one.layout.nearest(row, x - one.x).at }
         return TextSpan { from: at, to: at }
     }
     // Where the line is cut its last letter counts, not one that is hidden there.
-    let at = one.layout.letter_at(row, if x - one.x >= one.width { one.layout.row_width(row) } else { x - one.x })
+    let at = one.layout.letter_at(row, if is_cut_ltr && x - one.x >= one.width { one.layout.row_width(row) } else { x - one.x })
     if one.styled.text.is_empty() { return TextSpan { from: start, to: start } }
-    let own = if unit is .Word { one.whole_rows(one.word_around(at)) } else { line_around(one.styled.text, at) }
+    let own = if unit is .Word { one.word_around(at) } else { line_around(one.styled.text, at) }
     TextSpan { from: start + own.from, to: start + own.to }
-}
-
-/// `part` with all of each row that has right-to-left letters, so that the highlight can't cover
-/// other words than the ones that are copied.
-priv fn PlacedText.whole_rows(p: PlacedText, part: TextSpan) -> TextSpan {
-    let out = part
-    for row in 0u64..p.layout.row_count() {
-        let (from, to) = p.layout.row_bytes(row)
-        if from >= part.to || to <= part.from || !p.is_right_to_left(row) { continue }
-        out = TextSpan { from: std.num.min(out.from, from), to: std.num.max(out.to, to) }
-    }
-    out
 }
 
 /// The words in this part of the page, as they are copied.
@@ -330,11 +316,15 @@ pub fn selectable_line<Msg>(mut v: ui.View<Msg>, key: str, line: TextLine, owner
     let page = if part is .Some(_) || is_asked(v, place) { line_page(mut v, line.text, line.font, ui.Rect.new(0.0, 0.0, there_w, line_h), tools) } else { TextPage.new() }
     if !v.is_probe {
         v.row(place, ui.Box { w: line.width, h: .Hug }) { mut v =>
-            if part is .Some(part) && page.texts[0].layout.selected(0, part.from, part.to) is .Some((from, wide)) {
-                let left = std.num.min<f32>(from, there_w)
-                let right = std.num.min<f32>(from + wide, shown_w)
-                // The words' own height isn't known here, so the highlight is centred on them.
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 0.0, right - left, line_h), fill: t.accent_soft, pin_y: .Center })
+            if part is .Some(part) {
+                for (from, wide) in page.texts[0].layout.selected_rects(0, part.from, part.to) {
+                    let left = std.num.min<f32>(from, there_w)
+                    let right = std.num.min<f32>(from + wide, shown_w)
+                    if right > left {
+                        // The words' own height isn't known here, so the highlight is centred on them.
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 0.0, right - left, line_h), fill: t.accent_soft, pin_y: .Center })
+                    }
+                }
             }
             // What can't be used now is too faint to be read on the highlight.
             let ink = if part is .Some(_) && line.color == t.text_disabled { t.text_muted } else { line.color }
