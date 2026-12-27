@@ -31,6 +31,8 @@ pub enum Msg {
     LeftTab(zonda.layout.LeftTab)
     /// Shows or collapses the left pane of a window this wide.
     LeftPane { open: bool, window_w: f32 }
+    /// Shows or collapses the right pane of a window this wide.
+    RightPane { open: bool, window_w: f32 }
     Tab(zonda.layout.ChatPaneTab)
     /// `window_w` is the width that the panes had to share in the frame that sent this.
     Splitter { handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32 }
@@ -138,6 +140,17 @@ impl ui.App<Msg> for Shell {
             .Bar(scope) => s.open_bar(scope)
             .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.forget_typing(LEFT_FIELDS); s.leave_project_tab() }
             .LeftPane { open, window_w } => { s.desk.layout.set_viewport_width(window_w); s.desk.layout.set_left_open(open); if !open { s.forget_typing(LEFT_FIELDS) }; s.leave_project_tab() }
+            .RightPane { open, window_w } => {
+                s.desk.layout.set_viewport_width(window_w)
+                s.desk.layout.set_right_open(open)
+                if !open {
+                    if s.dragging is .Some((.CenterRight, _)) { s.dragging = .None }
+                    s.forget_typing(RIGHT_FIELDS)
+                    if zonda_ui.panels.chat.has_open_popover(s.panels.chat) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds) }
+                    if s.panels.chat.is_naming() { s.say_to(.Chat(.CancelRename), mut cmds) }
+                    s.panels.inspector.picker = .None
+                }
+            }
             .Tab(tab) => s.choose_tab(tab)
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
@@ -224,6 +237,7 @@ priv fn Shell.show_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
 
 priv fn Shell.choose_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
     s.tab_chosen = true
+    s.desk.layout.set_right_open(true)
     s.show_tab(tab)
 }
 
@@ -405,9 +419,9 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(ui.Id.none())
         return
     }
-    if s.panels.chat.shows_list() && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.CloseList), mut cmds); return }
-    if s.panels.chat.asks_to_go_back() && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.KeepLaterWork), mut cmds); return }
-    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
+    if s.panels.chat.shows_list() && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.CloseList), mut cmds); return }
+    if s.panels.chat.asks_to_go_back() && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.KeepLaterWork), mut cmds); return }
+    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
     if !s.desk.typing && s.desk.is_previewing() { s.end_preview(); return }
     if s.desk.over_canvas is .Some(_) { s.close_top(); return }
     // As long as its field is there, a new name is given up, whatever has the keyboard.
@@ -436,7 +450,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         s.desk.text.selection = .None
         if was_seen { return }
     }
-    if s.desk.layout.selection.active_chat_tab == .Transcript && s.panels.transcript.panel.selection() is .Some(_) && !s.panels.transcript.panel.is_cut_pending() {
+    if s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript && s.panels.transcript.panel.selection() is .Some(_) && !s.panels.transcript.panel.is_cut_pending() {
         s.say_to(.Transcript(.ClearSelection), mut cmds)
         return
     }
@@ -749,7 +763,7 @@ priv fn Shell.mind_selection(mut s: Shell) {
     let .Some(sel) = s.desk.text.selection else { return }
     let owner = sel.owner
     let is_there = if owner.starts_with(zonda_ui.panels.inspector.TEXT_OWNER) {
-        s.desk.mirror is .Some(_) && s.desk.layout.selection.active_chat_tab == .Inspector && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
+        s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Inspector && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
     } else if owner.starts_with(HUD_TEXTS) { s.dev.enabled && !s.dev.pending_disable && s.dev.hud_visible && !s.dev.hud_collapsed }
     else if owner == zonda_ui.panels.settings.PAID_FAULT_TEXT { s.desk.overlay == .Some(.Settings(.Assistant)) && !s.panels.settings.is_searching() }
     else if zonda_ui.panels.settings.is_advanced_text(owner) { s.desk.overlay == .Some(.Settings(.Advanced)) && !s.panels.settings.is_searching() }
@@ -861,7 +875,7 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
     let widths_changed = s.desk.text.fonts.learn { text, pt, face => sh.measure_text(text, pt, face, "") }
     if fonts_changed || s.desk.font_families.is_empty() { s.desk.font_families = s.panels.media.fonts.families(); s.desk.learn_facts() }
-    let words_changed = s.panels.inspector.pen.learn(pane_room(s.desk.layout.resolved_widths().right), sh)
+    let words_changed = if s.desk.layout.is_right_open() { s.panels.inspector.pen.learn(pane_room(s.desk.layout.resolved_widths().right), sh) } else { false }
     let fit_changed = s.panels.inspector.learn_fit(s.desk, sh)
     let brand_changed = s.panels.brand.tend(s.desk, sh)
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
@@ -1348,6 +1362,7 @@ priv fn shell_msg_name(msg: Msg) -> str {
         .Bar(_) => "Bar"
         .LeftTab(_) => "LeftTab"
         .LeftPane { .. } => "LeftPane"
+        .RightPane { .. } => "RightPane"
         .Tab(_) => "Tab"
         .Splitter { .. } => "Splitter"
         .ResetSplitters => "ResetSplitters"

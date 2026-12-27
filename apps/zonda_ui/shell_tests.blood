@@ -62,7 +62,7 @@ test "without a project the window asks what to make, and leaves out what needs 
     for key in ["kit-root", "zonda-shell-root", "top-chrome-bar", "command-bar", "daemon-status-chip", "start-screen", "start-title", "start-carousel", "start-poster", "start-reel", "start-wide", "start-open-folder", "start-continue", "btn-start-project"] {
         assert t.find(key) is .Some(_)
     }
-    for key in ["projects-switcher-trigger", "btn-undo", "btn-redo", "btn-open-export-drawer", "pane-slot-resources", "splitter-left-center", "pane-slot-chat", "splitter-center-right", "left-pane-tabs", "active-revision-badge", "shell-error-banner"] {
+    for key in ["btn-toggle-left", "btn-toggle-right", "projects-switcher-trigger", "btn-undo", "btn-redo", "btn-open-export-drawer", "pane-slot-resources", "splitter-left-center", "pane-slot-chat", "splitter-center-right", "left-pane-tabs", "active-revision-badge", "shell-error-banner"] {
         assert t.find(key) is .None
     }
     assert s.get("daemon-status-chip")?.label == .Some("Connected")
@@ -380,6 +380,106 @@ test "Ctrl+B puts the left pane away and back, and a command that needs it opens
     redraw(mut s)
     assert s.tree().find("pane-slot-resources") is .Some(_) && s.get("left-tab-media")?.selected
     assert s.tree().find("resource-slot-media-body") is .Some(_) && s.tree().find("resource-slot-layers-body") is .None
+}
+
+test "Ctrl+Shift+B and btn-toggle-right collapse and restore the right pane, dismiss popovers, and auto-open on tab actions" {
+    let s = window_with_project()?
+    let right_btn = s.get("btn-toggle-right")?
+    let export_btn = s.get("btn-open-export-drawer")?
+    assert right_btn.rect[0] >= export_btn.rect[0] + export_btn.rect[2]
+    assert right_btn.label == .Some("Hide the right pane")
+    assert right_btn.help is .Some(h) && h.contains("Ctrl+Shift+B")
+    assert s.tree().find("pane-slot-chat") is .Some(_) && s.tree().find("splitter-center-right") is .Some(_)
+    let open_canvas_w = width_of(mut s, "pane-slot-canvas")?
+    let open_right_w = width_of(mut s, "pane-slot-chat")?
+
+    // Focus a right-pane field, then collapse via btn-toggle-right.
+    s.app.do_ask(.Chat, .Typing(true))
+    assert s.app.desk.typing
+    s.play("[{\"key\": \"btn-toggle-right\"}]")?
+    assert s.tree().warnings == []
+    assert !s.app.desk.layout.is_right_open() && !s.app.desk.typing
+    assert s.tree().find("pane-slot-chat") is .None && s.tree().find("splitter-center-right") is .None
+    let hidden_btn = s.get("btn-toggle-right")?
+    assert hidden_btn.label == .Some("Show the right pane") && hidden_btn.help is .Some(h) && h.contains("Ctrl+Shift+B")
+    assert std.f64.abs(width_of(mut s, "pane-slot-canvas")? - (open_canvas_w + open_right_w + zonda.layout.SPLITTER_WIDTH.to_f64())) < 1.0
+
+    // Picking a layer while the right pane is collapsed keeps it collapsed.
+    s.app.desk.layout.selection.selected_layer_id = .Some("layer-1")
+    s.app.follow_pick(.None)
+    redraw(mut s)
+    assert !s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .None
+    s.app.desk.layout.selection.selected_layer_id = .None
+
+    // Ctrl+Shift+B restores the right pane and its splitter cleanly.
+    let ctrl_shift_b = "[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true, \"shift\": true}]"
+    s.play(ctrl_shift_b)?
+    assert s.tree().warnings == []
+    assert s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .Some(_) && s.tree().find("splitter-center-right") is .Some(_)
+    assert std.f64.abs(width_of(mut s, "pane-slot-chat")? - open_right_w) < 1.0
+
+    // Hiding the right pane via Ctrl+Shift+B while a chat popover is open dismisses the popover too.
+    s.app.show_section(.Skills)
+    redraw(mut s)
+    assert s.tree().find("skills-popover") is .Some(_) && zonda_ui.panels.chat.has_open_popover(s.app.panels.chat)
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open() && !zonda_ui.panels.chat.has_open_popover(s.app.panels.chat) && s.tree().find("skills-popover") is .None
+
+    // Collapsing both side panes expands the center canvas to full window width minus outer edges without warnings.
+    s.play("[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]")?
+    assert s.tree().warnings == []
+    assert !s.app.desk.layout.is_left_open() && !s.app.desk.layout.is_right_open()
+    for gone in ["pane-slot-resources", "splitter-left-center", "pane-slot-chat", "splitter-center-right"] {
+        assert s.tree().find(gone) is .None
+    }
+    assert std.f64.abs(width_of(mut s, "pane-slot-canvas")? - (WINDOW_W - 2.0 * zonda.layout.EDGE_WIDTH).to_f64()) < 1.0
+
+    // Explicit right-pane tab actions auto-open the right pane.
+    s.app.do_ask(.Palette, .ShowTab(.CopyDoc))
+    redraw(mut s)
+    assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .CopyDoc
+    assert s.tree().find("pane-slot-chat") is .Some(_)
+
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    s.app.do_ask(.Palette, .ShowSection(.BrandPresets))
+    redraw(mut s)
+    assert s.app.desk.layout.is_right_open() && s.app.desk.layout.selection.active_chat_tab == .Inspector
+
+    s.play(ctrl_shift_b)?
+    assert !s.app.desk.layout.is_right_open()
+    s.app.do_ask(.Palette, .ShowTab(.Inspector))
+    redraw(mut s)
+    assert s.app.desk.layout.is_right_open()
+
+    // Command Palette "view.right_pane" toggles the right pane closed and back open.
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"right pane\", \"every\": 0.01}, {\"t\": 0.25, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert !s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .None
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"right pane\", \"every\": 0.01}, {\"t\": 0.25, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.desk.layout.is_right_open() && s.tree().find("pane-slot-chat") is .Some(_)
+}
+
+test "top bar keeps zero overlap at narrow and wide widths in English and Spanish" {
+    for locale in ["en", "es"] {
+        for width in [MIN_WINDOW_W, WINDOW_W, 1440.0f32] {
+            let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some(locale.clone()) }, true)?, width, WINDOW_H)
+            let m = mirror(DIR)?
+            m.project.title = "Launch Campaign Q2 Extra Long Title"
+            s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(move m)) })
+            s.app.desk.layout.set_viewport_width(width)
+            redraw(mut s)
+            assert s.tree().warnings == []
+            let left = s.get("top-bar-left")?.rect
+            let bar = s.get("command-bar")?.rect
+            let right = s.get("top-bar-right")?.rect
+            let toggle = s.get("btn-toggle-right")?.rect
+            let exp = s.get("btn-open-export-drawer")?.rect
+            assert left[0] + left[2] <= bar[0] + 0.5
+            assert bar[0] + bar[2] <= right[0] + 0.5
+            assert right[0] + right[2] <= width.to_f64() + 0.5
+            assert toggle[0] >= exp[0] + exp[2] - 0.5
+        }
+    }
 }
 
 test "what the pointer is over is only painted: no part of the window is drawn anew for it" {
