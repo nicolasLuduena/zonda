@@ -92,12 +92,6 @@ static void fit_within_max_dim(int w, int h, int *out_w, int *out_h) {
     *out_h = (int)nh;
 }
 
-static bool valid_yuv420_planes(const AVFrame *f) {
-    int cw = (f->width + 1) / 2;
-    return f->data[0] && f->data[1] && f->data[2] &&
-        f->linesize[0] >= f->width && f->linesize[1] >= cw && f->linesize[2] >= cw;
-}
-
 // The same sum as `hash` in harness/media: rows in 8-byte words, zero-padded.
 static uint64_t picture_hash(const AVFrame *f) {
     uint64_t sum = 0xcbf29ce484222325uLL;

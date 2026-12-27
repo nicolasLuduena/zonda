@@ -98,8 +98,8 @@ static int starts_as_loud_as_asked(void) {
 
 static int counts_long_times(void) {
     uint64_t year = 365uLL * 86400;
-    CHECK(ns_samples(year * 1000000000uLL) == year * SOUND_RATE);
-    CHECK(samples_ns(year * SOUND_RATE) == year * 1000000000uLL);
+    CHECK(sound_ns_samples(year * 1000000000uLL) == year * SOUND_RATE);
+    CHECK(sound_samples_ns(year * SOUND_RATE) == year * 1000000000uLL);
     return 0;
 }
 

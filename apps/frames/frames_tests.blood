@@ -16,21 +16,16 @@ priv const TEST_BLUE: u8 = 'B'
 priv const TEST_YELLOW: u8 = 'Y'
 
 priv fn test_fixture(name: str) -> str needs { FramesFfi } {
-    let candidates: Vec<str> = [
-        "tests/fixtures/${name}",
-        "tests/fixtures/${name}",
-    ]
-    for i in 0..candidates.len() {
-        let buf = alloc_zero_bytes(4096)
-        let n = FramesFfi.test_realpath(
-            std.bytes.of_str(candidates[i]).view_of(),
-            mut buf.items.slice_mut(0, 4096),
-        )
-        if n > 0 {
-            return bytes_to_str(buf.view_of(), n.to_u64())
-        }
+    let rel = "tests/fixtures/${name}"
+    let buf = alloc_zero_bytes(4096)
+    let n = FramesFfi.test_realpath(
+        std.bytes.of_str(rel).view_of(),
+        mut buf.items.slice_mut(0, 4096),
+    )
+    if n > 0 {
+        return bytes_to_str(buf.view_of(), n.to_u64())
     }
-    "tests/fixtures/${name}"
+    rel
 }
 
 priv fn test_millis(ms: i64) -> zonda.time.Ticks fails { zonda.time.TimeError } {
@@ -39,10 +34,6 @@ priv fn test_millis(ms: i64) -> zonda.time.Ticks fails { zonda.time.TimeError } 
 
 priv fn test_fps30() -> zonda.time.FrameRate {
     zonda.time.FrameRate { num: 30, den: 1 }
-}
-
-priv fn test_fps120() -> zonda.time.FrameRate {
-    zonda.time.FrameRate { num: 120, den: 1 }
 }
 
 priv fn test_classify_rgb(r: u8, g: u8, b: u8) -> u8 {
@@ -103,7 +94,7 @@ priv fn test_push_be_u32(mut out: Vec<u8>, u: u32) {
     out.push((u & 0xFF).to_u8())
 }
 
-priv fn test_orientation_from_4(a: i32, b: i32, c: i32, d: i32) -> Orientation {
+priv fn test_orientation_from_4(a: i32, b: i32, c: i32, d: i32) -> u32 needs { FramesFfi } {
     let bytes: Vec<u8> = []
     test_push_ne_i32(mut bytes, a)
     test_push_ne_i32(mut bytes, b)
@@ -114,14 +105,17 @@ priv fn test_orientation_from_4(a: i32, b: i32, c: i32, d: i32) -> Orientation {
     test_push_ne_i32(mut bytes, 0)
     test_push_ne_i32(mut bytes, 0)
     test_push_ne_i32(mut bytes, 1073741824)
-    Orientation.from_display_matrix(bytes.view_of())
+    FramesFfi.test_orientation_from_matrix(bytes.view_of())
 }
 
-priv fn test_shown_rows(orient: Orientation) -> str fails { FrameError } {
+priv fn test_shown_rows(orient: u32) -> str needs { FramesFfi } fails { FrameError } {
     let src = std.bytes.of_str("abc.def")
     let dst = alloc_zero_bytes(6)
-    copy_plane_oriented(src.view_of(), 4, 3, 2, orient, mut dst.items.slice_mut(0, 6))?
-    let row_len: u64 = if orient.transpose { 2 } else { 3 }
+    let rc = FramesFfi.test_copy_plane_oriented(src.view_of(), 4, 3, 2, orient, mut dst.items.slice_mut(0, 6))
+    if rc != STATUS_OK {
+        fail FrameError.DecodeFailed { message: "copy_plane_oriented failed" }
+    }
+    let row_len: u64 = if (orient & 1u32) != 0 { 2 } else { 3 }
     let out: Vec<u8> = []
     for i in 0u64..6 {
         if i > 0 && i % row_len == 0 {
@@ -130,6 +124,21 @@ priv fn test_shown_rows(orient: Orientation) -> str fails { FrameError } {
         out.push(dst[i])
     }
     try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "bad-utf8" }
+}
+
+priv fn test_display_size(
+    w: u32,
+    h: u32,
+    sar_num: i32,
+    sar_den: i32,
+) -> (u32, u32) needs { FramesFfi } fails { FrameError } {
+    let out_w: u32 = 0
+    let out_h: u32 = 0
+    let rc = FramesFfi.test_display_geometry(w, h, sar_num, sar_den, 0u32, mut out_w, mut out_h)
+    if rc != STATUS_OK {
+        fail FrameError.InvalidDimensions { width: w, height: h }
+    }
+    (out_w, out_h)
 }
 
 priv fn test_write_patched_box(
@@ -186,124 +195,144 @@ priv fn test_write_with_matrix(
     test_write_patched_box(dst, "media_quads.mp4", "tkhd", 40, payload.view_of())?
 }
 
-priv fn test_async_frame(path: str, target: zonda.time.Ticks) -> VideoFrame needs { FramesFfi } fails { FrameError } {
-    let dec = AsyncVideoDecoder.open(path)?
-    let p = dec.probe()
-    dec.request_seek(target)
-    let settled = dec.wait_until_settled(10_000)
-    let err = dec.last_error()
-    let taken = dec.try_take_newer(0)
-    dec.stop()
-    assert settled
-    assert err is .None
-    let .Some((frame, _)) = taken else {
-        fail FrameError.DecodeFailed { message: "expected published async frame" }
-    }
-    assert frame.width == p.width
-    assert frame.height == p.height
-    frame
-}
-
 priv fn test_u8_abs_diff(a: u8, b: u8) -> u8 {
     if a >= b { a - b } else { b - a }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Unit tests ported from `display.rs`
+// Unit tests ported from `display.rs` (exercising canonical C `display_geometry.h` + `frames.c`)
 // ---------------------------------------------------------------------------------------------
 
 test "display_matrices_turn_and_mirror_planes" {
-    let one: i32 = 65536
-    assert test_shown_rows(test_orientation_from_4(one, 0, 0, one))? == "abc/def"
-    // Quarter turns, clockwise.
-    assert test_shown_rows(test_orientation_from_4(0, one, -one, 0))? == "da/eb/fc"
-    assert test_shown_rows(test_orientation_from_4(-one, 0, 0, -one))? == "fed/cba"
-    assert test_shown_rows(test_orientation_from_4(0, -one, one, 0))? == "cf/be/ad"
-    // Mirrored pictures.
-    assert test_shown_rows(test_orientation_from_4(-one, 0, 0, one))? == "cba/fed"
-    assert test_shown_rows(test_orientation_from_4(one, 0, 0, -one))? == "def/abc"
-    assert test_shown_rows(test_orientation_from_4(0, one, one, 0))? == "ad/be/cf"
-    assert test_shown_rows(test_orientation_from_4(0, -one, -one, 0))? == "fc/eb/da"
+    provide { FramesFfi } {
+        let one: i32 = 65536
+        assert test_shown_rows(test_orientation_from_4(one, 0, 0, one))? == "abc/def"
+        // Quarter turns, clockwise.
+        assert test_shown_rows(test_orientation_from_4(0, one, -one, 0))? == "da/eb/fc"
+        assert test_shown_rows(test_orientation_from_4(-one, 0, 0, -one))? == "fed/cba"
+        assert test_shown_rows(test_orientation_from_4(0, -one, one, 0))? == "cf/be/ad"
+        // Mirrored pictures.
+        assert test_shown_rows(test_orientation_from_4(-one, 0, 0, one))? == "cba/fed"
+        assert test_shown_rows(test_orientation_from_4(one, 0, 0, -one))? == "def/abc"
+        assert test_shown_rows(test_orientation_from_4(0, one, one, 0))? == "ad/be/cf"
+        assert test_shown_rows(test_orientation_from_4(0, -one, -one, 0))? == "fc/eb/da"
+    }
 }
 
 test "unusable_display_matrices_keep_the_coded_orientation" {
-    let one: i32 = 65536
-    let upright = Orientation.upright()
-    assert test_orientation_from_4(0, 0, 0, 0) == upright
-    assert test_orientation_from_4(46_341, 46_341, -46_341, 46_341) == upright
-    assert test_orientation_from_4(-one, -one, -one, -one) == upright
-    assert test_orientation_from_4(-one, 0, 0, 0) == upright
-    let short_buf: Vec<u8> = []
-    for _ in 0u64..19 { short_buf.push(0xFF) }
-    assert Orientation.from_display_matrix(short_buf.view_of()) == upright
-    // Rounding noise in zero cells does not hide a quarter turn.
-    assert test_orientation_from_4(1, one, -one, -1) == test_orientation_from_4(0, one, -one, 0)
+    provide { FramesFfi } {
+        let one: i32 = 65536
+        let upright: u32 = 0u32
+        assert test_orientation_from_4(0, 0, 0, 0) == upright
+        assert test_orientation_from_4(46_341, 46_341, -46_341, 46_341) == upright
+        assert test_orientation_from_4(-one, -one, -one, -one) == upright
+        assert test_orientation_from_4(-one, 0, 0, 0) == upright
+        let short_buf: Vec<u8> = []
+        for _ in 0u64..19 { short_buf.push(0xFF) }
+        assert FramesFfi.test_orientation_from_matrix(short_buf.view_of()) == upright
+        // Rounding noise in zero cells does not hide a quarter turn.
+        assert test_orientation_from_4(1, one, -one, -1) == test_orientation_from_4(0, one, -one, 0)
+    }
 }
 
 test "pictures_stretched_past_the_limits_and_hostile_aspect_ratios" {
-    let g1 = DisplayGeometry.new(8192, 4320, 2, 1, Orientation.upright())?
-    assert g1.display_size() == (8192u32, 2160u32)
+    provide { FramesFfi } {
+        assert test_display_size(8192, 4320, 2, 1)? == (8192u32, 2160u32)
+        assert test_display_size(7680, 4320, 4, 3)? == (8192u32, 3456u32)
+        assert test_display_size(322, 182, 100, 1)? == (8192u32, 46u32)
+        assert test_display_size(4096, 8192, 2, 1)? == (8192u32, 8192u32)
+        assert test_display_size(3840, 2160, 4, 3)? == (5120u32, 2160u32)
 
-    let g2 = DisplayGeometry.new(7680, 4320, 4, 3, Orientation.upright())?
-    assert g2.display_size() == (8192u32, 3456u32)
+        // Pictures coded larger than the limits keep their longest side.
+        assert test_display_size(16_384, 8192, 1, 1)? == (16_384u32, 8192u32)
+        assert test_display_size(16_384, 8192, 3, 4)? == (12_288u32, 8192u32)
+        assert test_display_size(16_384, 4096, 4, 3)? == (16_384u32, 3072u32)
+        assert test_display_size(16_384, 8192, 100_001, 100_000)? == (16_384u32, 8192u32)
+        assert test_display_size(16_384, 8192, 10_001, 10_000)? == (16_384u32, 8191u32)
 
-    let g3 = DisplayGeometry.new(322, 182, 100, 1, Orientation.upright())?
-    assert g3.display_size() == (8192u32, 46u32)
-
-    let g4 = DisplayGeometry.new(4096, 8192, 2, 1, Orientation.upright())?
-    assert g4.display_size() == (8192u32, 8192u32)
-
-    let g5 = DisplayGeometry.new(3840, 2160, 4, 3, Orientation.upright())?
-    assert g5.display_size() == (5120u32, 2160u32)
-
-    // Pictures coded larger than the limits keep their longest side.
-    assert DisplayGeometry.new(16_384, 8192, 1, 1, Orientation.upright())?.display_size() == (16_384u32, 8192u32)
-    assert DisplayGeometry.new(16_384, 8192, 3, 4, Orientation.upright())?.display_size() == (12_288u32, 8192u32)
-    assert DisplayGeometry.new(16_384, 4096, 4, 3, Orientation.upright())?.display_size() == (16_384u32, 3072u32)
-    assert DisplayGeometry.new(16_384, 8192, 100_001, 100_000, Orientation.upright())?.display_size() == (16_384u32, 8192u32)
-    assert DisplayGeometry.new(16_384, 8192, 10_001, 10_000, Orientation.upright())?.display_size() == (16_384u32, 8191u32)
-
-    // Hostile aspect ratios stay within canvas & pixel bounds.
-    let i32_max: i32 = 2_147_483_647
-    let ws: Vec<u32> = [1u32, 16, 16_384, 16_384]
-    let hs: Vec<u32> = [1u32, 16_384, 1, 16_384]
-    let snums: Vec<i32> = [i32_max, 1, 1024, i32_max]
-    let sdens: Vec<i32> = [1i32, i32_max, 1, i32_max - 1]
-    for i in 0..ws.len() {
-        for j in 0..snums.len() {
-            let g = DisplayGeometry.new(ws[i], hs[i], snums[j], sdens[j], Orientation.upright())?
-            let (sw, sh) = g.display_size()
-            assert sw >= 1 && sw <= MAX_CANVAS_DIMENSION
-            assert sh >= 1 && sh <= MAX_CANVAS_DIMENSION
-            let pixels = sw.to_u64() * sh.to_u64()
-            let coded_pixels = ws[i].to_u64() * hs[i].to_u64()
-            assert pixels <= std.num.max(MAX_STRETCHED_PIXELS, coded_pixels)
+        // Hostile aspect ratios stay within canvas & pixel bounds.
+        let i32_max: i32 = 2_147_483_647
+        let ws: Vec<u32> = [1u32, 16, 16_384, 16_384]
+        let hs: Vec<u32> = [1u32, 16_384, 1, 16_384]
+        let snums: Vec<i32> = [i32_max, 1, 1024, i32_max]
+        let sdens: Vec<i32> = [1i32, i32_max, 1, i32_max - 1]
+        for i in 0..ws.len() {
+            for j in 0..snums.len() {
+                let (sw, sh) = test_display_size(ws[i], hs[i], snums[j], sdens[j])?
+                assert sw >= 1 && sw <= MAX_CANVAS_DIMENSION
+                assert sh >= 1 && sh <= MAX_CANVAS_DIMENSION
+                let pixels = sw.to_u64() * sh.to_u64()
+                let coded_pixels = ws[i].to_u64() * hs[i].to_u64()
+                assert pixels <= std.num.max(MAX_STRETCHED_PIXELS, coded_pixels)
+            }
         }
-    }
 
-    // Invalid coded dimensions rejected.
-    assert (try DisplayGeometry.new(0, 16, 1, 2, Orientation.upright())).is_err()
-    assert (try DisplayGeometry.new(16, 0, 1, 2, Orientation.upright())).is_err()
-    assert (try DisplayGeometry.new(16_385, 16, 1, 2, Orientation.upright())).is_err()
-    assert (try DisplayGeometry.new(16, 16_385, 1, 2, Orientation.upright())).is_err()
+        // Invalid coded dimensions rejected.
+        assert (try test_display_size(0, 16, 1, 2)).is_err()
+        assert (try test_display_size(16, 0, 1, 2)).is_err()
+        assert (try test_display_size(16_385, 16, 1, 2)).is_err()
+        assert (try test_display_size(16, 16_385, 1, 2)).is_err()
+    }
 }
 
 test "short_or_mismatched_planes_are_refused" {
-    let upright = Orientation.upright()
-    let dst = alloc_zero_bytes(6)
-    let r1 = try copy_plane_oriented(std.bytes.of_str("abc.de").view_of(), 4, 3, 2, upright, mut dst.items.slice_mut(0, 6))
-    assert r1.is_err()
-    let r2 = try copy_plane_oriented(std.bytes.of_str("abcdef").view_of(), 2, 3, 2, upright, mut dst.items.slice_mut(0, 6))
-    assert r2.is_err()
-    let r3 = try copy_plane_oriented(std.bytes.of_str("").view_of(), 3, 3, 2, upright, mut dst.items.slice_mut(0, 6))
-    assert r3.is_err()
-    let r4 = try copy_plane_oriented(std.bytes.of_str("abcdef").view_of(), 3, 3, 2, upright, mut dst.items.slice_mut(0, 5))
-    assert r4.is_err()
+    provide { FramesFfi } {
+        let upright: u32 = 0u32
+        let dst = alloc_zero_bytes(6)
+        let r1 = FramesFfi.test_copy_plane_oriented(std.bytes.of_str("abc.de").view_of(), 4, 3, 2, upright, mut dst.items.slice_mut(0, 6))
+        assert r1 != STATUS_OK
+        let r2 = FramesFfi.test_copy_plane_oriented(std.bytes.of_str("abcdef").view_of(), 2, 3, 2, upright, mut dst.items.slice_mut(0, 6))
+        assert r2 != STATUS_OK
+        let r3 = FramesFfi.test_copy_plane_oriented(std.bytes.of_str("").view_of(), 3, 3, 2, upright, mut dst.items.slice_mut(0, 6))
+        assert r3 != STATUS_OK
+        let r4 = FramesFfi.test_copy_plane_oriented(std.bytes.of_str("abcdef").view_of(), 3, 3, 2, upright, mut dst.items.slice_mut(0, 5))
+        assert r4 != STATUS_OK
+    }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Unit test ported from `handoff.rs`
-// ---------------------------------------------------------------------------------------------
+test "planes_of_any_height_are_turned_whole" {
+    provide { FramesFfi } {
+        let one: i32 = 65_536
+        let dims: Vec<(u64, u64)> = [(3u64, 7u64), (5, 8), (4, 9), (2, 16), (7, 21)]
+        let turns: Vec<u32> = [
+            test_orientation_from_4(0, one, -one, 0),
+            test_orientation_from_4(0, -one, one, 0),
+            test_orientation_from_4(0, one, one, 0),
+            test_orientation_from_4(0, -one, -one, 0),
+        ]
+        for di in 0..dims.len() {
+            let (width, height) = dims[di]
+            let stride = width + 3
+            let src: Vec<u8> = Vec.with_capacity(stride * height)
+            for at in 0..(stride * height) {
+                src.push((at % 256).to_u8())
+            }
+            for ti in 0..turns.len() {
+                let turn = turns[ti]
+                assert (turn & 1u32) != 0u32
+                let rev_cols = (turn & 2u32) != 0u32
+                let rev_rows = (turn & 4u32) != 0u32
+                let dst = Vec.filled(width * height, 0u8)
+                let rc = FramesFfi.test_copy_plane_oriented(
+                    src.view_of(),
+                    stride.to_i32(),
+                    width,
+                    height,
+                    turn,
+                    mut dst.items.slice_mut(0, width * height),
+                )
+                assert rc == STATUS_OK
+                for y in 0..height {
+                    for x in 0..width {
+                        let shown_y = if rev_cols { width - 1 - x } else { x }
+                        let shown_x = if rev_rows { height - 1 - y } else { y }
+                        assert dst[shown_y * height + shown_x] == src[y * stride + x]
+                    }
+                }
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Unit tests ported from `decode.rs` (FrameConverter & swscale edge cases)
@@ -442,66 +471,6 @@ test "decode_frame_at_adjusts_for_nonzero_stream_start_time_pts_offset" {
     }
 }
 
-test "async_decoder_request_frame_suppresses_duplicate_publishes_between_120hz_ticks" {
-    provide { FramesFfi, std.sys.SystemFs } {
-        let mp4 = test_fixture("v1_bt709_quads.mp4")
-        let decoder = AsyncVideoDecoder.open(mp4)?
-        errdefer decoder.stop()
-
-        let tick_120hz = test_fps120().ticks_per_frame()?.as_i64()
-        let uploaded_seq: u64 = 0
-        let gpu_uploads: u64 = 0
-        for i in 0i64..16 {
-            let target = zonda.time.Ticks.new(tick_120hz * i)
-            decoder.request_frame(target)
-            assert decoder.wait_until_settled(2_000)
-            if decoder.try_take_newer(uploaded_seq) is .Some((frame, lease)) {
-                uploaded_seq = frame.seq
-                gpu_uploads += 1
-                decoder.recycle(lease)
-            }
-        }
-        assert gpu_uploads == 4
-        assert decoder.stats().published_count == 4
-        assert decoder.wake_count() == 4
-        decoder.stop()
-    }
-}
-
-test "async_decoder_preempted_mid_stream_then_seek_zero_returns_exact_frame_zero" {
-    provide { FramesFfi, std.sys.SystemFs } {
-        let mp4 = test_fixture("v1_bt709_quads.mp4")
-        let expected_f0 = decode_frame_at(mp4, zonda.time.ZERO)?
-
-        let decoder = AsyncVideoDecoder.open(mp4)?
-        errdefer decoder.stop()
-
-        let t_mid = test_fps30().frame_to_ticks(15)?
-        let t_late = test_fps30().frame_to_ticks(28)?
-
-        for _ in 0u64..8 {
-            decoder.request_frame(t_mid)
-            assert decoder.wait_until_settled(2_000)
-            if decoder.try_take_newer(0) is .Some((_, lease)) {
-                decoder.recycle(lease)
-            }
-
-            decoder.request_frame(t_late)
-            decoder.request_seek(zonda.time.ZERO)
-            assert decoder.wait_until_settled(2_000)
-
-            let taken = decoder.try_take_newer(0)
-            assert taken is .Some(_)
-            if taken is .Some((landed, lease)) {
-                assert landed.pts == zonda.time.ZERO
-                assert landed.y_plane == expected_f0.y_plane
-                decoder.recycle(lease)
-            }
-        }
-        decoder.stop()
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Translated `crates/zonda-media/tests/encode_edge_cases.rs` (:137 and :261)
 // ---------------------------------------------------------------------------------------------
@@ -608,11 +577,19 @@ test "video_decoder_session_streams_sequentially_buffers_overshoot_and_seeks_onl
 
 test "video_frame_to_rgba8_handles_bt601_full_range_and_rejects_malformed_planes" {
     provide { FramesFfi } {
-        let frame = VideoFrame.empty()
-        frame.ensure_yuv420p_layout(4, 4)
-        for i in 0u64..16 { frame.y_plane[i] = 128u8 }
-        frame.color_space = ColorSpace.Bt601
-        frame.color_range = ColorRange.Full
+        let frame = VideoFrame {
+            seq: 0,
+            pts: zonda.time.ZERO,
+            width: 4,
+            height: 4,
+            y_plane: Vec.filled(16u64, 128u8),
+            u_plane: Vec.filled(4u64, 128u8),
+            v_plane: Vec.filled(4u64, 128u8),
+            y_stride: 4,
+            uv_stride: 2,
+            color_space: ColorSpace.Bt601,
+            color_range: ColorRange.Full,
+        }
 
         let rgba = frame.to_rgba8()?
         assert rgba.len() == 64
@@ -623,7 +600,19 @@ test "video_frame_to_rgba8_handles_bt601_full_range_and_rejects_malformed_planes
         assert (try frame.to_rgba8()).is_err()
 
         // Zero dimensions must fail with InvalidDimensions.
-        let empty = VideoFrame.empty()
+        let empty = VideoFrame {
+            seq: 0,
+            pts: zonda.time.ZERO,
+            width: 0,
+            height: 0,
+            y_plane: [],
+            u_plane: [],
+            v_plane: [],
+            y_stride: 0,
+            uv_stride: 0,
+            color_space: ColorSpace.Bt709,
+            color_range: ColorRange.Limited,
+        }
         let r_empty = try empty.to_rgba8()
         assert r_empty is .Err(FrameError.InvalidDimensions { width: 0, height: 0 })
     }
@@ -671,8 +660,6 @@ test "probe_and_every_decoder_agree_on_display_orientation_and_aspect_ratio" {
             for ms in [0i64, 700] {
                 let one_shot = decode_frame_at(path, test_millis(ms)?)?
                 test_assert_quads(one_shot, ws[i], hs[i], q0s[i], q1s[i], q2s[i], q3s[i])?
-                let scrubbed = test_async_frame(path, test_millis(ms)?)?
-                test_assert_quads(scrubbed, ws[i], hs[i], q0s[i], q1s[i], q2s[i], q3s[i])?
             }
         }
     }
@@ -774,11 +761,6 @@ test "cover_art_audio_refused_and_video_with_cover_art_decodes_real_stream" {
                 .Ok(s) => { s.close(); assert false }
                 .Err(_) => {}
             }
-            let ar = try AsyncVideoDecoder.open(path)
-            match ar {
-                .Ok(d) => { d.stop(); assert false }
-                .Err(_) => {}
-            }
             let dr = try decode_frame_at(path, zonda.time.ZERO)
             assert dr.is_err()
         }
@@ -803,11 +785,6 @@ test "far_start_clip_refused_and_wide_8k_clips_decode_within_limits" {
             .Ok(s) => { s.close(); assert false }
             .Err(e) => { assert e is FrameError.Time(zonda.time.TimeError.Overflow) }
         }
-        let ar = try AsyncVideoDecoder.open(far)
-        match ar {
-            .Ok(d) => { d.stop(); assert false }
-            .Err(e) => { assert e is FrameError.Time(zonda.time.TimeError.Overflow) }
-        }
 
         // 8192x4320 with 2:1 SAR -> scaled down to 8192x2160.
         let wide = test_fixture("media_wide_8k.mp4")
@@ -824,53 +801,6 @@ test "far_start_clip_refused_and_wide_8k_clips_decode_within_limits" {
         let sar8k = test_fixture("media_8k_sar43.mp4")
         let p8 = probe_video(sar8k)?
         assert p8.width == 8192 && p8.height == 3456
-    }
-}
-
-test "recovering_from_a_transient_error_republishes_the_same_frame" {
-    provide { FramesFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
-        let dir = std.r#test.TempDir.with_prefix("zonda_frames_recover")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-
-        let src = test_fixture("media_quads_1fps.mp4")
-        let damaged = dir.join("damaged_tail.mp4")?
-        let patched: u32 = 0
-        let mk_rc = FramesFfi.test_corrupt_tail_from_sec(
-            std.bytes.of_str(src).view_of(),
-            std.bytes.of_str(damaged).view_of(),
-            4,
-            mut patched,
-        )
-        assert mk_rc == 0
-        assert patched == 4
-
-        let dec = AsyncVideoDecoder.open(damaged)?
-        errdefer dec.stop()
-
-        dec.request_frame(zonda.time.ZERO)
-        assert dec.wait_until_settled(10_000)
-        let uploaded_seq: u64 = 0
-        for _ in 0u64..3 {
-            let taken = dec.try_take_newer(uploaded_seq)
-            assert taken is .Some(_)
-            if taken is .Some((frame, lease)) {
-                assert frame.pts == zonda.time.ZERO
-                test_assert_quads(frame, 64, 48, TEST_RED, TEST_LIME, TEST_BLUE, TEST_YELLOW)?
-                uploaded_seq = frame.seq
-                dec.recycle(lease)
-            }
-
-            // Jump past forward window into the damaged GOP.
-            dec.request_frame(test_millis(7_000)?)
-            assert dec.wait_until_settled(10_000)
-            assert dec.last_error() is .Some(_)
-
-            // Returning to frame 0 clears the transient error and republishes frame 0.
-            dec.request_frame(zonda.time.ZERO)
-            assert dec.wait_until_settled(10_000)
-            assert dec.last_error() is .None
-        }
-        dec.stop()
     }
 }
 
@@ -931,66 +861,8 @@ test "adversarial_corrupt_truncated_missing_fifo_symlink_traversal_and_directory
     }
 }
 
-test "async_decoder_triple_buffer_handoff_coalesced_seek_wakeup_and_swscale_fallback" {
+test "yuv444p_stream_falls_back_via_swscale" {
     provide { FramesFfi, std.sys.SystemFs } {
-        let mp4 = test_fixture("v1_bt709_quads.mp4")
-        let p = probe_video(mp4)?
-        assert p.width == 128 && p.height == 96
-        assert p.is_yuv420p
-        assert p.frame_rate == test_fps30()
-
-        {
-            let dec = AsyncVideoDecoder.open(mp4)?
-            errdefer dec.stop()
-            assert !dec.has_failed()
-
-            // 1. Seek to t = 0.
-            dec.request_seek(zonda.time.ZERO)
-            assert dec.wait_until_settled(5_000)
-            assert dec.last_error() is .None
-            assert dec.wake_count() >= 1
-            let t0 = dec.try_take_newer(0)
-            assert t0 is .Some(_)
-            let .Some((f0, lease0)) = t0 else { assert false; dec.stop(); return }
-            assert f0.width == 128 && f0.height == 96
-            let seq0 = f0.seq
-            let y0 = f0.y_plane[0]
-            assert dec.try_take_newer(seq0) is .None
-            dec.recycle(lease0)
-
-            // 2. Coalesced seek burst ending at frame 15.
-            let t_f15 = test_fps30().frame_to_ticks(15)?
-            for f in [1i64, 3, 5, 8, 12, 15] {
-                dec.request_seek(test_fps30().frame_to_ticks(f)?)
-            }
-            assert dec.wait_until_settled(5_000)
-            let _coalesced = dec.coalesced_seek_count()
-            let t15 = dec.try_take_newer(seq0)
-            assert t15 is .Some(_)
-            let .Some((f15, lease15)) = t15 else { assert false; dec.stop(); return }
-            assert f15.pts == t_f15
-            assert f15.y_plane[0] != y0
-            let seq15 = f15.seq
-            dec.recycle(lease15)
-
-            // 3. Seek to frame 25.
-            let t_f25 = test_fps30().frame_to_ticks(25)?
-            dec.request_seek(t_f25)
-            assert dec.wait_until_settled(5_000)
-            let t25 = dec.try_take_newer(seq15)
-            assert t25 is .Some(_)
-            let .Some((f25, lease25)) = t25 else { assert false; dec.stop(); return }
-            assert f25.pts == t_f25
-            dec.recycle(lease25)
-
-            let st = dec.stats()
-            assert st.published_count >= 3
-            assert st.recycled_count >= 1
-            assert st.pool_len <= MAX_RECYCLED_BUFFERS
-            dec.stop()
-        }
-
-        // 4. Non-YUV420P stream (yuv444p) falls back automatically via swscale.
         let yuv444 = test_fixture("v1_yuv444p_clip.mp4")
         let p444 = probe_video(yuv444)?
         assert !p444.is_yuv420p
@@ -999,71 +871,5 @@ test "async_decoder_triple_buffer_handoff_coalesced_seek_wakeup_and_swscale_fall
         assert conv.y_plane.len() == 64 * 64
         assert conv.u_plane.len() == 32 * 32
         assert conv.v_plane.len() == 32 * 32
-    }
-}
-
-test "async_try_take_newer_recycles_without_calling_recycle_and_double_recycle_is_harmless" {
-    provide { FramesFfi, std.sys.SystemFs } {
-        let mp4 = test_fixture("v1_bt709_quads.mp4")
-        let dec = AsyncVideoDecoder.open(mp4)?
-        errdefer dec.stop()
-
-        let uploaded_seq: u64 = 0
-        let first_lease = HandoffLease { slot_id: 0 }
-        let last_lease = HandoffLease { slot_id: 0 }
-        for frame_idx in 0i64..12 {
-            let target = test_fps30().frame_to_ticks(frame_idx)?
-            dec.request_frame(target)
-            assert dec.wait_until_settled(5_000)
-            assert dec.last_error() is .None
-
-            let taken = dec.try_take_newer(uploaded_seq)
-            assert taken is .Some(_)
-            if taken is .Some((frame, lease)) {
-                assert frame.width == 128 && frame.height == 96
-                assert frame.pts == target
-                assert frame.seq > uploaded_seq
-                assert lease.slot_id > 0
-                if frame_idx == 0 {
-                    first_lease = lease
-                }
-                last_lease = lease
-                uploaded_seq = frame.seq
-                // Intentionally drop `lease` without calling `dec.recycle(lease)`.
-            }
-        }
-
-        let st_before = dec.stats()
-        assert st_before.published_count == 12
-        // Each frame after the first reuses the slot returned immediately by `try_take_newer`.
-        assert st_before.recycled_count >= 11
-        assert st_before.pool_len >= 1 && st_before.pool_len <= MAX_RECYCLED_BUFFERS
-
-        // Calling `recycle` twice on the same lease (and on older/arbitrary leases) is harmless.
-        dec.recycle(last_lease)
-        dec.recycle(last_lease)
-        dec.recycle(first_lease)
-        dec.recycle(first_lease)
-        dec.recycle(HandoffLease { slot_id: 999_999 })
-        let st_after_recycle = dec.stats()
-        assert st_after_recycle == st_before
-
-        // Subsequent decode still succeeds and recycles cleanly from the bounded pool.
-        let t_next = test_fps30().frame_to_ticks(15)?
-        dec.request_seek(t_next)
-        assert dec.wait_until_settled(5_000)
-        let taken_next = dec.try_take_newer(uploaded_seq)
-        assert taken_next is .Some(_)
-        if taken_next is .Some((frame_next, lease_next)) {
-            assert frame_next.pts == t_next
-            dec.recycle(lease_next)
-            dec.recycle(lease_next)
-        }
-        let st_final = dec.stats()
-        assert st_final.published_count == 13
-        assert st_final.recycled_count >= 12
-        assert st_final.pool_len >= 1 && st_final.pool_len <= MAX_RECYCLED_BUFFERS
-
-        dec.stop()
     }
 }

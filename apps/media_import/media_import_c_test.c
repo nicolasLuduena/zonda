@@ -23,11 +23,11 @@ typedef struct {
 static void *probe_worker(void *arg) {
     ProbeThreadArg *a = (ProbeThreadArg *)arg;
     int64_t fields[32] = { 0 };
-    uint8_t matrix[64] = { 0 }, codec[64] = { 0 }, err[512] = { 0 };
+    uint8_t codec[64] = { 0 }, err[512] = { 0 };
     uint64_t codec_len = 0;
     int32_t err_no = 0;
     for (int i = 0; i < 6; i++) {
-        if (m2_probe_video((const uint8_t *)a->vid, strlen(a->vid), fields, 32, matrix, sizeof(matrix), codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) != 0) {
+        if (m2_probe_video((const uint8_t *)a->vid, strlen(a->vid), fields, 32, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) != 0) {
             a->rc = 1;
             return NULL;
         }
@@ -51,8 +51,12 @@ int main(int argc, char **argv) {
     uint8_t hex[65] = { 0 }, err[512] = { 0 };
     int32_t err_no = 0;
 
-    // 1. SHA-256 bytes & file.
-    m2_sha256_bytes((const uint8_t *)"abc", 3, hex, sizeof(hex));
+    // 1. SHA-256 file.
+    char abc_path[512];
+    snprintf(abc_path, sizeof(abc_path), "%s/abc_sha.bin", tmp);
+    FILE *af = fopen(abc_path, "wb");
+    CHECK(af && fwrite("abc", 1, 3, af) == 3 && fclose(af) == 0);
+    CHECK(m2_sha256_file((const uint8_t *)abc_path, strlen(abc_path), hex, sizeof(hex), err, sizeof(err), &err_no) == 0);
     CHECK(memcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 64) == 0);
 
     char vid[512], aud[512], wide8k[512], img[512], corrupt[512], sym[512];
@@ -89,12 +93,12 @@ int main(int argc, char **argv) {
 
     // 3. Probe video & audio (valid, 8K SAR, corrupt, traversal).
     int64_t fields[32] = { 0 };
-    uint8_t matrix[64] = { 0 }, codec[64] = { 0 };
+    uint8_t codec[64] = { 0 };
     uint64_t codec_len = 0;
-    CHECK(m2_probe_video((const uint8_t *)vid, strlen(vid), fields, 32, matrix, sizeof(matrix), codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) == 0);
-    CHECK(m2_probe_video((const uint8_t *)wide8k, strlen(wide8k), fields, 32, matrix, sizeof(matrix), codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) == 0);
-    CHECK(m2_probe_video((const uint8_t *)corrupt, strlen(corrupt), fields, 32, matrix, sizeof(matrix), codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) != 0);
-    CHECK(m2_probe_video((const uint8_t *)"../x.mp4", 8, fields, 32, matrix, sizeof(matrix), codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) != 0);
+    CHECK(m2_probe_video((const uint8_t *)vid, strlen(vid), fields, 32, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) == 0);
+    CHECK(m2_probe_video((const uint8_t *)wide8k, strlen(wide8k), fields, 32, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) == 0);
+    CHECK(m2_probe_video((const uint8_t *)corrupt, strlen(corrupt), fields, 32, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) != 0);
+    CHECK(m2_probe_video((const uint8_t *)"../x.mp4", 8, fields, 32, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) != 0);
     CHECK(m2_probe_audio((const uint8_t *)aud, strlen(aud), fields, 32, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no) == 0);
 
     // 4. Extract audio WAV (success + limit exceeded).

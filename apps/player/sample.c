@@ -61,6 +61,23 @@ void sample_render(Sample *s, float *out, uint32_t frames) {
     if (s->gain == 0) atomic_store_explicit(&s->faded, true, memory_order_release);
 }
 
+bool sample_wait_until_done(Sample *s, bool ok) {
+    uint32_t last = 0;
+    for (int still = 0; ok;) {
+        uint32_t at = atomic_load_explicit(&s->at, memory_order_acquire);
+        if (at >= s->count || atomic_load_explicit(&s->faded, memory_order_acquire)) {
+            zonda_sleep_ns(SAMPLE_TAIL_NS);
+            break;
+        }
+        still = at == last ? still + 1 : 0;
+        last = at;
+        // Whoever stops it does not wait for a speaker that takes nothing.
+        if (still > (atomic_load(&s->stop) ? 5 : SAMPLE_PATIENCE)) ok = false;
+        zonda_sleep_ns(SAMPLE_STEP_NS);
+    }
+    return ok;
+}
+
 static void play_silently(Sample *s) {
     uint64_t until = zonda_mono_ns() + (uint64_t)s->count * 1000000000uLL / SOUND_RATE;
     while (zonda_mono_ns() < until && !atomic_load(&s->stop)) zonda_sleep_ns(SAMPLE_STEP_NS);

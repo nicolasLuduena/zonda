@@ -181,19 +181,12 @@ static inline bool zonda_path_is_within(const char *path, const char *root) {
     if (rlen == 0) return false;
     size_t rroot = zonda_path_root_len(root);
     while (rlen > rroot && zonda_is_sep(root[rlen - 1])) rlen--;
-    if (rlen == rroot && rroot > 0) {
-        size_t plen = strlen(path);
-        if (plen < rlen) return false;
-        for (size_t i = 0; i < rlen; i++) {
-            if (!zonda_path_char_eq(path[i], root[i])) return false;
-        }
-        return true;
-    }
     size_t plen = strlen(path);
     if (plen < rlen) return false;
     for (size_t i = 0; i < rlen; i++) {
         if (!zonda_path_char_eq(path[i], root[i])) return false;
     }
+    if (rlen == rroot && rroot > 0 && zonda_is_sep(root[rlen - 1])) return true;
     return path[rlen] == '\0' || zonda_is_sep(path[rlen]);
 }
 
@@ -277,7 +270,7 @@ static inline void zonda_sleep_ns(uint64_t ns) {
 }
 
 // ============================================================================
-// Cryptographic randomness & secure memory wipe
+// Cryptographic randomness
 // ============================================================================
 
 static inline int zonda_random_bytes(void *buf, size_t len) {
@@ -315,17 +308,6 @@ static inline int zonda_random_bytes(void *buf, size_t len) {
         got += (size_t)r;
     }
     return 0;
-#endif
-}
-
-static inline void zonda_secure_zero(void *ptr, size_t len) {
-    if (!ptr || len == 0) return;
-#if defined(_WIN32)
-    SecureZeroMemory(ptr, len);
-#elif defined(__APPLE__)
-    (void)memset_s(ptr, len, 0, len);
-#else
-    explicit_bzero(ptr, len);
 #endif
 }
 
@@ -448,26 +430,6 @@ static inline void zonda_cond_signal(zonda_cond_t *cv) { pthread_cond_signal(cv)
 static inline void zonda_cond_broadcast(zonda_cond_t *cv) { pthread_cond_broadcast(cv); }
 static inline void zonda_cond_wait(zonda_cond_t *cv, zonda_mutex_t *mu) {
     pthread_cond_wait(cv, mu);
-}
-
-static inline int zonda_cond_timedwait_ms(zonda_cond_t *cv, zonda_mutex_t *mu, uint64_t timeout_ms) {
-#if defined(__APPLE__)
-    struct timespec rel = {
-        .tv_sec = (time_t)(timeout_ms / 1000ULL),
-        .tv_nsec = (long)((timeout_ms % 1000ULL) * 1000000ULL),
-    };
-    return pthread_cond_timedwait_relative_np(cv, mu, &rel);
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += (time_t)(timeout_ms / 1000ULL);
-    ts.tv_nsec += (long)((timeout_ms % 1000ULL) * 1000000ULL);
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
-    }
-    return pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, &ts);
-#endif
 }
 
 static inline int zonda_cond_timedwait_until_ns(zonda_cond_t *cv, zonda_mutex_t *mu, uint64_t deadline_ns) {

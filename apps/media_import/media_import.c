@@ -2,6 +2,7 @@
 // `media_import`, ported from `crates/zonda-media/src/{decode,audio,audio_extract,import}.rs`
 // and `crates/zonda-doc/src/media.rs`.
 #include "../platform_compat.h"
+#include "../frames/display_geometry.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -41,7 +42,6 @@ enum M2Status {
     M2_ERR_INVALID_FIELD = 9,
     M2_ERR_CHECKSUM_MISMATCH = 10,
     M2_ERR_IO = 11,
-    M2_ERR_FFMPEG_INIT = 12,
     M2_REFLINK_UNSUPPORTED = 13,
     M2_ERR_HASH_IO = 14, // reading a file in `assets/`, which is an error of zonda-doc in Rust
 };
@@ -50,9 +50,9 @@ enum M2Status {
 enum M2VideoField {
     M2_VF_CODED_WIDTH = 0,
     M2_VF_CODED_HEIGHT = 1,
-    M2_VF_SAR_NUM = 2,
-    M2_VF_SAR_DEN = 3,
-    M2_VF_HAS_MATRIX = 4,
+    M2_VF_DISPLAY_WIDTH = 2,
+    M2_VF_DISPLAY_HEIGHT = 3,
+    M2_VF_ORIENT_FLAGS = 4,
     M2_VF_AVG_FPS_NUM = 5,
     M2_VF_AVG_FPS_DEN = 6,
     M2_VF_R_FPS_NUM = 7,
@@ -272,14 +272,6 @@ static bool has_forbidden_path_bytes_or_parent(const uint8_t *bytes, size_t len)
         }
     }
     return false;
-}
-
-static bool path_is_within(const char *path, const char *root) {
-    return zonda_path_is_within(path, root);
-}
-
-static char *path_join2(const char *a, const char *b) {
-    return zonda_path_join2(a, b);
 }
 
 static char *path_parent(const char *p) {
@@ -622,16 +614,6 @@ static int write_all_fd(zonda_fd_t fd, const uint8_t *data, size_t len, int32_t 
 // ============================================================================
 // Exported hashing & file inspection helpers
 // ============================================================================
-
-void m2_sha256_bytes(const uint8_t *data, size_t len, uint8_t *out_hex, size_t out_cap) {
-    if (!out_hex || out_cap < 64) return;
-    Sha256Ctx ctx;
-    sha256_init(&ctx);
-    if (len > 0 && data) sha256_update(&ctx, data, len);
-    char hex[65];
-    sha256_final_hex(&ctx, hex);
-    memcpy(out_hex, hex, 64);
-}
 
 int32_t m2_sha256_file(
     const uint8_t *path_ptr,
@@ -1105,13 +1087,66 @@ static int find_best_video_stream_no_cover(AVFormatContext *ictx) {
     return -1;
 }
 
+// Verifies `path` is a non-empty regular file (never following symlinks or blocking on FIFOs)
+// and opens it through `media_open`.
+static int open_media_input_checked(
+    const char *path,
+    const char *empty_msg,
+    AVFormatContext **out_ictx,
+    char *err_buf,
+    size_t err_cap,
+    int32_t *out_errno
+) {
+    *out_ictx = NULL;
+    zonda_fd_t check_fd = ZONDA_INVALID_FD;
+    zonda_file_id st;
+    int open_rc = open_regular_ro(path, &check_fd, &st, err_buf, err_cap, out_errno);
+    if (open_rc != M2_OK) return open_rc;
+    zonda_close_fd(check_fd);
+    if (st.size <= 0) {
+        set_err(err_buf, err_cap, empty_msg);
+        return M2_ERR_OPEN_FAILED;
+    }
+    int av_rc = media_open(out_ictx, path, err_buf, err_cap);
+    if (av_rc < 0) return M2_ERR_OPEN_FAILED;
+    return M2_OK;
+}
+
+// Finds, allocates, configures, and opens the FFmpeg decoder context for `stream`.
+static int open_stream_decoder(
+    AVStream *stream,
+    const char *not_found_msg,
+    const char *alloc_fail_msg,
+    AVCodecContext **out_dec,
+    char *err_buf,
+    size_t err_cap
+) {
+    *out_dec = NULL;
+    const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
+    if (!codec) {
+        set_err(err_buf, err_cap, not_found_msg);
+        return M2_ERR_OPEN_FAILED;
+    }
+    AVCodecContext *dec = avcodec_alloc_context3(codec);
+    if (!dec) {
+        set_err(err_buf, err_cap, alloc_fail_msg);
+        return M2_ERR_OPEN_FAILED;
+    }
+    int av_rc = avcodec_parameters_to_context(dec, stream->codecpar);
+    if (av_rc < 0 || (av_rc = avcodec_open2(dec, codec, NULL)) < 0) {
+        format_av_err(av_rc, err_buf, err_cap);
+        avcodec_free_context(&dec);
+        return M2_ERR_OPEN_FAILED;
+    }
+    *out_dec = dec;
+    return M2_OK;
+}
+
 int32_t m2_probe_video(
     const uint8_t *path_ptr,
     size_t path_len,
     int64_t *out_fields,
     size_t out_fields_len,
-    uint8_t *matrix_buf,
-    size_t matrix_cap,
     uint8_t *codec_buf,
     size_t codec_cap,
     uint64_t *out_codec_len,
@@ -1139,26 +1174,13 @@ int32_t m2_probe_video(
         return M2_ERR_IO;
     }
 
-    // Check file exists, is regular, non-empty, and not a blocking FIFO.
-    zonda_fd_t check_fd = ZONDA_INVALID_FD;
-    zonda_file_id st;
-    int open_rc = open_regular_ro(path, &check_fd, &st, (char *)err_buf, err_cap, out_errno);
+    AVFormatContext *ictx = NULL;
+    int open_rc = open_media_input_checked(
+        path, "expected a non-empty regular video file", &ictx, (char *)err_buf, err_cap, out_errno
+    );
     if (open_rc != M2_OK) {
         free(path);
         return open_rc;
-    }
-    zonda_close_fd(check_fd);
-    if (st.size <= 0) {
-        free(path);
-        set_err((char *)err_buf, err_cap, "expected a non-empty regular video file");
-        return M2_ERR_OPEN_FAILED;
-    }
-
-    AVFormatContext *ictx = NULL;
-    int av_rc = media_open(&ictx, path, (char *)err_buf, err_cap);
-    if (av_rc < 0) {
-        free(path);
-        return M2_ERR_OPEN_FAILED;
     }
 
     int64_t flags = 0;
@@ -1189,54 +1211,46 @@ int32_t m2_probe_video(
     }
 
     AVStream *stream = ictx->streams[vidx];
-    const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
-    if (!codec) {
-        set_err((char *)err_buf, err_cap, "decoder not found for video stream");
+    AVCodecContext *dec = NULL;
+    open_rc = open_stream_decoder(
+        stream,
+        "decoder not found for video stream",
+        "failed to allocate video decoder context",
+        &dec,
+        (char *)err_buf,
+        err_cap
+    );
+    if (open_rc != M2_OK) {
         avformat_close_input(&ictx);
         free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    AVCodecContext *dec = avcodec_alloc_context3(codec);
-    if (!dec) {
-        set_err((char *)err_buf, err_cap, "failed to allocate video decoder context");
-        avformat_close_input(&ictx);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avcodec_parameters_to_context(dec, stream->codecpar);
-    if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avcodec_free_context(&dec);
-        avformat_close_input(&ictx);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avcodec_open2(dec, codec, NULL);
-    if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avcodec_free_context(&dec);
-        avformat_close_input(&ictx);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
+        return open_rc;
     }
 
     out_fields[M2_VF_CODED_WIDTH] = dec->width;
     out_fields[M2_VF_CODED_HEIGHT] = dec->height;
 
     AVRational sar = av_guess_sample_aspect_ratio(ictx, stream, NULL);
-    out_fields[M2_VF_SAR_NUM] = sar.num;
-    out_fields[M2_VF_SAR_DEN] = sar.den;
-
+    Orientation orient = { false, false, false };
     const AVPacketSideData *sd = av_packet_side_data_get(
         stream->codecpar->coded_side_data,
         stream->codecpar->nb_coded_side_data,
         AV_PKT_DATA_DISPLAYMATRIX
     );
-    if (sd && sd->data && sd->size >= 20 && matrix_buf && matrix_cap >= 36) {
-        out_fields[M2_VF_HAS_MATRIX] = 1;
-        size_t copy_len = sd->size < 36 ? sd->size : 36;
-        memset(matrix_buf, 0, 36);
-        memcpy(matrix_buf, sd->data, copy_len);
+    if (sd && sd->data && sd->size >= 20) {
+        orient = orientation_from_display_matrix(sd->data, sd->size);
+    }
+    out_fields[M2_VF_ORIENT_FLAGS] =
+        (orient.transpose ? 1 : 0) | (orient.reverse_columns ? 2 : 0) | (orient.reverse_rows ? 4 : 0);
+    if (dec->width > 0 && dec->height > 0) {
+        DisplayGeometry geom;
+        if (zonda_display_geometry_compute(
+                (uint32_t)dec->width, (uint32_t)dec->height, sar.num, sar.den, orient, &geom
+            )) {
+            uint32_t disp_w = 0, disp_h = 0;
+            display_geometry_size(geom, &disp_w, &disp_h);
+            out_fields[M2_VF_DISPLAY_WIDTH] = disp_w;
+            out_fields[M2_VF_DISPLAY_HEIGHT] = disp_h;
+        }
     }
 
     out_fields[M2_VF_AVG_FPS_NUM] = stream->avg_frame_rate.num;
@@ -1344,25 +1358,13 @@ int32_t m2_probe_audio(
         return M2_ERR_IO;
     }
 
-    zonda_fd_t check_fd = ZONDA_INVALID_FD;
-    zonda_file_id st;
-    int open_rc = open_regular_ro(path, &check_fd, &st, (char *)err_buf, err_cap, out_errno);
+    AVFormatContext *ictx = NULL;
+    int open_rc = open_media_input_checked(
+        path, "expected a non-empty regular audio media file", &ictx, (char *)err_buf, err_cap, out_errno
+    );
     if (open_rc != M2_OK) {
         free(path);
         return open_rc;
-    }
-    zonda_close_fd(check_fd);
-    if (st.size <= 0) {
-        free(path);
-        set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
-        return M2_ERR_OPEN_FAILED;
-    }
-
-    AVFormatContext *ictx = NULL;
-    int av_rc = media_open(&ictx, path, (char *)err_buf, err_cap);
-    if (av_rc < 0) {
-        free(path);
-        return M2_ERR_OPEN_FAILED;
     }
 
     for (unsigned i = 0; i < ictx->nb_streams; i++) {
@@ -1381,35 +1383,19 @@ int32_t m2_probe_audio(
     }
 
     AVStream *stream = ictx->streams[aidx];
-    const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
-    if (!codec) {
-        set_err((char *)err_buf, err_cap, "decoder not found for audio stream");
+    AVCodecContext *dec = NULL;
+    open_rc = open_stream_decoder(
+        stream,
+        "decoder not found for audio stream",
+        "failed to allocate audio decoder context",
+        &dec,
+        (char *)err_buf,
+        err_cap
+    );
+    if (open_rc != M2_OK) {
         avformat_close_input(&ictx);
         free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    AVCodecContext *dec = avcodec_alloc_context3(codec);
-    if (!dec) {
-        set_err((char *)err_buf, err_cap, "failed to allocate audio decoder context");
-        avformat_close_input(&ictx);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avcodec_parameters_to_context(dec, stream->codecpar);
-    if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avcodec_free_context(&dec);
-        avformat_close_input(&ictx);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avcodec_open2(dec, codec, NULL);
-    if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avcodec_free_context(&dec);
-        avformat_close_input(&ictx);
-        free(path);
-        return M2_ERR_OPEN_FAILED;
+        return open_rc;
     }
 
     int sample_rate = dec->sample_rate;
@@ -1739,24 +1725,19 @@ int32_t m2_extract_audio_wav(
         return M2_ERR_IO;
     }
 
-    zonda_fd_t check_fd = ZONDA_INVALID_FD;
-    zonda_file_id st;
-    int rc = open_regular_ro(src_path, &check_fd, &st, (char *)err_buf, err_cap, out_errno);
+    AVFormatContext *ictx = NULL;
+    int rc = open_media_input_checked(
+        src_path, "expected a non-empty regular media file", &ictx, (char *)err_buf, err_cap, out_errno
+    );
     if (rc != M2_OK) {
         free(src_path);
         free(dst_path);
         return rc;
     }
-    zonda_close_fd(check_fd);
-    if (st.size <= 0) {
-        free(src_path);
-        free(dst_path);
-        set_err((char *)err_buf, err_cap, "expected a non-empty regular media file");
-        return M2_ERR_OPEN_FAILED;
-    }
 
     char *parent_dir = path_parent(dst_path);
     if (!parent_dir) {
+        avformat_close_input(&ictx);
         free(src_path);
         free(dst_path);
         set_err((char *)err_buf, err_cap, "out of memory");
@@ -1765,18 +1746,10 @@ int32_t m2_extract_audio_wav(
     if (mkdir_p(parent_dir, out_errno) != 0) {
         set_err((char *)err_buf, err_cap, parent_dir);
         free(parent_dir);
+        avformat_close_input(&ictx);
         free(src_path);
         free(dst_path);
         return M2_ERR_IO;
-    }
-
-    AVFormatContext *ictx = NULL;
-    int av_rc = media_open(&ictx, src_path, (char *)err_buf, err_cap);
-    if (av_rc < 0) {
-        free(parent_dir);
-        free(src_path);
-        free(dst_path);
-        return M2_ERR_OPEN_FAILED;
     }
 
     int aidx = av_find_best_stream(ictx, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
@@ -1790,33 +1763,21 @@ int32_t m2_extract_audio_wav(
     }
 
     AVStream *stream = ictx->streams[aidx];
-    const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
-    if (!codec) {
-        set_err((char *)err_buf, err_cap, "audio decoder not found");
+    AVCodecContext *dec = NULL;
+    rc = open_stream_decoder(
+        stream,
+        "audio decoder not found",
+        "failed to allocate audio decoder context",
+        &dec,
+        (char *)err_buf,
+        err_cap
+    );
+    if (rc != M2_OK) {
         avformat_close_input(&ictx);
         free(parent_dir);
         free(src_path);
         free(dst_path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    AVCodecContext *dec = avcodec_alloc_context3(codec);
-    if (!dec) {
-        set_err((char *)err_buf, err_cap, "failed to allocate audio decoder context");
-        avformat_close_input(&ictx);
-        free(parent_dir);
-        free(src_path);
-        free(dst_path);
-        return M2_ERR_OPEN_FAILED;
-    }
-    av_rc = avcodec_parameters_to_context(dec, stream->codecpar);
-    if (av_rc < 0 || (av_rc = avcodec_open2(dec, codec, NULL)) < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avcodec_free_context(&dec);
-        avformat_close_input(&ictx);
-        free(parent_dir);
-        free(src_path);
-        free(dst_path);
-        return M2_ERR_OPEN_FAILED;
+        return rc;
     }
 
     uint64_t seq = atomic_fetch_add_explicit(&g_audio_temp_counter, 1, memory_order_relaxed);
@@ -1829,7 +1790,7 @@ int32_t m2_extract_audio_wav(
         (unsigned long long)seq,
         rand_u32()
     );
-    char *temp_path = path_join2(parent_dir, tmp_name);
+    char *temp_path = zonda_path_join2(parent_dir, tmp_name);
     free(parent_dir);
     if (!temp_path) {
         avcodec_free_context(&dec);
@@ -2019,7 +1980,7 @@ static int verify_child_within_root(
     int32_t *out_errno
 ) {
     *out_existing = NULL;
-    char *candidate = path_join2(root_canonical, child_name);
+    char *candidate = zonda_path_join2(root_canonical, child_name);
     if (!candidate) {
         set_err(err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
@@ -2042,7 +2003,7 @@ static int verify_child_within_root(
         if (out_errno) *out_errno = e;
         return M2_ERR_IO;
     }
-    if (!path_is_within(canon, root_canonical)) {
+    if (!zonda_path_is_within(canon, root_canonical)) {
         set_err(err_buf, err_cap, candidate);
         free(canon);
         free(candidate);
@@ -2059,7 +2020,7 @@ static int reject_symlink_child(
     char *err_buf,
     size_t err_cap
 ) {
-    char *candidate = path_join2(canonical_assets, child_name);
+    char *candidate = zonda_path_join2(canonical_assets, child_name);
     if (!candidate) {
         set_err(err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
@@ -2100,7 +2061,7 @@ static int ensure_canonical_assets_dir(
         return M2_OK;
     }
 
-    char *assets_dir = path_join2(canonical_project, "assets");
+    char *assets_dir = zonda_path_join2(canonical_project, "assets");
     if (!assets_dir) {
         set_err(err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
@@ -2126,7 +2087,7 @@ static int ensure_canonical_assets_dir(
         return M2_ERR_IO;
     }
     free(assets_dir);
-    if (!path_is_within(canon, canonical_project)) {
+    if (!zonda_path_is_within(canon, canonical_project)) {
         set_err(err_buf, err_cap, canon);
         free(canon);
         return M2_ERR_PATH_TRAVERSAL;
@@ -2272,7 +2233,7 @@ static char *make_unique_asset_temp(const char *canonical_assets, const char *ta
         (unsigned long long)seq,
         rand_u32()
     );
-    char *full = path_join2(canonical_assets, tname);
+    char *full = zonda_path_join2(canonical_assets, tname);
     free(tname);
     return full;
 }
@@ -2352,7 +2313,7 @@ static int publish_staged_no_replace(
             rc = srx;
             goto done;
         }
-        char *dst_path = path_join2(canonical_assets, cand);
+        char *dst_path = zonda_path_join2(canonical_assets, cand);
         if (!dst_path) {
             set_err(err_buf, err_cap, "out of memory");
             rc = M2_ERR_IO;
@@ -2454,6 +2415,19 @@ done:
     }
     for (size_t i = 0; i < count; i++) free(candidates[i]);
     return rc;
+}
+
+static int classify_reflink_errno(
+    int e, const char *tmp_path, char *err_buf, size_t err_cap, int32_t *out_errno
+) {
+    if (e == EOPNOTSUPP || e == ENOTSUP || e == EXDEV || e == EINVAL || e == ENOSYS
+        || e == ENOTTY || e == EBADF || e == EPERM || e == EACCES || e == EROFS)
+    {
+        return M2_REFLINK_UNSUPPORTED;
+    }
+    if (out_errno) *out_errno = e;
+    set_err(err_buf, err_cap, tmp_path);
+    return M2_ERR_IO;
 }
 
 // Copies `src_path` (regular file, read-only) into `<project_dir>/assets/` atomically.
@@ -2589,16 +2563,7 @@ static int stage_asset_common(
                             }
                         }
                     } else {
-                        int e = errno;
-                        if (e == EOPNOTSUPP || e == ENOTSUP || e == EXDEV || e == EINVAL || e == ENOSYS
-                            || e == ENOTTY || e == EBADF || e == EPERM || e == EACCES || e == EROFS)
-                        {
-                            rc = M2_REFLINK_UNSUPPORTED;
-                        } else {
-                            if (out_errno) *out_errno = e;
-                            set_err((char *)err_buf, err_cap, tmp_path);
-                            rc = M2_ERR_IO;
-                        }
+                        rc = classify_reflink_errno(errno, tmp_path, (char *)err_buf, err_cap, out_errno);
                     }
                     zonda_close_fd(src_fd);
                     if (rc != M2_OK) {
@@ -2621,16 +2586,7 @@ static int stage_asset_common(
                                 rc = M2_ERR_IO;
                             }
                         } else {
-                            int e = errno;
-                            if (e == EOPNOTSUPP || e == ENOTSUP || e == EXDEV || e == EINVAL || e == ENOSYS
-                                || e == ENOTTY || e == EBADF || e == EPERM || e == EACCES || e == EROFS)
-                            {
-                                rc = M2_REFLINK_UNSUPPORTED;
-                            } else {
-                                if (out_errno) *out_errno = e;
-                                set_err((char *)err_buf, err_cap, tmp_path);
-                                rc = M2_ERR_IO;
-                            }
+                            rc = classify_reflink_errno(errno, tmp_path, (char *)err_buf, err_cap, out_errno);
                         }
                         zonda_close_fd(src_fd);
                         if (step_close(dst_fd) != 0 && rc == M2_OK) {

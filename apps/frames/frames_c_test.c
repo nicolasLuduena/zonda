@@ -1,6 +1,6 @@
 // Standalone C23 sanitizer test suite for `frames.c` (compile with ASan+LSan+UBSan or TSan).
 // Exercises time arithmetic, video probing, synchronous sessions, YUV420P->RGBA8 conversion,
-// threaded async decoding/seek-coalescing/recycling, and concurrent multi-thread safety.
+// and concurrent multi-thread session safety.
 #include "frames.c"
 
 #include <stdio.h>
@@ -13,6 +13,15 @@
         return 1; \
     } \
 } while (0)
+
+static uint64_t test_fnv1a64(const uint8_t *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 static int test_time_math(void) {
     int64_t ticks = 0;
@@ -72,12 +81,13 @@ static int test_probe_session_and_yuv(const char *tmp_dir, const char *fixtures_
             FramesFrameMeta meta = { 0 };
             CHECK(frames_session_decode_at(handle, targets[i], &meta, y, y_cap, u, uv_cap, v, uv_cap, err, sizeof(err), &bad_w, &bad_h) == FRAMES_OK);
             CHECK(meta.width == probe.width && meta.height == probe.height);
+            size_t rgba_len = (size_t)meta.width * meta.height * 4u;
             CHECK(frames_yuv420p_to_rgba8(meta.width, meta.height, meta.y_stride, meta.uv_stride, meta.color_space, meta.color_range,
                                           y, (size_t)meta.y_stride * meta.height,
                                           u, (size_t)meta.uv_stride * ((meta.height + 1u) / 2u),
                                           v, (size_t)meta.uv_stride * ((meta.height + 1u) / 2u),
-                                          rgba, (size_t)meta.width * meta.height * 4u) == FRAMES_OK);
-            CHECK(frames_hash_bytes(rgba, (size_t)meta.width * meta.height * 4u) != 0);
+                                          rgba, rgba_len) == FRAMES_OK);
+            CHECK(rgba[3] == 255u && test_fnv1a64(rgba, rgba_len) != 0ULL);
         }
         CHECK(frames_session_decoded_frame_count(handle) > 0);
         (void)frames_session_seek_count(handle);
@@ -87,7 +97,6 @@ static int test_probe_session_and_yuv(const char *tmp_dir, const char *fixtures_
 
     // Null/invalid handle safety.
     frames_session_destroy(0);
-    frames_async_destroy(0);
 
     // >8,192 px wide video (8448x64) probes and decodes cleanly without crashing.
     char wide[512];
@@ -117,17 +126,17 @@ typedef struct {
     const char *path;
     int worker_id;
     int failed;
-} AsyncWorkerArg;
+} SessionWorkerArg;
 
-static void *async_stress_thread(void *arg) {
-    AsyncWorkerArg *a = (AsyncWorkerArg *)arg;
+static void *session_stress_thread(void *arg) {
+    SessionWorkerArg *a = (SessionWorkerArg *)arg;
     FramesProbeRaw probe = { 0 };
     uint8_t codec[64] = { 0 }, err[512] = { 0 };
     uint64_t codec_len = 0, handle = 0;
     int32_t err_no = 0;
     uint32_t bad_w = 0, bad_h = 0;
 
-    if (frames_async_open((const uint8_t *)a->path, strlen(a->path), &handle, &probe, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no, &bad_w, &bad_h) != FRAMES_OK || handle == 0) {
+    if (frames_session_open((const uint8_t *)a->path, strlen(a->path), &handle, &probe, codec, sizeof(codec), &codec_len, err, sizeof(err), &err_no, &bad_w, &bad_h) != FRAMES_OK || handle == 0) {
         a->failed = 1;
         return NULL;
     }
@@ -139,58 +148,34 @@ static void *async_stress_thread(void *arg) {
     uint8_t *v = malloc(uv_cap);
     if (!y || !u || !v) {
         free(y); free(u); free(v);
-        frames_async_destroy(handle);
+        frames_session_destroy(handle);
         a->failed = 1;
         return NULL;
     }
 
-    uint64_t uploaded_seq = 0;
     for (int i = 0; i < 30; i++) {
         int64_t t = (int64_t)((i * 7 + a->worker_id * 3) % 10) * (TICKS_PER_SECOND / 10);
-        if (i % 2 == 0) frames_async_request_seek(handle, t);
-        else frames_async_request_frame(handle, t);
-
-        if (i % 5 == 4) {
-            if (!frames_async_wait_settled(handle, 5000u)) {
-                a->failed = 1;
-                break;
-            }
-            FramesFrameMeta meta = { 0 };
-            uint64_t slot_id = 0;
-            if (frames_async_try_take_newer(handle, uploaded_seq, &meta, y, y_cap, u, uv_cap, v, uv_cap, &slot_id)) {
-                uploaded_seq = meta.seq;
-                frames_async_recycle(handle, slot_id);
-            }
-            FramesHandoffStatsRaw stats = { 0 };
-            frames_async_stats(handle, &stats);
-            (void)frames_async_coalesced_seeks(handle);
-            (void)frames_async_wake_count(handle);
-            (void)frames_async_has_failed(handle);
-            (void)frames_async_last_error(handle, err, sizeof(err));
+        FramesFrameMeta meta = { 0 };
+        if (frames_session_decode_at(handle, t, &meta, y, y_cap, u, uv_cap, v, uv_cap, err, sizeof(err), &bad_w, &bad_h) != FRAMES_OK) {
+            a->failed = 1;
+            break;
         }
     }
 
-    (void)frames_async_wait_settled(handle, 5000u);
-    FramesFrameMeta meta = { 0 };
-    uint64_t slot_id = 0;
-    if (frames_async_try_take_newer(handle, uploaded_seq, &meta, y, y_cap, u, uv_cap, v, uv_cap, &slot_id)) {
-        frames_async_recycle(handle, slot_id);
-    }
-
-    frames_async_destroy(handle);
+    frames_session_destroy(handle);
     free(y); free(u); free(v);
     return NULL;
 }
 
-static int test_threaded_async_and_concurrent(const char *fixtures_dir) {
+static int test_concurrent_sessions(const char *fixtures_dir) {
     char mp4[512];
     snprintf(mp4, sizeof(mp4), "%s/p5_av_sample.mp4", fixtures_dir);
 
-    AsyncWorkerArg args[4];
+    SessionWorkerArg args[4];
     zonda_thread_t threads[4];
     for (int i = 0; i < 4; i++) {
-        args[i] = (AsyncWorkerArg){ .path = mp4, .worker_id = i, .failed = 0 };
-        CHECK(zonda_thread_create(&threads[i], async_stress_thread, &args[i]) == 0);
+        args[i] = (SessionWorkerArg){ .path = mp4, .worker_id = i, .failed = 0 };
+        CHECK(zonda_thread_create(&threads[i], session_stress_thread, &args[i]) == 0);
     }
     for (int i = 0; i < 4; i++) {
         zonda_thread_join(threads[i]);
@@ -203,7 +188,7 @@ int main(int argc, char **argv) {
     int rc = test_time_math();
     if (argc >= 3) {
         rc |= test_probe_session_and_yuv(argv[1], argv[2]);
-        rc |= test_threaded_async_and_concurrent(argv[2]);
+        rc |= test_concurrent_sessions(argv[2]);
     }
     if (rc == 0) {
         printf("frames_c_test: PASS\n");

@@ -46,13 +46,6 @@ int32_t media_open_seen(int32_t fd) {
     return n > 0;
 }
 
-int32_t media_open_mkfifo(const uint8_t *path, size_t len) {
-    char *p = zonda_strndup((const char *)path, len);
-    int r = p ? mkfifo(p, 0600) : -1;
-    free(p);
-    return r;
-}
-
 // How many bytes this program has from malloc.
 int64_t media_open_held(void) {
     struct mallinfo2 m = mallinfo2();
@@ -159,13 +152,6 @@ int32_t media_open_seen(int32_t handle) {
     return seen;
 }
 
-int32_t media_open_mkfifo(const uint8_t *path, size_t len) {
-    char *p = zonda_strndup((const char *)path, len);
-    int r = p ? mkfifo(p, 0600) : -1;
-    free(p);
-    return r;
-}
-
 int64_t media_open_held(void) {
     malloc_statistics_t stats = { 0 };
     malloc_zone_statistics(NULL, &stats);
@@ -203,6 +189,15 @@ int64_t media_open_held(void) {
     return 0;
 }
 
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+int32_t media_open_mkfifo(const uint8_t *path, size_t len) {
+    char *p = zonda_strndup((const char *)path, len);
+    int r = p ? mkfifo(p, 0600) : -1;
+    free(p);
+    return r;
+}
 #endif
 
 // Opens `path` as every package does. 0 with the format's name in `text`, or negative with the reason.

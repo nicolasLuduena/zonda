@@ -9,7 +9,6 @@ const ENCODE_ERR_PATH_TRAVERSAL: i32 = 2
 const ENCODE_ERR_NOT_A_DIRECTORY: i32 = 3
 const ENCODE_ERR_IO: i32 = 4
 const ENCODE_ERR_IO_EXISTS: i32 = 5
-const ENCODE_ERR_FFMPEG_INIT: i32 = 6
 
 pub shareable extern service EncodeFfi {
     fn open_project(
@@ -119,17 +118,10 @@ priv fn map_status(rc: i32, err_buf: [u8], err_no: i32) -> EncodeError {
     if rc == ENCODE_ERR_IO {
         return EncodeError.Io { path: text, errno: err_no, already_exists: false }
     }
-    if rc == ENCODE_ERR_FFMPEG_INIT {
-        return EncodeError.FfmpegInit { message: text }
-    }
     EncodeError.EncodeFailed { message: text }
 }
 
-priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
-    let v: Vec<u8> = Vec.with_capacity(n)
-    for _ in 0..n { v.push(0) }
-    v
-}
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> { Vec.filled(n, 0u8) }
 
 /// Active H.264 (+ optional AAC) MP4 encoder session.
 /// Linear: must be ended with `finish` or `cancel`.
@@ -149,13 +141,79 @@ priv fn Mp4Encoder.record_state(mut enc: Mp4Encoder) {
     }
 }
 
+priv fn open_encoder_common(
+    base_dir: str,
+    rel_out: str,
+    config: Mp4EncodeConfig,
+    record_history: bool,
+    is_project: bool,
+) -> Mp4Encoder needs { EncodeFfi } fails { EncodeError } {
+    config.validate()?
+    let bbytes = std.bytes.of_str(base_dir)
+    let rbytes = std.bytes.of_str(rel_out)
+    let (has_audio, sr, br) = match config.audio {
+        .Some(a) => (1u32, a.sample_rate, a.bit_rate),
+        .None => (0u32, 0u32, 0u32),
+    }
+    let handle: u64 = 0
+    let err_buf = alloc_zero_bytes(512)
+    let err_no: i32 = 0
+    let rc = if is_project {
+        EncodeFfi.open_project(
+            bbytes.view_of(),
+            rbytes.view_of(),
+            config.width,
+            config.height,
+            config.frame_rate.num,
+            config.frame_rate.den,
+            config.total_frames,
+            config.crf,
+            has_audio,
+            sr,
+            br,
+            mut handle,
+            mut err_buf.items.slice_mut(0, 512),
+            mut err_no,
+        )
+    } else {
+        EncodeFfi.open_in_dir(
+            bbytes.view_of(),
+            rbytes.view_of(),
+            config.width,
+            config.height,
+            config.frame_rate.num,
+            config.frame_rate.den,
+            config.total_frames,
+            config.crf,
+            has_audio,
+            sr,
+            br,
+            mut handle,
+            mut err_buf.items.slice_mut(0, 512),
+            mut err_no,
+        )
+    }
+    if rc != ENCODE_OK {
+        fail map_status(rc, err_buf.view_of(), err_no)
+    }
+    Mp4Encoder {
+        handle,
+        config,
+        frames_encoded: 0,
+        progress_snap: ExportJobProgress.queued(config.total_frames),
+        record_history,
+        history: [],
+        err_buf,
+    }
+}
+
 /// Opens an MP4 encoder targeting `<project_dir>/exports/<rel_out>`.
 pub fn open_project_h264_mp4_encoder(
     project_dir: str,
     rel_out: str,
     config: Mp4EncodeConfig,
 ) -> Mp4Encoder needs { EncodeFfi } fails { EncodeError } {
-    open_project_h264_mp4_encoder_opts(project_dir, rel_out, config, false)?
+    open_encoder_common(project_dir, rel_out, config, false, true)?
 }
 
 /// Opens an MP4 encoder targeting `<project_dir>/exports/<rel_out>`, optionally recording
@@ -166,44 +224,7 @@ pub fn open_project_h264_mp4_encoder_opts(
     config: Mp4EncodeConfig,
     record_history: bool,
 ) -> Mp4Encoder needs { EncodeFfi } fails { EncodeError } {
-    config.validate()?
-    let pbytes = std.bytes.of_str(project_dir)
-    let rbytes = std.bytes.of_str(rel_out)
-    let (has_audio, sr, br) = match config.audio {
-        .Some(a) => (1u32, a.sample_rate, a.bit_rate),
-        .None => (0u32, 0u32, 0u32),
-    }
-    let handle: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
-    let err_no: i32 = 0
-    let rc = EncodeFfi.open_project(
-        pbytes.view_of(),
-        rbytes.view_of(),
-        config.width,
-        config.height,
-        config.frame_rate.num,
-        config.frame_rate.den,
-        config.total_frames,
-        config.crf,
-        has_audio,
-        sr,
-        br,
-        mut handle,
-        mut err_buf.items.slice_mut(0, 512),
-        mut err_no,
-    )
-    if rc != ENCODE_OK {
-        fail map_status(rc, err_buf.view_of(), err_no)
-    }
-    Mp4Encoder {
-        handle,
-        config,
-        frames_encoded: 0,
-        progress_snap: ExportJobProgress.queued(config.total_frames),
-        record_history,
-        history: [],
-        err_buf,
-    }
+    open_encoder_common(project_dir, rel_out, config, record_history, true)?
 }
 
 /// Opens an MP4 encoder targeting `<output_dir>/<rel_out>`.
@@ -212,7 +233,7 @@ pub fn open_h264_mp4_encoder_in_dir(
     rel_out: str,
     config: Mp4EncodeConfig,
 ) -> Mp4Encoder needs { EncodeFfi } fails { EncodeError } {
-    open_h264_mp4_encoder_in_dir_opts(output_dir, rel_out, config, false)?
+    open_encoder_common(output_dir, rel_out, config, false, false)?
 }
 
 /// Opens an MP4 encoder targeting `<output_dir>/<rel_out>` with optional progress recording.
@@ -222,44 +243,7 @@ pub fn open_h264_mp4_encoder_in_dir_opts(
     config: Mp4EncodeConfig,
     record_history: bool,
 ) -> Mp4Encoder needs { EncodeFfi } fails { EncodeError } {
-    config.validate()?
-    let dbytes = std.bytes.of_str(output_dir)
-    let rbytes = std.bytes.of_str(rel_out)
-    let (has_audio, sr, br) = match config.audio {
-        .Some(a) => (1u32, a.sample_rate, a.bit_rate),
-        .None => (0u32, 0u32, 0u32),
-    }
-    let handle: u64 = 0
-    let err_buf = alloc_zero_bytes(512)
-    let err_no: i32 = 0
-    let rc = EncodeFfi.open_in_dir(
-        dbytes.view_of(),
-        rbytes.view_of(),
-        config.width,
-        config.height,
-        config.frame_rate.num,
-        config.frame_rate.den,
-        config.total_frames,
-        config.crf,
-        has_audio,
-        sr,
-        br,
-        mut handle,
-        mut err_buf.items.slice_mut(0, 512),
-        mut err_no,
-    )
-    if rc != ENCODE_OK {
-        fail map_status(rc, err_buf.view_of(), err_no)
-    }
-    Mp4Encoder {
-        handle,
-        config,
-        frames_encoded: 0,
-        progress_snap: ExportJobProgress.queued(config.total_frames),
-        record_history,
-        history: [],
-        err_buf,
-    }
+    open_encoder_common(output_dir, rel_out, config, record_history, false)?
 }
 
 /// Encodes one tightly packed straight RGBA8 frame (`width * height * 4` bytes) at `frame_index`.
@@ -318,56 +302,11 @@ pub fn Mp4Encoder.progress(enc: Mp4Encoder) -> ExportJobProgress {
     enc.progress_snap.dup()
 }
 
-/// Returns the recorded progress history (populated when opened with `record_history: true`).
-pub fn Mp4Encoder.progress_history(enc: Mp4Encoder) -> Vec<ExportJobProgress> {
-    let out: Vec<ExportJobProgress> = Vec.with_capacity(enc.history.len())
-    for i in 0..enc.history.len() {
-        out.push(enc.history[i].dup())
-    }
-    out
-}
-
 /// Flushes delayed packets, writes the MP4 trailer, re-verifies path safety, atomically moves
 /// the staged MP4 into place, frees resources, and returns the final report.
 pub fn Mp4Encoder.finish(move enc: Mp4Encoder) -> Mp4EncodeReport needs { EncodeFfi } fails { EncodeError } {
-    let Mp4Encoder { handle, config, frames_encoded, progress_snap: _, record_history: _, history: _, err_buf } = enc
-    err_buf[0] = 0
-    let err_no: i32 = 0
-    let rc = EncodeFfi.finish(handle, mut err_buf.items.slice_mut(0, 512), mut err_no)
-    if rc != ENCODE_OK {
-        EncodeFfi.destroy(handle)
-        fail map_status(rc, err_buf.view_of(), err_no)
-    }
-
-    let path_buf = alloc_zero_bytes(4096)
-    let path_len = EncodeFfi.get_output_path(handle, mut path_buf.items.slice_mut(0, 4096))
-    let vname_buf = alloc_zero_bytes(128)
-    let vname_len = EncodeFfi.get_encoder_name(handle, mut vname_buf.items.slice_mut(0, 128))
-    let aname_buf = alloc_zero_bytes(128)
-    let aname_len = EncodeFfi.get_audio_encoder_name(handle, mut aname_buf.items.slice_mut(0, 128))
-    let audio_samples_encoded = EncodeFfi.get_audio_samples_encoded(handle)
-    EncodeFfi.destroy(handle)
-
-    let output_path = c_bytes_to_str(path_buf.view_of(), path_len)?
-    let encoder_name = c_bytes_to_str(vname_buf.view_of(), vname_len)?
-    let audio_encoder_name = if aname_len > 0 {
-        Option<str>.Some(c_bytes_to_str(aname_buf.view_of(), aname_len)?)
-    } else {
-        Option<str>.None
-    }
-
-    let done_progress = ExportJobProgress.completed(frames_encoded)
-    Mp4EncodeReport {
-        output_path,
-        width: config.width,
-        height: config.height,
-        frame_rate: config.frame_rate,
-        frames_encoded,
-        encoder_name,
-        audio_encoder_name,
-        audio_samples_encoded,
-        progress: done_progress,
-    }
+    let (report, _) = enc.finish_with_history()?
+    report
 }
 
 /// Same as `finish`, also returning the recorded progress history (including final `Completed`).

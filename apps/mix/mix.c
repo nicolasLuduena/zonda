@@ -255,6 +255,64 @@ static int extract_stream_start_ticks(
 // Audio probing (`probe_audio`)
 // ============================================================================
 
+static int open_audio_input_and_decoder(
+    const char *path,
+    AVFormatContext **out_ictx,
+    AVCodecContext **out_dec,
+    int *out_stream_idx,
+    AVRational *out_tb,
+    int64_t *out_start_ticks,
+    int *out_rate,
+    int *out_channels,
+    char *err_buf,
+    size_t err_cap
+);
+
+static int dup_and_stat_regular_audio_path(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    char **out_path,
+    char *err_buf,
+    size_t err_cap,
+    int32_t *out_errno
+) {
+    char *path = dup_path_slice(path_ptr, path_len);
+    if (!path) {
+        set_err(err_buf, err_cap, "out of memory duplicating path");
+        return MIX_ERR_OPEN_FAILED;
+    }
+    zonda_file_id st;
+    if (zonda_lstat_utf8(path, &st) != 0) {
+        if (out_errno) *out_errno = errno;
+        set_err(err_buf, err_cap, strerror(errno));
+        free(path);
+        return MIX_ERR_IO;
+    }
+    if (!st.is_reg || st.size == 0) {
+        set_err(err_buf, err_cap, "expected a non-empty regular audio media file");
+        free(path);
+        return MIX_ERR_OPEN_FAILED;
+    }
+    *out_path = path;
+    return MIX_OK;
+}
+
+static int validate_and_stat_audio_path(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    char **out_path,
+    char *err_buf,
+    size_t err_cap,
+    int32_t *out_errno
+) {
+    if (has_forbidden_path_bytes_or_parent(path_ptr, path_len)) {
+        set_err(err_buf, err_cap, "path traversal rejected");
+        return MIX_ERR_PATH_TRAVERSAL;
+    }
+    ensure_ffmpeg_init();
+    return dup_and_stat_regular_audio_path(path_ptr, path_len, out_path, err_buf, err_cap, out_errno);
+}
+
 int32_t mix_probe_audio(
     const uint8_t *path_ptr,
     size_t path_len,
@@ -276,87 +334,26 @@ int32_t mix_probe_audio(
         return MIX_ERR_OPEN_FAILED;
     }
 
-    if (has_forbidden_path_bytes_or_parent(path_ptr, path_len)) {
-        set_err((char *)err_buf, err_cap, "path traversal rejected");
-        return MIX_ERR_PATH_TRAVERSAL;
-    }
-    ensure_ffmpeg_init();
-
-    char *path = dup_path_slice(path_ptr, path_len);
-    if (!path) {
-        set_err((char *)err_buf, err_cap, "out of memory duplicating path");
-        return MIX_ERR_OPEN_FAILED;
-    }
-
-    zonda_file_id st;
-    if (zonda_stat_utf8(path, &st) != 0) {
-        if (out_errno) *out_errno = errno;
-        set_err((char *)err_buf, err_cap, strerror(errno));
-        free(path);
-        return MIX_ERR_IO;
-    }
-    if (!st.is_reg || st.size == 0) {
-        set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
-        free(path);
-        return MIX_ERR_OPEN_FAILED;
-    }
+    char *path = NULL;
+    int rc = validate_and_stat_audio_path(
+        path_ptr, path_len, &path, (char *)err_buf, err_cap, out_errno
+    );
+    if (rc != MIX_OK) return rc;
 
     AVFormatContext *ictx = NULL;
-    int av_rc = media_open(&ictx, path, (char *)err_buf, err_cap);
-    if (av_rc < 0) {
+    AVCodecContext *dec = NULL;
+    int aidx = -1;
+    AVRational time_base = {0, 1};
+    int sample_rate = 0;
+    int channels = 0;
+    rc = open_audio_input_and_decoder(
+        path, &ictx, &dec, &aidx, &time_base, NULL, &sample_rate, &channels, (char *)err_buf, err_cap
+    );
+    if (rc != MIX_OK) {
         free(path);
-        return MIX_ERR_OPEN_FAILED;
+        return rc;
     }
-
-    int aidx = av_find_best_stream(ictx, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
-    if (aidx < 0) {
-        set_err((char *)err_buf, err_cap, path);
-        avformat_close_input(&ictx);
-        free(path);
-        return MIX_ERR_NO_AUDIO_STREAM;
-    }
-
     AVStream *stream = ictx->streams[aidx];
-    const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
-    if (!codec) {
-        set_err((char *)err_buf, err_cap, "decoder not found for audio stream");
-        avformat_close_input(&ictx);
-        free(path);
-        return MIX_ERR_OPEN_FAILED;
-    }
-    AVCodecContext *dec = avcodec_alloc_context3(codec);
-    if (!dec) {
-        set_err((char *)err_buf, err_cap, "failed to allocate audio decoder context");
-        avformat_close_input(&ictx);
-        free(path);
-        return MIX_ERR_OPEN_FAILED;
-    }
-    av_rc = avcodec_parameters_to_context(dec, stream->codecpar);
-    if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avcodec_free_context(&dec);
-        avformat_close_input(&ictx);
-        free(path);
-        return MIX_ERR_OPEN_FAILED;
-    }
-    av_rc = avcodec_open2(dec, codec, NULL);
-    if (av_rc < 0) {
-        format_av_err(av_rc, (char *)err_buf, err_cap);
-        avcodec_free_context(&dec);
-        avformat_close_input(&ictx);
-        free(path);
-        return MIX_ERR_OPEN_FAILED;
-    }
-
-    int sample_rate = dec->sample_rate;
-    int channels = dec->ch_layout.nb_channels;
-    if (sample_rate <= 0 || channels <= 0) {
-        set_err((char *)err_buf, err_cap, "audio stream has zero sample rate or channel count");
-        avcodec_free_context(&dec);
-        avformat_close_input(&ictx);
-        free(path);
-        return MIX_ERR_UNSUPPORTED_FORMAT;
-    }
 
     out_fields[MIX_PF_SAMPLE_RATE] = sample_rate;
     out_fields[MIX_PF_CHANNELS] = channels;
@@ -1102,11 +1099,13 @@ static int open_audio_input_and_decoder(
     }
     AVStream *stream = ictx->streams[aidx];
     int64_t start_ticks = 0;
-    int trc = extract_stream_start_ticks(ictx, stream, &start_ticks);
-    if (trc != MIX_OK) {
-        set_err(err_buf, err_cap, "audio stream start_time conversion overflow");
-        avformat_close_input(&ictx);
-        return trc;
+    if (out_start_ticks) {
+        int trc = extract_stream_start_ticks(ictx, stream, &start_ticks);
+        if (trc != MIX_OK) {
+            set_err(err_buf, err_cap, "audio stream start_time conversion overflow");
+            avformat_close_input(&ictx);
+            return trc;
+        }
     }
 
     const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
@@ -1148,7 +1147,7 @@ static int open_audio_input_and_decoder(
     *out_dec = dec;
     *out_stream_idx = aidx;
     *out_tb = stream->time_base;
-    *out_start_ticks = start_ticks;
+    if (out_start_ticks) *out_start_ticks = start_ticks;
     *out_rate = rate;
     *out_channels = channels;
     return MIX_OK;
@@ -1201,24 +1200,11 @@ int32_t mix_decode_window_48k_stereo(
         }
     }
 
-    char *path = dup_path_slice(path_ptr, path_len);
-    if (!path) {
-        set_err((char *)err_buf, err_cap, "out of memory duplicating path");
-        return MIX_ERR_OPEN_FAILED;
-    }
-
-    zonda_file_id st;
-    if (zonda_stat_utf8(path, &st) != 0) {
-        if (out_errno) *out_errno = errno;
-        set_err((char *)err_buf, err_cap, strerror(errno));
-        free(path);
-        return MIX_ERR_IO;
-    }
-    if (!st.is_reg || st.size == 0) {
-        set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
-        free(path);
-        return MIX_ERR_OPEN_FAILED;
-    }
+    char *path = NULL;
+    int stat_rc = dup_and_stat_regular_audio_path(
+        path_ptr, path_len, &path, (char *)err_buf, err_cap, out_errno
+    );
+    if (stat_rc != MIX_OK) return stat_rc;
 
     AVFormatContext *ictx = NULL;
     AVCodecContext *dec = NULL;
@@ -1457,28 +1443,11 @@ int32_t mix_stream_open(
     if (out_errno) *out_errno = 0;
     if (!out_handle) return MIX_ERR_OPEN_FAILED;
     *out_handle = 0;
-    if (has_forbidden_path_bytes_or_parent(path_ptr, path_len)) {
-        set_err((char *)err_buf, err_cap, "path traversal rejected");
-        return MIX_ERR_PATH_TRAVERSAL;
-    }
-    ensure_ffmpeg_init();
-    char *path = dup_path_slice(path_ptr, path_len);
-    if (!path) {
-        set_err((char *)err_buf, err_cap, "out of memory duplicating path");
-        return MIX_ERR_OPEN_FAILED;
-    }
-    zonda_file_id st;
-    if (zonda_stat_utf8(path, &st) != 0) {
-        if (out_errno) *out_errno = errno;
-        set_err((char *)err_buf, err_cap, strerror(errno));
-        free(path);
-        return MIX_ERR_IO;
-    }
-    if (!st.is_reg || st.size == 0) {
-        set_err((char *)err_buf, err_cap, "expected a non-empty regular audio media file");
-        free(path);
-        return MIX_ERR_OPEN_FAILED;
-    }
+    char *path = NULL;
+    int pre_rc = validate_and_stat_audio_path(
+        path_ptr, path_len, &path, (char *)err_buf, err_cap, out_errno
+    );
+    if (pre_rc != MIX_OK) return pre_rc;
     MixStream *s = (MixStream *)calloc(1, sizeof(MixStream));
     if (!s) {
         set_err((char *)err_buf, err_cap, "out of memory allocating audio stream");
