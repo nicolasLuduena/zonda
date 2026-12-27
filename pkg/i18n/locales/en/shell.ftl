@@ -297,7 +297,7 @@ export-profile-jpg-desc = Small files for photos, accepted everywhere.
 export-profile-webp-label = WebP
 export-profile-webp-desc = Smallest files, for websites.
 export-profile-pdf-label = PDF
-export-profile-pdf-desc = Multi-page vector/print PDF
+export-profile-pdf-desc = One document with all pages, ready to share or print.
 export-start-button = Pick something to export
 export-start-selected-button = Export { $count } things
 export-jobs-heading = Your files
@@ -589,6 +589,10 @@ media-err-empty-path = Enter an absolute local file or folder path first.
 media-err-nul-byte = Media path cannot contain NUL characters.
 media-err-not-absolute = Media path must be an absolute local path.
 media-err-path-traversal = Media path cannot contain parent traversal segments.
+media-hover-preview-mute = Mute preview audio
+media-hover-preview-unmute = Unmute preview audio
+media-hover-preview-no-audio = No audio track
+media-hover-preview-label = Preview of { $name }
 
 # Left Sidebar Configurable Skills Panel & Reload Plugins/Skills (U3e)
 cmd-category-plugins = Plugins
@@ -826,6 +830,15 @@ external-mcp-notice-saved = Saved External MCP Server: { $name }
 external-mcp-notice-toggled = Updated External MCP Server: { $name }
 external-mcp-notice-removed = Removed External MCP Server: { $name }
 external-mcp-action-failed = External MCP update failed: { $reason }
+external-mcp-edit-heading = Editing External MCP Server: { $name }
+external-mcp-save-btn = Save changes
+external-mcp-cancel-edit-btn = Cancel
+external-mcp-secret-add-btn = Add header / env
+external-mcp-secret-kept-placeholder = Leave blank to keep saved value
+external-mcp-secret-remove-btn = Remove
+external-mcp-err-name-required = Enter a server name.
+external-mcp-err-endpoint-required = Enter a server URL or executable command.
+external-mcp-err-duplicate-secret-key = Duplicate header or environment variable name: { $key }
 
 layers-kind-shape = Shape
 layers-kind-shape-label = Shape layer
@@ -1252,6 +1265,7 @@ r5-export-start-pictures = { $count ->
     [one] Export the picture
    *[other] Export { $count } pictures
 }
+r5-export-start-pdf = Export as PDF
 r5-export-under-way = It is being made, see below
 r5-export-beside = This makes a new file. The ones you have stay as they are.
 r5-export-copy-why = Copy the details
@@ -1695,8 +1709,8 @@ settings-export-folder-own = In the exports folder of each project
 settings-export-folder-pick = Choose where exports go
 settings-export-folder-failed = Exports can’t go there. Choose another folder.
 settings-export-quality = Quality
-settings-export-quality-about = For videos and JPG pictures. Better quality makes larger files.
-settings-export-quality-words = export, compression, file size, video, JPG, social
+settings-export-quality-about = For videos, JPG pictures, and PDFs. Better quality makes larger files.
+settings-export-quality-words = export, compression, file size, video, JPG, PDF, social
 export-quality-high = Best
 export-quality-social = For sharing
 export-quality-small = Small file
@@ -1725,6 +1739,7 @@ settings-ai-sign-out = Sign out
 settings-ai-sign-out-words = log out, disconnect, account
 settings-ai-sign-out-about = Signing out stops Zonda from using { $name }. The { $name } program on this computer stays signed in.
 settings-keys-words = API keys, secrets, providers, AI services
+settings-external-mcp-words = mcp, external, server, tools, stdio, http, assistant
 settings-jobs-words = media tools, images, videos, progress
 settings-tools = Custom media tools
 settings-tools-about = Tools that you put in this folder work in every project.

@@ -1,9 +1,9 @@
 /// Secret scrubbing for chat turns, streaming agent events, permission requests, session configs,
 /// and ACP errors, ported from `crates/zondad/src/chat.rs` (lines 1550-1975).
 ///
-/// Under the S5b contract (external MCP dropped per #210), every stored user secret in
-/// `<config_dir>/secrets.json` with byte length `>= MIN_SCRUBBED_SECRET_BYTES` (4) is scrubbed
-/// from chat streams, live snapshots, API errors, and persisted chats.
+/// Every stored user secret in `<config_dir>/secrets.json` AND every literal credential value
+/// configured in `<config_dir>/external-mcp.json` with byte length `>= MIN_SCRUBBED_SECRET_BYTES`
+/// (4) is scrubbed from chat streams, live snapshots, API errors, MCP outputs, and persisted chats.
 namespace zondad
 
 /// Merges a session's active secrets with newly resolved secrets so rotated or removed secrets
@@ -13,19 +13,36 @@ pub fn active_and_resolved_secrets(active: Vec<str>, resolved: Vec<str>) -> Vec<
     zonda.redact.merge_secret_lists(active, resolved)
 }
 
-/// Loads all scrubbable user secrets (byte length `>= 4`, plus JSON-escaped variants when distinct)
-/// from `<config_dir>/secrets.json`, returning an empty list if `config_dir` is absent or unreadable.
+/// Loads all scrubbable user secrets from `<config_dir>/secrets.json` AND literal External MCP
+/// credentials from `<config_dir>/external-mcp.json` (byte length `>= 4`, plus JSON-escaped
+/// variants when distinct), returning an empty list if `config_dir` is absent or unreadable.
 pub fn resolve_user_secrets_for_session(config_dir: Option<str>) -> Vec<str> needs { std.sys.Fs } {
     let .Some(dir) = config_dir else { return [] }
-    zonda.redact.load_scrubbed_user_secrets(dir)
+    let user = zonda.redact.load_scrubbed_user_secrets(dir)
+    let ext = zonda.redact.load_scrubbed_external_mcp_secrets(dir)
+    zonda.redact.merge_secret_lists(user, ext)
 }
 
-/// Checked loader for daemon secret cache refresh: returns `Loaded { secrets: [] }` when
+/// Checked loader for `secrets.json` cache refresh: returns `Loaded { secrets: [] }` when
 /// `config_dir` or `secrets.json` is legitimately absent, and `TransientError` on I/O, permission,
 /// symlink/FIFO, depth, size, or JSON parse failures so callers keep the last known good list.
 pub fn resolve_user_secrets_checked(config_dir: Option<str>) -> zonda.redact.SecretLoadOutcome needs { std.sys.Fs } {
     let .Some(dir) = config_dir else { return .Loaded { secrets: [] } }
     zonda.redact.load_scrubbed_user_secrets_checked(dir)
+}
+
+/// Checked loader combining `<config_dir>/secrets.json` and literal External MCP credentials from
+/// `<config_dir>/external-mcp.json`. Preserves `TransientError` from `secrets.json` so callers
+/// never wipe their last known good secret cache on transient read errors.
+pub fn resolve_all_scrub_secrets_checked(config_dir: Option<str>) -> zonda.redact.SecretLoadOutcome needs { std.sys.Fs } {
+    let .Some(dir) = config_dir else { return .Loaded { secrets: [] } }
+    match zonda.redact.load_scrubbed_user_secrets_checked(dir) {
+        .Loaded { secrets } => {
+            let ext = zonda.redact.load_scrubbed_external_mcp_secrets(dir)
+            .Loaded { secrets: zonda.redact.merge_secret_lists(secrets, ext) }
+        },
+        .TransientError { reason } => .TransientError { reason },
+    }
 }
 
 /// Scrubs every human-readable field of `request` while preserving `request_id` and each

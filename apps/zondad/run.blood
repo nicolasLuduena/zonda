@@ -84,7 +84,9 @@ fn run(
     defer { std.sync.Shared.release_mutex<PluginCache>(move plugin_cache) }
     let chat_jobs = std.sync.Channel.new<ChatJob>(0)
     defer { std.sync.Channel.release(move chat_jobs) }
-    let chats = std.sync.Mutex.new(Chats.new())
+    let initial_chats = Chats.new()
+    initial_chats.learn(f.secret_cache.all_secrets())
+    let chats = std.sync.Mutex.new(move initial_chats)
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
     let guard = std.sys.Process.self_path() ?? ""
     f.guard = guard.clone()
@@ -211,22 +213,33 @@ fn work(
                 } else {
                     let mutates_secrets = group == "secrets"
                         && (request.path == "/v1/secrets/set" || request.path == "/v1/secrets/delete")
+                    let mutates_external_mcp = group == "external_mcp"
+                        && (request.path == "/v1/external-mcp/upsert"
+                            || request.path == "/v1/external-mcp/toggle"
+                            || request.path == "/v1/external-mcp/delete")
                     let cfg_dir = facts.chat_config_dir.clone()
-                    let reply = answer_with_cache(group, request, facts, install_lock, secrets_lock, plugin_cache)
-                    let went_well = reply.status >= 200u16 && reply.status < 300u16
-                    let changes_preferences = went_well && request.path == PREFERENCES_PATH && request.method is .Patch
-                    let refreshes_secrets = mutates_secrets && went_well
-                    // Warnings that were kept from before may quote what is a secret now.
-                    if refreshes_secrets { forget_all_plugins(plugin_cache) }
-                    let eager_secrets: Vec<str> = if refreshes_secrets {
-                        match resolve_user_secrets_checked(cfg_dir) {
-                            .Loaded { secrets } => secrets,
-                            .TransientError { .. } => [],
-                        }
+                    let upsert_ext_secrets: Vec<str> = if mutates_external_mcp && request.path == "/v1/external-mcp/upsert" {
+                        extract_upsert_external_mcp_secrets(request.body.view_of())
                     } else {
                         []
                     }
-                    Done.Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences }
+                    let reply = answer_with_cache(group, request, facts, install_lock, secrets_lock, plugin_cache)
+                    let went_well = reply.status >= 200u16 && reply.status < 300u16
+                    let changes_preferences = went_well && request.path == PREFERENCES_PATH && request.method is .Patch
+                    let refreshes_secrets = (mutates_secrets || mutates_external_mcp) && went_well
+                    let invalidates_idle_chats = mutates_external_mcp && went_well
+                    // Warnings that were kept from before may quote what is a secret now.
+                    if refreshes_secrets { forget_all_plugins(plugin_cache) }
+                    let eager_secrets: Vec<str> = if refreshes_secrets {
+                        let from_disk = match resolve_all_scrub_secrets_checked(cfg_dir) {
+                            .Loaded { secrets } => secrets,
+                            .TransientError { .. } => [],
+                        }
+                        zonda.redact.merge_secret_lists(from_disk, upsert_ext_secrets)
+                    } else {
+                        []
+                    }
+                    Done.Answered { who, reply, refreshes_secrets, eager_secrets, changes_preferences, invalidates_idle_chats }
                 }
             },
             .Plan_media { who, path, body, settings } => Done.Media_planned { who, plan: measured_plan(plan_media_call(path, body.view_of(), settings), settings, mask_turns) },
@@ -254,7 +267,7 @@ fn work_services(
         if answered.changed_tools || answered.changed_secrets { forget_all_plugins(plugin_cache) }
         if answered.changed_tools { let _ = done.send(Done.Tools_changed) }
         let eager_secrets: Vec<str> = if !answered.changed_secrets { [] } else {
-            match resolve_user_secrets_checked(cfg_dir) { .Loaded { secrets } => secrets, .TransientError { .. } => [] }
+            match resolve_all_scrub_secrets_checked(cfg_dir) { .Loaded { secrets } => secrets, .TransientError { .. } => [] }
         }
         let _ = done.send(Done.Answered { who, reply: answered.reply, refreshes_secrets: answered.changed_secrets, eager_secrets })
         waker.wake()
@@ -278,7 +291,7 @@ fn read_services(
     }
 }
 
-/// Dedicated unstarvable worker for `secrets.json` cache refreshes.
+/// Dedicated unstarvable worker for `secrets.json` and `external-mcp.json` cache refreshes.
 fn work_secrets(
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
     done: std.sync.Channel<Done>,
@@ -286,10 +299,18 @@ fn work_secrets(
 ) needs { std.sys.Fs } {
     loop {
         let job = secret_jobs.recv() ?? return
-        let outcome = resolve_user_secrets_checked(job.config_dir)
+        let outcome = resolve_all_scrub_secrets_checked(job.config_dir)
         let _ = done.send(Done.Secrets { gen: job.gen, outcome })
         waker.wake()
     }
+}
+
+priv fn extract_upsert_external_mcp_secrets(body: [u8]) -> Vec<str> {
+    let text_res = try std.text.from_utf8_slice(body)
+    let .Ok(text) = text_res else { return [] }
+    let val_res = try std.json.Value.parse(text)
+    let .Ok(val) = val_res else { return [] }
+    zonda.redact.extract_external_mcp_secrets_from_value(val)
 }
 
 fn Front.turn(
@@ -332,10 +353,12 @@ fn Front.turn(
         let wait_ms = if next_tick == 0 { 0 } else if f.stopping { 10 } else { TICK_MS }
         let _ = std.sys.Poll.wait(mut f.poller, mut events, .Some(wait_ms * 1_000_000)) ?? 0
         f.read_clock()
+        f.sync_chat_secrets(chats)
         loop {
             let .Ok(result) = done.try_recv() else { break }
             f.finished(move result, export_cancel, chats)
         }
+        f.sync_chat_secrets(chats)
         for e in events { f.react(e, signals, chats) }
         f.give_edits(edit_jobs)
         f.give_live(live_media, live_plugins)

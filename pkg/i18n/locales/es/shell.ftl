@@ -297,7 +297,7 @@ export-profile-jpg-desc = Archivos pequeños para fotos, aceptados en todas part
 export-profile-webp-label = WebP
 export-profile-webp-desc = Los archivos más pequeños, para sitios web.
 export-profile-pdf-label = PDF
-export-profile-pdf-desc = PDF multipágina para impresión
+export-profile-pdf-desc = Un documento con todas las páginas, listo para compartir o imprimir.
 export-start-button = Elige algo que exportar
 export-start-selected-button = Exportar { $count } cosas
 export-jobs-heading = Tus archivos
@@ -589,6 +589,10 @@ media-err-empty-path = Introduce primero una ruta local absoluta de archivo o ca
 media-err-nul-byte = La ruta del medio no puede contener caracteres NUL.
 media-err-not-absolute = La ruta del medio debe ser una ruta local absoluta.
 media-err-path-traversal = La ruta del medio no puede contener segmentos relativos de subida.
+media-hover-preview-mute = Silenciar vista previa
+media-hover-preview-unmute = Activar sonido de la vista previa
+media-hover-preview-no-audio = Sin pista de audio
+media-hover-preview-label = Vista previa de { $name }
 
 # Panel de habilidades configurables en la barra lateral y recarga de complementos (U3e)
 cmd-category-plugins = Complementos
@@ -826,6 +830,15 @@ external-mcp-notice-saved = Servidor MCP externo guardado: { $name }
 external-mcp-notice-toggled = Servidor MCP externo actualizado: { $name }
 external-mcp-notice-removed = Servidor MCP externo eliminado: { $name }
 external-mcp-action-failed = Error al actualizar MCP externo: { $reason }
+external-mcp-edit-heading = Editando Servidor MCP externo: { $name }
+external-mcp-save-btn = Guardar cambios
+external-mcp-cancel-edit-btn = Cancelar
+external-mcp-secret-add-btn = Agregar cabecera / variable
+external-mcp-secret-kept-placeholder = Dejar vacío para mantener el valor guardado
+external-mcp-secret-remove-btn = Quitar
+external-mcp-err-name-required = Ingresa un nombre de servidor.
+external-mcp-err-endpoint-required = Ingresa una URL de servidor o un comando ejecutable.
+external-mcp-err-duplicate-secret-key = Nombre duplicado de cabecera o variable de entorno: { $key }
 
 layers-kind-shape = Forma
 layers-kind-shape-label = Capa de forma
@@ -1255,6 +1268,7 @@ r5-export-start-pictures = { $count ->
     [one] Exportar la imagen
    *[other] Exportar { $count } imágenes
 }
+r5-export-start-pdf = Exportar como PDF
 r5-export-under-way = Ya se está haciendo, mira abajo
 r5-export-beside = Se crea un archivo nuevo. Los que ya tienes se quedan como están.
 r5-export-copy-why = Copiar los detalles
@@ -1698,8 +1712,8 @@ settings-export-folder-own = En la carpeta exports de cada proyecto
 settings-export-folder-pick = Elige adónde van las exportaciones
 settings-export-folder-failed = Las exportaciones no pueden ir ahí. Elige otra carpeta.
 settings-export-quality = Calidad
-settings-export-quality-about = Para videos e imágenes JPG. Con más calidad, los archivos ocupan más.
-settings-export-quality-words = exportar, compresión, tamaño de archivo, video, JPG, redes
+settings-export-quality-about = Para videos, imágenes JPG y PDF. Con más calidad, los archivos ocupan más.
+settings-export-quality-words = exportar, compresión, tamaño de archivo, video, JPG, PDF, redes
 export-quality-high = La mejor
 export-quality-social = Para compartir
 export-quality-small = Archivo pequeño
@@ -1728,6 +1742,7 @@ settings-ai-sign-out = Cerrar sesión
 settings-ai-sign-out-words = salir, desconectar, cuenta
 settings-ai-sign-out-about = Al cerrar sesión, Zonda deja de usar { $name }. El programa { $name } de este equipo sigue con la sesión iniciada.
 settings-keys-words = claves API, secretos, proveedores, servicios de IA
+settings-external-mcp-words = mcp, externo, servidores, herramientas, stdio, http, asistente
 settings-jobs-words = herramientas multimedia, imágenes, videos, progreso
 settings-tools = Herramientas multimedia propias
 settings-tools-about = Las herramientas que pongas en esta carpeta funcionan en todos los proyectos.
