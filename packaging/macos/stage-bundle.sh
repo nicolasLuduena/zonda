@@ -254,6 +254,9 @@ def resolve_ref(ref: str, owner_src: Path, owner_rpaths: list[str]) -> Path:
             cand = base / rel
             if cand.exists():
                 return cand.resolve()
+        cand = owner_src.parent / rel
+        if cand.exists():
+            return cand.resolve()
         for d in SEARCH_DIRS:
             cand = d / rel
             if cand.exists():
@@ -322,10 +325,18 @@ if gpl_libs:
     raise RuntimeError(f"refusing to bundle GPL codec dylibs (ADR-0006): {', '.join(gpl_libs)}")
 
 # Rewrite install names & rpaths on every bundled dylib and executable.
-def is_build_rpath(rp: str) -> bool:
-    return rp.startswith(("/opt/homebrew", "/usr/local", "/Users/")) or (
-        bool(ffmpeg_lib) and rp.startswith(str(Path(ffmpeg_lib).parent))
+ffmpeg_prefixes: tuple[str, ...] = ()
+if ffmpeg_lib:
+    p = Path(ffmpeg_lib)
+    ffmpeg_prefixes = tuple(
+        {str(p), str(p.parent), str(p.resolve()), str(p.resolve().parent)}
     )
+
+
+def is_build_rpath(rp: str) -> bool:
+    if rp.startswith(("/opt/homebrew", "/usr/local", "/Users/")):
+        return True
+    return any(rp == pref or rp.startswith(pref + "/") for pref in ffmpeg_prefixes)
 
 for name, src_path in sorted(bundled.items()):
     dylib = fw_dir / name
@@ -372,10 +383,24 @@ for f in "${MACOS_DIR}"/* "${FW_DIR}"/*.dylib; do
   # Skip header line; for dylibs also skip the self install ID line.
   skip=2
   [[ "${f}" == *.dylib ]] && skip=3
-  bad="$(otool -L "${f}" | tail -n +"${skip}" | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/|@executable_path/\.\./Frameworks/|@loader_path/|@rpath/)' || true)"
+  deps_list="$(otool -L "${f}" | tail -n +"${skip}" | awk 'NF {print $1}')"
+  bad="$(printf '%s\n' "${deps_list}" | grep -v '^$' | grep -vE '^(/System/Library/|/usr/lib/|@executable_path/\.\./Frameworks/|@loader_path/)' || true)"
   if [[ -n "${bad}" ]]; then
     die "non-relocated dylib reference left in ${f}:\n${bad}"
   fi
+  while IFS= read -r ref; do
+    [[ -z "${ref}" ]] && continue
+    case "${ref}" in
+      @executable_path/../Frameworks/*)
+        dep="${ref#@executable_path/../Frameworks/}"
+        [[ -f "${FW_DIR}/${dep}" ]] || die "missing bundled dylib ${dep} referenced by ${f}"
+        ;;
+      @loader_path/*)
+        dep="${ref#@loader_path/}"
+        [[ -f "${FW_DIR}/${dep}" ]] || die "missing bundled dylib ${dep} referenced by ${f}"
+        ;;
+    esac
+  done <<< "${deps_list}"
 done
 if [[ -n "${ZONDA_FFMPEG_DIR:-}" && -x "${ZONDA_FFMPEG_DIR}/bin/ffmpeg" ]]; then
   if "${ZONDA_FFMPEG_DIR}/bin/ffmpeg" -hide_banner -buildconf | grep -qE -- '--enable-gpl|--enable-nonfree'; then
