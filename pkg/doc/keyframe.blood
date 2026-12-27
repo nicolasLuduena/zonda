@@ -1,0 +1,296 @@
+/// Keyframes: values set at exact ticks, and how a value goes from one to the next. A track of numbers or colors knows
+/// nothing of what it animates, so that shapes, and later texts, clips or a camera, share one curve and one file form.
+namespace zonda.doc
+
+/// Most keyframes of one track.
+pub const MAX_KEYFRAMES_PER_TRACK: u64 = 1_024
+
+/// How a value goes from a keyframe to the next one.
+@derive(Copy, Eq, Show)
+pub enum Interpolation {
+    Linear
+    /// Stays until the next keyframe, then jumps.
+    Hold
+    EaseIn
+    EaseOut
+    EaseInOut
+    /// The curve from (0, 0) to (1, 1) of CSS `cubic-bezier`. `x1` and `x2` are within [0, 1], so that every moment has one value; the others may overshoot.
+    CubicBezier { x1: f32, y1: f32, x2: f32, y2: f32 }
+}
+
+pub fn Interpolation.validate(i: Interpolation) fails { DocError } {
+    let .CubicBezier { x1, y1, x2, y2 } = i else { return }
+    for x in [x1, x2] {
+        if !is_finite_f32(x) || x < 0.0f32 || x > 1.0f32 {
+            fail .InvalidField { field: "keyframe.interpolation", reason: "cubic_bezier x1 and x2 must be finite and within [0.0, 1.0]" }
+        }
+    }
+    if !is_finite_f32(y1) || !is_finite_f32(y2) {
+        fail .InvalidField { field: "keyframe.interpolation", reason: "cubic_bezier y1 and y2 must be finite" }
+    }
+}
+
+/// How much of the way to the next value is gone when `p` of the time is. Only sums and products, so it is the same everywhere.
+pub fn Interpolation.ease(i: Interpolation, p: f64) -> f64 {
+    if p <= 0.0 { return 0.0 }
+    if p >= 1.0 { return 1.0 }
+    let left = 1.0 - p
+    match i {
+        .Linear => p
+        .Hold => 0.0
+        .EaseIn => p * p * p
+        .EaseOut => 1.0 - left * left * left
+        .EaseInOut => if p < 0.5 { 4.0 * p * p * p } else { 1.0 - 4.0 * left * left * left }
+        .CubicBezier { x1, y1, x2, y2 } => bezier_axis(y1.to_f64(), y2.to_f64(), bezier_param(x1.to_f64(), x2.to_f64(), p))
+    }
+}
+
+/// One axis of the curve at its own parameter `s`.
+priv fn bezier_axis(first: f64, second: f64, s: f64) -> f64 {
+    let left = 1.0 - s
+    3.0 * left * left * s * first + 3.0 * left * s * s * second + s * s * s
+}
+
+/// Where on the curve `x` is. The x axis never goes back, so halving finds it, however steep the curve is.
+priv fn bezier_param(x1: f64, x2: f64, x: f64) -> f64 {
+    let (low, high) = (0.0f64, 1.0f64)
+    for _ in 0u64..52 {
+        let middle = (low + high) * 0.5
+        if bezier_axis(x1, x2, middle) < x { low = middle } else { high = middle }
+    }
+    (low + high) * 0.5
+}
+
+/// A value at one tick, counted from the start of what the track belongs to.
+@derive(Copy, Eq, Show)
+pub struct Keyframe<T> {
+    pub at: zonda.time.Ticks
+    pub value: T
+    /// How the value goes on from here. That of the last keyframe has nothing to do.
+    pub interpolation: Interpolation
+}
+
+/// The numbers that a property can have, ends included.
+@derive(Copy, Eq, Show)
+pub struct NumberRange { pub low: f32, pub high: f32 }
+
+pub const ANY_NUMBER: NumberRange = NumberRange { low: -3.4028234663852886e38f32, high: 3.4028234663852886e38f32 }
+pub const ZERO_TO_ONE: NumberRange = NumberRange { low: 0.0f32, high: 1.0f32 }
+
+pub fn NumberRange.contains(range: NumberRange, value: f32) -> bool { is_finite_f32(value) && value >= range.low && value <= range.high }
+
+/// `a` and `b` mixed, kept within the range when the curve overshoots.
+priv fn NumberRange.mix(range: NumberRange, a: f32, b: f32, eased: f64) -> f32 {
+    let value = a.to_f64() + (b.to_f64() - a.to_f64()) * eased
+    if value <= range.low.to_f64() { range.low } else if value >= range.high.to_f64() { range.high } else { value.to_f32() }
+}
+
+/// Checks a track of numbers. An empty one is no track, and always right.
+pub fn validate_number_track(track: Vec<Keyframe<f32>>, range: NumberRange, field: str) fails { DocError } {
+    validate_track_ticks(track, field)?
+    for key in track {
+        if !range.contains(key.value) {
+            fail .InvalidField { field: field.clone(), reason: "keyframe value must be finite and within [${range.low}, ${range.high}]" }
+        }
+    }
+}
+
+pub fn validate_color_track(track: Vec<Keyframe<ColorRgba>>, field: str) fails { DocError } {
+    validate_track_ticks(track, field)?
+    for key in track { key.value.validate()? }
+}
+
+/// A keyframe may be after the end of its layer: a layer that is trimmed and made longer again has it back.
+priv fn validate_track_ticks<T>(track: Vec<Keyframe<T>>, field: str) fails { DocError } {
+    if track.len() > MAX_KEYFRAMES_PER_TRACK {
+        fail .InvalidField { field: field.clone(), reason: "track exceeds maximum allowed keyframes" }
+    }
+    for i in 0..track.len() {
+        if track[i].at < zonda.time.ZERO {
+            fail .InvalidField { field: field.clone(), reason: "keyframe tick cannot be negative" }
+        }
+        if i > 0 && track[i].at <= track[i - 1].at {
+            fail .InvalidField { field: field.clone(), reason: "keyframe ticks must be unique and in ascending order" }
+        }
+        track[i].interpolation.validate()?
+    }
+}
+
+/// The two keyframes that `at` is between, and how much of the way is gone. Before the first keyframe and after the last
+/// it is that one twice. None: the track is empty.
+priv fn track_span<T>(track: Vec<Keyframe<T>>, at: zonda.time.Ticks) -> Option<(u64, u64, f64)> {
+    if track.is_empty() { return .None }
+    let (low, high) = (0u64, track.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if track[middle].at <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return .Some((0, 0, 0.0)) }
+    let from = low - 1
+    if low == track.len() { return .Some((from, from, 0.0)) }
+    // Ticks of a track are never negative, so neither difference overflows.
+    let gone = (at.value - track[from].at.value).to_f64() / (track[low].at.value - track[from].at.value).to_f64()
+    .Some((from, low, track[from].interpolation.ease(gone)))
+}
+
+/// The number that a valid track has at a tick: exactly the one that was set where a keyframe is. None: the track is empty.
+pub fn number_at(track: Vec<Keyframe<f32>>, at: zonda.time.Ticks, range: NumberRange) -> Option<f32> {
+    let .Some((from, to, eased)) = track_span(track, at) else { return .None }
+    .Some(range.mix(track[from].value, track[to].value, eased))
+}
+
+/// The color that a valid track has at a tick. Each channel goes its way as it is stored, in straight sRGB.
+pub fn color_at(track: Vec<Keyframe<ColorRgba>>, at: zonda.time.Ticks) -> Option<ColorRgba> {
+    let .Some((from, to, eased)) = track_span(track, at) else { return .None }
+    let (a, b) = (track[from].value, track[to].value)
+    .Some(ColorRgba {
+        r: ZERO_TO_ONE.mix(a.r, b.r, eased), g: ZERO_TO_ONE.mix(a.g, b.g, eased)
+        b: ZERO_TO_ONE.mix(a.b, b.b, eased), a: ZERO_TO_ONE.mix(a.a, b.a, eased)
+    })
+}
+
+pub fn decode_number_track(mut r: JsonReader) -> Vec<Keyframe<f32>> fails { DocError } {
+    let out: Vec<Keyframe<f32>> = []
+    r.begin_array()?
+    while next_keyframe(mut r, out.len())? {
+        let (at, raw, interpolation) = decode_keyframe_parts(mut r)?
+        let value = JsonReader.new(raw)
+        out.push(Keyframe { at, value: value.read_f32()?, interpolation })
+    }
+    out
+}
+
+pub fn decode_color_track(mut r: JsonReader) -> Vec<Keyframe<ColorRgba>> fails { DocError } {
+    let out: Vec<Keyframe<ColorRgba>> = []
+    r.begin_array()?
+    while next_keyframe(mut r, out.len())? {
+        let (at, raw, interpolation) = decode_keyframe_parts(mut r)?
+        let value = JsonReader.new(raw)
+        out.push(Keyframe { at, value: decode_color_rgba(mut value)?, interpolation })
+    }
+    out
+}
+
+/// Whether another keyframe follows the `count` that were read. A track without any isn't written, so it isn't read either.
+priv fn next_keyframe(mut r: JsonReader, count: u64) -> bool fails { DocError } {
+    let more = r.next_elem(count == 0)?
+    if !more && count == 0 { fail malformed(.Data, "a keyframe track is empty") }
+    if more && count >= MAX_KEYFRAMES_PER_TRACK { fail malformed(.Data, "too many keyframes in a track") }
+    more
+}
+
+/// The tick, the value as it is written, and the interpolation. All three have to be there.
+priv fn decode_keyframe_parts(mut r: JsonReader) -> (zonda.time.Ticks, str, Interpolation) fails { DocError } {
+    r.begin_object()?
+    let at: Option<i64> = .None
+    let value: Option<str> = .None
+    let interpolation: Option<Interpolation> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "at" => {
+                if at is .Some(_) { fail malformed(.Data, "duplicate field `at`") }
+                at = .Some(r.read_i64()?)
+            },
+            "value" => {
+                if value is .Some(_) { fail malformed(.Data, "duplicate field `value`") }
+                value = .Some(r.read_raw_value()?)
+            },
+            "interpolation" => {
+                if interpolation is .Some(_) { fail malformed(.Data, "duplicate field `interpolation`") }
+                interpolation = .Some(decode_interpolation(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tick) = at else { fail malformed(.Data, "missing field `at`") }
+    let .Some(raw) = value else { fail malformed(.Data, "missing field `value`") }
+    let .Some(way) = interpolation else { fail malformed(.Data, "missing field `interpolation`") }
+    (zonda.time.Ticks.new(tick), raw, way)
+}
+
+/// A name, or `{"cubic_bezier": [x1, y1, x2, y2]}`.
+pub fn decode_interpolation(mut r: JsonReader) -> Interpolation fails { DocError } {
+    if r.peek() != .Some('{') {
+        let name = r.read_str()?
+        return match name {
+            "linear" => .Linear
+            "hold" => .Hold
+            "ease_in" => .EaseIn
+            "ease_out" => .EaseOut
+            "ease_in_out" => .EaseInOut
+            _ => fail malformed(.Data, "unknown interpolation `$name`")
+        }
+    }
+    r.begin_object()?
+    let points: Option<Vec<f32>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if key != "cubic_bezier" { fail malformed(.Data, "unknown field `$key`") }
+        if points is .Some(_) { fail malformed(.Data, "duplicate field `cubic_bezier`") }
+        let read: Vec<f32> = []
+        r.begin_array()?
+        while r.next_elem(read.is_empty())? {
+            if read.len() == 4 { fail malformed(.Data, "`cubic_bezier` takes 4 numbers") }
+            read.push(r.read_f32()?)
+        }
+        if read.len() != 4 { fail malformed(.Data, "`cubic_bezier` takes 4 numbers") }
+        points = .Some(read)
+    }
+    let .Some(p) = points else { fail malformed(.Data, "missing field `cubic_bezier`") }
+    .CubicBezier { x1: p[0], y1: p[1], x2: p[2], y2: p[3] }
+}
+
+/// Writes nothing for an empty track.
+pub fn write_number_track(key: str, track: Vec<Keyframe<f32>>, mut w: std.json.Writer) {
+    if track.is_empty() { return }
+    w.key(key)
+    w.begin_array()
+    for one in track {
+        w.begin_object()
+        w.field_i64("at", one.at.value)
+        w.field_f32("value", one.value)
+        write_interpolation_field(one.interpolation, mut w)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Writes nothing for an empty track.
+pub fn write_color_track(key: str, track: Vec<Keyframe<ColorRgba>>, mut w: std.json.Writer) {
+    if track.is_empty() { return }
+    w.key(key)
+    w.begin_array()
+    for one in track {
+        w.begin_object()
+        w.field_i64("at", one.at.value)
+        w.key("value")
+        write_color_rgba(one.value, mut w)
+        write_interpolation_field(one.interpolation, mut w)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_interpolation_field(i: Interpolation, mut w: std.json.Writer) {
+    let name = match i {
+        .Linear => "linear"
+        .Hold => "hold"
+        .EaseIn => "ease_in"
+        .EaseOut => "ease_out"
+        .EaseInOut => "ease_in_out"
+        .CubicBezier { x1, y1, x2, y2 } => {
+            w.key("interpolation")
+            w.begin_object()
+            w.key("cubic_bezier")
+            w.begin_array()
+            for n in [x1, y1, x2, y2] { w.f32(n) }
+            w.end_array()
+            w.end_object()
+            return
+        }
+    }
+    w.field_str("interpolation", name)
+}

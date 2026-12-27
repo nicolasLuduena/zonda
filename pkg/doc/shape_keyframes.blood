@@ -1,0 +1,126 @@
+/// The keyframes of a timed shape: a track for each property that changes while it shows.
+namespace zonda.doc
+
+/// Tracks of a `TimedShapeLayer`, in ticks from its `timeline_in`. Each stands in for the value that the layer has of its
+/// own; an empty one leaves that value alone.
+@derive(Eq, Show)
+pub struct ShapeKeyframes {
+    pub x: Vec<Keyframe<f32>> = []
+    pub y: Vec<Keyframe<f32>> = []
+    pub scale_x: Vec<Keyframe<f32>> = []
+    pub scale_y: Vec<Keyframe<f32>> = []
+    /// Degrees, all the way from one to the next: 0 to 720 is two turns.
+    pub rotation: Vec<Keyframe<f32>> = []
+    pub opacity: Vec<Keyframe<f32>> = []
+    pub fill_color: Vec<Keyframe<ColorRgba>> = []
+    /// Unlike a stroke that stands still, this one can be 0 wide: then there is none.
+    pub stroke_width: Vec<Keyframe<f32>> = []
+    pub corner_radius: Vec<Keyframe<f32>> = []
+}
+
+pub fn ShapeKeyframes.is_empty(k: ShapeKeyframes) -> bool { !k.changes_outline() && k.opacity.is_empty() && k.fill_color.is_empty() }
+
+/// Whether the place, size or outline of the shape changes.
+fn ShapeKeyframes.changes_outline(k: ShapeKeyframes) -> bool {
+    !(k.x.is_empty() && k.y.is_empty() && k.scale_x.is_empty() && k.scale_y.is_empty() && k.rotation.is_empty() && k.stroke_width.is_empty() && k.corner_radius.is_empty())
+}
+
+priv const STROKE_WIDTHS: NumberRange = NumberRange { low: 0.0f32, high: MAX_SHAPE_STROKE_WIDTH }
+
+/// The corner radii that a shape can have. None: it has no corners to round.
+priv fn corner_radii(g: ShapeGeometry) -> Option<NumberRange> {
+    let .Rect { width, height, .. } = g else { return .None }
+    .Some(NumberRange { low: 0.0f32, high: 0.5f32 * std.num.min(width, height) })
+}
+
+/// Checks the tracks of `ts`. One for a value that the layer doesn't have would never be seen, so it is refused.
+fn validate_shape_keyframes(ts: TimedShapeLayer) fails { DocError } {
+    let k = ts.keyframes
+    validate_number_track(k.x, ANY_NUMBER, "timed_shape.keyframes.x")?
+    validate_number_track(k.y, ANY_NUMBER, "timed_shape.keyframes.y")?
+    validate_number_track(k.scale_x, ANY_NUMBER, "timed_shape.keyframes.scale_x")?
+    validate_number_track(k.scale_y, ANY_NUMBER, "timed_shape.keyframes.scale_y")?
+    validate_number_track(k.rotation, ANY_NUMBER, "timed_shape.keyframes.rotation")?
+    validate_number_track(k.opacity, ZERO_TO_ONE, "timed_shape.keyframes.opacity")?
+    if !k.fill_color.is_empty() {
+        if !(ts.shape.fill is .Solid(_)) || ts.fill_variable is .Some(_) {
+            fail .InvalidField { field: "timed_shape.keyframes.fill_color", reason: "needs a solid fill that doesn't follow a variable" }
+        }
+        validate_color_track(k.fill_color, "timed_shape.keyframes.fill_color")?
+    }
+    if !k.stroke_width.is_empty() {
+        if ts.shape.stroke is .None { fail .InvalidField { field: "timed_shape.keyframes.stroke_width", reason: "needs a stroke" } }
+        validate_number_track(k.stroke_width, STROKE_WIDTHS, "timed_shape.keyframes.stroke_width")?
+    }
+    if !k.corner_radius.is_empty() {
+        let .Some(radii) = corner_radii(ts.shape.geometry) else {
+            fail .InvalidField { field: "timed_shape.keyframes.corner_radius", reason: "needs a rect" }
+        }
+        validate_number_track(k.corner_radius, radii, "timed_shape.keyframes.corner_radius")?
+    }
+}
+
+/// The layer as its keyframes have it at tick `t` of the composition, before any movement.
+pub fn TimedShapeLayer.at_tick(ts: TimedShapeLayer, t: zonda.time.Ticks) -> TimedShapeLayer fails { DocError } {
+    let out = ts.clone()
+    let k = ts.keyframes
+    if k.is_empty() { return out }
+    let at = try { t.checked_sub(ts.timeline_in)? } catch { te => fail .Time(te) }
+    out.transform = Transform2D {
+        x: number_at(k.x, at, ANY_NUMBER) ?? ts.transform.x
+        y: number_at(k.y, at, ANY_NUMBER) ?? ts.transform.y
+        scale_x: number_at(k.scale_x, at, ANY_NUMBER) ?? ts.transform.scale_x
+        scale_y: number_at(k.scale_y, at, ANY_NUMBER) ?? ts.transform.scale_y
+        rotation_deg: number_at(k.rotation, at, ANY_NUMBER) ?? ts.transform.rotation_deg
+    }
+    out.opacity = number_at(k.opacity, at, ZERO_TO_ONE) ?? ts.opacity
+    if color_at(k.fill_color, at) is .Some(color) { out.shape.fill = .Solid(color) }
+    if ts.shape.stroke is .Some(stroke) && number_at(k.stroke_width, at, STROKE_WIDTHS) is .Some(width) {
+        out.shape.stroke = if width > 0.0f32 { .Some(ShapeStroke { color: stroke.color, width }) } else { .None }
+    }
+    if ts.shape.geometry is .Rect { width, height, .. } && corner_radii(ts.shape.geometry) is .Some(radii)
+        && number_at(k.corner_radius, at, radii) is .Some(corner_radius) {
+        out.shape.geometry = .Rect { width, height, corner_radius }
+    }
+    out
+}
+
+pub fn decode_shape_keyframes(mut r: JsonReader) -> ShapeKeyframes fails { DocError } {
+    r.begin_object()?
+    let out = ShapeKeyframes {}
+    let seen: Set<str> = Set.new()
+    while r.next_key(seen.is_empty())? is .Some(key) {
+        if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "x" => { out.x = decode_number_track(mut r)? }
+            "y" => { out.y = decode_number_track(mut r)? }
+            "scale_x" => { out.scale_x = decode_number_track(mut r)? }
+            "scale_y" => { out.scale_y = decode_number_track(mut r)? }
+            "rotation" => { out.rotation = decode_number_track(mut r)? }
+            "opacity" => { out.opacity = decode_number_track(mut r)? }
+            "fill_color" => { out.fill_color = decode_color_track(mut r)? }
+            "stroke_width" => { out.stroke_width = decode_number_track(mut r)? }
+            "corner_radius" => { out.corner_radius = decode_number_track(mut r)? }
+            _ => fail malformed(.Data, "unknown field `$key`")
+        }
+    }
+    if out.is_empty() { fail malformed(.Data, "`keyframes` has no track") }
+    out
+}
+
+/// Writes nothing for a shape without keyframes, so that its file stays as it was.
+fn write_shape_keyframes_field(k: ShapeKeyframes, mut w: std.json.Writer) {
+    if k.is_empty() { return }
+    w.key("keyframes")
+    w.begin_object()
+    write_number_track("x", k.x, mut w)
+    write_number_track("y", k.y, mut w)
+    write_number_track("scale_x", k.scale_x, mut w)
+    write_number_track("scale_y", k.scale_y, mut w)
+    write_number_track("rotation", k.rotation, mut w)
+    write_number_track("opacity", k.opacity, mut w)
+    write_color_track("fill_color", k.fill_color, mut w)
+    write_number_track("stroke_width", k.stroke_width, mut w)
+    write_number_track("corner_radius", k.corner_radius, mut w)
+    w.end_object()
+}
