@@ -10,8 +10,9 @@ pub const MIN_WINDOW_H: f32 = 560.0
 /// Without a window every action waits for its answer, so that a script finds the result on screen.
 /// (Rust gives up after 3 s, too soon for a daemon on a busy disk.)
 const HEADLESS_ACTION_NS: u64 = 30_000_000_000
-/// The same for the connection at the start.
-priv const HEADLESS_START_NS: u64 = 5_000_000_000
+/// The same for the connection at the start (exceeds `AUTO_SPAWN_TIMEOUT_MS` so cold CI startups
+/// that spawn `zondad` and load the initial project don't falsely time out on frame 0).
+priv const HEADLESS_START_NS: u64 = 15_000_000_000
 
 pub enum Msg {
     SetLocale(str)
@@ -50,7 +51,7 @@ pub enum Msg {
 }
 
 /// A request that has no answer yet.
-priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool, is_copy_doc_save: bool = false }
+priv struct Awaited { id: u64, from: PanelId, tag: str, route: str = "", edits: bool, is_copy_doc_save: bool = false }
 
 /// The panels with text fields in the left pane, and in the right one.
 priv const LEFT_FIELDS: [PanelId; 4] = [.Projects, .Layers, .Media, .Brand]
@@ -87,6 +88,12 @@ pub struct Shell {
     priv awaited: Vec<Awaited> = []
     priv next_id: u64 = 1
     priv dialog: Option<(PanelId, str)> = .None
+    /// How long headless `wait_for` waits for an action's daemon answer before failing.
+    headless_action_ns: u64 = HEADLESS_ACTION_NS
+    /// How long headless `wait_for` waits for the initial daemon connection before failing.
+    headless_start_ns: u64 = HEADLESS_START_NS
+    /// Set when a headless `wait_for` times out (or the daemon channel closes) with open requests.
+    headless_wait_error: Option<str> = .None
     previews: Previews = Previews {}
     pictures: Pictures = Pictures {}
     /// Dev Mode: trace buffer, F12 bookmarks, frame telemetry, and HUD state.
@@ -768,19 +775,40 @@ fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
     s.panels.hear(to, event, s.desk, mut s.out)
 }
 
-/// What happens between two frames: takes in the news, sends what was asked for, looks after the
-/// system's dialog, and executes host reveal errands (including OS file browser launch when not
-/// headless). Says whether the window has to be drawn anew.
-pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+/// Returns `changed` unless a headless daemon wait failed, in which case `probe` aborts before
+/// writing a stale capture.
+pub fn Shell.headless_step(s: Shell, changed: bool) -> Result<bool, probe.Refused> {
+    if s.headless_wait_error is .Some(why) { return .Err(probe.Refused { why: why.clone() }) }
+    .Ok(changed)
+}
+
+/// Runs the shared pump loop for both `Shell.pump_host` and `Shell.pump`.
+@inline
+priv fn Shell.pump_loop(mut s: Shell, news: std.sync.Channel<News>, run_errand: |mut Shell, move Errand| -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let changed = s.pump_begin(news)
     loop {
         changed = s.take_waiting(news) || changed
         s.settle()
-        if s.errands.is_empty() { break }
-        for errand in move std.mem.replace(mut s.errands, []) { changed = s.run_host(move errand, orders, sh) || changed }
+        if s.headless_wait_error is .Some(_) { break }
+        if s.errands.is_empty() {
+            if !s.desk.headless || !s.waits_for_answer() { break }
+            changed = s.wait_for(news, s.headless_action_ns) || changed
+            if s.headless_wait_error is .Some(_) { break }
+            continue
+        }
+        for errand in move std.mem.replace(mut s.errands, []) { changed = run_errand(mut s, move errand) || changed }
         if !s.desk.headless { break }
-        changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
+        changed = s.wait_for(news, s.headless_action_ns) || changed
+        if s.headless_wait_error is .Some(_) { break }
     }
+    changed
+}
+
+/// What happens between two frames: takes in the news, sends what was asked for, looks after the
+/// system's dialog, and executes host reveal errands (including OS file browser launch when not
+/// headless). Says whether the window has to be drawn anew.
+pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let changed = s.pump_loop(news) { mut s, move errand => s.run_host(move errand, orders, sh) }
     let tended = s.pump_end(mut sh, changed)
     let snapped = if s.dev.enabled { s.finish_external_snap() } else { false }
     tended || snapped
@@ -796,6 +824,7 @@ pub fn Shell.pump_host_with_timeline_cache(
     mut sh: ui.Window,
 ) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let changed = s.pump_host(orders, news, mut sh)
+    if s.headless_wait_error is .Some(_) { return changed }
     let timeline_changed = s.panels.timeline.pump_strip_cache(mut sh, s.desk, strip_jobs, strip_results)
     changed || timeline_changed
 }
@@ -803,15 +832,7 @@ pub fn Shell.pump_host_with_timeline_cache(
 /// Same as `Shell.pump_host` without `std.sys.Process` (validates reveal paths on disk without
 /// launching an external OS browser).
 pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
-    let changed = s.pump_begin(news)
-    loop {
-        changed = s.take_waiting(news) || changed
-        s.settle()
-        if s.errands.is_empty() { break }
-        for errand in move std.mem.replace(mut s.errands, []) { changed = s.run(move errand, orders, sh) || changed }
-        if !s.desk.headless { break }
-        changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
-    }
+    let changed = s.pump_loop(news) { mut s, move errand => s.run(move errand, orders, sh) }
     s.pump_end(mut sh, changed)
 }
 
@@ -826,6 +847,7 @@ pub fn Shell.pump_with_timeline_cache(
     mut sh: ui.Window,
 ) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let changed = s.pump(orders, news, mut sh)
+    if s.headless_wait_error is .Some(_) { return changed }
     let timeline_changed = s.panels.timeline.pump_strip_cache(mut sh, s.desk, strip_jobs, strip_results)
     changed || timeline_changed
 }
@@ -846,7 +868,7 @@ priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool nee
     changed = s.panels.chat.mind_question(now) || changed
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
-    if s.desk.headless && s.desk.status is .Connecting { changed = s.wait_for(news, HEADLESS_START_NS) || changed }
+    if s.desk.headless && s.desk.status is .Connecting && s.headless_wait_error is .None { changed = s.wait_for(news, s.headless_start_ns) || changed }
     changed
 }
 
@@ -953,14 +975,61 @@ priv fn Shell.take_waiting(mut s: Shell, news: std.sync.Channel<News>) -> bool {
     any
 }
 
+/// Formats a human-readable list of daemon work that headless `wait_for` is still waiting on.
+priv fn Shell.open_headless_requests(s: Shell) -> Vec<str> {
+    let open: Vec<str> = []
+    if s.desk.status is .Connecting { open.push("connecting to daemon") }
+    for a in s.awaited {
+        if a.from == .Connect { continue }
+        let panel = panel_id_name(a.from)
+        if a.route != "" { open.push("#${a.id} $panel:${a.tag} (${a.route})") }
+        else { open.push("#${a.id} $panel:${a.tag}") }
+    }
+    open
+}
+
+fn format_wait_limit(limit_ns: u64) -> str {
+    if limit_ns >= 1_000_000u64 { "${limit_ns / 1_000_000u64} ms" } else { "$limit_ns ns" }
+}
+
+fn Shell.record_headless_wait_error(mut s: Shell, limit_ns: u64, closed: bool, pending: str) {
+    if s.headless_wait_error is .Some(_) || pending == "" { return }
+    let why = if closed {
+        "headless capture stopped (daemon channel closed) while waiting for daemon: $pending"
+    } else {
+        "headless capture timed out after ${format_wait_limit(limit_ns)} waiting for daemon: $pending"
+    }
+    s.headless_wait_error = .Some(why)
+}
+
+priv fn Shell.note_headless_wait_failure(mut s: Shell, limit_ns: u64, closed: bool) {
+    if s.headless_wait_error is .Some(_) { return }
+    let open = s.open_headless_requests()
+    if open.is_empty() { return }
+    s.record_headless_wait_error(limit_ns, closed, std.text.join(open, ", "))
+}
+
 /// Takes in news until nothing is awaited, or until `limit_ns` are over.
+/// Records a diagnostic in `s.headless_wait_error` when requests remain open after the wait.
 priv fn Shell.wait_for(mut s: Shell, news: std.sync.Channel<News>, limit_ns: u64) -> bool needs { std.sys.Clock } {
-    let until = std.sys.Clock.now() + limit_ns
+    let until = std.sys.Clock.now().saturating_add(limit_ns)
     let any = false
     loop {
+        if s.take_waiting(news) { any = true }
+        if !(s.desk.status is .Connecting) && !s.waits_for_answer() { return any }
         let now = std.sys.Clock.now()
-        if now >= until || !(s.desk.status is .Connecting) && !s.waits_for_answer() { return any }
+        if now >= until {
+            s.note_headless_wait_failure(limit_ns, false)
+            return any
+        }
         let got = news.recv_timeout(until - now)
+        if got is .Err(err) {
+            if s.take_waiting(news) { any = true }
+            if s.desk.status is .Connecting || s.waits_for_answer() {
+                s.note_headless_wait_failure(limit_ns, err is .Closed)
+            }
+            return any
+        }
         let .Ok(one) = move got else { return any }
         s.take_in(move one)
         any = true
@@ -1075,7 +1144,8 @@ priv fn Shell.order(mut s: Shell, orders: std.sync.Channel<Request>, from: Panel
     let is_copy_doc_save = order_is_copy_doc_save(order)
     let id = s.next_id
     s.next_id += 1
-    s.awaited.push(Awaited { id, from, tag: tag.clone(), edits, is_copy_doc_save })
+    let route = zonda_ui.dev.strip_query(order_route(order))
+    s.awaited.push(Awaited { id, from, tag: tag.clone(), route, edits, is_copy_doc_save })
     let _ = orders.send(Request { id, project_dir: project_dir.clone(), order: move order })
 }
 
@@ -1272,7 +1342,7 @@ fn Shell.show_refused(mut s: Shell, project_dir: str, keeps_draft: bool) {
 
 // ---- Dev Mode instrumentation
 
-priv fn panel_id_name(id: PanelId) -> str {
+fn panel_id_name(id: PanelId) -> str {
     match id {
         .Projects => "projects"
         .Layers => "layers"
