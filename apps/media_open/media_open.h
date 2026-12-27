@@ -101,6 +101,21 @@ static inline int media_open_bounded(
     if (r == AVERROR(EINVAL) && !other && (lost == ENOENT || lost == ENOTDIR || lost == EACCES)) r = AVERROR(lost);
     if (r >= 0 && av_match_name((*out)->iformat->name, "srt,ass")) r = AVERROR(EINVAL);
     if (r >= 0) {
+        // Dynamic-stream demuxers (e.g. flv) start with nb_streams == 0 until the first container
+        // tags are read. Demux a few packets without decoding so streams exist before passing
+        // per-stream `max_pixels` to avformat_find_stream_info, then rewind to the start.
+        if (max_pixels > 0 && (*out)->nb_streams == 0) {
+            AVPacket *probe_pkt = av_packet_alloc();
+            for (int i = 0; i < 16 && probe_pkt; i++) {
+                if (av_read_frame(*out, probe_pkt) < 0) break;
+                av_packet_unref(probe_pkt);
+                if ((*out)->nb_streams >= 2) break;
+            }
+            av_packet_free(&probe_pkt);
+            if ((*out)->nb_streams > 0) {
+                (void)avformat_seek_file(*out, -1, INT64_MIN, 0, 0, 0);
+            }
+        }
         unsigned nb = (*out)->nb_streams;
         if (max_pixels > 0 && nb > 0) {
             AVDictionary **stream_opts = calloc(nb, sizeof(*stream_opts));
