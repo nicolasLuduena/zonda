@@ -1,0 +1,103 @@
+/// The commands that change keyframes, as an agent writes them, and their change in a diff.
+namespace zonda.proto
+
+priv fn kc_decode(rest: str) -> Command fails { ProtoError } {
+    Command.from_json_str("{\"composition_id\":\"film\",\"shape_id\":\"card\",$rest}")?
+}
+
+/// The command as it is written back, without spaces.
+priv fn kc_wire(cmd: Command) -> str fails { ProtoError } {
+    let w = std.json.Writer.new()
+    write_command(cmd, mut w)?
+    w.finish()
+}
+
+test "every property and every interpolation goes to the wire and back as it is" {
+    let ways: Vec<(zonda.doc.Interpolation, str)> = [
+        (.Linear, "\"linear\""), (.Hold, "\"hold\""), (.EaseIn, "\"ease_in\""), (.EaseOut, "\"ease_out\""), (.EaseInOut, "\"ease_in_out\"")
+        (.CubicBezier { x1: 0.25f32, y1: -0.5f32, x2: 0.75f32, y2: 1.5f32 }, "{\"cubic_bezier\":[0.25,-0.5,0.75,1.5]}")
+    ]
+    for property in zonda.doc.SHAPE_PROPERTIES {
+        let value: zonda.doc.KeyframeValue = if property == .FillColor { .Color { color: zonda.doc.ColorRgba { r: 1.0f32, g: 0.5f32, b: 0.0f32, a: 1.0f32 } } } else { .Number { value: 0.5f32 } }
+        let written = if property == .FillColor { "{\"r\":1.0,\"g\":0.5,\"b\":0.0,\"a\":1.0}" } else { "0.5" }
+        for (interpolation, name) in ways {
+            let set = Command.SetTimedShapeKeyframe { composition_id: "film", shape_id: "card", property, at: zonda.time.Ticks.new(705_600_001), value, interpolation }
+            let wire = "{\"type\":\"set_timed_shape_keyframe\",\"composition_id\":\"film\",\"shape_id\":\"card\",\"property\":\"${property.as_str()}\",\"at\":705600001,\"value\":$written,\"interpolation\":$name}"
+            assert kc_wire(set)? == wire
+            assert Command.from_json_str(wire)? == set
+        }
+    }
+}
+
+test "what an update leaves out or gives as null stays, and isn't written" {
+    let rest = "\"type\":\"update_timed_shape_keyframe\",\"property\":\"opacity\",\"at\":3"
+    let head = "{\"type\":\"update_timed_shape_keyframe\",\"composition_id\":\"film\",\"shape_id\":\"card\",\"property\":\"opacity\",\"at\":3"
+    for (more, wire) in [
+        (",\"value\":0.25", ",\"value\":0.25}"), (",\"value\":0.25,\"interpolation\":null", ",\"value\":0.25}")
+        (",\"interpolation\":\"hold\"", ",\"interpolation\":\"hold\"}"), (",\"value\":null,\"interpolation\":\"hold\"", ",\"interpolation\":\"hold\"}")
+    ] {
+        let read = kc_decode("$rest$more")?
+        assert kc_wire(read)? == "$head$wire"
+        assert Command.from_json_str(kc_wire(read)?)? == read
+    }
+    // One that changes nothing was meant to say something.
+    for nothing in ["", ",\"value\":null", ",\"value\":null,\"interpolation\":null"] { assert (try kc_decode("$rest$nothing")) is .Err(.InvalidField { field: "command", .. }) }
+    // A new keyframe goes on in a straight line unless told otherwise.
+    for quiet in ["", ",\"interpolation\":null"] {
+        assert kc_decode("\"type\":\"set_timed_shape_keyframe\",\"property\":\"x\",\"at\":0,\"value\":1$quiet")? is .SetTimedShapeKeyframe { interpolation: .Linear, .. }
+    }
+}
+
+test "a keyframe command that says something wrong is refused" {
+    let set = "\"type\":\"set_timed_shape_keyframe\""
+    for (rest, says) in [
+        ("$set,\"property\":\"width\",\"at\":0,\"value\":1", "unknown property `width`")
+        ("$set,\"at\":0,\"value\":1", "missing field `property`")
+        ("$set,\"property\":\"x\",\"value\":1", "missing field `at`")
+        ("$set,\"property\":\"x\",\"at\":0", "missing field `value`")
+        ("$set,\"property\":\"x\",\"at\":0,\"value\":null", "")
+        ("$set,\"property\":\"x\",\"at\":null,\"value\":1", "")
+        ("$set,\"property\":\"x\",\"at\":0.5,\"value\":1", "")
+        ("$set,\"property\":\"x\",\"at\":1e3,\"value\":1", "")
+        ("$set,\"property\":\"x\",\"at\":-1,\"value\":1", "")
+        ("$set,\"property\":\"x\",\"at\":9223372036854775808,\"value\":1", "")
+        ("$set,\"property\":\"x\",\"at\":0,\"value\":1,\"at\":2", "duplicate field `at`")
+        ("$set,\"property\":\"x\",\"at\":0,\"value\":1,\"to\":2", "unknown field `to`")
+        ("$set,\"property\":\"x\",\"at\":0,\"value\":{\"r\":1,\"g\":0,\"b\":0,\"a\":1}", "")
+        ("$set,\"property\":\"x\",\"at\":0,\"value\":1e39", "")
+        ("$set,\"property\":\"fill_color\",\"at\":0,\"value\":1", "")
+        ("$set,\"property\":\"fill_color\",\"at\":0,\"value\":{\"r\":2,\"g\":0,\"b\":0,\"a\":1}", "")
+        ("$set,\"property\":\"opacity\",\"at\":0,\"value\":1.5", "`opacity` must be")
+        ("$set,\"property\":\"stroke_width\",\"at\":0,\"value\":1025", "`stroke_width` must be")
+        ("$set,\"property\":\"corner_radius\",\"at\":0,\"value\":-1", "`corner_radius` must be")
+        ("$set,\"property\":\"x\",\"at\":0,\"value\":1,\"interpolation\":\"spring\"", "spring")
+        ("$set,\"property\":\"x\",\"at\":0,\"value\":1,\"interpolation\":{\"cubic_bezier\":[0,0,1]}", "4 numbers")
+        ("$set,\"property\":\"x\",\"at\":0,\"value\":1,\"interpolation\":{\"cubic_bezier\":[-0.1,0,1,1]}", "x1 and x2")
+        ("\"type\":\"update_timed_shape_keyframe\",\"property\":\"fill_color\",\"at\":0,\"value\":1", "")
+        ("\"type\":\"move_timed_shape_keyframe\",\"property\":\"x\",\"at\":0", "missing field `to`")
+        ("\"type\":\"move_timed_shape_keyframe\",\"property\":\"x\",\"at\":0,\"to\":-1", "")
+        ("\"type\":\"move_timed_shape_keyframe\",\"property\":\"x\",\"at\":0,\"to\":1,\"value\":1", "unknown field `value`")
+        ("\"type\":\"remove_timed_shape_keyframe\",\"property\":\"x\",\"at\":0,\"value\":1", "unknown field `value`")
+    ] {
+        match try kc_decode(rest) {
+            .Ok(_) => { let _ = dbg(rest.clone()); assert false }
+            .Err(e) => { assert e.message().contains(says) }
+        }
+    }
+    // One built in code is checked the same way.
+    let odd = Command.SetTimedShapeKeyframe { composition_id: "film", shape_id: "card", property: .X, at: zonda.time.ZERO, value: .Color { color: zonda.doc.ColorRgba.from_u8(0, 0, 0, 0) } }
+    assert (try odd.validate()) is .Err(.Doc(.InvalidField { field: "command.value", .. }))
+}
+
+priv fn kc_reads(op: str) -> bool { (try DocumentDiff.from_json_str("{\"base_revision\":0,\"revision\":1,\"kind\":\"commit\",\"label\":\"K\",\"ops\":[$op]}")) is .Ok(_) }
+
+test "the change of a keyframe is read strictly, and says something" {
+    let key = "{\"at\":1,\"value\":2.0,\"interpolation\":\"linear\"}"
+    let head = "{\"op\":\"timed_shape_keyframe_changed\",\"composition_id\":\"film\",\"shape_id\":\"card\",\"property\":\"x\""
+    for good in ["$head,\"old_keyframe\":null,\"new_keyframe\":$key}", "$head,\"old_keyframe\":$key,\"new_keyframe\":null}", "$head,\"old_keyframe\":$key,\"new_keyframe\":$key}"] { assert kc_reads(good) }
+    for bad in [
+        "$head,\"new_keyframe\":$key}", "$head,\"old_keyframe\":$key}", "$head,\"old_keyframe\":null,\"new_keyframe\":null}", "$head,\"old_keyframe\":null,\"new_keyframe\":$key,\"more\":1}"
+        "$head,\"old_keyframe\":null,\"new_keyframe\":{\"at\":1,\"value\":2.0}}", "$head,\"old_keyframe\":null,\"new_keyframe\":{\"at\":-1,\"value\":2.0,\"interpolation\":\"linear\"}}"
+        "$head,\"old_keyframe\":null,\"new_keyframe\":{\"at\":1,\"value\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1},\"interpolation\":\"linear\"}}"
+    ] { assert !kc_reads(bad) }
+}
