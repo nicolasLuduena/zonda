@@ -1,4 +1,4 @@
-// Versioned `DocumentDiff`, `DiffKind`, and all 58 `DiffOp` variants and validation,
+// Versioned `DocumentDiff`, `DiffKind`, and all 62 `DiffOp` variants and validation,
 // ported from `crates/zonda-proto/src/diff.rs`.
 namespace zonda.proto
 
@@ -38,7 +38,7 @@ pub fn decode_diff_kind(mut r: zonda.doc.JsonReader) -> DiffKind fails { ProtoEr
 
 /// Concrete reversible document mutation emitted by `zonda.engine` inside a `DocumentDiff`.
 ///
-/// Models all 58 `zonda_proto::DiffOp` variants plus `Raw` to preserve any unknown future
+/// Models the 58 `zonda_proto::DiffOp` variants, the four of timed text, plus `Raw` to preserve any unknown future
 /// `DiffOp` payloads verbatim in persisted undo history.
 pub enum DiffOp {
     CompositionCreated {
@@ -240,6 +240,7 @@ pub enum DiffOp {
         track_transitions: Vec<TrackClipsTransition>
         audio_track_transitions: Vec<AudioTrackClipsTransition> = []
         timed_shape_transitions: Vec<TimedShapeTransition> = []
+        timed_text_transitions: Vec<TimedTextTransition> = []
     }
     TranscriptCutApplied {
         composition_id: str
@@ -251,6 +252,7 @@ pub enum DiffOp {
         track_deltas: Vec<TrackClipsDelta> = []
         audio_track_deltas: Vec<AudioTrackClipsDelta> = []
         timed_shape_transitions: Vec<TimedShapeTransition> = []
+        timed_text_transitions: Vec<TimedTextTransition> = []
         old_transcript_asset: zonda.doc.TranscriptAsset
         new_transcript_asset: zonda.doc.TranscriptAsset
         removed_words: Vec<zonda.doc.TranscriptWord> = []
@@ -375,6 +377,29 @@ pub enum DiffOp {
         index: u64
         shape_layer: zonda.doc.TimedShapeLayer
     }
+    TimedTextAdded {
+        composition_id: str
+        index: u64
+        text_layer: zonda.doc.TimedTextLayer
+    }
+    TimedTextUpdated {
+        composition_id: str
+        text_id: str
+        old_text: zonda.doc.TimedTextLayer
+        new_text: zonda.doc.TimedTextLayer
+    }
+    TimedTextRemoved {
+        composition_id: str
+        index: u64
+        text_layer: zonda.doc.TimedTextLayer
+    }
+    /// Where a timed text stands among the others, before and after. The last is drawn over them.
+    TimedTextReordered {
+        composition_id: str
+        text_id: str
+        from_index: u64
+        to_index: u64
+    }
     Raw {
         op: str
         raw_json: str
@@ -440,8 +465,12 @@ pub fn DiffOp.op_tag(op: DiffOp) -> str {
         .ProjectTitleUpdated { .. } => "project_title_updated",
         .DeliverableUpdated { .. } => "deliverable_updated",
         .TimedShapeAdded { .. } => "timed_shape_added",
+        .TimedTextAdded { .. } => "timed_text_added",
         .TimedShapeUpdated { .. } => "timed_shape_updated",
+        .TimedTextUpdated { .. } => "timed_text_updated",
         .TimedShapeRemoved { .. } => "timed_shape_removed",
+        .TimedTextRemoved { .. } => "timed_text_removed",
+        .TimedTextReordered { .. } => "timed_text_reordered",
         .Raw { op: name, .. } => name.clone(),
     }
 }
@@ -769,6 +798,7 @@ pub fn DiffOp.validate(op: DiffOp) fails { ProtoError } {
             track_transitions,
             audio_track_transitions,
             timed_shape_transitions,
+            timed_text_transitions,
         } => {
             try { zonda.doc.validate_identifier(composition_id, "diff.composition_id")? } catch { e => fail .Doc(e) }
             let _ = diff_validate_positive_nonnegative_range(removed_range, "diff.removed_range")?
@@ -798,6 +828,7 @@ pub fn DiffOp.validate(op: DiffOp) fails { ProtoError } {
                 }
             }
             diff_validate_timed_shape_transitions(timed_shape_transitions)?
+            diff_validate_timed_text_transitions(timed_text_transitions)?
         },
         .TranscriptCutApplied {
             composition_id,
@@ -809,6 +840,7 @@ pub fn DiffOp.validate(op: DiffOp) fails { ProtoError } {
             track_deltas,
             audio_track_deltas,
             timed_shape_transitions,
+            timed_text_transitions,
             old_transcript_asset,
             new_transcript_asset,
             removed_words,
@@ -893,6 +925,7 @@ pub fn DiffOp.validate(op: DiffOp) fails { ProtoError } {
                 }
             }
             diff_validate_timed_shape_transitions(timed_shape_transitions)?
+            diff_validate_timed_text_transitions(timed_text_transitions)?
             try { old_transcript_asset.validate_structure()? } catch { e => fail .Doc(e) }
             try { new_transcript_asset.validate_structure()? } catch { e => fail .Doc(e) }
             if old_transcript_asset.id != transcript_id || new_transcript_asset.id != transcript_id {
@@ -1116,6 +1149,33 @@ pub fn DiffOp.validate(op: DiffOp) fails { ProtoError } {
         .TimedShapeRemoved { composition_id, index: _, shape_layer } => {
             try { zonda.doc.validate_identifier(composition_id, "diff.composition_id")? } catch { e => fail .Doc(e) }
             let _ = try { shape_layer.validate_structure()? } catch { e => fail .Doc(e) }
+        },
+        .TimedTextAdded { composition_id, index: _, text_layer } => {
+            try { zonda.doc.validate_identifier(composition_id, "diff.composition_id")? } catch { e => fail .Doc(e) }
+            let _ = try { text_layer.validate_structure()? } catch { e => fail .Doc(e) }
+        },
+        .TimedTextUpdated { composition_id, text_id, old_text, new_text } => {
+            try { zonda.doc.validate_identifier(composition_id, "diff.composition_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(text_id, "diff.text_id")? } catch { e => fail .Doc(e) }
+            let _ = try { old_text.validate_structure()? } catch { e => fail .Doc(e) }
+            let _ = try { new_text.validate_structure()? } catch { e => fail .Doc(e) }
+            if old_text.id != text_id || new_text.id != text_id {
+                fail .InvalidField {
+                    field: "diff.text_id",
+                    reason: "old_text.id and new_text.id must match text_id",
+                }
+            }
+        },
+        .TimedTextRemoved { composition_id, index: _, text_layer } => {
+            try { zonda.doc.validate_identifier(composition_id, "diff.composition_id")? } catch { e => fail .Doc(e) }
+            let _ = try { text_layer.validate_structure()? } catch { e => fail .Doc(e) }
+        },
+        .TimedTextReordered { composition_id, text_id, from_index, to_index } => {
+            try { zonda.doc.validate_identifier(composition_id, "diff.composition_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(text_id, "diff.text_id")? } catch { e => fail .Doc(e) }
+            if std.num.max(from_index, to_index) >= zonda.doc.MAX_TIMED_TEXTS_PER_COMPOSITION {
+                fail .InvalidField { field: "diff.to_index", reason: "timed text index exceeds maximum timed texts per composition" }
+            }
         },
         .Raw { op: op_name, raw_json } => {
             if zonda.doc.is_blank(op_name) {

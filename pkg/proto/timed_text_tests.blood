@@ -1,0 +1,76 @@
+/// The commands and the diffs of timed text: what is refused, and what older files and other programs get to read.
+namespace zonda.proto
+
+priv fn sample_timed_text(id: str, from: i64, long: i64) -> zonda.doc.TimedTextLayer {
+    zonda.doc.TimedTextLayer {
+        id: id.clone(), name: "Title", timeline_in: zonda.time.Ticks.new(from), duration: zonda.time.Ticks.new(long), visible: true, opacity: 1.0f32
+        transform: zonda.doc.Transform2D.identity(), text: "Hello", language: "en", style: sample_title_style()
+    }
+}
+
+priv fn sample_title_style() -> zonda.doc.TextStyle {
+    zonda.doc.TextStyle { font_family: "Inter", font_size: 64.0f32, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center }
+}
+
+priv fn every_part_of_a_timed_text() -> Command fails { zonda.doc.DocError } {
+    .UpdateTimedText {
+        composition_id: "c1", text_id: "text-1", name: .Some("Lower third"), timeline_in: .Some(zonda.time.Ticks.new(5)), duration: .Some(zonda.time.Ticks.new(50))
+        visible: .Some(false), opacity: .Some(0.5f32), transform: .Some(zonda.doc.Transform2D.identity()), text: .Some("Ana Pérez"), language: .Some("es"), style: .Some(sample_title_style())
+        text_variable: .Some(.Clear), font_variable: .Some(.Set { variable_id: zonda.doc.VariableId.new("font.heading")? }), color_variable: .Some(.Set { variable_id: zonda.doc.VariableId.new("color.accent")? })
+    }
+}
+
+test "an agent can add and move a title with the few fields that say it" {
+    let raw = "{\"type\":\"add_timed_text\",\"composition_id\":\"film\",\"text_layer\":{\"id\":\"title\",\"name\":\"Title\",\"timeline_in\":0,\"duration\":100,\"visible\":true,\"opacity\":1,\"transform\":{\"x\":960,\"y\":540,\"scale_x\":1,\"scale_y\":1,\"rotation_deg\":0},\"text\":\"Hi\",\"language\":\"en\",\"style\":{\"font_family\":\"Inter\",\"font_size\":96,\"font_weight\":700,\"color\":{\"r\":1,\"g\":1,\"b\":1,\"a\":1},\"alignment\":\"center\"}}}"
+    let .AddTimedText { text_layer, index, .. } = Command.from_json_str(raw)? else { assert false; return }
+    assert index is .None
+    assert !text_layer.locked
+    assert text_layer.transform.x == 960.0f32
+    let moved = Command.from_json_str("{\"type\":\"update_timed_text\",\"composition_id\":\"film\",\"text_id\":\"title\",\"timeline_in\":40}")?
+    assert moved == Command.UpdateTimedText { composition_id: "film", text_id: "title", timeline_in: .Some(zonda.time.Ticks.new(40)) }
+    assert !moved.to_json_pretty()?.contains("null")
+}
+
+test "commands on timed text that cannot be carried out are refused before they reach the project" {
+    let bad: Vec<Command> = [
+        .UpdateTimedText { composition_id: "c1", text_id: "t", timeline_in: .Some(zonda.time.Ticks.new(-1)) }
+        .UpdateTimedText { composition_id: "c1", text_id: "t", duration: .Some(zonda.time.ZERO) }
+        .UpdateTimedText { composition_id: "c1", text_id: "t", opacity: .Some(2.0f32) }
+        .UpdateTimedText { composition_id: "c1", text_id: "t", text: .Some("a".repeat(zonda.doc.MAX_TEXT_LAYER_BYTES + 1)) }
+        .UpdateTimedText { composition_id: "c1", text_id: "t", text: .Some("a\0") }
+        .UpdateTimedText { composition_id: "c1", text_id: "t", language: .Some("no tag") }
+        .UpdateTimedText { composition_id: "c1", text_id: "t", style: .Some(zonda.doc.TextStyle { font_weight: 0, ..sample_title_style() }) }
+        .UpdateTimedText { composition_id: "c1", text_id: "t", name: .Some(" ") }
+        .AddTimedText { composition_id: "c1", text_layer: sample_timed_text("t", 0, 0) }
+        .RemoveTimedText { composition_id: "", text_id: "t" }
+        .ReorderTimedText { composition_id: "c1", text_id: "", to_index: 0 }
+    ]
+    for cmd in bad { assert (try cmd.validate()) is .Err(_) }
+    for raw in [
+        "{\"type\":\"remove_timed_text\",\"composition_id\":\"c\"}"
+        "{\"type\":\"remove_timed_text\",\"composition_id\":\"c\",\"text_id\":\"a\",\"text_id\":\"b\"}"
+        "{\"type\":\"remove_timed_text\",\"composition_id\":\"c\",\"text_id\":\"a\",\"extra\":1}"
+        "{\"type\":\"update_timed_text\",\"composition_id\":\"c\",\"text_id\":\"a\",\"timeline_in\":1.5}"
+        "{\"type\":\"reorder_timed_text\",\"composition_id\":\"c\",\"text_id\":\"a\",\"to_index\":-1}"
+    ] { assert (try Command.from_json_str(raw)) is .Err(.MalformedJson { class: .Data, .. }) }
+}
+
+test "a cut takes timed text along and gives it back, and refuses text that is not what it expects" {
+    let a = sample_timed_text("a", 0, 500)
+    let shorter = sample_timed_text("a", 0, 300)
+    let b = sample_timed_text("b", 300, 100)
+    let transitions: Vec<TimedTextTransition> = [.Updated { old_text: a.clone(), new_text: shorter.clone() }, .Removed { index: 1, text_layer: b.clone() }]
+    let after = apply_timed_text_transitions([a.clone(), b.clone()], transitions, false)?
+    assert after == [shorter.clone()]
+    assert apply_timed_text_transitions(after, transitions, true)? == [a.clone(), b.clone()]
+    assert (try apply_timed_text_transitions([shorter, b], transitions, false)) is .Err(.InvalidField { field: "diff.timed_text_transitions", .. })
+}
+
+test "a cut that touches no timed text is written as before" {
+    let diff = DocumentDiff { base_revision: 1, revision: 2, kind: .Commit, label: "Cut", ops: [.TimelineRippleApplied {
+        composition_id: "c", removed_range: zonda.time.TimeRange.new(zonda.time.ZERO, zonda.time.Ticks.new(10))?, track_transitions: []
+    }] }
+    let raw = diff.to_json_pretty()?
+    assert !raw.contains("timed_text")
+    assert DocumentDiff.from_json_str(raw)? == diff
+}
