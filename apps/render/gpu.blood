@@ -31,6 +31,15 @@ pub struct OffscreenGpu {
     lost_cached: bool = false
 }
 
+priv fn host_wgpu_backend() -> u32 {
+    match std.os.target() {
+        .Linux => BACKEND_VULKAN,
+        .MacOs => BACKEND_METAL,
+        .Windows => BACKEND_D3D12,
+        _ => 0u32,
+    }
+}
+
 priv fn request_adapter_once(
     instance: u64,
     power_pref: u32,
@@ -42,7 +51,7 @@ priv fn request_adapter_once(
     std.ffi.MutPtr.from_raw<AdapterResult>(cell).write(AdapterResult {})
     let _ = Wgpu.request_adapter(
         instance,
-        RequestAdapterOptions { power_preference: power_pref, force_fallback: fallback, backend_type: BACKEND_VULKAN },
+        RequestAdapterOptions { power_preference: power_pref, force_fallback: fallback, backend_type: host_wgpu_backend() },
         move CallbackInfo { callback: WgpuCallbacks.on_adapter().raw(), user1: cell },
     )
     let tries: u32 = 0u32
@@ -179,6 +188,17 @@ pub fn OffscreenGpu.destroy_for_test(mut g: OffscreenGpu) needs { Wgpu } {
 pub fn OffscreenGpu.close(mut g: OffscreenGpu) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
     if g.instance == 0u64 { return }
     let alive = !g.is_lost()
+    g.close_with_alive(alive)
+}
+
+/// Releases all owned GPU handles using the cached device-lost status (no extra probe callbacks).
+pub fn OffscreenGpu.close_known_state(mut g: OffscreenGpu) needs { Wgpu, Memory } {
+    if g.instance == 0u64 { return }
+    let alive = !g.lost_cached && g.device != 0u64
+    g.close_with_alive(alive)
+}
+
+priv fn OffscreenGpu.close_with_alive(mut g: OffscreenGpu, alive: bool) needs { Wgpu, Memory } {
     if alive {
         let _ = Wgpu.poll(g.device, 1u32, 0u64)
     }
@@ -190,6 +210,79 @@ pub fn OffscreenGpu.close(mut g: OffscreenGpu) needs { Wgpu, Memory, WgpuCallbac
     Wgpu.drop_instance(g.instance)
     g.instance = 0u64
     if alive && g.lost_ptr != 0u64 { Memory.free(g.lost_ptr); g.lost_ptr = 0u64 }
+}
+
+/// Copies a rendered `FORMAT_BGRA8_UNORM` texture back to tightly packed premultiplied BGRA8 bytes
+/// (matching `blood_ui_upload_external_premul`).
+pub fn OffscreenGpu.readback_texture_bgra8_premul(
+    mut g: OffscreenGpu,
+    texture: u64,
+    width: u32,
+    height: u32,
+) -> Vec<u8> needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if g.is_lost() {
+        fail RenderError.DeviceLost { message: "GPU device lost before BGRA8 readback" }
+    }
+    let unpadded = width * 4u32
+    let padded = align_up_u32(unpadded, COPY_BYTES_PER_ROW_ALIGNMENT)
+    let readback_size = padded.to_u64() * height.to_u64()
+
+    let readback_buf = Wgpu.buffer(g.device, BufferDesc { usage: BUF_COPY_DST | BUF_MAP_READ, size: readback_size })
+    let encoder = Wgpu.encoder(g.device, 0u64)
+    Wgpu.copy_out(
+        encoder,
+        TextureCopy { texture },
+        BufferCopy { bytes_per_row: padded, rows: height, buffer: readback_buf },
+        Extent3d { w: width, h: height },
+    )
+    let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
+    Wgpu.submit(g.queue, 1u64, cmds)
+    Wgpu.drop_commands(cmds[0])
+    Wgpu.drop_encoder(encoder)
+
+    let cell = Memory.alloc(std.mem.size_of<MapResult>())
+    if cell == 0u64 {
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+    std.ffi.MutPtr.from_raw<MapResult>(cell).write(MapResult {})
+    let _ = Wgpu.map(readback_buf, 1u64, 0u64, readback_size, move CallbackInfo { callback: WgpuCallbacks.on_map().raw(), user1: cell })
+    let _ = Wgpu.poll(g.device, 1u32, 0u64)
+    let mres = std.ffi.Ptr.from_raw<MapResult>(cell).read()
+    Memory.free(cell)
+    if mres.done == 0u32 || mres.status != 1u32 {
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+
+    let mapped_ptr = Wgpu.mapped(readback_buf, 0u64, readback_size)
+    if mapped_ptr == 0u64 {
+        Wgpu.unmap(readback_buf)
+        Wgpu.drop_buffer(readback_buf)
+        fail RenderError.BufferMapFailed
+    }
+
+    let tight_row = unpadded.to_u64()
+    let tight_total = tight_row * height.to_u64()
+    let out: Vec<u8> = Vec.filled(tight_total, 0u8)
+    if padded == unpadded {
+        let _ = Memory.copy_back(mut out.items.slice_mut(0u64, tight_total), mapped_ptr, tight_total)
+    } else {
+        let row: u64 = 0u64
+        let h64 = height.to_u64()
+        let pad64 = padded.to_u64()
+        while row < h64 {
+            let _ = Memory.copy_back(
+                mut out.items.slice_mut(row * tight_row, tight_row),
+                mapped_ptr + row * pad64,
+                tight_row,
+            )
+            row += 1u64
+        }
+    }
+    Wgpu.unmap(readback_buf)
+    Wgpu.drop_buffer(readback_buf)
+    out
 }
 
 /// Copies a rendered texture (on any live device/queue, owned or lent) back to straight RGBA8 pixels.

@@ -1675,3 +1675,59 @@ int32_t blood_linux_notify(
 }
 
 #endif
+
+// Unified cross-platform desktop dialog/URL/reveal/notify wrappers forwarding to Linux portal impl.
+int32_t blood_ui_dialog_open(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len,
+    uint32_t flags
+) {
+    return blood_linux_dialog_open(host, title, title_len, prompt, prompt_len, dir, dir_len, exts_nl, exts_nl_len, flags);
+}
+
+int32_t blood_ui_dialog_save(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *default_name, uint64_t default_name_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len
+) {
+    return blood_linux_dialog_save(host, title, title_len, prompt, prompt_len, dir, dir_len, default_name, default_name_len, exts_nl, exts_nl_len);
+}
+
+int32_t blood_ui_dialog_poll(uint64_t host, uint64_t *out_token, uint64_t *out_len) {
+    return blood_linux_dialog_poll(host, out_token, out_len);
+}
+
+int32_t blood_ui_dialog_cancel(uint64_t host) {
+    return blood_linux_dialog_cancel(host);
+}
+
+uint64_t blood_ui_dialog_result_copy(uint64_t token, uint8_t *out, uint64_t out_cap) {
+    return blood_linux_dialog_result_copy(token, out, out_cap);
+}
+
+void blood_ui_dialog_result_free(uint64_t token) {
+    blood_linux_dialog_result_free(token);
+}
+
+int32_t blood_ui_open_url(uint64_t host, const uint8_t *url, uint64_t url_len) {
+    return blood_linux_open_url(host, url, url_len);
+}
+
+int32_t blood_ui_reveal_file(uint64_t host, const uint8_t *path, uint64_t path_len) {
+    return blood_linux_reveal_file(host, path, path_len);
+}
+
+int32_t blood_ui_notify(
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *body, uint64_t body_len,
+    uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
+    uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len
+) {
+    return blood_linux_notify(title, title_len, body, body_len, has_subtitle, subtitle, subtitle_len, has_identifier, identifier, identifier_len);
+}

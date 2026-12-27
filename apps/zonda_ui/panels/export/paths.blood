@@ -10,16 +10,17 @@ priv fn has_nul_or_backslash(s: str) -> bool {
     false
 }
 
-/// Splits a path into its POSIX components without dropping `.` or `..` (so callers can reject them).
+/// Splits a path into its components without dropping `.` or `..` (so callers can reject them).
 priv fn raw_components(path: str) -> Vec<str> {
+    let is_win = std.os.target() is .Windows
     let out: Vec<str> = []
     let n = path.len()
     let i: u64 = 0
     while i < n {
-        while i < n && path.byte(i) == '/' { i += 1 }
+        while i < n && (path.byte(i) == '/' || (is_win && path.byte(i) == '\\')) { i += 1 }
         if i >= n { break }
         let start = i
-        while i < n && path.byte(i) != '/' { i += 1 }
+        while i < n && path.byte(i) != '/' && !(is_win && path.byte(i) == '\\') { i += 1 }
         out.push("${path[start..i]}")
     }
     out
@@ -28,7 +29,8 @@ priv fn raw_components(path: str) -> Vec<str> {
 /// Component-wise `Path::strip_prefix`, requiring both paths to share absolute vs relative kind
 /// and never collapsing `..`.
 priv fn strip_prefix_raw(path: str, base: str) -> Option<Vec<str>> {
-    if path.starts_with("/") != base.starts_with("/") { return .None }
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, path) != std.path.is_abs_in(flavor, base) { return .None }
     let p_segs = raw_components(path)
     let b_segs = raw_components(base)
     if b_segs.len() > p_segs.len() { return .None }
@@ -44,10 +46,7 @@ priv fn strip_prefix_raw(path: str, base: str) -> Option<Vec<str>> {
 
 priv fn join_posix(base: str, child: str) -> str {
     if base == "" { return child.clone() }
-    if base == "/" { return "/$child" }
-    let end = base.len()
-    while end > 1 && base.byte(end - 1) == '/' { end -= 1 }
-    "${base[..end]}/$child"
+    std.path.join(base, child)
 }
 
 priv fn path_is_strictly_inside(path: str, root: str) -> bool {
@@ -197,7 +196,7 @@ pub enum FileLies { In_project, Elsewhere }
 /// Whether a file of an export lies outside of the `exports/` of `project_dir`, by its path alone. It may be another
 /// folder of the project. Every file is this or has a [[display_export_path]].
 fn is_elsewhere(project_dir: str, output_path: str) -> bool {
-    output_path.starts_with("/") && (try zonda.doc.validate_no_traversal_str(output_path)).is_ok() && display_export_path(project_dir, output_path) is .None
+    std.path.is_abs_in(std.path.host_flavor(), output_path) && (try zonda.doc.validate_no_traversal_str(output_path)).is_ok() && display_export_path(project_dir, output_path) is .None
 }
 
 /// The same check as `validate_reveal_export_path` for a finished export that went to a folder the person chose. The
@@ -227,10 +226,20 @@ pub fn reveal_export_path_in_os(canonical_path: str) -> Result<(), str> needs { 
     open_folder_in_os(target)
 }
 
+priv fn os_opener_name() -> str {
+    match std.os.target() {
+        .MacOs => "open",
+        .Windows => "explorer.exe",
+        _ => "xdg-open",
+    }
+}
+
 /// Shows `folder`, a resolved path, in the host OS file browser. No shell reads it: it is the one argument of
-/// `xdg-open`, and has to start with `/`, so that it is never taken for an option.
+/// the OS opener (`xdg-open` on Linux, `open` on macOS, `explorer.exe` on Windows), and must be absolute
+/// so it is never taken for an option.
 pub fn open_folder_in_os(folder: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !folder.starts_with("/") { return .Err("failed to launch xdg-open: not an absolute path") }
+    let opener = os_opener_name()
+    if !std.path.is_abs_in(std.path.host_flavor(), folder) { return .Err("failed to launch $opener: not an absolute path") }
     open_in_os(folder)
 }
 
@@ -239,7 +248,8 @@ priv const MAX_PAGE_URL_LEN: u64 = 300
 /// Shows a web page in the browser of the system. Only `https://` and the letters that a plain address has: nothing
 /// that a shell, a file or another program could be reached with.
 pub fn open_page_in_os(url: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !is_plain_page(url) { return .Err("failed to launch xdg-open: not a web page") }
+    let opener = os_opener_name()
+    if !is_plain_page(url) { return .Err("failed to launch $opener: not a web page") }
     open_in_os(url)
 }
 
@@ -259,10 +269,11 @@ pub fn is_plain_page(url: str) -> bool {
 
 priv fn is_letter_or_digit(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' }
 
-/// `what` is the one argument of `xdg-open`, and was looked at before.
+/// `what` is the one argument of the OS opener, and was validated before.
 priv fn open_in_os(what: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let opener_name = os_opener_name()
     // Not left to the system, which also looks in the relative entries of `PATH`, so in the working folder.
-    let .Some(opener) = std.sys.which("xdg-open", .BinaryOnly) else { return .Err("failed to launch xdg-open: not found") }
+    let .Some(opener) = std.sys.which(opener_name, .BinaryOnly) else { return .Err("failed to launch $opener_name: not found") }
     let cmd = std.sys.Command {
         program: opener,
         args: [what.clone()],
@@ -283,14 +294,14 @@ priv fn open_in_os(what: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs
     let spawned = try std.sys.spawn_io(cmd, opts)
     let child = match move spawned {
         .Ok(c) => c,
-        .Err(e) => return .Err("failed to launch xdg-open: ${e.kind}"),
+        .Err(e) => return .Err("failed to launch $opener_name: ${e.kind}"),
     }
     match std.sys.IoChild.detach(move child) {
         .Ok(_) => .Ok(()),
         .Err(derr) => {
             let std.sys.IoDetachError { child: failed_child, error: _ } = move derr
             std.sys.IoChild.abort(move failed_child)
-            .Err("failed to detach xdg-open process")
+            .Err("failed to detach $opener_name process")
         },
     }
 }
