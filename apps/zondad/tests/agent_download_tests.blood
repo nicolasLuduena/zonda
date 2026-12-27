@@ -301,6 +301,14 @@ def handle(conn, raw_sock, is_tls):
             send_resp(conn, is_tls, 'HTTP/1.1 404 Not Found', [], b'missing')
         elif route == '/status-500':
             send_resp(conn, is_tls, 'HTTP/1.1 500 Internal Server Error', [], b'boom')
+        elif route == '/node-runtime.tar.gz':
+            p = os.path.join(d, 'node-runtime.tar.gz')
+            if os.path.isfile(p):
+                with open(p, 'rb') as f:
+                    data = f.read()
+                send_resp(conn, is_tls, 'HTTP/1.1 200 OK', [('Content-Type', 'application/gzip')], data)
+            else:
+                send_resp(conn, is_tls, 'HTTP/1.1 404 Not Found', [], b'missing')
         elif route == '/slow':
             time.sleep(1.5)
             send_resp(conn, is_tls, 'HTTP/1.1 200 OK', [], b'late')
@@ -567,5 +575,105 @@ test "agent_download live loopback TLS covers 200 redirects bounds errors and ti
             }
         }
         assert loop_a_hits == 1u64
+    }
+}
+
+test "chat_install_agent_with_node_spec bootstraps managed Node over TLS and launches installed agent via managed PATH" {
+    provide { Machine, std.tasks.PoolTasks } {
+        if std.os.target() is .Windows { return }
+        let td = zondad_test_temp_dir("zondad_managed_node_e2e_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let agents_dir = std.path.join(root, "agents")
+        let mock_agent = zonda.acp.find_mock_acp_binary()?
+        let marker_file = std.path.join(root, "managed-node-used.txt")
+
+        // Build a synthetic Node LTS `.tar.gz` whose `bin/node` marks usage and execs `mock_agent`,
+        // and whose `bin/npm` installs a `codex-acp` shim invoking `node` from PATH (no absolute path).
+        let archive_path = std.path.join(root, "node-runtime.tar.gz")
+        let build_script = std.path.join(root, "make_node_tar.py")
+        let py = "import io, os, sys, tarfile\n"
+        py.push("out_path, mock_agent, marker = sys.argv[1], sys.argv[2], sys.argv[3]\n")
+        py.push("node_sh = f'''#!/bin/sh\n")
+        py.push("if [ \"$$1\" = \"--version\" ]; then printf 'v26.15.1\\n'; exit 0; fi\n")
+        py.push("printf 'used\\n' >> \"{marker}\"\n")
+        py.push("exec \"{mock_agent}\"\n")
+        py.push("'''.encode('utf-8')\n")
+        py.push("npm_sh = '''#!/bin/sh\n")
+        py.push("if [ \"$$1\" = \"--version\" ]; then printf '11.0.0\\n'; exit 0; fi\n")
+        py.push("case \"$$1\" in view|info|show) printf '\"99.5.0\"\\n'; exit 0 ;; esac\n")
+        py.push("mkdir -p node_modules/.bin\n")
+        py.push("cat > node_modules/.bin/codex-acp <<'EOF'\n")
+        py.push("#!/bin/sh\n")
+        py.push("exec node \"$$@\"\n")
+        py.push("EOF\n")
+        py.push("chmod +x node_modules/.bin/codex-acp\n")
+        py.push("'''.encode('utf-8')\n")
+        py.push("with tarfile.open(out_path, 'w:gz') as tf:\n")
+        py.push("    for rel, data in [('node-v26.15.1-test/bin/node', node_sh), ('node-v26.15.1-test/bin/npm', npm_sh)]:\n")
+        py.push("        ti = tarfile.TarInfo(rel)\n")
+        py.push("        ti.size = len(data)\n")
+        py.push("        ti.mode = 0o755\n")
+        py.push("        tf.addfile(ti, io.BytesIO(data))\n")
+        std.sys.Fs.write_atomic(build_script, std.bytes.of_str(py))?
+        let mk = std.sys.command("python3")
+        mk.args = [build_script, archive_path.clone(), mock_agent, marker_file.clone()]
+        let mk_out = std.sys.run_bytes(mk, 4096)?
+        assert mk_out.status is std.sys.Exit.Code { code: 0 }
+
+        let archive_bytes = std.sys.Fs.read(archive_path)?
+        let real_sha = zonda.acp.sha256_hex(archive_bytes.view_of())
+
+        let (child, srv) = start_download_tls_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let url = "https://127.0.0.1:${srv.port_v4}/node-runtime.tar.gz"
+        let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(srv.ca_pem)
+        let dl_cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1"],
+            allow_loopback: true,
+            tls,
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        let cfg = ChatSettingsConfig.new().with_agents_dir(agents_dir.clone())
+
+        // 1. Wrong SHA-256 must fail closed and leave no managed Node runtime installed.
+        let bad_spec = zonda.acp.NodeRuntimeSpec {
+            version: "26.15.1",
+            target: "test",
+            url: url.clone(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            is_zip: false,
+        }
+        let bad = chat_install_agent_with_node_spec(
+            cfg.clone(),
+            "",
+            ChatAgentInstallRequest { profile: .Codex },
+            .Some(bad_spec),
+            dl_cfg.clone(),
+        )
+        assert bad.state == .InstallFailed
+        assert zonda.acp.find_existing_managed_node(agents_dir, .None).is_none()
+
+        // 2. Valid SHA-256 downloads Node over TLS, installs codex-acp via managed npm, and
+        // probes it to Ready using the managed Node bin_dir prepended to child PATH.
+        let good_spec = zonda.acp.NodeRuntimeSpec {
+            version: "26.15.1",
+            target: "test",
+            url,
+            sha256: real_sha,
+            is_zip: false,
+        }
+        let ok = chat_install_agent_with_node_spec(
+            cfg.clone(),
+            "",
+            ChatAgentInstallRequest { profile: .Codex },
+            .Some(good_spec),
+            dl_cfg,
+        )
+        assert ok.state == .Ready
+        assert ok.installed_version == .Some("99.5.0")
+        assert zonda.acp.find_existing_managed_node(agents_dir, .None).is_some()
+        assert std.sys.Fs.exists(marker_file)?
     }
 }
