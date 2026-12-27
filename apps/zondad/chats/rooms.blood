@@ -95,6 +95,8 @@ linear struct Chats {
     left: Vec<u64>,
     /// Every secret of the user this daemon has seen, removed ones too.
     secrets: Vec<str>,
+    /// Monotonic generation incremented whenever `secrets` grows so `Front` syncs without races.
+    secrets_gen: u64,
     names: Vec<SessionName>,
     rooms_so_far: u64,
     /// The projects somebody is deleting: no chat of theirs begins anything.
@@ -105,7 +107,7 @@ linear struct Chats {
 }
 
 fn Chats.new() -> Chats {
-    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], files: [], asking: [], left: [], secrets: [], names: [], rooms_so_far: 0, deleting: [], clearing: [], closed: false }
+    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], files: [], asking: [], left: [], secrets: [], secrets_gen: 0, names: [], rooms_so_far: 0, deleting: [], clearing: [], closed: false }
 }
 
 fn Chats.release(move c: Chats) {
@@ -323,6 +325,18 @@ fn Chats.has_closed(mut c: Chats, id: u64) -> bool {
     true
 }
 
+/// Closes every idle agent (with no live or queued turn) so the next turn starts a fresh agent
+/// with updated External MCP Server configurations.
+fn Chats.invalidate_idle_sessions(mut c: Chats) {
+    for i in 0..c.rooms.len() {
+        if c.rooms[i].detached || c.rooms[i].closing { continue }
+        if !c.rooms[i].keeper || c.rooms[i].leaving || c.rooms[i].entered { continue }
+        if c.rooms[i].live is .Some(_) || !c.rooms[i].orders.is_empty() { continue }
+        c.rooms[i].orders.push(.Stop)
+        c.ring(c.rooms[i].id)
+    }
+}
+
 /// Lets no request begin any more. Answers the chats that are still open.
 fn Chats.close_for_good(mut c: Chats) -> Vec<(str, str)> {
     c.closed = true
@@ -486,6 +500,7 @@ fn Chats.learn(mut c: Chats, secrets: Vec<str>) {
     let all = zonda.redact.merge_secret_lists(c.secrets, secrets)
     if all == c.secrets { return }
     c.secrets = all
+    c.secrets_gen += 1
     for i in 0..c.rooms.len() {
         let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { continue }
         live.redactor.add_secrets(secrets)

@@ -163,7 +163,7 @@ priv fn zoom_with_wheel(mut v: ui.View<Msg>, always: bool) {
 /// The clip that is picked, or as it is being dragged: where it starts, how long it is.
 priv fn shown_range(s: State, clip: TimelineClipView) -> (zonda.time.Ticks, zonda.time.Ticks) {
     match s.clip_drag {
-        .Some(drag) if drag.moved && drag.track_id == clip.track_id && drag.clip_id == clip.clip_id && !clip.is_audio => (drag.preview_timeline_in, drag.preview_duration)
+        .Some(drag) if drag.moved && drag.track_id == clip.track_id && drag.clip_id == clip.clip_id && drag.is_audio == clip.is_audio => (drag.preview_timeline_in, drag.preview_duration)
         _ => (clip.timeline_in, clip.duration)
     }
 }
@@ -188,6 +188,7 @@ priv fn view_clip_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, snapsh
             let any = false
             for lane in snapshot.lanes { if !lane.clips.is_empty() { any = true } }
             let button_w = if s.video_gen_trigger_enabled { kit.button_width(mut v, desk.say("video-gen-trigger-button"), zonda_ui.QUIET) + kit.SPACE_SM } else { 0.0 }
+            button_w += kit.button_width(mut v, desk.say("timeline-use-song"), zonda_ui.QUIET) + kit.SPACE_SM
             button_w += kit.button_width(mut v, desk.say("timeline-text-add"), zonda_ui.QUIET) + kit.SPACE_SM
             let hint = desk.say(if any { "r5-timeline-hint" } else { "r5-timeline-empty" })
             // It starts where the ruler does, or further left when it needs the room.
@@ -219,13 +220,6 @@ priv fn view_clip_actions(mut v: ui.View<Msg>, desk: zonda_ui.Desk, c: TimelineC
     let lead = TIMELINE_LABEL_W + TIMELINE_LANE_GAP
     // In line with the clip's start while there is room to the right of it, else as far right as fits.
     let x = if look.stretch(from, to) is .Some((left, _, _, _)) { left } else { 0.0 }
-    let font = kit.sans(kit.TYPE_SMALL_PT, ui.FACE_MEDIUM)
-    if c.is_audio {
-        let note = desk.say("r5-clip-sound-note")
-        let w = std.num.min(std.f32.ceil(v.measure_text(note, font)) + 1.0, lead + look.rail_w)
-        v.row("clip-actions", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: std.num.min(lead + x, lead + look.rail_w - w) } }) }) { mut v => zonda_ui.line(mut v, "note", note, font, t.text_muted, w) }
-        return
-    }
     let actions: Vec<ClipAction> = [
         ClipAction { key: "btn-timeline-split", words: "r5-clip-split", icon: .Split, enabled: can.can_split }
         ClipAction { key: "btn-timeline-trim-in", words: "r5-clip-trim-start", icon: .TrimStart, enabled: can.can_trim_in }
@@ -285,7 +279,9 @@ priv fn view_drag_words(mut v: ui.View<Msg>, desk: zonda_ui.Desk, words: str, ed
 
 /// What can be put into the film from here.
 priv fn view_new_things(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let song_busy = s.song_pick_dir is .Some(_) || s.song_import is .Some(_)
     v.row("make", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: kit.SPACE_SM }) { mut v =>
+        kit.button(mut v, "btn-timeline-use-song", desk.say("timeline-use-song"), kit.ButtonSpec { disabled: !desk.is_connected() || song_busy, tooltip: desk.say("timeline-use-song-tip"), ..zonda_ui.QUIET }, desk.theme, Msg.UseSong)
         kit.button(mut v, "btn-timeline-add-text", desk.say("timeline-text-add"), kit.ButtonSpec { tooltip: desk.say("timeline-text-add-tip"), ..zonda_ui.QUIET }, desk.theme, Msg.AddText)
         if s.video_gen_trigger_enabled { kit.button(mut v, "btn-timeline-generate-video", desk.say("video-gen-trigger-button"), zonda_ui.QUIET, desk.theme, Msg.OpenVideoGen) }
     }
@@ -454,7 +450,9 @@ priv fn view_lane_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, lane: 
         probe.name(mut v, lane_key)
         v.row("$lane_key-header", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             probe.name(mut v, "$lane_key-header")
-            zonda_ui.line(mut v, "title", desk.say(lane.lane_kind.label_key()), kit.sans(kit.TYPE_SMALL_PT, ui.FACE_MEDIUM), if lane.clips.is_empty() { t.text_muted } else { t.text_secondary }, TIMELINE_LABEL_W)
+            let lane_title = if lane.is_guide { desk.say("timeline-lane-guide") } else { desk.say(lane.lane_kind.label_key()) }
+            if lane.is_guide { probe.note(mut v, .Help, desk.say("timeline-guide-not-exported")) }
+            zonda_ui.line(mut v, "title", lane_title, kit.sans(kit.TYPE_SMALL_PT, ui.FACE_MEDIUM), if lane.clips.is_empty() { t.text_muted } else { t.text_secondary }, TIMELINE_LABEL_W)
         }
         v.stack("$lane_key-rail", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, style: v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_SMALL, clip_children: true }) }) { mut v =>
             probe.name(mut v, "$lane_key-rail")
@@ -575,13 +573,14 @@ priv fn view_clip_block(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, clip
             probe.note(mut v, .Role, "button")
             probe.note(mut v, .Label, clip.name)
             probe.note(mut v, .Help, desk.say_with("r5-clip-tip", tip))
+            if clip.is_guide { probe.note(mut v, .Description, desk.say("timeline-guide-not-exported")) }
             v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
             if clip.is_audio { view_wave(mut v, s, clip, look, x, w, clip_h) }
             else if strip_of(s, clip) is .Some((image, kind, aspect)) {
                 view_strip(mut v, clip, image, kind, aspect, look, shown_in.value, end, x, w, clip_h)
             }
             if w >= 34.0 { view_clip_name(mut v, clip, desk, w, if clip.keys.is_empty() || w < KEY_W { 0.0 } else { KEY_H }) }
-            if is_selected && !is_audio && !is_locked_bar(desk, track_id, clip_id) && w >= CLIP_MIN_EDGE_WIDTH_PT { view_grips(mut v, desk, has_start, has_end) }
+            if is_selected && !is_locked_bar(desk, track_id, clip_id) && w >= CLIP_MIN_EDGE_WIDTH_PT { view_grips(mut v, desk, has_start, has_end) }
         }
     }
     view_keys(mut v, s, desk, clip, shown_in.value, look, x, w, high)
@@ -664,11 +663,25 @@ priv fn view_clip_name(mut v: ui.View<Msg>, clip: TimelineClipView, desk: zonda_
         return
     }
     let beside = if w >= 60.0 { kit.SPACE_SM } else { kit.SPACE_XS }
-    v.row("${on}label-row-${clip.clip_id}", ui.Box { w: .Fill, h: .Fill, align: if clip.lane_kind is .Video { .Start } else { .Center }, style: v.style(ui.Style { pad: ui.Insets.xy(beside, if clip.lane_kind is .Video { kit.SPACE_XS } else { kit.SPACE_HAIR }) }) }) { mut v =>
+    let label_font = kit.sans(kit.TYPE_TINY_PT, ui.FACE_MEDIUM)
+    let badge_text = if clip.is_guide { desk.say("timeline-guide-not-exported") } else { "" }
+    let badge_w = if clip.is_guide { std.f32.ceil(v.measure_text(badge_text, label_font)) + 2.0 * kit.SPACE_XS } else { 0.0 }
+    let avail = std.num.max(w - 2.0 * beside - 2.0 * kit.HAIRLINE_W, 10.0)
+    let show_badge = clip.is_guide && avail >= badge_w + kit.SPACE_XS
+    let name_room = if show_badge { std.num.max(avail - badge_w - kit.SPACE_XS - 2.0 * kit.SPACE_XS, 10.0) } else { std.num.max(avail - 2.0 * kit.SPACE_XS, 10.0) }
+    v.row("${on}label-row-${clip.clip_id}", ui.Box { w: .Fill, h: .Fill, align: if clip.lane_kind is .Video { .Start } else { .Center }, gap: kit.SPACE_XS, style: v.style(ui.Style { pad: ui.Insets.xy(beside, if clip.lane_kind is .Video { kit.SPACE_XS } else { kit.SPACE_HAIR }) }) }) { mut v =>
         probe.name(mut v, "${on}label-row-${clip.clip_id}")
-        v.row("${on}scrim-${clip.clip_id}", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { bg: .Some(t.bg_surface), radius: kit.RADIUS_SMALL, pad: ui.Insets.xy(kit.SPACE_XS, kit.SPACE_HAIR) }) }) { mut v =>
-            probe.name(mut v, "${on}scrim-${clip.clip_id}")
-            zonda_ui.line(mut v, "name", clip.name, kit.sans(kit.TYPE_TINY_PT, ui.FACE_MEDIUM), t.text_primary, std.num.max(w - 2.0 * beside - 2.0 * kit.SPACE_XS - 2.0 * kit.HAIRLINE_W, 10.0))
+        if show_badge {
+            v.row("timeline-guide-badge-${clip.clip_id}", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { bg: .Some(t.bg_surface), radius: kit.RADIUS_SMALL, pad: ui.Insets.xy(kit.SPACE_XS, kit.SPACE_HAIR) }) }) { mut v =>
+                probe.name(mut v, "timeline-guide-badge-${clip.clip_id}")
+                zonda_ui.unbroken(mut v, "badge", badge_text, label_font, v.style(ui.Style { font: label_font, color: .Some(t.text_secondary) }))
+            }
+        }
+        if !show_badge || avail >= badge_w + kit.SPACE_XS + 32.0 {
+            v.row("${on}scrim-${clip.clip_id}", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { bg: .Some(t.bg_surface), radius: kit.RADIUS_SMALL, pad: ui.Insets.xy(kit.SPACE_XS, kit.SPACE_HAIR) }) }) { mut v =>
+                probe.name(mut v, "${on}scrim-${clip.clip_id}")
+                zonda_ui.line(mut v, "name", clip.name, label_font, t.text_primary, name_room)
+            }
         }
     }
 }
@@ -703,9 +716,10 @@ priv fn is_locked_bar(desk: zonda_ui.Desk, track_id: str, id: str) -> bool {
     is_locked_over_film(m.project, open, track_id, id)
 }
 
-/// When a clip of the film starts, and how long it is.
-priv fn times_of(timeline: zonda.doc.Timeline, clip_id: str) -> Option<(i64, i64)> {
+/// When a clip of the film (visual or audio) starts, and how long it is.
+priv fn times_of(project: zonda.doc.Project, composition_id: str, timeline: zonda.doc.Timeline, clip_id: str) -> Option<(i64, i64)> {
     for track in timeline.tracks { for clip in track.clips { if clip.id == clip_id { return .Some((clip.timeline_in.value, clip.duration.value)) } } }
+    for track in project.audio_tracks_for(composition_id) { for clip in track.clips { if clip.id == clip_id { return .Some((clip.timeline_in.value, clip.duration.value)) } } }
     .None
 }
 
@@ -723,7 +737,7 @@ pub fn State.is_at_clip_end(s: State, desk: zonda_ui.Desk, w: ui.Scene<zonda_ui.
     let .Timed { timeline } = c.body else { return false }
     let part = s.part(timeline.duration)
     let end = classify_clip_drag_kind(w.eph.pointer_x - at.x, at.w)
-    let found: Option<(i64, i64)> = if begins == CLIP_KEY { times_of(timeline, id) }
+    let found: Option<(i64, i64)> = if begins == CLIP_KEY { times_of(m.project, open, timeline, id) }
         else if is_locked_over_film(m.project, open, track_id, id) { .None }
         else if find_track_and_clip(m.project, open, timeline, track_id, id) is .Some((_, bar)) { .Some((bar.timeline_in.value, bar.duration.value)) }
         else { .None }

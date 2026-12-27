@@ -1,0 +1,596 @@
+/// External MCP Servers UI state, multi-secret edit form, and strict JSON wire codecs for
+/// `/v1/external-mcp*` (zero `zonda.acp` dependency).
+///
+/// Addresses #210 and all External MCP UI bugs in #177:
+/// - Preserves typed secret drafts across validation and daemon errors (clearing only on upsert
+///   success, cancel/reset, close, disconnect, or search cover).
+/// - Tracks edited server identity (`editing_original_name`) for clear Edit mode UI and safe
+///   in-place rename without creating duplicates.
+/// - Supports adding, editing, keeping, and removing multiple header/env secret entries.
+namespace zonda_ui.panels.external_mcp
+
+/// Masked placeholder rendered in UI rows for External MCP Server header and env values.
+pub const EXTERNAL_MCP_SECRET_MASK: str = "••••••••"
+
+/// Prefix for selectable/copyable text owners belonging to this section.
+pub const TEXT_OWNER: str = "external-mcp-"
+
+/// Stable probe/widget keys for the External MCP Servers settings section.
+pub const SECTION_KEY: str = "external-mcp-section"
+pub const NAME_INPUT_KEY: str = "external-mcp-name-input"
+pub const TRANSPORT_HTTP_BTN_KEY: str = "external-mcp-transport-http-btn"
+pub const TRANSPORT_STDIO_BTN_KEY: str = "external-mcp-transport-stdio-btn"
+pub const ENDPOINT_INPUT_KEY: str = "external-mcp-endpoint-input"
+pub const ARGS_INPUT_KEY: str = "external-mcp-args-input"
+pub const LOOPBACK_BTN_KEY: str = "external-mcp-loopback-btn"
+pub const ADD_SECRET_BTN_KEY: str = "external-mcp-secret-add-btn"
+pub const SAVE_BTN_KEY: str = "external-mcp-add-btn"
+pub const CANCEL_EDIT_BTN_KEY: str = "external-mcp-cancel-edit-btn"
+pub const LIST_KEY: str = "external-mcp-list"
+
+/// Transport selector for the External MCP Server form.
+@derive(Copy, Eq, Show)
+pub enum ExternalMcpTransportKind {
+    Http
+    Stdio
+}
+
+/// Wire transport mirror for `zondad`'s `/v1/external-mcp*` API.
+/// Its `Show` implementation always masks header and env values.
+@derive(Eq)
+pub enum ExternalMcpTransport {
+    Http {
+        url: str
+        headers: Vec<(str, str)> = []
+    }
+    Stdio {
+        command: str
+        args: Vec<str> = []
+        env: Vec<(str, str)> = []
+    }
+}
+
+impl std.Show for ExternalMcpTransport {
+    fn show(t: ExternalMcpTransport, mut out: str) {
+        match t {
+            .Http { url, headers } => {
+                out.push("Http { url: ${std.json.encode(url)}, headers: [")
+                for i in 0..headers.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push("(${std.json.encode(headers[i].0)}, \"$EXTERNAL_MCP_SECRET_MASK\")")
+                }
+                out.push("] }")
+            },
+            .Stdio { command, args, env } => {
+                out.push("Stdio { command: ${std.json.encode(command)}, args: ${std.text.show(args)}, env: [")
+                for i in 0..env.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push("(${std.json.encode(env[i].0)}, \"$EXTERNAL_MCP_SECRET_MASK\")")
+                }
+                out.push("] }")
+            },
+        }
+    }
+}
+
+/// Wire mirror for one External MCP Server returned by `zondad` (always redacted).
+@derive(Eq, Show)
+pub struct ExternalMcpServerEntry {
+    pub name: str
+    pub enabled: bool = true
+    pub transport: ExternalMcpTransport
+    pub allow_insecure_loopback: bool = false
+}
+
+/// One editable header or env key-value row in the External MCP form.
+/// Raw secret values live inside `zonda_ui.SecretDraft` and are never exposed by `Show`.
+@derive(Eq)
+pub struct SecretEntryDraft {
+    pub id: u64
+    pub key: str = ""
+    pub value: zonda_ui.SecretDraft = zonda_ui.SecretDraft.new()
+    /// True when this key already exists on the edited server so a blank value preserves it.
+    pub has_saved_value: bool = false
+}
+
+impl std.Show for SecretEntryDraft {
+    fn show(r: SecretEntryDraft, mut out: str) {
+        out.push("SecretEntryDraft { id: ${r.id}, key: ${std.json.encode(r.key)}, value: ${std.text.show(r.value)}, has_saved_value: ${r.has_saved_value} }")
+    }
+}
+
+/// Validation failure returned before dispatching an upsert.
+@derive(Eq, Show)
+pub struct FormError {
+    pub key: str
+    pub arg: Option<str> = .None
+}
+
+/// Form + server list state for External MCP Servers.
+pub struct ExternalMcpState {
+    pub servers: Vec<ExternalMcpServerEntry> = []
+    pub editing_original_name: Option<str> = .None
+    pub editing_enabled: bool = true
+    pub name_input: str = ""
+    pub transport_kind: ExternalMcpTransportKind = .Http
+    pub endpoint_input: str = ""
+    pub args_input: str = ""
+    pub allow_insecure_loopback: bool = false
+    pub secret_rows: Vec<SecretEntryDraft> = []
+    pub next_row_id: u64 = 1
+    pub in_flight: bool = false
+    pub status_message: Option<str> = .None
+    pub error_message: Option<str> = .None
+}
+
+impl std.Show for ExternalMcpState {
+    fn show(s: ExternalMcpState, mut out: str) {
+        out.push("ExternalMcpState { servers: ${std.text.show(s.servers)}, editing_original_name: ${std.text.show(s.editing_original_name)}, name_input: ${std.json.encode(s.name_input)}, transport_kind: ${std.text.show(s.transport_kind)}, secret_rows: ${std.text.show(s.secret_rows)}, in_flight: ${s.in_flight} }")
+    }
+}
+
+pub fn ExternalMcpState.new() -> ExternalMcpState {
+    let st = ExternalMcpState {}
+    st.add_secret_row()
+    st
+}
+
+pub fn ExternalMcpState.is_editing(s: ExternalMcpState) -> bool {
+    s.editing_original_name is .Some(_)
+}
+
+pub fn ExternalMcpState.add_secret_row(mut s: ExternalMcpState) {
+    let id = s.next_row_id
+    s.next_row_id += 1
+    s.secret_rows.push(SecretEntryDraft { id })
+}
+
+pub fn ExternalMcpState.remove_secret_row(mut s: ExternalMcpState, id: u64) {
+    let kept: Vec<SecretEntryDraft> = []
+    for row in s.secret_rows {
+        if row.id != id { kept.push(row.clone()) }
+    }
+    s.secret_rows = move kept
+}
+
+pub fn ExternalMcpState.set_secret_key(mut s: ExternalMcpState, id: u64, key: str) {
+    for i in 0..s.secret_rows.len() {
+        if s.secret_rows[i].id == id {
+            if s.secret_rows[i].key != key {
+                // Renaming a key means it no longer references the old saved secret key.
+                s.secret_rows[i].has_saved_value = false
+            }
+            s.secret_rows[i].key = key.clone()
+            return
+        }
+    }
+}
+
+pub fn ExternalMcpState.edit_secret_value(mut s: ExternalMcpState, id: u64, edit: zonda_ui.SecretEdit) {
+    for i in 0..s.secret_rows.len() {
+        if s.secret_rows[i].id == id {
+            s.secret_rows[i].value.change(edit)
+            return
+        }
+    }
+}
+
+pub fn ExternalMcpState.paste_secret_value(mut s: ExternalMcpState, id: u64, text: str) {
+    for i in 0..s.secret_rows.len() {
+        if s.secret_rows[i].id == id {
+            s.secret_rows[i].value.paste(text)
+            return
+        }
+    }
+}
+
+pub fn ExternalMcpState.clear_secret_drafts(mut s: ExternalMcpState) {
+    for row in mut s.secret_rows {
+        row.value.put("")
+    }
+}
+
+/// Resets the form back to clean Add mode and wipes all secret drafts.
+pub fn ExternalMcpState.reset_form(mut s: ExternalMcpState) {
+    s.editing_original_name = .None
+    s.editing_enabled = true
+    s.name_input = ""
+    s.transport_kind = .Http
+    s.endpoint_input = ""
+    s.args_input = ""
+    s.allow_insecure_loopback = false
+    s.secret_rows = []
+    s.add_secret_row()
+}
+
+/// Loads `entry` into the form in Edit mode, populating one row for every existing header/env key.
+pub fn ExternalMcpState.begin_edit(mut s: ExternalMcpState, entry: ExternalMcpServerEntry) {
+    s.editing_original_name = .Some(entry.name.clone())
+    s.editing_enabled = entry.enabled
+    s.name_input = entry.name.clone()
+    s.allow_insecure_loopback = entry.allow_insecure_loopback
+    s.error_message = .None
+    s.status_message = .None
+    s.secret_rows = []
+    match entry.transport {
+        .Http { url, headers } => {
+            s.transport_kind = .Http
+            s.endpoint_input = url.clone()
+            s.args_input = ""
+            for (k, _) in headers {
+                let id = s.next_row_id
+                s.next_row_id += 1
+                s.secret_rows.push(SecretEntryDraft { id, key: k.clone(), has_saved_value: true })
+            }
+        },
+        .Stdio { command, args, env } => {
+            s.transport_kind = .Stdio
+            s.endpoint_input = command.clone()
+            s.args_input = format_stdio_args(args)
+            for (k, _) in env {
+                let id = s.next_row_id
+                s.next_row_id += 1
+                s.secret_rows.push(SecretEntryDraft { id, key: k.clone(), has_saved_value: true })
+            }
+        },
+    }
+    if s.secret_rows.is_empty() {
+        s.add_secret_row()
+    }
+}
+
+/// Switches transport kind in the form; if switching away from the original transport while editing,
+/// clears `has_saved_value` flags because headers and env vars are distinct maps.
+pub fn ExternalMcpState.set_transport_kind(mut s: ExternalMcpState, kind: ExternalMcpTransportKind) {
+    if s.transport_kind == kind { return }
+    s.transport_kind = kind
+    for row in mut s.secret_rows {
+        row.has_saved_value = false
+    }
+}
+
+/// Validates form inputs WITHOUT clearing secret drafts, and builds the `POST /v1/external-mcp/upsert`
+/// JSON request body.
+pub fn ExternalMcpState.build_upsert_body(
+    s: ExternalMcpState,
+    config_dir: Option<str>,
+) -> Result<(str, str), FormError> {
+    let name = "${s.name_input.trim()}"
+    if name.is_empty() {
+        return .Err(FormError { key: "external-mcp-err-name-required" })
+    }
+    let endpoint = "${s.endpoint_input.trim()}"
+    if endpoint.is_empty() {
+        return .Err(FormError { key: "external-mcp-err-endpoint-required" })
+    }
+
+    let pairs: Vec<(str, str)> = []
+    let seen_keys: Vec<str> = []
+    for row in s.secret_rows {
+        let k = "${row.key.trim()}"
+        let v = row.value.as_str()
+        if k.is_empty() && v.is_empty() { continue }
+        if k.is_empty() && !v.is_empty() {
+            return .Err(FormError { key: "external-mcp-err-secret-key-required" })
+        }
+        if !k.is_empty() && v.is_empty() && !row.has_saved_value {
+            return .Err(FormError { key: "external-mcp-err-secret-value-required" })
+        }
+        let check_key = if s.transport_kind is .Http { std.text.lower(k) } else { k.clone() }
+        if seen_keys.contains(check_key) {
+            return .Err(FormError { key: "external-mcp-err-duplicate-secret-key", arg: .Some(k) })
+        }
+        seen_keys.push(check_key)
+        pairs.push((k, v))
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"server\":{\"name\":")
+    out.push_str(std.json.encode(name))
+    out.push_str(",\"enabled\":")
+    let enabled = if s.editing_original_name is .Some(_) { s.editing_enabled } else { true }
+    out.push_str(if enabled { "true" } else { "false" })
+    out.push_str(",\"transport\":")
+    match s.transport_kind {
+        .Http => {
+            out.push_str("{\"type\":\"http\",\"url\":")
+            out.push_str(std.json.encode(endpoint))
+            out.push_str(",\"headers\":[")
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"name\":")
+                out.push_str(std.json.encode(pairs[i].0))
+                out.push_str(",\"value\":")
+                out.push_str(std.json.encode(pairs[i].1))
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        },
+        .Stdio => {
+            let args = parse_stdio_args(s.args_input)
+            out.push_str("{\"type\":\"stdio\",\"command\":")
+            out.push_str(std.json.encode(endpoint))
+            out.push_str(",\"args\":[")
+            for i in 0..args.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode(args[i]))
+            }
+            out.push_str("],\"env\":{")
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode(pairs[i].0))
+                out.push_byte(':')
+                out.push_str(std.json.encode(pairs[i].1))
+            }
+            out.push_str("}}")
+        },
+    }
+    out.push_str(",\"allow_insecure_loopback\":")
+    let loopback = if s.transport_kind is .Http { s.allow_insecure_loopback } else { false }
+    out.push_str(if loopback { "true" } else { "false" })
+    out.push_byte('}')
+    if s.editing_original_name is .Some(orig) {
+        out.push_str(",\"previous_name\":")
+        out.push_str(std.json.encode(orig))
+        out.push_str(",\"preserve_existing_secrets\":true,\"prune_unlisted_secrets\":true")
+    } else {
+        out.push_str(",\"preserve_existing_secrets\":false,\"prune_unlisted_secrets\":false")
+    }
+    if config_dir is .Some(cfg) {
+        out.push_str(",\"config_dir\":")
+        out.push_str(std.json.encode(cfg))
+    }
+    out.push_byte('}')
+    .Ok((name, out.into_str_lossy()))
+}
+
+/// Formats stdio arguments into a single editable line, quoting any argument that is empty or
+/// contains whitespace, quotes, or backslashes so spaces round-trip across Edit mode.
+pub fn format_stdio_args(args: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for arg in args {
+        let needs_quote = arg.is_empty() || for i in 0..arg.len() {
+            let b = arg.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '"' || b == '\'' || b == '\\' { break true }
+        } else { false }
+        if !needs_quote {
+            parts.push(arg.clone())
+        } else {
+            let q = std.bytes.Bytes.new()
+            q.push_byte('"')
+            for i in 0..arg.len() {
+                let b = arg.byte(i)
+                if b == '"' || b == '\\' { q.push_byte('\\') }
+                q.push_byte(b)
+            }
+            q.push_byte('"')
+            parts.push(q.into_str_lossy())
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Parses a shell-quoted stdio argument line back into argv tokens, preserving spaces inside
+/// `"..."` or `'...'` and `\"` / `\\` escapes.
+pub fn parse_stdio_args(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_token = false
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if quote == '"' {
+            if b == '\\' && i + 1 < input.len() {
+                cur.push_byte(input.byte(i + 1))
+                i += 2
+                continue
+            }
+            if b == '"' {
+                quote = 0u8
+                i += 1
+                continue
+            }
+            cur.push_byte(b)
+            i += 1
+        } else if quote == '\'' {
+            if b == '\'' {
+                quote = 0u8
+                i += 1
+                continue
+            }
+            cur.push_byte(b)
+            i += 1
+        } else {
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                if has_token {
+                    out.push(cur.into_str_lossy())
+                    cur = std.bytes.Bytes.new()
+                    has_token = false
+                }
+                i += 1
+            } else if b == '"' || b == '\'' {
+                quote = b
+                has_token = true
+                i += 1
+            } else if b == '\\' && i + 1 < input.len() {
+                has_token = true
+                cur.push_byte(input.byte(i + 1))
+                i += 2
+            } else {
+                has_token = true
+                cur.push_byte(b)
+                i += 1
+            }
+        }
+    }
+    if has_token {
+        out.push(cur.into_str_lossy())
+    }
+    out
+}
+
+// ---- Wire Routes & Codecs ----
+
+pub fn external_mcp_list_route(config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    let params: Vec<(str, str)> = []
+    if config_dir is .Some(cfg) {
+        zonda.client.validate_no_traversal(cfg)?
+        params.push(("config_dir", cfg.clone()))
+    }
+    zonda.client.build_query_route("/v1/external-mcp", params)?
+}
+
+pub fn external_mcp_toggle_body(name: str, enabled: bool, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    if config_dir is .Some(cfg) { zonda.client.validate_no_traversal(cfg)? }
+    let out = "{\"name\":${std.json.encode(name)},\"enabled\":${if enabled { "true" } else { "false" }}"
+    if config_dir is .Some(cfg) { out.push(",\"config_dir\":${std.json.encode(cfg)}") }
+    out.push("}")
+    out
+}
+
+pub fn external_mcp_delete_body(name: str, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    if config_dir is .Some(cfg) { zonda.client.validate_no_traversal(cfg)? }
+    let out = "{\"name\":${std.json.encode(name)}"
+    if config_dir is .Some(cfg) { out.push(",\"config_dir\":${std.json.encode(cfg)}") }
+    out.push("}")
+    out
+}
+
+priv fn check_obj_keys(keys: buf<str>, allowed: [str]) fails { zonda.client.ClientError } {
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let ok = for j in 0..allowed.len { if k == allowed[j] { break true } } else { false }
+        if !ok {
+            fail zonda.client.ClientError.MalformedJson { detail: "unknown field `$k`" }
+        }
+        if seen.contains(k) {
+            fail zonda.client.ClientError.MalformedJson { detail: "duplicate field `$k`" }
+        }
+        seen.push(k.clone())
+    }
+}
+
+priv fn decode_server_value(v: std.json.Value) -> ExternalMcpServerEntry fails { zonda.client.ClientError } {
+    let .Object { keys, .. } = v else {
+        fail zonda.client.ClientError.MalformedJson { detail: "expected server object" }
+    }
+    check_obj_keys(keys, ["name", "enabled", "transport", "allow_insecure_loopback"])?
+    let .Some(nv) = v.get_view("name") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `name`" } }
+    let .Some(name) = nv.as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected string `name`" } }
+    let enabled = match v.get_view("enabled") {
+        .Some(ev) => ev.as_bool() ?? fail zonda.client.ClientError.MalformedJson { detail: "expected bool `enabled`" },
+        .None => true,
+    }
+    let loopback = match v.get_view("allow_insecure_loopback") {
+        .Some(lv) => lv.as_bool() ?? fail zonda.client.ClientError.MalformedJson { detail: "expected bool `allow_insecure_loopback`" },
+        .None => false,
+    }
+    let .Some(tv) = v.get_view("transport") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `transport`" } }
+    let .Object { keys: tkeys, .. } = tv else { fail zonda.client.ClientError.MalformedJson { detail: "expected transport object" } }
+    let .Some(kind_v) = tv.get_view("type") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `type`" } }
+    let .Some(kind) = kind_v.as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected string `type`" } }
+    let transport: ExternalMcpTransport = match kind {
+        "http" => {
+            check_obj_keys(tkeys, ["type", "url", "headers"])?
+            let .Some(uv) = tv.get_view("url") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `url`" } }
+            let .Some(url) = uv.as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected string `url`" } }
+            let headers: Vec<(str, str)> = []
+            if tv.get_view("headers") is .Some(hv) {
+                if !hv.is_array() { fail zonda.client.ClientError.MalformedJson { detail: "expected array `headers`" } }
+                let seen_headers: Vec<str> = []
+                for i in 0..hv.len() {
+                    let .Some(item) = hv.at_view(i) else { continue }
+                    let .Object { keys: hkeys, .. } = item else { fail zonda.client.ClientError.MalformedJson { detail: "expected header object" } }
+                    check_obj_keys(hkeys, ["name", "value"])?
+                    let .Some(hn) = item.get_view("name") else { fail zonda.client.ClientError.MalformedJson { detail: "missing header `name`" } }
+                    let .Some(hname) = hn.as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected header `name` string" } }
+                    let lower_name = std.text.lower(hname)
+                    if seen_headers.contains(lower_name) {
+                        fail zonda.client.ClientError.MalformedJson { detail: "duplicate HTTP header `$hname`" }
+                    }
+                    seen_headers.push(lower_name)
+                    let .Some(hvv) = item.get_view("value") else { fail zonda.client.ClientError.MalformedJson { detail: "missing header `value`" } }
+                    let .Some(_) = hvv.as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected header `value` string" } }
+                    headers.push((hname.clone(), EXTERNAL_MCP_SECRET_MASK.clone()))
+                }
+            }
+            .Http { url: url.clone(), headers }
+        },
+        "stdio" => {
+            check_obj_keys(tkeys, ["type", "command", "args", "env"])?
+            let .Some(cv) = tv.get_view("command") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `command`" } }
+            let .Some(command) = cv.as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected string `command`" } }
+            let args: Vec<str> = []
+            if tv.get_view("args") is .Some(av) {
+                if !av.is_array() { fail zonda.client.ClientError.MalformedJson { detail: "expected array `args`" } }
+                for i in 0..av.len() {
+                    let .Some(item) = av.at_view(i) else { continue }
+                    let .Some(s) = item.as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected string in `args`" } }
+                    args.push(s.clone())
+                }
+            }
+            let env: Vec<(str, str)> = []
+            if tv.get_view("env") is .Some(ev) {
+                let .Object { keys: ekeys, values: evals } = ev else { fail zonda.client.ClientError.MalformedJson { detail: "expected object `env`" } }
+                let seen_env: Vec<str> = []
+                let n = std.num.min<u64>(ekeys.len(), evals.len())
+                for i in 0..n {
+                    let ek = ekeys.get(i)
+                    if seen_env.contains(ek) {
+                        fail zonda.client.ClientError.MalformedJson { detail: "duplicate stdio env key `$ek`" }
+                    }
+                    seen_env.push(ek.clone())
+                    let .Some(_) = evals.get(i).as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected string in `env`" } }
+                    env.push((ek.clone(), EXTERNAL_MCP_SECRET_MASK.clone()))
+                }
+            }
+            .Stdio { command: command.clone(), args, env }
+        },
+        _ => fail zonda.client.ClientError.MalformedJson { detail: "unknown transport `$kind`" },
+    }
+    ExternalMcpServerEntry { name: name.clone(), enabled, transport, allow_insecure_loopback: loopback }
+}
+
+priv fn decode_servers_array(v: std.json.Value) -> Vec<ExternalMcpServerEntry> fails { zonda.client.ClientError } {
+    if !v.is_array() { fail zonda.client.ClientError.MalformedJson { detail: "expected array `servers`" } }
+    let out: Vec<ExternalMcpServerEntry> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        out.push(decode_server_value(item.to_owned())?)
+    }
+    out
+}
+
+priv fn parse_response_object(body: str, allowed: [str]) -> std.json.Value fails { zonda.client.ClientError } {
+    let val = try { std.json.Value.parse(body)? } catch {
+        _ => fail zonda.client.ClientError.MalformedJson { detail: "invalid JSON response" },
+    }
+    let .Object { keys, .. } = val else {
+        fail zonda.client.ClientError.MalformedJson { detail: "expected JSON object" }
+    }
+    check_obj_keys(keys, allowed)?
+    val
+}
+
+pub fn decode_list_response(body: str) -> Vec<ExternalMcpServerEntry> fails { zonda.client.ClientError } {
+    let v = parse_response_object(body, ["servers"])?
+    let .Some(sv) = v.get_view("servers") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `servers`" } }
+    decode_servers_array(sv.to_owned())?
+}
+
+pub fn decode_server_response(body: str) -> (ExternalMcpServerEntry, Vec<ExternalMcpServerEntry>) fails { zonda.client.ClientError } {
+    let v = parse_response_object(body, ["server", "servers"])?
+    let .Some(srv_v) = v.get_view("server") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `server`" } }
+    let .Some(list_v) = v.get_view("servers") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `servers`" } }
+    (decode_server_value(srv_v.to_owned())?, decode_servers_array(list_v.to_owned())?)
+}
+
+pub fn decode_delete_response(body: str) -> (str, Vec<ExternalMcpServerEntry>) fails { zonda.client.ClientError } {
+    let v = parse_response_object(body, ["deleted", "servers"])?
+    let .Some(dv) = v.get_view("deleted") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `deleted`" } }
+    let .Some(deleted) = dv.as_str() else { fail zonda.client.ClientError.MalformedJson { detail: "expected string `deleted`" } }
+    let .Some(list_v) = v.get_view("servers") else { fail zonda.client.ClientError.MalformedJson { detail: "missing `servers`" } }
+    (deleted.clone(), decode_servers_array(list_v.to_owned())?)
+}

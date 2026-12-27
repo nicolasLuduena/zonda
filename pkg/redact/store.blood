@@ -1,9 +1,7 @@
-/// Safe optional user secret store reader and redaction constants, ported from
-/// `crates/zonda-acp/src/external_mcp.rs` (lines 26, 36-38, 1001-1083).
-///
-/// External MCP server plumbing is intentionally omitted (#210). Under the S5b contract,
-/// every stored user secret value with byte length `>= MIN_SCRUBBED_SECRET_BYTES` is
-/// eligible for redaction from chat streams and persisted chats.
+/// Safe optional user secret store and external MCP secret readers, plus redaction constants.
+/// Every stored user secret or configured external MCP header/env value with byte length
+/// `>= MIN_SCRUBBED_SECRET_BYTES` is eligible for redaction from chat streams, persisted chats,
+/// MCP responses, and traces.
 namespace zonda.redact
 
 /// Canonical redaction placeholder used in redacted API views, chat streams, and logs.
@@ -14,6 +12,12 @@ pub const MAX_USER_SECRET_STORE_BYTES: u64 = 262_144
 
 /// Filename of the user-scoped secret store under `~/.config/zonda/`.
 pub const USER_SECRET_STORE_FILE_NAME: str = "secrets.json"
+
+/// Filename of the user-scoped External MCP Server registry under `~/.config/zonda/`.
+pub const EXTERNAL_MCP_STORE_FILE_NAME: str = "external-mcp.json"
+
+/// Maximum JSON container nesting depth permitted when reading `external-mcp.json` for scrubbing.
+pub const MAX_EXTERNAL_MCP_STORE_JSON_DEPTH: u64 = 16
 
 /// Minimum byte length of a stored secret value that will be scrubbed from chat output.
 /// Shorter values (1-3 bytes) are ignored to avoid corrupting normal prose.
@@ -352,4 +356,252 @@ pub fn load_scrubbed_user_secrets_checked(config_dir: str) -> SecretLoadOutcome 
 /// sorted longest-first and deduplicated.
 pub fn load_scrubbed_user_secrets(config_dir: str) -> Vec<str> needs { std.sys.Fs } {
     extract_scrubbed_secrets(load_optional_user_secret_store(config_dir))
+}
+
+/// Loads `<config_dir>/external-mcp.json` safely (enforcing traversal, symlink, FIFO/regular-file,
+/// `0600` mode, `<= 256 KiB`, and depth `<= 16` bounds) and returns all scrubbable literal secret
+/// values from configured HTTP headers and stdio env vars (plus auth-scheme tails and JSON-escaped
+/// forms), sorted longest-first and deduplicated.
+pub fn load_scrubbed_external_mcp_secrets(config_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let empty: Vec<str> = []
+    if has_traversal_or_nul(config_dir) { return empty }
+    let .Some(normalized_cfg) = normalize_symlink_check_path(config_dir) else { return empty }
+
+    let cfg_lstat = try std.sys.Fs.stat(normalized_cfg)
+    if cfg_lstat is .Ok(meta) && meta.kind is .Symlink { return empty }
+
+    let resolved_cfg_res = try std.sys.Fs.resolve(normalized_cfg)
+    let .Ok(canonical_cfg) = resolved_cfg_res else { return empty }
+    let follow_cfg_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(normalized_cfg))
+    let .Ok(follow_cfg) = follow_cfg_res else { return empty }
+    if !(follow_cfg.kind is .Dir) { return empty }
+
+    let path = join_child(canonical_cfg, EXTERNAL_MCP_STORE_FILE_NAME)
+    let file_lstat_res = try std.sys.Fs.stat(path)
+    let .Ok(meta) = file_lstat_res else { return empty }
+    if meta.kind is .Symlink || !(meta.kind is .File) { return empty }
+    if meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 { return empty }
+
+    let resolved_file_res = try std.sys.Fs.resolve(path)
+    let .Ok(canonical_file) = resolved_file_res else { return empty }
+    if !path_within_root(canonical_file, canonical_cfg) { return empty }
+
+    let open_res = try std.sys.Fs.open(canonical_file, .ReadNonBlockNoFollow)
+    let .Ok(fd) = open_res else { return empty }
+    let maybe_bytes = read_fd_bounded(fd, MAX_USER_SECRET_STORE_BYTES)
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(bytes) = maybe_bytes else { return empty }
+
+    if !json_depth_within(bytes, MAX_EXTERNAL_MCP_STORE_JSON_DEPTH) { return empty }
+    let text_res = try std.text.from_utf8(bytes)
+    let .Ok(text) = text_res else { return empty }
+    let val_res = try std.json.Value.parse(text)
+    let .Ok(val) = val_res else { return empty }
+
+    extract_external_mcp_secrets_from_value(val)
+}
+
+/// Extracts all scrubbable literal credential values from a parsed `external-mcp.json` document
+/// or `/v1/external-mcp/upsert` payload (supporting both `{"servers":[...]}` and `{"server":{...}}`).
+pub fn extract_external_mcp_secrets_from_value(val: std.json.Value) -> Vec<str> {
+    let raw: Vec<str> = []
+    if val.get_view("servers") is .Some(sv) && sv.is_array() {
+        for i in 0..sv.len() {
+            if sv.at_view(i) is .Some(srv) {
+                collect_server_value_secrets(srv.to_owned(), mut raw)
+            }
+        }
+    }
+    if val.get_view("server") is .Some(srv) && srv.is_object() {
+        collect_server_value_secrets(srv.to_owned(), mut raw)
+    }
+    normalize_secret_list(expand_secrets_with_json_escaped(raw))
+}
+
+priv fn collect_server_value_secrets(srv: std.json.Value, mut out: Vec<str>) {
+    let .Some(tv) = srv.get_view("transport") else { return }
+    if tv.get_view("headers") is .Some(hv) && hv.is_array() {
+        for i in 0..hv.len() {
+            let .Some(entry) = hv.at_view(i) else { continue }
+            if entry.get_view("value") is .Some(vv) && vv.as_str() is .Some(s) {
+                push_scrubbable_literal(s, true, mut out)
+            }
+        }
+    }
+    if tv.get_view("env") is .Some(ev) && ev.is_object() {
+        let .Object { keys, values } = ev else { return }
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0..n {
+            if values.get(i).as_str() is .Some(s) {
+                let secret_key = is_redact_secret_like_key(keys.get(i))
+                push_scrubbable_literal(s, secret_key, mut out)
+            }
+        }
+    }
+}
+
+priv fn push_scrubbable_literal(s: str, always_scrub: bool, mut out: Vec<str>) {
+    if s.len() < MIN_SCRUBBED_SECRET_BYTES { return }
+    // When the value contains `${env:...}` / `${secret:...}`, do NOT skip literal secrets
+    // surrounding the template (e.g. `"sk-inline-secret-9999:${env:REGION}"`), while skipping
+    // the placeholder syntax itself and plain auth scheme prefixes like `"Bearer"`.
+    if s.contains("$${") {
+        collect_redact_template_segments(s, always_scrub, mut out)
+        return
+    }
+    let had_uri = collect_redact_uri_userinfo(s, mut out)
+    push_redact_auth_tail(s, mut out)
+    if always_scrub || had_uri || is_redact_nontrivial_secret_literal(s) {
+        out.push(s.clone())
+    }
+}
+
+priv fn push_redact_auth_tail(s: str, mut out: Vec<str>) {
+    let trimmed = s.trim()
+    let lower = std.text.lower(trimmed)
+    for prefix in ["bearer ", "basic ", "token "] {
+        if lower.starts_with(prefix) {
+            let tail = "${trimmed[prefix.len()..].trim()}"
+            if tail.len() >= MIN_SCRUBBED_SECRET_BYTES && !tail.contains("$${") {
+                out.push(tail)
+            }
+            break
+        }
+    }
+}
+
+priv fn collect_redact_template_segments(raw: str, always_scrub: bool, mut out: Vec<str>) {
+    let cursor: u64 = 0
+    while cursor < raw.len() {
+        let found: Option<u64> = try { .Some(raw.find_from("$${", cursor)?) } catch { std.NotFound => .None }
+        let seg = match found {
+            .Some(start) => {
+                let s = "${raw[cursor..start]}"
+                let close: Option<u64> = try { .Some(raw.find_from("}", start + 2)?) } catch { std.NotFound => .None }
+                cursor = match close {
+                    .Some(end) => end + 1,
+                    .None => raw.len(),
+                }
+                s
+            },
+            .None => {
+                let s = "${raw[cursor..]}"
+                cursor = raw.len()
+                s
+            },
+        }
+        let cleaned = trim_redact_segment(seg)
+        if cleaned.len() < MIN_SCRUBBED_SECRET_BYTES { continue }
+        let lower = std.text.lower(cleaned)
+        if lower == "bearer" || lower == "basic" || lower == "token" { continue }
+        let had_uri = collect_redact_uri_userinfo(cleaned, mut out)
+        if had_uri || (always_scrub && !is_redact_benign_config_word(lower))
+            || is_redact_nontrivial_secret_literal(cleaned) {
+            out.push(cleaned)
+        }
+    }
+}
+
+priv fn trim_redact_segment(seg: str) -> str {
+    let s = seg.trim()
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && (s.byte(start) == ':' || s.byte(start) == '=' || s.byte(start) == '/' || s.byte(start) == '@') {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == ':' || s.byte(end - 1) == '=' || s.byte(end - 1) == '/' || s.byte(end - 1) == '@') {
+        end -= 1
+    }
+    "${s[start..end].trim()}"
+}
+
+priv fn collect_redact_uri_userinfo(value: str, mut out: Vec<str>) -> bool {
+    let found = false
+    let search_from: u64 = 0
+    while search_from < value.len() {
+        let sep_opt: Option<u64> = try { .Some(value.find_from("://", search_from)?) } catch { std.NotFound => .None }
+        let .Some(sep) = sep_opt else { break }
+        let after_scheme = sep + 3
+        search_from = after_scheme
+        if sep == 0 { continue }
+
+        let auth_end = value.len()
+        for i in after_scheme..value.len() {
+            let b = value.byte(i)
+            if b == '/' || b == '?' || b == '#' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                auth_end = i
+                break
+            }
+        }
+        let authority = "${value[after_scheme..auth_end]}"
+        let at_pos: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == '@' { at_pos = .Some(i) }
+        }
+        let .Some(at) = at_pos else { continue }
+        let userinfo = "${authority[..at]}"
+        let host = "${authority[at + 1..]}"
+        if userinfo.is_empty() || host.is_empty() || userinfo.contains("$${") { continue }
+        let colon_pos: Option<u64> = .None
+        for i in 0..userinfo.len() {
+            if userinfo.byte(i) == ':' { colon_pos = .Some(i); break }
+        }
+        if colon_pos is .Some(colon) {
+            let pass = "${userinfo[colon + 1..]}"
+            if !pass.is_empty() {
+                found = true
+                if userinfo.len() >= MIN_SCRUBBED_SECRET_BYTES { out.push(userinfo) }
+                if pass.len() >= MIN_SCRUBBED_SECRET_BYTES { out.push(pass) }
+            }
+        }
+    }
+    found
+}
+
+priv fn is_redact_secret_like_key(key: str) -> bool {
+    let lower = std.text.lower(key)
+    lower == "authorization"
+        || lower == "cookie"
+        || lower == "pat"
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("auth")
+        || lower.contains("credential")
+        || lower.ends_with("_key")
+        || lower.ends_with("-key")
+        || lower.ends_with("_pat")
+        || lower.ends_with("-pat")
+}
+
+priv fn is_redact_benign_config_word(lower: str) -> bool {
+    match lower {
+        "true" | "false" | "info" | "debug" | "warn" | "warning" | "error" | "trace" | "fatal"
+        | "silent" | "verbose" | "development" | "production" | "staging" | "testing" | "test"
+        | "local" | "localhost" | "read" | "write" | "readonly" | "readwrite" | "none" | "null"
+        | "auto" | "default" | "enabled" | "disabled" | "utf8" | "utf-8" | "json" | "text"
+        | "plain" => true,
+        _ => false,
+    }
+}
+
+priv fn is_redact_nontrivial_secret_literal(val: str) -> bool {
+    let trimmed = val.trim()
+    if trimmed.len() < 8 { return false }
+    let lower = std.text.lower(trimmed)
+    if is_redact_benign_config_word(lower) { return false }
+    let has_upper = false
+    let has_lower = false
+    let has_non_alpha = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 'A' && b <= 'Z' { has_upper = true }
+        else if b >= 'a' && b <= 'z' { has_lower = true }
+        else { has_non_alpha = true }
+    }
+    has_non_alpha || (has_upper && has_lower)
 }
