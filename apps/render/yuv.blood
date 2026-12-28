@@ -109,10 +109,15 @@ pub struct YuvTextures { y: u64, u: u64, v: u64 }
 /// Those that are there and fit are kept, and a copy that still waits for them is not made.
 pub fn SceneRenderer.yuv_textures(mut r: SceneRenderer, key: str, width: u32, height: u32, color_space: YuvColorSpace, color_range: YuvColorRange) -> YuvTextures
     needs { Wgpu, std.Unsafe } fails { RenderError } {
+    r.check_picture(width, height)?
+    r.gpu.ensure_yuv_textures(key, width, height, color_space, color_range)
+}
+
+/// Refuses a size that no texture can have.
+fn SceneRenderer.check_picture(r: SceneRenderer, width: u32, height: u32) fails { RenderError } {
     if !r.has_gpu { fail RenderError.DeviceNotInitialized }
     let max_d = r.gpu.max_dim()
     if width == 0u32 || height == 0u32 || width > max_d || height > max_d { fail RenderError.InvalidDimensions { width, height } }
-    r.gpu.ensure_yuv_textures(key, width, height, color_space, color_range)
 }
 
 /// Whether `key` has textures, and whether they are of this size.
@@ -157,6 +162,7 @@ struct YuvCopy { key: str, from: PackedYuv420p, to: YuvTextures }
 /// Makes `from` the picture of `key` in the frames drawn from now on. The GPU reads the buffer when the next one is
 /// submitted: until `waiting_copies` is 0, nobody may write to it.
 pub fn SceneRenderer.copy_yuv420p(mut r: SceneRenderer, key: str, from: PackedYuv420p) needs { Wgpu, std.Unsafe } fails { RenderError } {
+    r.check_picture(from.width, from.height)?
     let uv_w = (from.width + 1u32) / 2u32
     if from.buffer == 0u64 { fail RenderError.InvalidField { field: "buffer", reason: "there is none" } }
     for (stride, least) in [(from.y_stride, from.width), (from.uv_stride, uv_w)] {
@@ -168,6 +174,19 @@ pub fn SceneRenderer.copy_yuv420p(mut r: SceneRenderer, key: str, from: PackedYu
 
 /// How many pictures of `copy_yuv420p` were not submitted yet.
 pub fn SceneRenderer.waiting_copies(r: SceneRenderer) -> u64 { r.gpu.yuv_copies.len() }
+
+/// Submits them without a frame, for a caller that has none to draw and wants its buffers back.
+pub fn SceneRenderer.submit_copies(mut r: SceneRenderer, queue: u64) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if r.gpu.yuv_copies.is_empty() { return }
+    r.gpu.check_alive(queue)?
+    let encoder = Wgpu.encoder(r.gpu.device, 0u64)
+    r.gpu.record_yuv_copies(encoder)
+    let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
+    Wgpu.submit(queue, 1u64, cmds)
+    Wgpu.drop_commands(cmds[0])
+    Wgpu.drop_encoder(encoder)
+    r.gpu.yuv_copies.clear()
+}
 
 /// A buffer for `copy_yuv420p`, or 0. The caller lets go of it.
 pub fn SceneRenderer.make_yuv_buffer(mut r: SceneRenderer, bytes: u64) -> u64 needs { Wgpu, WgpuCallbacks, std.Unsafe } {

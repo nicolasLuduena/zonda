@@ -39,7 +39,7 @@ void player_film_gpu(uint64_t queue);
 uint64_t player_film_pack_wants(void);
 void player_film_pack_add(uint64_t buffer, uint64_t bytes);
 void player_film_submitted(void);
-void player_film_hold(uint64_t until);
+void player_film_hold(uint64_t ns);
 void player_hash_pictures(void);
 uint64_t player_lane_show(uint64_t i, uint64_t host, uint64_t slot);
 uint64_t player_show_black(uint64_t host, uint64_t slot);
@@ -292,95 +292,7 @@ static int test_decode_lanes(const char *fixtures_dir, const char *tmp_dir) {
     return 0;
 }
 
-// As a film does each refresh: makes the buffers that the lanes ask for.
-static int serve_buffers(void) {
-    int made = 0;
-    for (uint64_t bytes; (bytes = player_film_pack_wants()) > 0; made++) player_film_pack_add(fake_buffer(bytes), bytes);
-    return made;
-}
-
-// Whether the packed picture taken last on `lane` is the one `player_film_copy` gives, row for row.
-static bool packed_as_copied(uint64_t lane, uint64_t buffer, uint64_t ys, uint64_t uvs) {
-    uint64_t w = 0, h = 0, bt601 = 0, full = 0;
-    if (player_film_facts(lane, &w, &h, &bt601, &full) != 1) return false;
-    size_t cw = (size_t)((w + 1) / 2), ch = (size_t)((h + 1) / 2);
-    uint8_t *y = malloc(w * h), *u = malloc(cw * ch), *v = malloc(cw * ch);
-    bool ok = y && u && v && player_film_copy(lane, y, w * h, u, cw * ch, v, cw * ch) == 1;
-    const FakeBuffer *b = (const FakeBuffer *)(uintptr_t)buffer;
-    ok = ok && ys % 256 == 0 && uvs % 256 == 0 && ys >= w && uvs >= cw && b->size >= ys * h + 2 * uvs * ch;
-    const uint8_t *to = b->bytes;
-    for (size_t r = 0; ok && r < h; r++) ok = memcmp(to + r * ys, y + r * w, w) == 0;
-    for (size_t r = 0; ok && r < ch; r++) {
-        ok = memcmp(to + h * ys + r * uvs, u + r * cw, cw) == 0 &&
-             memcmp(to + h * ys + ch * uvs + r * uvs, v + r * cw, cw) == 0;
-    }
-    free(y); free(u); free(v);
-    return ok;
-}
-
-// Pictures of a film are packed for the GPU on their lane's thread. Whoever takes one that isn't yet gets
-// told so, and nothing is written to a buffer that the GPU still reads or that is gone.
-static int test_packed_pictures(const char *fixtures_dir) {
-    char v2[512], rot[512];
-    snprintf(v2, sizeof(v2), "%s/p5_av_sample.mp4", fixtures_dir);
-    snprintf(rot, sizeof(rot), "%s/media_rot90.mp4", fixtures_dir);
-    uint64_t buffer = 0, ys = 0, uvs = 0;
-
-    // Without a GPU nothing is packed and nothing asked for.
-    player_film_lane_start(1, (const uint8_t *)v2, strlen(v2), 0, TICKS);
-    player_lane_wait(1, 10000000000ULL);
-    CHECK(player_lane_next(1, NULL) == 1);
-    CHECK(player_film_pack_wants() == 0);
-    player_lane_take(1);
-    CHECK(player_film_packed(1, &buffer, &ys, &uvs) == 0);
-
-    // While the UI thread has the GPU, pictures are decoded but not packed. After that they are, unasked.
-    player_film_gpu(1);
-    uint64_t writes = atomic_load(&g_writes), until = zonda_mono_ns() + 300000000ULL;
-    player_film_hold(until);
-    player_film_lane_start(1, (const uint8_t *)v2, strlen(v2), 0, TICKS);
-    player_lane_wait(1, 10000000000ULL);
-    CHECK(player_lane_next(1, NULL) == 1);
-    serve_buffers();
-    usleep(20000);
-    uint64_t early = atomic_load(&g_writes);
-    if (zonda_mono_ns() < until) CHECK(early == writes);
-    for (int i = 0; i < 1000 && atomic_load(&g_writes) == writes; i++) { serve_buffers(); usleep(5000); }
-    CHECK(zonda_mono_ns() >= until);
-    CHECK(atomic_load(&g_writes) > writes);
-
-    int packed = 0;
-    for (int round = 0; round < 3; round++) {
-        player_film_gpu(1);
-        player_film_lane_start(1, (const uint8_t *)v2, strlen(v2), 0, TICKS);
-        player_film_lane_start(2, (const uint8_t *)rot, strlen(rot), 0, TICKS);
-        for (int refresh = 0; refresh < 60; refresh++) {
-            serve_buffers();
-            usleep(2000);
-            for (uint64_t lane = 1; lane <= 2; lane++) {
-                if (player_lane_next(lane, NULL) != 1) continue;
-                player_lane_take(lane);
-                if (player_film_packed(lane, &buffer, &ys, &uvs) != 1) continue;
-                CHECK(packed_as_copied(lane, buffer, ys, uvs));
-                packed++;
-                // The GPU still has to read it: whatever the lane does now must leave it alone.
-                if (refresh % 7 == 3) player_film_lane_start(lane, (const uint8_t *)v2, strlen(v2), 0, TICKS);
-            }
-            if (refresh % 2) player_film_submitted();
-        }
-        CHECK(atomic_load(&g_buffers) > 0 && atomic_load(&g_buffers) <= 16);
-        // The GPU goes while the lanes are at work: no buffer outlives it, and none is written to.
-        player_film_lane_start(1, (const uint8_t *)v2, strlen(v2), 0, TICKS);
-        player_film_gpu(0);
-        CHECK(atomic_load(&g_buffers) == 0);
-        CHECK(player_film_packed(1, &buffer, &ys, &uvs) == 0);
-    }
-    CHECK(packed > 30);
-    player_decode_close();
-    player_film_gpu(0);
-    CHECK(atomic_load(&g_buffers) == 0);
-    return 0;
-}
+#include "player_c_test_packs.h"
 
 // Generates a minimal valid H.264 MP4 of dimensions `(w, h)` (e.g., 8448x64 > 8,192 px)
 // directly via FFmpeg C API so >8,192 px handling is tested hermetically without external tools.
@@ -712,6 +624,8 @@ int main(int argc, char **argv) {
     int rc = 0;
     rc |= test_decode_lanes(argv[2], argv[1]);
     rc |= test_packed_pictures(argv[2]);
+    rc |= test_one_frame_many_times(argv[2]);
+    rc |= test_pack_limits(argv[2]);
     rc |= test_over_8192px_video(argv[1]);
     rc |= test_sound_and_mixer_threads(argv[2], argv[1]);
     rc |= test_hover_and_sample_threads(argv[2], argv[1]);

@@ -181,8 +181,8 @@ pub struct Film {
     held: Vec<Option<Pass>>
     /// How many of the uploads only asked for a copy: their lane had packed the picture.
     packed: u64 = 0
-    /// The project was found valid since it was given.
-    checked: bool = false
+    /// The project given last, once it was found valid.
+    checked: Option<zonda.doc.ValidatedProject> = .None
     /// Why the last frame could not be drawn as it is.
     fault: Option<Fault> = .None
     /// What was wrong with that frame before it was drawn.
@@ -232,7 +232,7 @@ pub fn Film.close(mut f: Film, mut sh: ui.Window) needs { Media, ui.WindowHost, 
 /// Takes the project after an edit. What the edit did not touch goes on: lanes and sound start over only
 /// when their own clips changed.
 pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
-    f.checked = false
+    f.checked = .None
     let (duration, clips, stills, sounds, lacks) = read_film(project, f.project_dir, f.composition, false)?
     f.edited = true
     let as_long = duration == f.duration
@@ -254,11 +254,14 @@ pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys
 }
 
 fn Film.stop_lanes(mut f: Film) needs { Media } {
+    f.hold_nothing()
     for i in 0..f.lanes.len() { f.lanes[i] = FilmLane {}; Media.film_lane_start(i, "", 0, 0) }
 }
 
-/// Numbers the lanes' clips as in `clips`, which come next. Lanes whose clip is not among them stop.
+/// Numbers the clips of the lanes and of the textures as in `clips`, which come next. Lanes whose clip is not among
+/// them stop.
 fn Film.keep_lanes(mut f: Film, clips: Vec<FilmClip>) needs { Media } {
+    f.renumber_held(clips)
     for i in 0..f.lanes.len() {
         let .Some(old) = f.lanes[i].clip else { continue }
         let new: Option<u64> = .None
@@ -456,6 +459,13 @@ pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || f.listens
 /// `refresh_ns`. Returns whether the texture shows something else now.
 pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh: ui.Window, shown_ns: u64, refresh_ns: u64) -> bool
     needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let drew = f.show_next(project, view, mut sh, shown_ns, refresh_ns)
+    f.give_back_buffers()
+    drew
+}
+
+fn Film.show_next(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh: ui.Window, shown_ns: u64, refresh_ns: u64) -> bool
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     f.hear_mixer(shown_ns)
     let same_view = f.view.width == view.width && f.view.height == view.height && f.view.rect == view.rect && same_guides(f.view.guides, view.guides)
     let same_gpu = f.meet_gpu(project, sh)
@@ -483,7 +493,7 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
         f.rests = true
         f.settled = false // until its last picture is there
     }
-    Media.film_hold(ui.WindowHost.now_ns() + refresh / 2)
+    Media.film_hold(refresh / 2)
     f.fill_lanes(t)
     f.make_pack_buffer()
     f.fill_photos(t)
@@ -512,19 +522,17 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     f.shown_ns = shown
     let from = ui.WindowHost.now_ns()
     let drew = f.draw(project, move frame.seen, move why, view, mut sh)
-    if f.renderer.waiting_copies() == 0 { Media.film_submitted() }
     // Before the first frame nothing may have been presented. And after a slow one, the display had to
     // wait and may have a new beat.
     if f.started_ns is .None && (f.stats.drawn == 1 || ui.WindowHost.now_ns() - from > refresh) { f.grid.rested() }
     drew
 }
 
-/// Validates the project once, not at every refresh: it is the one given last, and doesn't change.
+/// Validates the project once after `open` or `edit`, not at every refresh, and stays with what it validated.
 fn Film.eval(mut f: Film, project: zonda.doc.Project, at: zonda.time.Ticks) -> zonda.doc.EvaluatedFrame fails { zonda.doc.DocError } {
-    if f.checked { return zonda.doc.eval_validated_with_policy(project, f.composition, at, .Built_in)?.frame }
-    let seen = zonda.doc.eval_with_policy(project, f.composition, at, .Built_in)?.frame
-    f.checked = true
-    seen
+    if f.checked is .None { f.checked = .Some(zonda.doc.ValidatedProject.check(project)?) }
+    let .Some(valid) = f.checked else { return empty_frame(project, f.composition) }
+    valid.eval_with_policy(f.composition, at, .Built_in)?.frame
 }
 
 /// Starts the clock, as `Player.start` does.
@@ -834,6 +842,7 @@ fn Film.leave_gpu(mut f: Film) needs { Media, render.Wgpu, render.Memory } {
     f.renderer.release_gpu()
     f.gpu = .None
     f.shown = .None
+    f.hold_nothing()
     for lane in mut f.lanes { lane.uploaded = false }
 }
 

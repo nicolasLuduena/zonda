@@ -108,6 +108,19 @@ test "the last picture given for a video is the one that is drawn, whichever way
         // Rows that a copy can't take are refused before they reach the GPU.
         assert (try r.copy_yuv420p("t/a", PackedYuv420p { y_stride: 100u32, ..new })) is .Err(.InvalidBufferLength { .. })
         assert (try r.copy_yuv420p("t/a", PackedYuv420p { buffer: 0u64, ..new })) is .Err(.InvalidField { .. })
+        // So is a size that no texture has.
+        for (width, height) in [(std.u32.MAX, 8u32), (8u32, std.u32.MAX), (0u32, 8u32)] {
+            assert (try r.copy_yuv420p("t/a", PackedYuv420p { width, height, ..new })) is .Err(.InvalidDimensions { .. })
+        }
+        let none = SceneRenderer.new()
+        assert (try none.copy_yuv420p("t/a", PackedYuv420p { width: std.u32.MAX, ..new })) is .Err(.DeviceNotInitialized)
+        assert r.make_yuv_buffer(0u64) == 0u64
+        // Copies can go without a frame, and the next one has them.
+        r.copy_yuv420p("t/a", old)?
+        r.copy_yuv420p("t/a", new)?
+        r.submit_copies(gpu.queue())?
+        assert r.waiting_copies() == 0u64
+        assert compare_rgba_images(gpu.render_frame_rgba(mut r, ".", frame)?, want)?.max_channel_delta == 0u8
         for b in [old.buffer, new.buffer] { Wgpu.drop_buffer(b) }
         r.release_gpu()
         gpu.close()
@@ -122,10 +135,15 @@ test "a lost GPU gives no buffer and copies nothing" {
         let frame = py_frame([.Video(py_layer("a"))], [])
         let params = ViewportDrawParams.full_target(PY_W, PY_H, FORMAT_BGRA8_UNORM, true)
         let target = r.create_render_target(gpu.queue(), PY_W, PY_H, FORMAT_BGRA8_UNORM)?
-        r.copy_yuv420p("t/a", py_pack(mut r, gpu.queue(), py_picture(1u64)))?
+        let packed = py_pack(mut r, gpu.queue(), py_picture(1u64))
+        r.copy_yuv420p("t/a", packed)?
         gpu.destroy_for_test()
         assert r.make_yuv_buffer(4096u64) == 0u64
         assert (try r.render_frame_to_target(gpu.queue(), target, ".", frame, params, .None)) is .Err(.DeviceLost { .. })
+        assert (try r.submit_copies(gpu.queue())) is .Err(.DeviceLost { .. })
+        Wgpu.drop_buffer(packed.buffer)
+        target.close()
+        r.release_gpu()
         gpu.close()
     }
 }

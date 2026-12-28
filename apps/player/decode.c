@@ -257,18 +257,21 @@ static bool pack_next(Lane *l, Room *room) {
         PackAnswer answer = pack_begin(p->f, &job, &l->held);
         if (answer != PACK_GO) { l->starved |= answer == PACK_NONE; return false; }
         AVFrame *f = av_frame_clone(p->f); // the UI thread may take the picture meanwhile
+        if (!f) { pack_end(&job, false); return false; }
+        p->pack = job.use;
         zonda_mutex_unlock(&l->mu);
-        bool ok = f && pack_write(&job, f, room);
+        bool ok = pack_write(&job, f, room);
         zonda_mutex_lock(&l->mu);
-        // It may be gone from the queue by now. Its frame is the same one as long as `f` holds the data.
+        // It may be gone from the queue by now. Only the number tells: a file can show one frame twice, and both
+        // pictures have the same planes then.
         Picture *its = NULL;
-        for (int n = 0; ok && n < l->count; n++) {
+        for (int n = 0; n < l->count && !its; n++) {
             Picture *q = &l->q[(l->head + n) % QUEUE];
-            if (q->f->data[0] == f->data[0]) { its = q; break; }
+            if (q->pack == job.use) its = q;
         }
-        if (its) its->pack = job.use;
-        pack_end(&job, its);
-        if (f && l->trashed < TRASH) l->trash[l->trashed++] = f; else av_frame_free(&f);
+        if (its && !ok) its->pack = 0;
+        pack_end(&job, its && ok);
+        if (l->trashed < TRASH) l->trash[l->trashed++] = f; else av_frame_free(&f);
         return ok;
     }
     return false;
@@ -513,7 +516,7 @@ void player_lane_take(uint64_t i) {
         l->shown = l->q[l->head];
         l->q[l->head] = (Picture){ 0 };
         // One that is still being written is no use any more, and goes back when that is done.
-        if (!pack_take(l->shown.pack)) l->shown.pack = 0;
+        if (!pack_ready(l->shown.pack)) l->shown.pack = 0;
         l->head = (l->head + 1) % QUEUE;
         l->count--;
         zonda_cond_signal(&l->cv);
@@ -593,10 +596,10 @@ void lanes_wake_starved(void) {
     }
 }
 
-// The buffer that has the picture taken last: rows of Y at `*y_stride`, right after them U and then V at
+// Takes the buffer that has the picture taken last, for a copy in the next frame: rows of Y at `*y_stride`, right after them U and then V at
 // `*uv_stride`. It stays as it is until `player_film_submitted`. 0: that picture has to be written.
 uint64_t player_film_packed(uint64_t i, uint64_t *buffer, uint64_t *y_stride, uint64_t *uv_stride) {
-    return i < MAX_LANES && lanes[i].shown.f && pack_taken(lanes[i].shown.pack, lanes[i].shown.f, buffer, y_stride, uv_stride);
+    return i < MAX_LANES && lanes[i].shown.f && pack_take(lanes[i].shown.pack, lanes[i].shown.f, buffer, y_stride, uv_stride);
 }
 
 void player_hash_pictures(void) { atomic_store_explicit(&hashing, true, memory_order_release); }

@@ -21,7 +21,8 @@ void pack_end(const PackJob *job, bool keep);
 
 bool pack_holds(uint64_t use);      // the buffer has the picture of that use, or is about to
 void pack_let_go(uint64_t use);     // unless it was taken: then it is the GPU's until `player_film_submitted`
-bool pack_take(uint64_t use);       // for the next frame. False: it isn't written yet, or no more
-bool pack_taken(uint64_t use, const AVFrame *f, uint64_t *buffer, uint64_t *y_stride, uint64_t *uv_stride);
+bool pack_ready(uint64_t use);      // it is written, and nobody took it
+// For a copy in the next frame. False: it isn't written yet, or no more.
+bool pack_take(uint64_t use, const AVFrame *f, uint64_t *buffer, uint64_t *y_stride, uint64_t *uv_stride);
 
 void lanes_wake_starved(void);      // decode.c

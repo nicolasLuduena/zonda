@@ -29,7 +29,7 @@ static struct {
     Pack p[PACKS];
     int count, writing;
     uint64_t bytes, uses;
-    uint64_t wants;     // a picture of this many bytes found no buffer
+    uint64_t wants;     // the smallest picture that found no buffer: a huge one can't keep the others from theirs
     uint64_t held;      // nothing is packed before this time, see `player_film_hold`
 } P = { .mu = ZONDA_MUTEX_INIT, .idle = ZONDA_COND_INIT };
 
@@ -50,7 +50,7 @@ static bool step(uint64_t use, State from, State to) {
 }
 
 void pack_let_go(uint64_t use) { step(use, FULL, FREE); }
-bool pack_take(uint64_t use) { return step(use, FULL, TAKEN); }
+bool pack_ready(uint64_t use) { return step(use, FULL, FULL); }
 
 bool pack_holds(uint64_t use) {
     zonda_mutex_lock(&P.mu);
@@ -93,7 +93,7 @@ PackAnswer pack_begin(const AVFrame *f, PackJob *job, uint64_t *until) {
             P.writing++;
             *job = (PackJob){ .use = to->use, .bytes = bytes, .queue = P.queue, .buffer = to->buffer };
             answer = PACK_GO;
-        } else if (bytes > P.wants) P.wants = bytes;
+        } else if (bytes <= PACKS_BYTES && (!P.wants || bytes < P.wants)) P.wants = bytes;
     }
     zonda_mutex_unlock(&P.mu);
     return answer;
@@ -107,7 +107,7 @@ static void pack_rows(uint8_t *to, uint32_t to_stride, const uint8_t *from, int 
 bool pack_write(const PackJob *job, const AVFrame *f, Room *room) {
     if (room->size < job->bytes) {
         free(room->bytes);
-        room->bytes = malloc((size_t)job->bytes);
+        room->bytes = calloc(1, (size_t)job->bytes); // the ends of the rows go to the GPU too
         room->size = room->bytes ? job->bytes : 0;
     }
     if (!room->bytes) return false;
@@ -129,11 +129,14 @@ void pack_end(const PackJob *job, bool keep) {
     zonda_mutex_unlock(&P.mu);
 }
 
-bool pack_taken(uint64_t use, const AVFrame *f, uint64_t *buffer, uint64_t *y_stride, uint64_t *uv_stride) {
+bool pack_take(uint64_t use, const AVFrame *f, uint64_t *buffer, uint64_t *y_stride, uint64_t *uv_stride) {
     zonda_mutex_lock(&P.mu);
-    const Pack *p = pack_of(use);
-    bool ok = p && p->state == TAKEN;
-    if (ok) *buffer = (uint64_t)(uintptr_t)p->buffer;
+    Pack *p = pack_of(use);
+    bool ok = p && (p->state == FULL || p->state == TAKEN);
+    if (ok) {
+        p->state = TAKEN;
+        *buffer = (uint64_t)(uintptr_t)p->buffer;
+    }
     zonda_mutex_unlock(&P.mu);
     if (!ok) return false;
     Packing k = packing_of(f);
@@ -165,32 +168,36 @@ uint64_t player_film_pack_wants(void) {
     zonda_mutex_lock(&P.mu);
     uint64_t wants = P.queue ? P.wants : 0;
     P.wants = 0;
-    for (int i = 0; wants && i < P.count && (P.count == PACKS || P.bytes + wants > PACKS_BYTES);) {
+    uint64_t idle = 0;
+    int idlers = 0;
+    for (int i = 0; i < P.count; i++) if (P.p[i].state == FREE && P.p[i].bytes < wants) { idle += P.p[i].bytes; idlers++; }
+    if (P.count - idlers >= PACKS || wants > PACKS_BYTES - (P.bytes - idle)) wants = 0; // not even without them
+    for (int i = 0; wants && i < P.count && (P.count == PACKS || wants > PACKS_BYTES - P.bytes);) {
         if (P.p[i].state != FREE || P.p[i].bytes >= wants) { i++; continue; }
         P.bytes -= P.p[i].bytes;
         wgpuBufferRelease(P.p[i].buffer);
         P.p[i] = P.p[--P.count];
     }
-    if (P.count == PACKS || P.bytes + wants > PACKS_BYTES) wants = 0;
     zonda_mutex_unlock(&P.mu);
     return wants;
 }
 
-// Gives the lanes a WGPUBuffer of that size, made on the device of the queue, for COPY_SRC and COPY_DST.
+// Gives the lanes a WGPUBuffer of that size, made on the device of the queue, for COPY_SRC and COPY_DST. One
+// that is too much is let go.
 void player_film_pack_add(uint64_t buffer, uint64_t bytes) {
     if (!buffer) return;
     zonda_mutex_lock(&P.mu);
-    bool ok = P.queue && P.count < PACKS;
+    bool ok = P.queue && P.count < PACKS && bytes <= PACKS_BYTES - P.bytes; // which is never more
     if (ok) { P.p[P.count++] = (Pack){ .buffer = (void *)(uintptr_t)buffer, .bytes = bytes }; P.bytes += bytes; }
     zonda_mutex_unlock(&P.mu);
     if (ok) lanes_wake_starved(); else wgpuBufferRelease((void *)(uintptr_t)buffer);
 }
 
-// The UI thread is about to give the GPU a frame and is done with that at `until` (as `zonda_mono_ns` has it).
+// The UI thread is about to give the GPU a frame and is done with that in `ns`.
 // The lanes pack nothing before: it would wait for the processor, or for a lock that a lane has.
-void player_film_hold(uint64_t until) {
+void player_film_hold(uint64_t ns) {
     zonda_mutex_lock(&P.mu);
-    P.held = until;
+    P.held = zonda_mono_ns() + ns;
     zonda_mutex_unlock(&P.mu);
 }
 
