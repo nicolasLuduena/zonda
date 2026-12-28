@@ -1,0 +1,82 @@
+/// A clip that is pulled along its lane or by an end, and what it is caught by.
+namespace zonda_ui.panels.timeline
+
+priv fn handle_clip_drag(
+    mut s: State,
+    track_id: str,
+    clip_id: str,
+    is_audio: bool,
+    event: ui.DragEvent,
+    rail_w: f32,
+    ends: [bool; 2],
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(comp_id) = desk.active_composition_id() else { return }
+    let playhead = desk.playhead
+
+    match event.kind {
+        .Start => {
+            if !is_open_clip(desk, track_id, clip_id, is_audio) { return }
+            // The press that picks several moves none of them.
+            if desk.held.shift { pick_through(mut s, track_id, clip_id, is_audio, desk); return }
+            s.select_timeline_clip(track_id, clip_id, is_audio)
+            let local_x = event.start_x - event.rect.x
+            let kind = classify_clip_drag_kind(local_x, event.rect.w)
+            // An end that is out of sight can't be pulled.
+            if kind is .TrimIn && !ends[0] || kind is .TrimOut && !ends[1] { kind = .Move }
+            s.clip_drag = start_clip_drag(m.project, comp_id, track_id, clip_id, kind, rail_w, is_audio)
+        }
+        .Move => {
+            if s.clip_drag.clone() is .Some(drag) {
+                update_clip_drag(mut drag, m.project, comp_id, playhead, event.dx, !desk.held.opt)
+                s.clip_drag = .Some(move drag)
+            }
+        }
+        .End => {
+            let .Some(drag) = s.clip_drag.clone() else { return }
+            update_clip_drag(mut drag, m.project, comp_id, playhead, event.dx, !desk.held.opt)
+            s.clip_drag = .None
+            let tag = match drag.kind {
+                .Move => TAG_MOVE
+                .TrimIn => TAG_TRIM_IN
+                .TrimOut => TAG_TRIM_OUT
+            }
+            let labels = if drag.is_audio {
+                TimelineDragLabels {
+                    move_label: desk.say("timeline-tx-audio-move"),
+                    trim_in_label: desk.say("timeline-tx-audio-trim-in"),
+                    trim_out_label: desk.say("timeline-tx-audio-trim-out"),
+                }
+            } else {
+                TimelineDragLabels {
+                    move_label: desk.say("timeline-tx-move"),
+                    trim_in_label: desk.say("timeline-tx-trim-in"),
+                    trim_out_label: desk.say("timeline-tx-trim-out"),
+                }
+            }
+            let tx = build_clip_drag_commit_transaction(drag, m.project, comp_id, labels)
+            if dispatch_tx(tag, tx, mut out) && drag.kind is .Move {
+                note_song_moved(mut s, m.project, comp_id, SelectedTimelineClip { track_id: track_id.clone(), clip_id: clip_id.clone(), is_audio }, drag.orig_timeline_in, drag.preview_timeline_in)
+            }
+        }
+        .Cancel => {
+            s.clip_drag = .None
+        }
+    }
+}
+
+/// Where every clip of the composition but this one starts and ends, whatever its lane, and where a cut on a beat is. A text or a shape can have the id of a clip.
+priv fn other_edges(project: zonda.doc.Project, timeline: zonda.doc.Timeline, composition_id: str, track_id: str, clip_id: str) -> Vec<i64> {
+    let out = beat_frames(zonda.doc.beats_of(project, composition_id), timeline.frame_rate)
+    for one in project.timed_shapes_for(composition_id) { if track_id != SHAPE_TRACK_ID || one.id != clip_id { out.push(one.timeline_in.value); out.push(one.timeline_in.value.saturating_add(one.duration.value)) } }
+    for one in project.timed_texts_for(composition_id) { if track_id != TEXT_TRACK_ID || one.id != clip_id { out.push(one.timeline_in.value); out.push(one.timeline_in.value.saturating_add(one.duration.value)) } }
+    for track in timeline.tracks {
+        for c in track.clips { if track.id != track_id || c.id != clip_id { out.push(c.timeline_in.value); out.push(c.timeline_in.value.saturating_add(c.duration.value)) } }
+    }
+    for track in project.audio_tracks_for(composition_id) {
+        for c in track.clips { if track.id != track_id || c.id != clip_id { out.push(c.timeline_in.value); out.push(c.timeline_in.value.saturating_add(c.duration.value)) } }
+    }
+    out
+}

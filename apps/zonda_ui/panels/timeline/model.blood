@@ -128,6 +128,7 @@ pub struct TimelineSnapshot {
     pub composition_id: str
     pub duration: zonda.time.Ticks
     pub frame_rate: zonda.time.FrameRate
+    pub beats: Vec<zonda.time.Ticks> = []
     pub lanes: Vec<TimelineLaneView>
 }
 
@@ -208,6 +209,8 @@ pub fn build_timeline_snapshot(project: zonda.doc.Project, composition_id: str) 
     let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
     let audio_tracks = project.audio_tracks_for(composition_id)
     let dur = timeline.duration
+    // Read once: it holds every beat.
+    let sound = match (try zonda.doc.read_sound_ext(project)) { .Ok(.Some(ext)) => ext, _ => zonda.doc.SoundExt {} }
 
     let lanes = lanes_over_film(project, composition_id, TEXT_TRACK_ID, dur)
     for lane in lanes_over_film(project, composition_id, SHAPE_TRACK_ID, dur) { lanes.push(lane.clone()) }
@@ -259,7 +262,7 @@ pub fn build_timeline_snapshot(project: zonda.doc.Project, composition_id: str) 
                     })
                 } else {
                     for audio_track in audio_tracks {
-                        let is_guide = zonda.doc.is_guide_track(project, composition_id, audio_track.id)
+                        let is_guide = sound.is_guide_track(composition_id, audio_track.id)
                         let clips: Vec<TimelineClipView> = []
                         for clip in audio_track.clips {
                             let view = audio_clip_to_view(audio_track, clip, dur)
@@ -284,6 +287,7 @@ pub fn build_timeline_snapshot(project: zonda.doc.Project, composition_id: str) 
         composition_id: composition_id.clone(),
         duration: dur,
         frame_rate: timeline.frame_rate,
+        beats: sound.beats(composition_id),
         lanes: move lanes,
     })
 }
@@ -1142,20 +1146,6 @@ priv fn span_neighbor_bounds(
     (prev_end, next_start)
 }
 
-/// Where every clip of the composition but this one starts and ends, whatever its lane. A text or a shape can have the id of a clip.
-priv fn other_edges(project: zonda.doc.Project, timeline: zonda.doc.Timeline, composition_id: str, track_id: str, clip_id: str) -> Vec<i64> {
-    let out: Vec<i64> = []
-    for one in project.timed_shapes_for(composition_id) { if track_id != SHAPE_TRACK_ID || one.id != clip_id { out.push(one.timeline_in.value); out.push(one.timeline_in.value.saturating_add(one.duration.value)) } }
-    for one in project.timed_texts_for(composition_id) { if track_id != TEXT_TRACK_ID || one.id != clip_id { out.push(one.timeline_in.value); out.push(one.timeline_in.value.saturating_add(one.duration.value)) } }
-    for track in timeline.tracks {
-        for c in track.clips { if track.id != track_id || c.id != clip_id { out.push(c.timeline_in.value); out.push(c.timeline_in.value.saturating_add(c.duration.value)) } }
-    }
-    for track in project.audio_tracks_for(composition_id) {
-        for c in track.clips { if track.id != track_id || c.id != clip_id { out.push(c.timeline_in.value); out.push(c.timeline_in.value.saturating_add(c.duration.value)) } }
-    }
-    out
-}
-
 /// Moves `at`, a place within `[min_t, max_t]` near `raw`, to where one of `edges` or the playhead is close
 /// by: for the end that moves itself, and for the clip's other end, `also` ticks further on, if it has one.
 /// Returns the place, and what caught it.
@@ -1238,6 +1228,7 @@ pub fn update_clip_drag(
     composition_id: str,
     playhead: zonda.time.Ticks,
     dx_pt: f32,
+    snaps: bool = true,
 ) {
     if !std.f32.is_finite(dx_pt) { return }
     if !drag.moved && std.f32.abs(dx_pt) < CLIP_DRAG_THRESHOLD_PT {
@@ -1250,7 +1241,8 @@ pub fn update_clip_drag(
 
     let ticks_per_pt = dur.to_f64() / drag.rail_w.to_f64()
     let delta_ticks = (dx_pt.to_f64() * ticks_per_pt).round().to_i64()
-    let snap_ticks = std.num.max((CLIP_SNAP_PT.to_f64() * ticks_per_pt).round().to_i64(), 1i64)
+    // Without snapping it still goes from frame to frame.
+    let snap_ticks = if snaps { std.num.max((CLIP_SNAP_PT.to_f64() * ticks_per_pt).round().to_i64(), 1i64) } else { 0i64 }
     let frame_ticks = edit_step_ticks(timeline.frame_rate, 1i64).as_i64()
 
     let orig_start = drag.orig_timeline_in.as_i64()

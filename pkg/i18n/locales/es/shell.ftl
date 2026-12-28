@@ -2042,3 +2042,45 @@ guide-include-cancel = Cancelar
 guide-include-tx = Incluir canción en la exportación
 export-guide-excluded = { $song } no estará en el archivo
 export-guide-default-song = La canción
+
+# Golpes de la canción (reels)
+beats-tap = Marcar el ritmo
+beats-tap-tip = Reproduce la película y marca los golpes pulsando T al ritmo de la canción
+beats-tapping = Pulsa T en cada golpe
+beats-pad = Golpe
+beats-pad-tip = Pulsa aquí en cada golpe, o pulsa T
+beats-count = { $count ->
+    [one] 1 golpe
+   *[other] { $count } golpes
+}
+beats-even = Igualar
+beats-even-tip = Pone los golpes a un ritmo constante, hasta el final de la película
+beats-done = Listo
+beats-cancel = Cancelar
+beats-row = Golpes
+beats-row-tip = Arrastra una marca para moverla. Pulsa Supr para quitarla.
+beats-remove = Quitar golpe
+beats-remove-tip = Quita el golpe elegido (Supr)
+beats-clear = Borrar golpes
+beats-song-moved = La canción se movió. ¿Mover también sus golpes?
+beats-follow = Mover los golpes
+beats-stay = Dejarlos
+beats-cut = Cortar al ritmo
+beats-cut-tip = Pone los clips elegidos uno tras otro, cada uno en su golpe. Mantén Mayús y pulsa otro clip para elegir varios.
+beats-cut-ask = Cuánto dura cada clip
+beats-cut-shown = { $count ->
+    [one] Un corte en cada golpe
+   *[other] Un corte cada { $count } golpes
+}
+beats-cut-too-few = No hay suficientes golpes después del primer clip
+beats-cut-cannot = Estos clips no se pueden cortar al ritmo
+beats-tx-tap = Marcar el ritmo
+beats-tx-move = Mover golpe
+beats-tx-remove = Quitar golpe
+beats-tx-even = Igualar golpes
+beats-tx-clear = Borrar golpes
+beats-tx-follow = Mover los golpes con la canción
+beats-tx-cut = Cortar al ritmo
+settings-shortcut-tap = Marcar un golpe, al seguir el ritmo
+settings-shortcut-several = Elegir los clips hasta otro, al pulsarlo
+settings-shortcut-no-snap = Arrastrar sin ajuste, mientras se mantiene

@@ -71,9 +71,9 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, keys: bool = tru
     // What is seen comes from the project on the canvas, which may be that of a preview.
     let .Some(m) = desk.shown() else { return }
     let .Some(comp_id) = desk.shown_composition_id() else { return }
-    if keys && !desk.typing && !desk.has_blocking_modal() { shortcuts(mut v) }
+    if keys && !desk.typing && !desk.has_blocking_modal() { shortcuts(mut v); if s.is_tapping() { for ch in [116u32, 84u32] { v.key(.Char { ch }, ui.Mods {}, .Beats(.Tap)) } } }
     // A draw that only asks somebody for what the wheel does needs no clips.
-    if v.is_probe && v.input_request is .Some(_) {
+    if v.is_probe && v.input_request is .Some(_) && !s.hears_pointer() {
         // They are found by where they are, so what is around them has to be there too.
         v.row("timeline-ruler-row", ui.Box {}) { mut v =>
             v.stack("video-playhead-track", ui.Box {}) { mut _v => }
@@ -94,6 +94,7 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, keys: bool = tru
     let picked = resolve_selected_clip(m.project, comp_id, s.selected_clip)
     view_clip_row(mut v, s, desk, snapshot, picked, look)
     view_ruler_row(mut v, desk, look, line)
+    if !snapshot.beats.is_empty() { view_beat_row(mut v, s, desk, snapshot.beats, look) }
     // The playhead's line lies over all lanes, and doesn't scroll with them.
     v.stack("timeline-lanes", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }) { mut v =>
         view_tracks_container(mut v, s, desk, snapshot, picked, look)
@@ -181,6 +182,7 @@ priv fn view_clip_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, snapsh
     let lead = TIMELINE_LABEL_W + TIMELINE_LANE_GAP
     v.stack("timeline-edit-actions", ui.Box { w: .Fill, h: .Fixed { pt: CLIP_ROW_H }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         probe.name(mut v, "timeline-edit-actions")
+        if view_beat_actions(mut v, s, desk, snapshot.beats, look) { return }
         let clip: Option<TimelineClipView> = .None
         for lane in snapshot.lanes { for c in lane.clips { if is_picked(picked, c) { clip = .Some(c.clone()) } } }
         let font = kit.font_small()
@@ -189,6 +191,7 @@ priv fn view_clip_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, snapsh
             for lane in snapshot.lanes { if !lane.clips.is_empty() { any = true } }
             let button_w = if s.video_gen_trigger_enabled { kit.button_width(mut v, desk.say("video-gen-trigger-button"), zonda_ui.QUIET) + kit.SPACE_SM } else { 0.0 }
             button_w += kit.button_width(mut v, desk.say("timeline-use-song"), zonda_ui.QUIET) + kit.SPACE_SM
+            button_w += kit.button_width(mut v, desk.say("beats-tap"), zonda_ui.QUIET) + kit.SPACE_SM
             button_w += kit.button_width(mut v, desk.say("timeline-text-add"), zonda_ui.QUIET) + kit.SPACE_SM
             let hint = desk.say(if any { "r5-timeline-hint" } else { "r5-timeline-empty" })
             // It starts where the ruler does, or further left when it needs the room.
@@ -211,11 +214,11 @@ priv fn view_clip_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, snapsh
             view_drag_words(mut v, desk, desk.say_with("keyframe-drag", args), at, look)
             return
         }
-        view_clip_actions(mut v, desk, c, clip_edits(desk, s.selected_clip), s.key_picked(desk), from.value, to, look)
+        view_clip_actions(mut v, desk, c, if s.also_picked.is_empty() { clip_edits(desk, s.selected_clip) } else { TimelineEditAvailability {} }, s.key_picked(desk), from.value, to, look, can_cut(c, snapshot.beats))
     }
 }
 
-priv fn view_clip_actions(mut v: ui.View<Msg>, desk: zonda_ui.Desk, c: TimelineClipView, can: TimelineEditAvailability, key: Option<PickedKey>, from: i64, to: i64, look: Look) {
+priv fn view_clip_actions(mut v: ui.View<Msg>, desk: zonda_ui.Desk, c: TimelineClipView, can: TimelineEditAvailability, key: Option<PickedKey>, from: i64, to: i64, look: Look, cuts: bool) {
     let t = desk.theme
     let lead = TIMELINE_LABEL_W + TIMELINE_LANE_GAP
     // In line with the clip's start while there is room to the right of it, else as far right as fits.
@@ -229,6 +232,7 @@ priv fn view_clip_actions(mut v: ui.View<Msg>, desk: zonda_ui.Desk, c: TimelineC
         ClipAction { key: "btn-timeline-ripple-delete", words: "r5-clip-remove", icon: .Remove, enabled: can.can_ripple_delete, kind: .Danger }
     ]
     if key is .Some(_) { actions.push(ClipAction { key: "btn-timeline-keyframe-remove", words: "keyframe-remove", icon: .KeyOff, enabled: !is_locked_bar(desk, c.track_id, c.clip_id), kind: .Danger }) }
+    if cuts { actions.push(ClipAction { key: "btn-timeline-cut-to-beat", words: "beats-cut", icon: .Beat, enabled: true }) }
     let all: f32 = 0.0
     for a in actions { all += kit.button_width(mut v, desk.say(a.words), kit.ButtonSpec { kind: a.kind, size: .Sm }) + kit.SPACE_HAIR }
     // Where the words have no room, all of them become signs: some of each would be harder to read.
@@ -238,7 +242,7 @@ priv fn view_clip_actions(mut v: ui.View<Msg>, desk: zonda_ui.Desk, c: TimelineC
     v.row("clip-actions", ui.Box { w: .Hug, h: .Fill, gap: kit.SPACE_HAIR, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: at } }) }) { mut v =>
         for i in 0..actions.len() {
             let a = actions[i]
-            let msg: Msg = match i { 0 => .Split, 1 => .TrimIn, 2 => .TrimOut, 3 => .Move(-1), 4 => .Move(1), 5 => .RippleDelete, _ => if key is .Some(k) { .RemoveKey { shape_id: k.shape_id.clone(), at: k.at } } else { .Nothing } }
+            let msg: Msg = match i { 0 => .Split, 1 => .TrimIn, 2 => .TrimOut, 3 => .Move(-1), 4 => .Move(1), 5 => .RippleDelete, _ => if cuts && i + 1 == actions.len() { .Beats(.OpenCuts) } else if key is .Some(k) { .RemoveKey { shape_id: k.shape_id.clone(), at: k.at } } else { .Nothing } }
             let (label, tooltip) = (desk.say(a.words), desk.say("${a.words}-tip"))
             if as_signs { kit.icon_button(mut v, a.key, a.icon, label, kit.IconButtonSpec { kind: a.kind, size: .Sm, disabled: !a.enabled, tooltip }, t, move msg) }
             else { kit.button(mut v, a.key, label, kit.ButtonSpec { kind: a.kind, size: .Sm, disabled: !a.enabled, tooltip }, t, move msg) }
@@ -282,6 +286,7 @@ priv fn view_new_things(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let song_busy = s.song_pick_dir is .Some(_) || s.song_import is .Some(_)
     v.row("make", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: kit.SPACE_SM }) { mut v =>
         kit.button(mut v, "btn-timeline-use-song", desk.say("timeline-use-song"), kit.ButtonSpec { disabled: !desk.is_connected() || song_busy, tooltip: desk.say("timeline-use-song-tip"), ..zonda_ui.QUIET }, desk.theme, Msg.UseSong)
+        kit.button(mut v, "btn-timeline-tap-beat", desk.say("beats-tap"), kit.ButtonSpec { disabled: !desk.is_connected(), tooltip: desk.say("beats-tap-tip"), ..zonda_ui.QUIET }, desk.theme, Msg.Beats(.StartTaps))
         kit.button(mut v, "btn-timeline-add-text", desk.say("timeline-text-add"), kit.ButtonSpec { tooltip: desk.say("timeline-text-add-tip"), ..zonda_ui.QUIET }, desk.theme, Msg.AddText)
         if s.video_gen_trigger_enabled { kit.button(mut v, "btn-timeline-generate-video", desk.say("video-gen-trigger-button"), zonda_ui.QUIET, desk.theme, Msg.OpenVideoGen) }
     }
@@ -298,7 +303,7 @@ priv fn view_ruler_row(mut v: ui.View<Msg>, desk: zonda_ui.Desk, look: Look, lin
             w: .Fill, h: .Fixed { pt: RULER_H }, min_w: 0.0
             style: v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_SMALL, clip_children: true })
         }) { mut v =>
-            v.on_drag(|ev| { .Some(Msg.Scrub { fraction: ev.ratio_x(), kind: ev.kind }) })
+            v.on_drag(|ev| { .Some(Msg.Scrub { fraction: ev.ratio_x(), kind: ev.kind, rail_w: ev.rect.w }) })
             probe.name(mut v, "video-playhead-track")
             probe.note(mut v, .Label, desk.say("r5-timeline-ruler"))
             probe.note(mut v, .Help, desk.say("r5-timeline-ruler-tip"))
@@ -541,8 +546,9 @@ priv fn strip_of(s: State, clip: TimelineClipView) -> Option<(ui.ImageId, ClipVi
     .Some((image, key.kind, pixels.width.to_f32() / pixels.height.to_f32()))
 }
 
-priv fn view_clip_block(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, clip: TimelineClipView, is_selected: bool, look: Look, high: f32) {
+priv fn view_clip_block(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, clip: TimelineClipView, is_only: bool, look: Look, high: f32) {
     let t = desk.theme
+    let is_selected = is_only || s.also_picked.contains(clip.clip_id) && s.selected_clip is .Some(sel) && sel.track_id == clip.track_id
     let (shown_in, shown_dur) = shown_range(s, clip)
     let end = shown_in.value.saturating_add(shown_dur.value)
     let .Some((x, w, has_start, has_end)) = look.stretch(shown_in.value, end) else { return }
@@ -581,7 +587,7 @@ priv fn view_clip_block(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, clip
                 view_strip(mut v, clip, image, kind, aspect, look, shown_in.value, end, x, w, clip_h)
             }
             if w >= 34.0 { view_clip_name(mut v, clip, desk, w, if clip.keys.is_empty() || w < KEY_W { 0.0 } else { KEY_H }) }
-            if is_selected && !is_locked_bar(desk, track_id, clip_id) && w >= CLIP_MIN_EDGE_WIDTH_PT { view_grips(mut v, desk, has_start, has_end) }
+            if is_only && !is_locked_bar(desk, track_id, clip_id) && w >= CLIP_MIN_EDGE_WIDTH_PT { view_grips(mut v, desk, has_start, has_end) }
         }
     }
     view_keys(mut v, s, desk, clip, shown_in.value, look, x, w, high)

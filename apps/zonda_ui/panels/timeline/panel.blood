@@ -50,6 +50,19 @@ pub struct State {
     /// See `keyframes.blood`. `State.key_picked` says whether the diamond is still there.
     pub picked_key: Option<PickedKey> = .None
     pub key_drag: Option<KeyDrag> = .None
+    /// See `beats.blood`. The clips that are picked with `selected_clip`, on its track.
+    pub also_picked: Vec<str> = []
+    pub tapping: Option<Tapping> = .None
+    pad_presses: Vec<u64> = []
+    /// What is tapped is evened out.
+    pub evens_out: bool = true
+    /// The actions above the ruler are about the beats.
+    pub beats_open: bool = false
+    pub picked_beat: Option<zonda.time.Ticks> = .None
+    pub beat_drag: Option<BeatDrag> = .None
+    /// How far the guide song was moved, for the offer to move its beats too.
+    pub song_moved: Option<zonda.time.Ticks> = .None
+    pub cuts: Option<Cuts> = .None
     /// The playhead is being pulled along the ruler.
     pub scrubbing: bool = false
     /// The part of the film that is seen: see `scale.blood`. No span: all of it.
@@ -362,7 +375,7 @@ pub enum Msg {
     SelectClip { track_id: str, clip_id: str, is_audio: bool }
     SelectClipFromTree { track_id: str, clip_id: str }
     /// The playhead is pulled along the ruler: `kind` says where in the drag this is.
-    Scrub { fraction: f32, kind: ui.DragKind }
+    Scrub { fraction: f32, kind: ui.DragKind, rail_w: f32 = 0.0 }
     Split
     TrimIn
     TrimOut
@@ -377,6 +390,8 @@ pub enum Msg {
     OpenVideoGen
     /// A title at the playhead, which is picked then.
     AddText
+    /// See `beats.blood`.
+    Beats(BeatAct)
     /// Pick a local audio file from this computer to use as a non-exported guide song.
     UseSong
     ClipDrag { track_id: str, clip_id: str, is_audio: bool, event: ui.DragEvent, rail_w: f32, ends: [bool; 2] }
@@ -399,12 +414,16 @@ pub enum Msg {
 
 /// Selects a timeline clip directly (matching `ShellState::select_timeline_clip`).
 pub fn State.select_timeline_clip(mut s: State, track_id: str, clip_id: str, is_audio: bool) {
+    // Whoever goes on with another clip has left the beats where they are.
+    if !(s.selected_clip is .Some(was) && was.clip_id == clip_id && was.track_id == track_id) { s.song_moved = .None }
     s.selected_clip = .Some(SelectedTimelineClip {
         track_id: track_id.clone(),
         clip_id: clip_id.clone(),
         is_audio,
     })
     s.picked_key = .None
+    s.also_picked = []
+    s.leave_beats()
 }
 
 /// Selects a timeline clip from the Layers tree, resolving `is_audio` from `project.audio_tracks`
@@ -423,7 +442,7 @@ pub fn State.select_timeline_clip_from_tree(mut s: State, desk: zonda_ui.Desk, t
 }
 
 /// Whether a clip, a keyframe or the playhead is being dragged.
-pub fn State.is_dragging(s: State) -> bool { s.clip_drag is .Some(_) || s.key_drag is .Some(_) || s.scrubbing }
+pub fn State.is_dragging(s: State) -> bool { s.clip_drag is .Some(_) || s.key_drag is .Some(_) || s.beat_drag is .Some(_) || s.scrubbing }
 
 /// Whether the open project has this clip. One that only a preview shows can't be worked on.
 priv fn is_open_clip(desk: zonda_ui.Desk, track_id: str, clip_id: str, is_audio: bool) -> bool {
@@ -450,29 +469,34 @@ pub fn State.follow_playhead(mut s: State, desk: zonda_ui.Desk) -> bool {
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    // What works on one clip would do it to the first of several.
+    if !s.also_picked.is_empty() && msg is .Split | .TrimIn | .TrimOut | .Move(_) | .RippleDelete | .DeletePicked { return }
     match msg {
         .SelectClip { track_id, clip_id, is_audio } => if is_open_clip(desk, track_id, clip_id, is_audio) {
-            s.select_timeline_clip(track_id, clip_id, is_audio)
+            if desk.held.shift { pick_through(mut s, track_id, clip_id, is_audio, desk) } else { s.select_timeline_clip(track_id, clip_id, is_audio) }
         }
         .SelectClipFromTree { track_id, clip_id } => {
             s.select_timeline_clip_from_tree(desk, track_id, clip_id)
         }
         // The playhead is the player's.
-        .Scrub { fraction, kind } => {
+        .Scrub { fraction, kind, rail_w } => {
             if kind is .Start { s.scrubbing = true }
             // A drag that has ended goes on sending until the button is up.
             if !s.scrubbing { return }
             if kind is .End | .Cancel { s.scrubbing = false }
             if !(kind is .Cancel) && desk.mirror is .Some(m) && desk.active_composition_id() is .Some(comp_id) && get_timed_timeline(m.project, comp_id) is .Some(timeline) {
-                out.ask(.Seek { ticks: s.part(timeline.duration).moment(fraction).value, settled: kind is .End })
+                let part = s.part(timeline.duration)
+                let at = part.moment(fraction)
+                if rail_w > 0.0 && !desk.held.opt { at = at_beat(m.project, comp_id, timeline, at, CLIP_SNAP_PT.to_f64() * part.span.to_f64() / rail_w.to_f64()) }
+                out.ask(.Seek { ticks: at.value, settled: kind is .End })
             }
         }
         .Split => trigger_timeline_split(mut s, desk, mut out)
         .TrimIn => trigger_timeline_trim_in(mut s, desk, mut out)
         .TrimOut => trigger_timeline_trim_out(mut s, desk, mut out)
-        .Move(direction) => trigger_timeline_move(mut s, direction, desk, mut out)
+        .Move(direction) => if s.picked_beat is .Some(_) { on_beats(mut s, .Nudge(direction), desk, mut out) } else { trigger_timeline_move(mut s, direction, desk, mut out) }
         .RippleDelete => trigger_timeline_ripple_delete(mut s, desk, mut out)
-        .DeletePicked => delete_picked(mut s, desk, mut out)
+        .DeletePicked => if s.picked_beat is .Some(_) { on_beats(mut s, .Remove, desk, mut out) } else { delete_picked(mut s, desk, mut out) }
         .PickKey { shape_id, at } => pick_key(mut s, shape_id, at, true, desk, mut out)
         .KeyDrag { shape_id, at, event, rail_w } => drag_key(mut s, shape_id, at, event, rail_w, desk, mut out)
         .NudgeKey { shape_id, at, by } => nudge_key(mut s, shape_id, at, by, desk, mut out)
@@ -483,6 +507,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             out.ask(choice.keep())
         }
         .UseSong => trigger_use_song(mut s, desk, mut out)
+        .Beats(act) => on_beats(mut s, act, desk, mut out)
         .OpenVideoGen => out.ask(.Show(.VideoGen))
         .ClipDrag { track_id, clip_id, is_audio, event, rail_w, ends } => {
             handle_clip_drag(mut s, track_id, clip_id, is_audio, event, rail_w, ends, desk, mut out)
@@ -490,9 +515,10 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .CancelDrag => {
             s.clip_drag = .None
             s.key_drag = .None
+            s.beat_drag = .None
             if s.scrubbing { s.scrubbing = false; out.ask(.Seek { ticks: desk.playhead.as_i64(), settled: true }) }
         }
-        .LetGo => out.ask(.LetGo)
+        .LetGo => { s.leave_beats(); out.ask(.LetGo) }
         .Zoom { factor, place } => if shown_duration(desk) is .Some(all) {
             let p = s.part(all)
             let head = p.place(desk.playhead.value)
@@ -515,6 +541,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .ProjectChanged => {
+            s.forget_beats()
             s.zoom_from = 0
             s.zoom_span = 0
             s.selected_clip = .None
@@ -533,6 +560,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .SelectionChanged => {
             let next_comp = desk.active_composition_id()
             if s.active_composition_id != next_comp {
+                s.forget_beats()
                 s.zoom_from = 0
                 s.zoom_span = 0
                 s.selected_clip = .None
@@ -548,13 +576,19 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .Synced { .. } => {
             s.clip_drag = .None
             s.key_drag = .None
+            s.beat_drag = .None
             reconcile_with_desk(mut s, desk)
+            mind_beats(mut s, desk)
             flush_pending_guide(mut s, desk, mut out)
         }
         .Connected => {
             reconcile_with_desk(mut s, desk)
         }
         .Disconnected => {
+            s.tapping = .None
+            s.beat_drag = .None
+            s.cuts = .None
+            s.song_moved = .None
             s.pending_select_clip = .None
             s.pending_select_is_audio = false
             s.song_pick_dir = .None
@@ -576,6 +610,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                         s.last_error = .None
                     }
                     .Err(reason) => {
+                        s.song_moved = .None
                         s.pending_select_clip = .None
                         s.pending_select_is_audio = false
                         s.clip_drag = .None
@@ -591,6 +626,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 return
             }
             if is_timeline_tx_tag(tag) {
+                s.song_moved = .None
                 s.pending_select_clip = .None
                 s.pending_select_is_audio = false
                 s.clip_drag = .None
@@ -610,6 +646,8 @@ priv fn is_timeline_tx_tag(tag: str) -> bool {
         || tag == TAG_ADD_TEXT
         || tag == TAG_USE_SONG
         || tag == TAG_KEYFRAME
+        || tag == TAG_BEATS
+        || tag == TAG_CUT
 }
 
 priv fn reconcile_with_desk(mut s: State, desk: zonda_ui.Desk) {
@@ -797,7 +835,8 @@ priv fn trigger_timeline_move(mut s: State, direction: i64, desk: zonda_ui.Desk,
     let .Some(sel) = resolve_selected_clip(m.project, comp_id, s.selected_clip) else { return }
     let .Some(target_in) = resolve_nudge_move_target(m.project, comp_id, sel.track_id, sel.clip_id, direction, sel.is_audio) else { return }
     let label = desk.say(if sel.is_audio { "timeline-tx-audio-move" } else { "timeline-tx-move" })
-    let _ = dispatch_tx(TAG_MOVE, build_move_for(m.project, comp_id, sel.track_id, sel.clip_id, sel.is_audio, target_in, label), mut out)
+    let from = clip_start(m.project, comp_id, sel)
+    if dispatch_tx(TAG_MOVE, build_move_for(m.project, comp_id, sel.track_id, sel.clip_id, sel.is_audio, target_in, label), mut out) { note_song_moved(mut s, m.project, comp_id, sel, from, target_in) }
 }
 
 priv fn trigger_timeline_ripple_delete(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -823,64 +862,3 @@ priv fn trigger_timeline_ripple_delete(mut s: State, desk: zonda_ui.Desk, mut ou
     let _ = dispatch_tx(TAG_RIPPLE_DELETE, tx, mut out)
 }
 
-priv fn handle_clip_drag(
-    mut s: State,
-    track_id: str,
-    clip_id: str,
-    is_audio: bool,
-    event: ui.DragEvent,
-    rail_w: f32,
-    ends: [bool; 2],
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let .Some(m) = desk.mirror else { return }
-    let .Some(comp_id) = desk.active_composition_id() else { return }
-    let playhead = desk.playhead
-
-    match event.kind {
-        .Start => {
-            if !is_open_clip(desk, track_id, clip_id, is_audio) { return }
-            s.select_timeline_clip(track_id, clip_id, is_audio)
-            let local_x = event.start_x - event.rect.x
-            let kind = classify_clip_drag_kind(local_x, event.rect.w)
-            // An end that is out of sight can't be pulled.
-            if kind is .TrimIn && !ends[0] || kind is .TrimOut && !ends[1] { kind = .Move }
-            s.clip_drag = start_clip_drag(m.project, comp_id, track_id, clip_id, kind, rail_w, is_audio)
-        }
-        .Move => {
-            if s.clip_drag.clone() is .Some(drag) {
-                update_clip_drag(mut drag, m.project, comp_id, playhead, event.dx)
-                s.clip_drag = .Some(move drag)
-            }
-        }
-        .End => {
-            let .Some(drag) = s.clip_drag.clone() else { return }
-            update_clip_drag(mut drag, m.project, comp_id, playhead, event.dx)
-            s.clip_drag = .None
-            let tag = match drag.kind {
-                .Move => TAG_MOVE
-                .TrimIn => TAG_TRIM_IN
-                .TrimOut => TAG_TRIM_OUT
-            }
-            let labels = if drag.is_audio {
-                TimelineDragLabels {
-                    move_label: desk.say("timeline-tx-audio-move"),
-                    trim_in_label: desk.say("timeline-tx-audio-trim-in"),
-                    trim_out_label: desk.say("timeline-tx-audio-trim-out"),
-                }
-            } else {
-                TimelineDragLabels {
-                    move_label: desk.say("timeline-tx-move"),
-                    trim_in_label: desk.say("timeline-tx-trim-in"),
-                    trim_out_label: desk.say("timeline-tx-trim-out"),
-                }
-            }
-            let tx = build_clip_drag_commit_transaction(drag, m.project, comp_id, labels)
-            let _ = dispatch_tx(tag, tx, mut out)
-        }
-        .Cancel => {
-            s.clip_drag = .None
-        }
-    }
-}
