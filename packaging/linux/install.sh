@@ -152,6 +152,8 @@ remove_installed_files() (
       lib/lib*.so.*
       "share/applications/${WM_CLASS}.desktop"
       "share/${PKG_NAME}/install-linux.sh"
+      "share/${PKG_NAME}/library/index.json"
+      "share/${PKG_NAME}/library/LICENSE-CC0-1.0.txt"
       share/icons/hicolor/*/apps/"${PKG_NAME}.png"
       "share/doc/${PKG_NAME}/LICENSE"
       "share/doc/${PKG_NAME}/THIRD-PARTY-NOTICES.md"
@@ -163,6 +165,11 @@ remove_installed_files() (
       "share/doc/${PKG_NAME}/LICENSES-MANIFEST.json"
       "share/doc/${PKG_NAME}/FFMPEG-BUILD-INFO.txt"
     )
+    for f in share/"${PKG_NAME}"/library/*; do
+      if [[ "$(basename -- "${f}")" =~ ^[0-9a-f]{64}$ ]]; then
+        files+=("${f}")
+      fi
+    done
   fi
   for file in "${files[@]}" "${FILE_LIST}"; do
     folder="$(dirname -- "${file}")"
