@@ -23,11 +23,13 @@ fn save_slides(dir: str, colors: [[u8; 3]; 5]) needs { std.sys.Fs } fails { std.
         p.media.insert(photo.id.clone(), photo.clone())
         let page = page_of("s$i", [20u8, 24, 34])
         page.layers = [
-            zonda.doc.Layer { id: "photo-$i", name: "Photo", visible: true, opacity: 1.0f32, transform: put_at(160.0, 100.0), content: .Image { media_id: photo.id.clone() } }
+            zonda.doc.Layer { id: "photo-$i", name: "Photo", visible: true, opacity: 1.0f32, transform: if i == 4 { zonda.doc.Transform2D { x: 150.0f32, y: 110.0f32, scale_x: 1.3f32, scale_y: 0.8f32, rotation_deg: 33.0f32 } } else { put_at(160.0, 100.0) }, content: .Image { media_id: photo.id.clone() } }
             zonda.doc.Layer { id: "words-$i", name: "Words", visible: true, opacity: 1.0f32, transform: put_at(160.0, 190.0), content: .Text { text: if i == 1 { "A line that is far too long for this page" } else { "Slide" }, language: "en", style: zonda.doc.TextStyle { font_family: "Zonda Fixture Block", font_size: 24.0f32, font_weight: 400, color: color_of(WHITE), alignment: .Center } } }
         ]
         pages.push(move page)
     }
+    // Another output has another shape than the pages.
+    p.deliverables.insert("deliv-wide", zonda.doc.Deliverable { id: "deliv-wide", name: "Wide", composition_id: "comp-deck", format: .Png, width: 500, height: 210 })
     let font = std.sys.Fs.read("tests/fixtures/fonts/zonda-fixture-block.ttf")?
     std.sys.Fs.write("$dir/assets/block.ttf", font)?
     p.media.insert("block", zonda.doc.SmartMedia { id: "block", kind: .Font, storage: .CopiedAsset, asset_path: "assets/block.ttf", sha256: zonda.doc.sha256_bytes(font.view_of()), size_bytes: font.len(), width: 0, height: 0 })
@@ -43,11 +45,11 @@ fn Eye.serve(mut e: Eye, mut app: Shell, wishes: std.sync.Channel<zonda_ui.panel
         quiet += 1
         app.panels.canvas.pump_live(wishes, pictures)
         while wishes.try_recv() is .Ok(job) {
-            let .Read { project_dir, media_id, asset_path } = move job else { continue }
+            let .Read { round, project_dir, media_id, asset_path } = move job else { continue }
             quiet = 0
             read = if read == "" { media_id.clone() } else { "$read $media_id" }
             let picture: Option<render.ReadImage> = try render.read_project_image(project_dir, media_id, asset_path)
-            let _ = pictures.try_send(zonda_ui.panels.canvas.PictureNews { project_dir, media_id, asset_path, picture: move picture })
+            let _ = pictures.try_send(zonda_ui.panels.canvas.PictureNews { round, media_id, asset_path, picture: move picture })
         }
         app.panels.canvas.pump_live(wishes, pictures)
         e.refresh(mut app)
@@ -84,10 +86,10 @@ fn Eye.hear_of_file(mut e: Eye, mut app: Shell, orders: std.sync.Channel<Request
 }
 
 /// The open page looks as the daemon draws it, and the same texts don't fit, by as much.
-fn Eye.agrees(mut e: Eye, mut app: Shell, daemon: zonda.client.DaemonClient, dir: str, i: u64)
+fn Eye.agrees(mut e: Eye, mut app: Shell, daemon: zonda.client.DaemonClient, dir: str, output: str, i: u64)
     needs { ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } fails { Unmet } {
     let own = e.canvas()?
-    let body = "{\"project_dir\":${json_text(dir)},\"deliverable_id\":\"deliv-deck\",\"target\":{\"kind\":\"page\",\"page_index\":$i},\"show_safe_zones\":${app.panels.canvas.safe_zones_enabled}}"
+    let body = "{\"project_dir\":${json_text(dir)},\"deliverable_id\":\"$output\",\"target\":{\"kind\":\"page\",\"page_index\":$i},\"show_safe_zones\":${app.panels.canvas.safe_zones_enabled}}"
     let .Ok(reply) = zonda_ui.panels.canvas.parse_render_frame_reply(told(daemon, "/v1/projects/render-frame", .Some(body))?) else { fail Unmet { what: "the daemon draws page $i" } }
     let .Ok(buf) = zonda_ui.panels.canvas.decode_render_frame_png(reply) else { fail Unmet { what: "the daemon's picture can be read" } }
     let .Some(found) = app.panels.canvas.rendered_text_overflows.clone() else { fail Unmet { what: "the texts were measured" } }
@@ -211,17 +213,18 @@ fn try_slides_agree(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.
     app.on(from_canvas(.ToggleSafeZones), mut cmds)
     // With the guides and without, it is what the daemon draws.
     let daemon = daemon_of(paths)?
-    for guides in [true, false] {
+    for (output, guides) in [("deliv-deck", true), ("deliv-wide", true), ("deliv-deck", false)] {
+        app.do_ask(.Layers, .SelectDeliverable(.Some(output.clone())))
         for i in [4u64, 1] {
             eye.open_page(mut app, "s$i")?
             let _ = eye.serve(mut app, wishes, pictures)
-            eye.agrees(mut app, daemon, dir, i)?
+            eye.agrees(mut app, daemon, dir, output, i)?
             // The texture is the window's own again.
             app.panels.canvas.close_live(mut eye.sh)
             eye.refresh(mut app)
             let _ = eye.serve(mut app, wishes, pictures)
         }
-        if guides { app.on(from_canvas(.ToggleSafeZones), mut cmds); app.settle(); eye.refresh(mut app) }
+        if output == "deliv-wide" { app.on(from_canvas(.ToggleSafeZones), mut cmds); app.settle(); eye.refresh(mut app) }
     }
 
     // A photo and a font that change on the disk are seen, and the old picture stays until the new one is read.

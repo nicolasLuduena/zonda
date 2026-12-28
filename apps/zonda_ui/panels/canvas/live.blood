@@ -13,23 +13,35 @@ priv const PICTURE_BYTES: u64 = 4_194_304
 /// So many photos of the open page wait for the reader at a time. Of the pages beside it, one.
 priv const PICTURES_ASKED: u64 = 2
 
+/// Pictures of the pages beside take so much of the GPU, or one of them more.
+priv const AHEAD_BYTES: u64 = 268_435_456
+/// So many GPUs in a row may be lost under a page before it is given up.
+priv const GPUS_LOST: u64 = 3
+
+/// The channels outlive a project: `round` is a later one for every project and every state of it.
 pub enum PictureJob {
-    Read { project_dir: str, media_id: str, asset_path: str }
+    Read { round: u64, project_dir: str, media_id: str, asset_path: str }
     /// Lets go of one that is on the GPU. Freeing 48 MB of pixels takes half a refresh.
     Free(render.ReadImage)
 }
 
 /// Nothing where it can't be read.
-pub struct PictureNews { project_dir: str, media_id: str, asset_path: str, picture: Option<render.ReadImage> }
+pub struct PictureNews { round: u64, media_id: str, asset_path: str, picture: Option<render.ReadImage> }
 
-/// Reads pictures until `jobs` is closed.
+/// Reads pictures until `jobs` is closed. Once a later round has begun, it reads nothing more for those before.
 pub fn read_pictures(jobs: std.sync.Channel<PictureJob>, news: std.sync.Channel<PictureNews>) needs { std.sys.Fs } {
+    let waiting: Vec<PictureJob> = []
+    let newest: u64 = 0
     loop {
-        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if waiting.is_empty() { waiting.push(try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }) }
+        while jobs.try_recv() is .Ok(next) { waiting.push(move next) }
         if jobs.is_closed() { return }
-        let .Read { project_dir, media_id, asset_path } = move job else { continue }
+        for one in waiting { if one is .Read { round, .. } { newest = std.num.max(newest, round) } }
+        let .Ok(job) = try waiting.remove(0) else { continue }
+        let .Read { round, project_dir, media_id, asset_path } = move job else { continue }
+        if round < newest { continue }
         let picture: Option<render.ReadImage> = try { Option.Some(render.read_project_image(project_dir, media_id, asset_path)?) } catch { _ => .None }
-        if news.try_send(PictureNews { project_dir, media_id, asset_path, picture: move picture }) is .Err(_) { return }
+        if news.try_send(PictureNews { round, media_id, asset_path, picture: move picture }) is .Err(_) { return }
     }
 }
 
@@ -38,15 +50,15 @@ pub fn stop_picture_jobs(jobs: std.sync.Channel<PictureJob>) {
     std.sync.Channel.close(jobs)
 }
 
-/// Which page of which state of the project is meant, and on which GPU. `loaded` is `Desk.loaded`: a file that
+/// Which page of which state of the project is meant, for which output, and on which GPU. `loaded` is `Desk.loaded`: a file that
 /// changed on the disk may come with the same revision.
 @derive(Eq)
-priv struct LiveState { composition_id: str, page_id: str, revision: u64, loaded: u64, gpu: Option<ui.LentGpu> }
+priv struct LiveState { deliverable_id: Option<str>, composition_id: str, page_id: str, revision: u64, loaded: u64, gpu: Option<ui.LentGpu> }
 
-priv fn LiveState.is_page(a: LiveState, b: LiveState) -> bool { a.composition_id == b.composition_id && a.page_id == b.page_id }
+priv fn LiveState.is_page(a: LiveState, b: LiveState) -> bool { a.deliverable_id == b.deliverable_id && a.composition_id == b.composition_id && a.page_id == b.page_id }
 
 /// A picture of the open page (`own`), or of one beside it.
-priv struct NearPicture { media_id: str, asset_path: str, own: bool }
+struct NearPicture { media_id: str, asset_path: str, bytes: u64, own: bool }
 
 /// The GPU that is drawn with: the window's, or one of its own where that can't be had.
 @derive(Copy)
@@ -61,9 +73,9 @@ pub struct LivePage {
     pub drawn: u64 = 0
     /// Somebody calls `tend_live`. Without that nothing is drawn, and nobody has to wait for it.
     priv tended: bool = false
-    priv renderer: Option<render.SceneRenderer> = .None
+    renderer: Option<render.SceneRenderer> = .None
     priv gpu: Option<ui.LentGpu> = .None
-    priv offscreen: Option<render.OffscreenGpu> = .None
+    offscreen: Option<render.OffscreenGpu> = .None
     priv target: Option<render.RenderTarget> = .None
     /// Whose pictures and fonts the renderer has, or "".
     priv project_dir: str = ""
@@ -74,22 +86,26 @@ pub struct LivePage {
     /// For what the files of the fonts were looked at, and whether a layer was being pulled.
     priv fonts: Option<(LiveState, bool)> = .None
     /// With what the open page couldn't be drawn, as when a file is gone: not tried again with the same.
-    priv refused: Option<LiveState> = .None
+    refused: Option<LiveState> = .None
+    /// How many GPUs were lost since a page was drawn.
+    priv lost: u64 = 0
     /// Another thread reads the pictures: without one, a draw reads what it lacks itself.
     priv has_reader: bool = false
     /// The pictures of the open page and of those beside it, for what that was worked out, and whether those
     /// beside it are among them already. These wait until the page is drawn.
-    priv near: Vec<NearPicture> = []
+    near: Vec<NearPicture> = []
     priv near_for: Option<LiveState> = .None
     priv knows_beside: bool = false
     /// By `picture_key`: those that the reader has to read, those that it can't, and those on the GPU whose file is
     /// another one since.
-    priv asked: Set<str> = Set.new()
+    asked: Set<str> = Set.new()
+    /// What was asked for in another round doesn't count.
+    round: u64 = 0
     priv unreadable: Set<str> = Set.new()
     priv stale: Set<str> = Set.new()
     /// Read, and on their way to the GPU. After that they are only to be let go.
-    priv came: Vec<render.ImageUpload> = []
-    priv spent: Vec<render.ReadImage> = []
+    came: Vec<render.ImageUpload> = []
+    spent: Vec<render.ReadImage> = []
 }
 
 /// The guides in the renderer's own words.
@@ -147,8 +163,25 @@ priv fn LivePage.is_near(l: LivePage, key: str, own: bool) -> bool {
     false
 }
 
-priv fn LivePage.add_near(mut l: LivePage, media_id: str, asset_path: str, own: bool) {
-    if !l.is_near(picture_key(media_id, asset_path), false) { l.near.push(NearPicture { media_id: media_id.clone(), asset_path: asset_path.clone(), own }) }
+priv fn near_picture(img: zonda.doc.EvaluatedImageLayer, own: bool) -> NearPicture {
+    let (w, h) = (std.num.min(img.source_width, 65_536u32).to_u64(), std.num.min(img.source_height, 65_536u32).to_u64())
+    NearPicture { media_id: img.media_id.clone(), asset_path: img.asset_path.clone(), bytes: w * h * 4, own }
+}
+
+/// Counts it among the pictures that are needed, unless it is there already or those beside the page take too much.
+priv fn LivePage.add_near(mut l: LivePage, move p: NearPicture) {
+    if l.is_near(picture_key(p.media_id, p.asset_path), false) { return }
+    let ahead: u64 = 0
+    for one in l.near { if !one.own { ahead += one.bytes } }
+    if !p.own && ahead > 0 && ahead + p.bytes > AHEAD_BYTES { return }
+    l.near.push(move p)
+}
+
+/// Asks for everything anew, and takes no answer from before.
+priv fn LivePage.start_over(mut l: LivePage) needs { render.Wgpu } {
+    l.round += 1
+    l.asked = Set.new()
+    for up in move std.mem.replace(mut l.came, []) { up.drop(); l.spent.push(move up.read) }
 }
 
 /// Whether the reader still has to bring this picture. What it can't read is left to the renderer, which says why.
@@ -181,10 +214,18 @@ pub fn State.is_loading(s: State) -> bool {
 pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: std.sync.Channel<PictureNews>) {
     s.live.has_reader = true
     while news.try_recv() is .Ok(one) {
-        let PictureNews { project_dir, media_id, asset_path, picture } = move one
+        let PictureNews { round, media_id, asset_path, picture } = move one
         let key = picture_key(media_id, asset_path)
-        // Another project's, that was closed since, or not needed any more.
-        let awaited = project_dir == s.live.project_dir && s.live.asked.remove(key)
+        // Another project's, that was closed since, or from before a change.
+        let awaited = round == s.live.round && s.live.asked.remove(key)
+        // A file that is still written doesn't take the place of the good picture from before.
+        let is_worse = picture is .Some(p) && p.is_cut_off && s.live.renderer is .Some(r) && r.has_image(s.live.project_dir, media_id, asset_path)
+        if awaited && is_worse {
+            let _ = s.live.stale.remove(key)
+            let _ = s.live.unreadable.insert(key)
+            if move picture is .Some(half) { s.live.spent.push(move half) }
+            continue
+        }
         let .Some(read) = move picture else {
             if awaited { let _ = s.live.stale.remove(key); let _ = s.live.unreadable.insert(key) }
             continue
@@ -201,25 +242,32 @@ pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: s
             if p.own != own || s.live.asked.contains(key) || !s.live.lacks(p.media_id, p.asset_path) { continue }
             if s.live.came.any(|up| picture_key(up.read.media_id, up.read.asset_path) == key) { continue }
             if s.live.asked.len() >= (if own { PICTURES_ASKED } else { 1 }) { return }
-            let _ = jobs.try_send(.Read { project_dir: s.live.project_dir.clone(), media_id: p.media_id.clone(), asset_path: p.asset_path.clone() })
-            let _ = s.live.asked.insert(key)
+            match jobs.try_send(.Read { round: s.live.round, project_dir: s.live.project_dir.clone(), media_id: p.media_id.clone(), asset_path: p.asset_path.clone() }) {
+                .Ok(()) => { let _ = s.live.asked.insert(key) }
+                .Err(.Full { .. }) => return
+                // Nobody reads any more: a draw does it itself.
+                .Err(.Closed { .. }) => { s.live.has_reader = false; return }
+            }
         }
     }
 }
 
 /// Works out whose pictures are needed, and which of them changed on the disk, once for each page and state of the
-/// project. Those of the last page stay until the pages beside the new one are known.
-priv fn LivePage.look_around(mut l: LivePage, now: LiveState, active: ActiveStaticCanvas, desk: zonda_ui.Desk) needs { std.sys.Fs } {
+/// project. Those of the page that is still on the
+/// canvas stay until the pages beside the new one are known.
+priv fn LivePage.look_around(mut l: LivePage, now: LiveState, active: ActiveStaticCanvas, desk: zonda_ui.Desk) needs { render.Wgpu, std.sys.Fs } {
     let is_new = l.near_for != .Some(now.clone())
     if !is_new && (l.knows_beside || !l.has_reader || l.state != .Some(now.clone()) && l.refused != .Some(now.clone())) { return }
     let before = std.mem.replace(mut l.near, [])
-    for img in pictures_of(active.scene) { l.add_near(img.media_id, img.asset_path, true) }
+    for img in pictures_of(active.scene) { l.add_near(near_picture(img, true)) }
     if is_new {
-        for p in before { l.add_near(p.media_id, p.asset_path, false) }
+        // A file may be another one since.
+        if l.near_for is .Some(was) && (was.revision != now.revision || was.loaded != now.loaded) { l.start_over() }
+        if l.has_reader { for p in before { if p.own { l.add_near(NearPicture { own: false, ..p.clone() }) } } }
         l.unreadable = Set.new()
         l.near_for = .Some(now.clone())
     } else {
-        for scene in scenes_beside(active, desk) { for img in pictures_of(scene) { l.add_near(img.media_id, img.asset_path, false) } }
+        for scene in scenes_beside(active, desk) { for img in pictures_of(scene) { l.add_near(near_picture(img, false)) } }
     }
     l.knows_beside = !is_new
     l.stale = Set.new()
@@ -242,10 +290,11 @@ pub fn State.tend_live(mut s: State, desk: zonda_ui.Desk, mut sh: ui.Window) -> 
     let .Some(m) = desk.mirror else { s.close_live(mut sh); return was }
     // Nothing of one project is kept for another.
     if s.live.project_dir != active.project_dir {
-        s.close_live(mut sh)
+        s.close_page(mut sh)
         s.live.project_dir = active.project_dir.clone()
     }
-    let now = LiveState { composition_id: active.composition_id.clone(), page_id: active.page_id.clone(), revision: m.revision, loaded: desk.loaded, gpu: sh.lend_gpu() }
+    let deliverable_id = resolve_render_deliverable_id(m.project, desk.layout.selection.selected_deliverable_id, active.composition_id)
+    let now = LiveState { deliverable_id, composition_id: active.composition_id.clone(), page_id: active.page_id.clone(), revision: m.revision, loaded: desk.loaded, gpu: sh.lend_gpu() }
     s.live.pulled = s.pulls(desk)
     s.live.look_around(now, active, desk)
     s.live.take_pictures(sh)
@@ -258,13 +307,21 @@ pub fn State.tend_live(mut s: State, desk: zonda_ui.Desk, mut sh: ui.Window) -> 
     let drew = try s.live.draw(m, active.scene, guides, now, mut sh)
     if drew is .Err(e) {
         std.sys.Stdio.eprintln("canvas: ${active.page_id}: ${e.message()}")
-        if e is .DeviceLost { .. } { sh.clear_external(LIVE_SLOT); s.live.leave_gpu() }
+        if e is .DeviceLost { .. } || s.live.has_lost_gpu() {
+            sh.clear_external(LIVE_SLOT)
+            s.live.leave_gpu()
+            s.live.on = false
+            s.live.lost += 1
+            // Nothing is wrong with the page then. The next refresh draws it on another GPU.
+            if s.live.lost < GPUS_LOST { return true }
+        }
         // The last picture of this page is better than none, but that of another page is not.
         if !(s.live.state is .Some(shown) && shown.is_page(now)) { s.live.on = false; s.live.state = .None }
         s.live.refused = .Some(move now)
         return was != s.live.on
     }
     s.live.refused = .None
+    s.live.lost = 0
     s.live.state = .Some(move now)
     s.live.scene = .Some(active.scene.clone())
     s.live.guides = move guides
@@ -293,6 +350,12 @@ priv fn State.note_drawn(mut s: State, desk: zonda_ui.Desk, project: zonda.doc.P
 
 /// Brings the pictures that came to the GPU: all that the open page waits for, or else a part of another one.
 priv fn LivePage.take_pictures(mut l: LivePage, sh: ui.Window) needs { ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+    // Those that no page here needs any more only make room.
+    let kept: Vec<render.ImageUpload> = []
+    for up in move std.mem.replace(mut l.came, []) {
+        if l.is_near(picture_key(up.read.media_id, up.read.asset_path), false) { kept.push(move up) } else { up.drop(); l.spent.push(move up.read) }
+    }
+    l.came = move kept
     while !l.came.is_empty() {
         let at: u64 = 0
         while at < l.came.len() && !l.is_near(picture_key(l.came[at].read.media_id, l.came[at].read.asset_path), true) { at += 1 }
@@ -310,7 +373,7 @@ priv fn LivePage.take_pictures(mut l: LivePage, sh: ui.Window) needs { ui.LinuxG
         if done is .Ok(false) { return }
         if done is .Err(e) {
             // Nothing is wrong with the picture then. It goes to the next GPU.
-            if e is .DeviceLost { .. } { l.leave_gpu(); return }
+            if (e is .DeviceLost { .. } || l.has_lost_gpu()) && l.lost < GPUS_LOST { l.leave_gpu(); l.lost += 1; return }
             let _ = l.unreadable.insert(key.clone())
         }
         let _ = l.stale.remove(key)
@@ -400,31 +463,39 @@ priv fn LivePage.upload(mut l: LivePage, target: render.RenderTarget, mut sh: ui
     sh.upload_external_premul(LIVE_SLOT, pixels.view_of(), target.width.to_u64(), target.height.to_u64())
 }
 
-priv fn LivePage.leave_gpu(mut l: LivePage) needs { render.Wgpu, render.Memory } {
+/// Whether the GPU of its own is gone, whatever a draw on it said.
+priv fn LivePage.has_lost_gpu(l: LivePage) -> bool needs { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+    let .Some(held) = l.offscreen else { return false }
+    let og = held
+    og.is_lost()
+}
+
+priv fn LivePage.leave_gpu(mut l: LivePage) needs { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
     // What is half on the GPU starts over on another one.
     for i in 0..l.came.len() { l.came[i].drop(); l.came[i].texture = 0; l.came[i].row = 0 }
     if std.mem.replace(mut l.target, .None) is .Some(held) { let old = held; old.close() }
     if std.mem.replace(mut l.renderer, .None) is .Some(held) { let r = move held; r.release_gpu(); l.renderer = .Some(move r) }
-    if std.mem.replace(mut l.offscreen, .None) is .Some(held) { let og = move held; og.close_known_state() }
+    if std.mem.replace(mut l.offscreen, .None) is .Some(held) { let og = move held; og.close() }
     l.gpu = .None
     l.state = .None
     l.scene = .None
 }
 
 /// Gives back what it has on the GPU, and the letters of the picked text.
-pub fn State.close_live(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, render.Wgpu, render.Memory, text.TextFfi } {
+pub fn State.close_live(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } {
     s.close_shaper()
     s.close_page(mut sh)
 }
 
-priv fn State.close_page(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, render.Wgpu, render.Memory, text.TextFfi } {
+priv fn State.close_page(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } {
     if s.live.project_dir == "" { return }
-    let live = std.mem.replace(mut s.live, LivePage { drawn: s.live.drawn, tended: s.live.tended, has_reader: s.live.has_reader })
+    let live = std.mem.replace(mut s.live, LivePage { drawn: s.live.drawn, tended: s.live.tended, has_reader: s.live.has_reader, round: s.live.round })
     s.rendered_key = .None
     s.rendered_text_overflows = .None
     sh.clear_external(LIVE_SLOT)
+    live.start_over()
     live.leave_gpu()
+    s.live.round = live.round
     s.live.spent = move live.spent
-    for up in move live.came { s.live.spent.push(move up.read) }
     if std.mem.replace(mut live.renderer, .None) is .Some(held) { let r = move held; r.close_text_engine() }
 }
