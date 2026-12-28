@@ -679,7 +679,7 @@ test "repeated short video and cover-cropped aspect mismatch preserve continuous
         assert prev_pose == app_pose
     }
 
-    // Also verify JSON round-trip of `ItemMotion.span` in `ext["zonda.motion"]`.
+    // Also verify JSON round-trip of `clip_spans` in `ext["zonda.motion"]`.
     let roundtrip = zonda.doc.Project.from_json_str(applied.to_json_pretty()?)?
     for (ms, sub_idx) in samples {
         let tick = ta_ms(ms)
@@ -687,6 +687,38 @@ test "repeated short video and cover-cropped aspect mismatch preserve continuous
         let rt_pose = zonda.doc.motion_at(roundtrip, plan.composition_id, .clip(plan.slot_clip_ids[0][sub_idx]), tick, .Built_in)?
         assert prev_pose == rt_pose
     }
+
+    // 2. MoveClip / TrimClip / SetMotion / RippleDelete clear stale `clip_spans` and prune deleted text slots!
+    let cid = plan.composition_id.clone()
+    let vtrack = match applied.compositions.get_view(cid) {
+        .Some(c) => match c.body { .Timed { timeline } => timeline.tracks[0].id.clone(), _ => { assert false; return () } },
+        .None => { assert false; return () },
+    }
+    let c0 = plan.slot_clip_ids[0][0].clone()
+    let c1 = plan.slot_clip_ids[0][1].clone()
+    let c2 = plan.slot_clip_ids[0][2].clone()
+    // Trim c0 [0, 300) -> clears c0's span only, freeing [300, 350) for MoveClip on c1.
+    let _ = bus.commit(zonda.proto.Transaction.new("Trim c0", [.TrimClip { composition_id: cid.clone(), track_id: vtrack.clone(), clip_id: c0.clone(), timeline_in: ta_ms(0), duration: ta_ms(300), source_in: ta_ms(0) }])?, "2026-12-28T10:02:00Z")?
+    let .Some(m1) = zonda.doc.read_motion_ext(bus.project())? else { assert false; return () }
+    assert m1.clip_span(cid, c0) is .None && m1.clip_span(cid, c1) is .Some(_)
+    // MoveClip on c1 [310, 660) -> clears c1's span (and undo restores it for SetMotion check).
+    let _ = bus.commit(zonda.proto.Transaction.new("Move c1", [.MoveClip { composition_id: cid.clone(), track_id: vtrack.clone(), clip_id: c1.clone(), target_track_id: .None, new_timeline_in: ta_ms(310) }])?, "2026-12-28T10:02:10Z")?
+    let .Some(m2) = zonda.doc.read_motion_ext(bus.project())? else { assert false; return () }
+    assert m2.clip_span(cid, c1) is .None && m2.clip_span(cid, c2) is .Some(_)
+    let _ = bus.undo()?
+    // SetMotion replacing c1 -> clears c1's span while leaving c2's span intact.
+    let _ = bus.commit(zonda.proto.Transaction.new("Replace motion", [.SetMotion { composition_id: cid.clone(), item: .clip(c1), motion: .Some(zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Zoom, length: ta_ms(200) }) }) }])?, "2026-12-28T10:02:20Z")?
+    let .Some(m3) = zonda.doc.read_motion_ext(bus.project())? else { assert false; return () }
+    assert m3.clip_span(cid, c1) is .None && m3.clip_span(cid, c2) is .Some(_)
+    // RippleDelete [0, 100ms) shifts c2 earlier -> clears c2's span; RippleDelete [400ms, 2400ms) deletes skipped subtitle -> prunes text slot & undoes cleanly!
+    let _ = bus.commit(zonda.proto.Transaction.new("Ripple shift", [.RippleDelete { composition_id: cid.clone(), target: .Range { range: zonda.time.TimeRange.from_start_duration(ta_ms(0), ta_ms(100))? } }])?, "2026-12-28T10:02:30Z")?
+    let .Some(m4) = zonda.doc.read_motion_ext(bus.project())? else { assert false; return () }
+    assert m4.clip_span(cid, c2) is .None
+    assert zonda.doc.example_text_slots_for_composition(bus.project(), cid).len() == 2
+    let _ = bus.commit(zonda.proto.Transaction.new("Ripple delete sub", [.RippleDelete { composition_id: cid.clone(), target: .Range { range: zonda.time.TimeRange.from_start_duration(ta_ms(400), ta_ms(2_000))? } }])?, "2026-12-28T10:02:40Z")?
+    assert zonda.doc.example_text_slots_for_composition(bus.project(), cid).len() == 1
+    let _ = bus.undo()?
+    assert zonda.doc.example_text_slots_for_composition(bus.project(), cid).len() == 2
 }
 
 test "active Brand Kit colors and fonts apply where the template allows it, leaving locked layers untouched" {

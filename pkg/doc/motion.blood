@@ -135,6 +135,10 @@ pub fn AppliedMotionExt.validate(ext: AppliedMotionExt) fails { DocError } {
         if span_count > MAX_MOVING_ITEMS { fail .InvalidField { field: "motion.clip_spans", reason: "too many clip spans" } }
         for id in sorted_keys(spans) {
             validate_identifier(id, "motion.item_id")?
+            let has_clip = ext.clips.get_view(cid) is .Some(cm) && cm.contains(id)
+            if !has_clip {
+                fail .InvalidField { field: "motion.clip_spans", reason: "clip motion span requires a matching moving clip `$id`" }
+            }
             if spans.lookup(id) is .Some(sp) && (sp.start < zonda.time.ZERO || sp.end <= sp.start) {
                 fail .InvalidField { field: "motion.clip_spans", reason: "clip motion span must have non-negative start and positive duration" }
             }
@@ -175,11 +179,13 @@ priv fn kept_motion(kept: Map<str, Map<str, ItemMotion>>, composition_id: str, i
 }
 
 /// Gives `item` this movement in place of the one it has, or takes it away.
+/// Replacing or removing a clip's movement always drops any template loop `clip_span` so manual
+/// motion edits apply cleanly to the clip's own timeline range.
 pub fn AppliedMotionExt.set(mut ext: AppliedMotionExt, composition_id: str, item: MotionItem, motion: Option<ItemMotion>) {
     match item.kind {
         .Clip => {
             keep_motion(mut ext.clips, composition_id, item.id, motion)
-            if motion is .None { ext.set_clip_span(composition_id, item.id, .None) }
+            ext.set_clip_span(composition_id, item.id, .None)
         }
         .Shape => keep_motion(mut ext.shapes, composition_id, item.id, motion)
         .Text => keep_motion(mut ext.texts, composition_id, item.id, motion)
@@ -414,9 +420,10 @@ priv fn clip_pose(project: Project, composition_id: str, timeline: Timeline, kin
     let .Some(motion) = kept_motion(ext.clips, composition_id, clip.id) else { return still }
     let .Some(media) = project.media.get_view(clip.media_id) else { fail .MissingReference { kind: "smart_media", id: clip.media_id.clone() } }
     let (joined_in, joined_out) = joined_sides(timeline, composition_id, clip, effects, policy)
+    let clip_end = try { clip.timeline_in.checked_add(clip.duration)? } catch { te => fail .Time(te) }
     let (m_start, m_dur) = match ext.clip_span(composition_id, clip.id) {
-        .Some(sp) => (sp.start, try { sp.end.checked_sub(sp.start)? } catch { te => fail .Time(te) }),
-        .None => (clip.timeline_in, clip.duration),
+        .Some(sp) if clip.timeline_in >= sp.start && clip_end <= sp.end => (sp.start, try { sp.end.checked_sub(sp.start)? } catch { te => fail .Time(te) }),
+        _ => (clip.timeline_in, clip.duration),
     }
     .Some(pose_at(motion, Mover { start: m_start, duration: m_dur, rest: clip.transform, size: [media.width.to_f32(), media.height.to_f32()], solid: true, joined_in, joined_out }, timeline, t)?.under(view))
 }
