@@ -9,8 +9,13 @@ pub struct MediaToolOutcome {
     pub change: Option<Change> = .None,
 }
 
-fn commit_media(mut s: Session, tx: zonda.proto.Transaction) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
-    try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail EditError.Engine(move e) }
+/// Commits like every other edit ([[Desk.apply]]), and answers the project as it is then.
+fn Desk.commit_media(mut d: Desk, tx: zonda.proto.Transaction) -> (zonda.proto.DocumentDiff, zonda.doc.Project) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let before = d.open_project()?
+    let diff = d.apply(.Commit { tx: tx.clone() })?
+    // The change is made, also when the files can't be looked at now.
+    let after = if d.session is .Some(s) { s.store.project() } else { zonda.doc.load_project_dir(d.project) ?? before }
+    (diff, after)
 }
 
 /// Non-destructively imports a source media file into Smart Media and commits atomically
@@ -52,22 +57,15 @@ fn import_media_with_options(
     check_regular_source_lstat(source_path, "source_path")?
 
     d.open(canonical_dir)?
-    let staged: Option<StagedSource> = if move_from_cache {
-        let .Some(open) = d.session else { fail not_open() }
-        .Some(staged_source(d.project, source_path, open.store.project().media)?)
-    } else { .None }
-    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
-    let before = s.seen.clone()
+    let known = d.open_project()?.media
+    let staged: Option<StagedSource> = if move_from_cache { .Some(staged_source(d.project, source_path, known)?) } else { .None }
 
     let chosen_id = match media_id {
         .Some(id) => {
-            if s.store.project().media.contains(id) {
-                d.session = .Some(move s)
-                fail EditError.Engine(.DuplicateId { kind: "smart_media", id: id.clone() })
-            }
+            if known.contains(id) { fail d.explained([thing_key(["media", id.clone()])], EditError.Engine(.DuplicateId { kind: "smart_media", id: id.clone() })) }
             id.clone()
         }
-        .None => derive_media_id(source_path, s.store.project().media),
+        .None => derive_media_id(source_path, known),
     }
 
     let existing_assets_before = asset_files(d.project)
@@ -76,44 +74,20 @@ fn import_media_with_options(
     if move_from_cache { effective_options.is_ai_generated = true }
     // What is read is the very path that was checked and is removed.
     let from = if staged is .Some(source) { source.path.clone() } else { source_path.clone() }
-    let imported_res = try media_import.smart_media_import(d.project, from, chosen_id, effective_options)
-    let imported = match imported_res {
-        .Ok(m) => m,
-        .Err(err) => {
-            d.session = .Some(move s)
-            fail EditError.Media(err)
-        }
-    }
+    let imported = try { media_import.smart_media_import(d.project, from, chosen_id, effective_options)? } catch { e => fail EditError.Media(e) }
 
     let newly_created_asset = detect_newly_created_asset(d.project, imported, existing_assets_before)
-    let made = try commit_imported_smart_media(
-        d.project,
-        mut s.store,
-        imported,
-        newly_created_asset,
-        zonda.secrets.now_rfc3339(),
-    )
-    let kept = try s.wrote()
-    match made {
-        .Err(err) => {
-            if kept is .Ok(_) && s.seen == before { d.session = .Some(move s) }
-            fail err
-        }
-        .Ok(diff) => {
-            let project = s.store.project()
-            if kept is .Ok(_) { d.session = .Some(move s) }
-            let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
-            let (_, change) = Change.of(d.project, diff)?
-            let font = describe_imported_font(d.project, project, imported)
-            // It is in the Project already, so a file that can't be read again fails nothing.
-            let unsupported: Vec<str> = (try media_import.unsupported_features(d.project, imported)).ok() ?? []
-            let removed: Option<bool> = if staged is .Some(source) {
-                .Some(!(imported.storage is .PathReference) && source.discard())
-            } else { .None }
-            let json = import_media_json(d.project, imported, missing, diff, font, removed, unsupported)?
-            MediaToolOutcome { json, change: .Some(change) }
-        }
-    }
+    let (diff, project) = commit_imported_smart_media(mut d, imported, newly_created_asset)?
+    let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
+    let (_, change) = Change.of(d.project, diff)?
+    let font = describe_imported_font(d.project, project, imported)
+    // It is in the Project already, so a file that can't be read again fails nothing.
+    let unsupported: Vec<str> = (try media_import.unsupported_features(d.project, imported)).ok() ?? []
+    let removed: Option<bool> = if staged is .Some(source) {
+        .Some(!(imported.storage is .PathReference) && source.discard())
+    } else { .None }
+    let json = import_media_json(d.project, imported, missing, diff, font, removed, unsupported)?
+    MediaToolOutcome { json, change: .Some(change) }
 }
 
 /// Reports missing, broken, and path-referenced Smart Media records for a Project, and which AI media
@@ -152,62 +126,28 @@ pub fn relink_media_tool(
     check_regular_source_lstat(new_source_path, "new_source_path")?
 
     d.open(canonical_dir)?
-    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
-    let before = s.seen.clone()
-
-    let .Some(existing) = s.store.project().media.get_cloned(media_id) else {
-        d.session = .Some(move s)
-        fail EditError.Media(.MediaNotFound { media_id: media_id.clone() })
+    let .Some(existing) = d.open_project()?.media.get_cloned(media_id) else {
+        fail d.explained([thing_key(["media", media_id.clone()])], EditError.Media(.MediaNotFound { media_id: media_id.clone() }))
     }
 
-    let relinked = try media_import.relink_smart_media(
-        d.project,
-        existing,
-        new_source_path,
-        media_import.RelinkOptions { require_checksum_match: true },
-    )
-    let outcome = match relinked {
-        .Ok(o) => o,
-        .Err(err) => {
-            d.session = .Some(move s)
-            fail EditError.Media(err)
-        }
-    }
+    let outcome = try {
+        media_import.relink_smart_media(d.project, existing, new_source_path, media_import.RelinkOptions { require_checksum_match: true })?
+    } catch { e => fail d.explained([thing_key(["media", media_id.clone()])], EditError.Media(e)) }
 
-    let built = try zonda.proto.Transaction.single(
-        "Relink missing media `${outcome.media_id}`",
-        zonda.proto.Command.UpdateSmartMedia { media: outcome.media.clone() },
-    )
-    let tx = match built {
-        .Ok(t) => t,
-        .Err(err) => {
-            media_import.rollback_relinked_files([outcome], d.project)
-            d.session = .Some(move s)
-            fail EditError.Proto(err)
-        }
+    let made = try {
+        let tx = try {
+            zonda.proto.Transaction.single("Relink missing media `${outcome.media_id}`", zonda.proto.Command.UpdateSmartMedia { media: outcome.media.clone() })?
+        } catch { e => fail EditError.Proto(e) }
+        d.commit_media(tx)?
     }
-
-    let made = try commit_media(mut s, tx)
-    if made is .Err(_) {
-        media_import.rollback_relinked_files([outcome.clone()], d.project)
-    }
-    let kept = try s.wrote()
-    match made {
-        .Err(err) => {
-            if kept is .Ok(_) && s.seen == before { d.session = .Some(move s) }
-            fail err
-        }
-        .Ok(diff) => {
-            let project = s.store.project()
-            if kept is .Ok(_) { d.session = .Some(move s) }
-            let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
-            let base_revision = diff.base_revision
-            let revision = diff.revision
-            let (_, change) = Change.of(d.project, diff)?
-            let json = relink_media_json(d.project, [outcome], missing, base_revision, revision, .Some(diff))?
-            MediaToolOutcome { json, change: .Some(change) }
-        }
-    }
+    if made is .Err(_) { media_import.rollback_relinked_files([outcome.clone()], d.project) }
+    let (diff, project) = made?
+    let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
+    let base_revision = diff.base_revision
+    let revision = diff.revision
+    let (_, change) = Change.of(d.project, diff)?
+    let json = relink_media_json(d.project, [outcome], missing, base_revision, revision, .Some(diff))?
+    MediaToolOutcome { json, change: .Some(change) }
 }
 
 /// Consolidates external `PathReference` Smart Media assets into `<project>/assets/`
@@ -224,6 +164,8 @@ pub fn consolidate_media_tool(
     consolidate_media_ids(mut d, canonical_dir, media_ids, "media_id")?
 }
 
+priv fn is_path_reference(project: zonda.doc.Project, id: str) -> bool { project.media.get_view(id) is .Some(it) && it.storage is .PathReference }
+
 fn consolidate_media_ids(
     mut d: Desk,
     canonical_dir: str,
@@ -235,21 +177,18 @@ fn consolidate_media_ids(
     }
 
     d.open(canonical_dir)?
-    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
-    let before = s.seen.clone()
-
-    let report_res = try media_import.consolidate_project_media(d.project, s.store.project(), media_ids)
-    let report = match report_res {
+    let project = d.open_project()?
+    // Without names it is about every file outside the project.
+    let asked = if media_ids.is_empty() { [id.clone() for id in zonda.doc.sorted_keys(project.media) if is_path_reference(project, id)] } else { media_ids.clone() }
+    let looked = try media_import.consolidate_project_media(d.project, project, media_ids)
+    let report = match looked {
         .Ok(r) => r,
-        .Err(err) => {
-            d.session = .Some(move s)
-            fail EditError.Media(err)
-        }
+        .Err(e) => fail d.explained([thing_key(["media", id.clone()]) for id in asked], EditError.Media(e)),
     }
 
     if report.consolidated.is_empty() {
+        let .Some(s) = d.session else { fail not_open() }
         let rev = s.store.revision()
-        d.session = .Some(move s)
         let json = consolidate_media_json(d.project, [], report.already_local_count, rev, rev, .None)?
         return MediaToolOutcome { json }
     }
@@ -258,40 +197,15 @@ fn consolidate_media_ids(
     for entry in report.consolidated {
         commands.push(zonda.proto.Command.UpdateSmartMedia { media: entry.media.clone() })
     }
-    let built = try zonda.proto.Transaction.new("Consolidate media into project", move commands)
-    let tx = match built {
-        .Ok(t) => t,
-        .Err(err) => {
-            report.rollback_created_files(d.project)
-            d.session = .Some(move s)
-            fail EditError.Proto(err)
-        }
+    let made = try {
+        let tx = try { zonda.proto.Transaction.new("Consolidate media into project", move commands)? } catch { e => fail EditError.Proto(e) }
+        d.commit_media(tx)?
     }
-
-    let made = try commit_media(mut s, tx)
-    if made is .Err(_) {
-        report.rollback_created_files(d.project)
-    }
-    let kept = try s.wrote()
-    match made {
-        .Err(err) => {
-            if kept is .Ok(_) && s.seen == before { d.session = .Some(move s) }
-            fail err
-        }
-        .Ok(diff) => {
-            if kept is .Ok(_) { d.session = .Some(move s) }
-            let base_revision = diff.base_revision
-            let revision = diff.revision
-            let (_, change) = Change.of(d.project, diff)?
-            let json = consolidate_media_json(
-                d.project,
-                report.consolidated,
-                report.already_local_count,
-                base_revision,
-                revision,
-                .Some(diff),
-            )?
-            MediaToolOutcome { json, change: .Some(change) }
-        }
-    }
+    if made is .Err(_) { report.rollback_created_files(d.project) }
+    let (diff, _) = made?
+    let base_revision = diff.base_revision
+    let revision = diff.revision
+    let (_, change) = Change.of(d.project, diff)?
+    let json = consolidate_media_json(d.project, report.consolidated, report.already_local_count, base_revision, revision, .Some(diff))?
+    MediaToolOutcome { json, change: .Some(change) }
 }

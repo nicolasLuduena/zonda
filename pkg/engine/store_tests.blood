@@ -88,6 +88,36 @@ priv fn split_cmd(
     }
 }
 
+test "a staged change is made only when it is accepted" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_engine_staged_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let _ = zonda.doc.save_project_dir(dir, make_store_timed_project()?)?
+        let store = ProjectStore.open(dir)?
+        let title = zonda.proto.Transaction { label: "Title", commands: [zonda.proto.Command.SetProjectTitle { title: "Staged" }] }
+        let before = std.sys.Fs.read_text("${dir}/zonda.json")?
+        let let_go = store.stage_commit(title, "2026-12-15T10:00:01Z")?
+        assert let_go.project().title == "Staged" && let_go.copy_docs().is_empty()
+        assert store.project().title == "Store Acceptance" && store.revision() == 0 && !store.can_undo()
+        assert std.sys.Fs.read_text("${dir}/zonda.json")? == before && !std.sys.Fs.exists("${dir}/.zonda/undo_history.json")?
+
+        let diff = store.accept(store.stage_commit(title, "2026-12-15T10:00:01Z")?)?
+        assert diff.revision == 1 && store.project().title == "Staged" && store.can_undo()
+        assert store.stage_undo()?.project().title == "Store Acceptance" && store.project().title == "Staged"
+        let _ = store.accept(store.stage_undo()?)?
+        assert store.project().title == "Store Acceptance" && store.stage_redo()?.project().title == "Staged"
+        assert zonda.doc.load_project_dir(dir)?.title == "Store Acceptance"
+
+        // What was staged before another change would take that back.
+        let late = store.stage_commit(title, "2026-12-15T10:00:02Z")?
+        let at = store.revision()
+        let _ = store.commit(zonda.proto.Transaction { label: "Other", commands: [zonda.proto.Command.SetProjectTitle { title: "Other" }] }, "2026-12-15T10:00:03Z")?
+        assert (try store.accept(move late)) is .Err(.StagedElsewhere { staged, current }) && staged == at && current == at + 1
+        assert store.project().title == "Other" && zonda.doc.load_project_dir(dir)?.title == "Other" && store.revision() == at + 1
+    }
+}
+
 test "invalid command in multi-command transaction rolls back atomically in memory and on disk" {
     provide { std.sys.Host } {
         let td = test_temp_dir("zonda_store")?

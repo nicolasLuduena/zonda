@@ -150,15 +150,27 @@ enum Accepted {
 const MAX_COMMIT_TRIES: u64 = 5
 
 /// Fails only when the project surely did not change.
-fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<ProbedVideo>, secrets: Vec<str>, own: OwnDoor) -> Accepted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { JobError } {
+fn send_commit(job: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<ProbedVideo>, secrets: Vec<str>, own: OwnDoor) -> Accepted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { JobError } {
     let now = zonda.secrets.now_rfc3339()
     let refused: Option<(str, JobError)> = .None
     let tries: u64 = 0
+    // An agent's job that was to go into a layer or a timeline still brings its asset when others changed that meanwhile.
+    let set_aside = job.set_aside()
+    let spec = job.clone()
     loop {
         // Where the asset goes depends on the project, which others may edit until the change is made.
         let project = load_job_project(spec.project_dir)?
         let read = provenance_of(project)?
-        let placing = use_media(spec, project, media, video, secrets)?
+        if set_aside is .Some(alone) && !spec.may_replace(project) { spec = alone.clone() }
+        let placed = try use_media(spec, project, media, video, secrets)
+        let placing = match move placed {
+            .Ok(it) => it,
+            .Err(e) => {
+                let .Some(alone) = set_aside else { fail e }
+                spec = alone.clone()
+                use_media(spec, project, media, video, secrets)?
+            }
+        }
         let body = commit_body(spec, media, read, placing, secrets, now)?
         // The same change on the same project would only be refused again.
         if refused is .Some((before, e)) && (body == before || tries == MAX_COMMIT_TRIES) { fail e }
@@ -169,7 +181,10 @@ fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<Pr
                 restore_provenance(spec.project_dir, provenance_changes(read, replaced ?? read), own)
                 return .Yes { made: placing.made.at_revision(revision) }
             }
-            .Refused(e) => refused = .Some((body, e)),
+            .Refused(e) => {
+                if set_aside is .Some(alone) && e.status == 409 && e.message.starts_with(CONFLICT) { spec = alone.clone() }
+                refused = .Some((body, e))
+            }
             .Lost { reason } => {
                 // It may have changed the project all the same. The project itself knows.
                 let after = load_job_project(spec.project_dir) ?? return .Unknown { reason }
@@ -189,8 +204,9 @@ enum Posted {
 }
 
 /// Has the transaction in `body` carried out for the user, or for the agent with the token `agent`,
-/// so that the change is part of its turn in the chat. When that chat is over, the change is still
-/// made: the job was allowed when it started.
+/// so that the change is part of its turn in the chat, and is refused when it would change a layer or a
+/// timeline that others changed since the agent last saw it. When that chat is over, the change is still made
+/// if that is as it was when the job started.
 fn post_change(body: str, agent: str, own: OwnDoor) -> Posted needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let sent = try own.post("/v1/projects/tx", body, COMMIT_MS, agent)
     match move sent {
@@ -297,15 +313,28 @@ fn commit_body(spec: MediaJobSpec, media: zonda.doc.SmartMedia, record: zonda.to
     })
     let commands: Vec<zonda.proto.Command> = [.AddSmartMedia { media: media.clone() }, record_command(added)?]
     for command in placing.commands { commands.push(command.clone()) }
-    tx_body(spec.project_dir, placing.label, commands)?
+    // What is only added changes nothing that others could have changed.
+    let says: Vec<(str, str)> = []
+    if spec.agent != "" && placing.commands.any(|c| job_change(c) is .Some(_)) {
+        if spec.target is .Some(it) {
+            says.push((JOB_TARGET.clone(), it.key.clone()))
+            says.push((JOB_TARGET_SHA256.clone(), it.sha256.clone()))
+        }
+        if spec.media_id is .Some(id) && spec.source_sha256 != "" {
+            says.push((JOB_SOURCE.clone(), id.clone()))
+            says.push((JOB_SOURCE_SHA256.clone(), spec.source_sha256.clone()))
+        }
+    }
+    tx_body(spec.project_dir, placing.label, commands, says)?
 }
 
-fn tx_body(project_dir: str, label: str, move commands: Vec<zonda.proto.Command>) -> str fails { JobError } {
+fn tx_body(project_dir: str, label: str, move commands: Vec<zonda.proto.Command>, says: Vec<(str, str)> = []) -> str fails { JobError } {
     try {
         let tx = zonda.proto.Transaction.new(label, move commands)?
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("project_dir", project_dir)
+        for (name, text) in says { w.field_str(name, text) }
         w.key("transaction")
         w.begin_object()
         w.field_str("label", tx.label)

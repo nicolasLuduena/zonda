@@ -83,14 +83,50 @@ pub fn ProjectStore.undo_stack(store: ProjectStore) -> Vec<HistoryEntry> { store
 
 pub fn ProjectStore.redo_stack(store: ProjectStore) -> Vec<HistoryEntry> { store.bus.redo_stack() }
 
+/// A change worked out in full on a copy of the store: what it would leave, before anything is written.
+/// [[ProjectStore.accept]] makes it. Whoever lets it go instead has changed nothing.
+pub struct StagedChange {
+    bus: CommandBus
+    diff: zonda.proto.DocumentDiff
+    min_undo_entries: u64
+    transcript_restores: Vec<RemovedTranscriptRestore>
+}
+
+pub fn StagedChange.project(change: StagedChange) -> zonda.doc.Project { change.bus.project() }
+
+/// Every Copy Doc's content by its path, as the change would leave them.
+pub fn StagedChange.copy_docs(change: StagedChange) -> Map<str, str> { change.bus.copy_docs() }
+
+/// Every loaded transcript by its id, as the change would leave them.
+pub fn StagedChange.transcript_docs(change: StagedChange) -> Map<str, zonda.doc.TranscriptDocument> { change.bus.transcript_docs() }
+
 /// Atomically commits `tx` and persists `zonda.json`, the changed `docs/**/*.md` and transcripts and `.zonda/undo_history.json`.
 pub fn ProjectStore.commit(
     mut store: ProjectStore,
     tx: zonda.proto.Transaction,
     timestamp: str,
 ) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
-    let (staged, diff) = store.stage(store.bus.clone(), tx, timestamp)?
-    store.persist_and_swap(move staged, 1, [])?
+    store.accept(store.stage_commit(tx, timestamp)?)?
+}
+
+/// The first half of [[ProjectStore.commit]].
+pub fn ProjectStore.stage_commit(
+    store: ProjectStore,
+    tx: zonda.proto.Transaction,
+    timestamp: str,
+) -> StagedChange needs { std.sys.Fs } fails { EngineError } {
+    let (bus, diff) = store.stage(store.bus.clone(), tx, timestamp)?
+    StagedChange { bus: move bus, diff: move diff, min_undo_entries: 1, transcript_restores: [] }
+}
+
+/// Writes a staged change, atomically. One that was staged before the store last changed is refused.
+pub fn ProjectStore.accept(
+    mut store: ProjectStore,
+    move change: StagedChange,
+) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
+    let StagedChange { bus, diff, min_undo_entries, transcript_restores } = move change
+    if diff.base_revision != store.revision() { fail .StagedElsewhere { staged: diff.base_revision, current: store.revision() } }
+    store.persist_and_swap(move bus, min_undo_entries, transcript_restores)?
     diff
 }
 
@@ -130,16 +166,25 @@ priv fn ProjectStore.stage(
 pub fn ProjectStore.undo(
     mut store: ProjectStore,
 ) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
+    store.accept(store.stage_undo()?)?
+}
+
+/// The first half of [[ProjectStore.undo]].
+pub fn ProjectStore.stage_undo(store: ProjectStore) -> StagedChange fails { EngineError } {
     let staged = store.bus.clone()
     let (diff, restores) = staged.undo_with_removed_transcripts()?
-    store.persist_and_swap(move staged, 0, restores)?
-    diff
+    StagedChange { bus: move staged, diff: move diff, min_undo_entries: 0, transcript_restores: move restores }
 }
 
 /// Atomically redoes the latest undone Transaction and persists `zonda.json` and history.
 pub fn ProjectStore.redo(
     mut store: ProjectStore,
 ) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EngineError } {
+    store.accept(store.stage_redo()?)?
+}
+
+/// The first half of [[ProjectStore.redo]].
+pub fn ProjectStore.stage_redo(store: ProjectStore) -> StagedChange needs { std.sys.Fs } fails { EngineError } {
     let staged = store.bus.clone()
     let redo_stack = staged.redo_stack()
     if !redo_stack.is_empty() {
@@ -147,8 +192,7 @@ pub fn ProjectStore.redo(
         preload_transcripts_for_redo(store.project_dir, mut staged, forward_ops, store.limits)?
     }
     let diff = staged.redo()?
-    store.persist_and_swap(move staged, 1, [])?
-    diff
+    StagedChange { bus: move staged, diff: move diff, min_undo_entries: 1, transcript_restores: [] }
 }
 
 /// [[CommandBus.refresh_media]], and the project on disk with it.

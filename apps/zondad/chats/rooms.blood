@@ -48,6 +48,8 @@ struct TurnChanges {
     before: Option<Session> = .None,
     /// The snapshot of that state, once a call did change something.
     snapshot: str = "",
+    /// How many revisions the calls made.
+    own: u64 = 0,
 }
 
 struct Room {
@@ -82,12 +84,14 @@ struct Room {
 linear struct Bell { room: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
 
 /// The token one agent uses for Zonda's tools, which work on its own project only.
-struct Seat { digest: [u8; 32], room: u64, project: str, thread: str }
+struct Seat { digest: [u8; 32], room: u64, project: str, thread: str, sight: Sight }
 
 linear struct Chats {
     rooms: Vec<Room>,
     bells: Vec<Bell>,
     seats: Vec<Seat>,
+    /// What changed in the projects of the seats (`edit/seen.blood`).
+    logs: Vec<ChangeLog>,
     /// The chat files somebody reads and writes right now.
     files: Vec<str>,
     /// Clients whose requests are being worked on, and those of them that have gone.
@@ -107,7 +111,7 @@ linear struct Chats {
 }
 
 fn Chats.new() -> Chats {
-    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], files: [], asking: [], left: [], secrets: [], secrets_gen: 0, names: [], rooms_so_far: 0, deleting: [], clearing: [], closed: false }
+    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], logs: [], files: [], asking: [], left: [], secrets: [], secrets_gen: 0, names: [], rooms_so_far: 0, deleting: [], clearing: [], closed: false }
 }
 
 fn Chats.release(move c: Chats) {
@@ -541,7 +545,11 @@ fn Chats.seat(mut c: Chats, id: u64, token: str) -> bool {
     let .Some(i) = c.at(id) else { return false }
     if c.rooms[i].detached || c.rooms[i].closing { return false }
     c.revoke(id)
-    c.seats.push(Seat { digest: std.crypto.sha256(std.bytes.of_str(token)), room: id, project: c.rooms[i].project.clone(), thread: c.rooms[i].thread.clone() })
+    let now = c.log_for(c.rooms[i].project.clone())
+    c.seats.push(Seat {
+        digest: std.crypto.sha256(std.bytes.of_str(token)), room: id, project: c.rooms[i].project.clone(), thread: c.rooms[i].thread.clone(),
+        sight: Sight { since: now },
+    })
     true
 }
 
@@ -550,6 +558,7 @@ fn Chats.revoke(mut c: Chats, id: u64) {
     while i < c.seats.len() {
         if c.seats[i].room == id { let _ = c.seats.swap_remove(i) ?? return } else { i += 1 }
     }
+    c.prune_logs()
 }
 
 /// The room, project and thread that `token` belongs to.

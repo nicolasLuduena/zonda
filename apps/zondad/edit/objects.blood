@@ -1,0 +1,424 @@
+/// A project taken apart into the smallest things that a command edits: a layer, a page, a clip, a timed layer, a
+/// track, a variable, a Copy Doc and so on. Comparing two states thing by thing tells what an edit touches without a
+/// rule for each command, so undo, presets and commands that shift other things need none either (`edit/seen.blood`).
+namespace zondad
+
+/// One thing as it is.
+struct Thing {
+    /// Its JSON, without the things in it. `""` when there is only something kept `beside` it.
+    main: str = "",
+    /// What `ext` says of it, such as a clip's movement, by what that is.
+    beside: Map<str, str> = Map.new(),
+    /// The Variables that a layer's properties are bound to, by property.
+    bound: Map<str, str> = Map.new(),
+}
+
+/// Things by [[thing_key]].
+struct Things {
+    all: Map<str, Thing> = Map.new(),
+    /// The IDs of what stands in an order, by the key of that order.
+    orders: Map<str, Vec<str>> = Map.new(),
+}
+
+/// What an edit does to a thing.
+@derive(Copy, Eq, Show)
+enum TouchKind {
+    Added,
+    Removed,
+    Changed,
+    /// Something came into this order or left it. What stays has kept its order.
+    Listed,
+    /// It is the same, but others go before it now that didn't, or the other way round.
+    Shifted,
+}
+
+/// `main`, `beside` and `bound` say which parts of the [[Thing]] differ.
+struct Touch { key: str, kind: TouchKind, main: bool = true, beside: bool = false, bound: bool = false }
+
+/// The name of a thing that no other has: its kind and the IDs that lead to it, as JSON.
+fn thing_key(parts: Vec<str>) -> str { std.json.encode(parts) }
+
+/// What [[thing_key]] was made of.
+fn key_parts(key: str) -> Vec<str> { std.json.decode<Vec<str>>(key) ?? [] }
+
+fn Things.put(mut t: Things, parts: Vec<str>, main: str) {
+    let key = thing_key(parts)
+    let thing = t.all.remove(key) ?? Thing {}
+    thing.main = main.clone()
+    t.all.insert(key, thing)
+}
+
+fn Things.put_beside(mut t: Things, parts: Vec<str>, name: str, text: str) {
+    let key = thing_key(parts)
+    let thing = t.all.remove(key) ?? Thing {}
+    thing.beside.insert(name.clone(), text.clone())
+    t.all.insert(key, thing)
+}
+
+priv fn Things.put_bound(mut t: Things, parts: Vec<str>, property: str, variable: str) {
+    let key = thing_key(parts)
+    let thing = t.all.remove(key) ?? Thing {}
+    thing.bound.insert(property.clone(), quoted(variable))
+    t.all.insert(key, thing)
+}
+
+fn Things.put_order(mut t: Things, parts: Vec<str>, ids: Vec<str>) {
+    let key = thing_key(parts)
+    t.all.insert(key.clone(), Thing { main: std.json.encode(ids) })
+    t.orders.insert(key, ids.clone())
+}
+
+/// Everything that can be edited: the document, what its Copy Docs say, and the transcripts that are loaded.
+struct Contents { project: zonda.doc.Project, docs: Map<str, str>, transcripts: Map<str, zonda.doc.TranscriptDocument> = Map.new() }
+
+fn Session.contents(s: Session) -> Contents { Contents { project: s.store.project(), docs: s.store.copy_docs(), transcripts: s.store.transcript_docs() } }
+
+/// Every thing there is.
+fn all_things(c: Contents) -> Things {
+    let project = c.project
+    let nothing = zonda.doc.Project {
+        schema_version: project.schema_version, title: "", created_at: "", updated_at: "", media: Map.new(), transcripts: Map.new(),
+        variables: Map.new(), variable_bindings: [], compositions: Map.new(), audio_tracks: Map.new(), timed_shapes: Map.new(),
+        deliverables: Map.new(), ext: Map.new(),
+    }
+    things_beside(c, Contents { project: nothing, docs: Map.new() })
+}
+
+/// The things in `here`, but for those in parts that `other` has just the same.
+fn things_beside(here: Contents, other: Contents) -> Things {
+    let t = Things {}
+    if here.project.title != other.project.title { t.put(["project"], "{\"title\":${quoted(here.project.title)}}") }
+    for id in here.project.compositions.keys_view() {
+        let .Some(c) = here.project.compositions.get_view(id) else { continue }
+        if other.project.compositions.get_view(id) is .Some(there) && there == c { continue }
+        t.put_composition(c, other.project.compositions.lookup(id))
+    }
+    for id in here.project.audio_tracks.keys_view() {
+        let tracks = here.project.audio_tracks.lookup(id) ?? []
+        if (other.project.audio_tracks.lookup(id) ?? []) == tracks { continue }
+        t.put_order(["audio_track_order", id.clone()], [one.id.clone() for one in tracks])
+        for track in tracks { t.put_audio_track(id, track) }
+    }
+    for id in here.project.timed_shapes.keys_view() {
+        let shapes = here.project.timed_shapes.lookup(id) ?? []
+        if (other.project.timed_shapes.lookup(id) ?? []) == shapes { continue }
+        t.put_order(["timed_shape_order", id.clone()], [one.id.clone() for one in shapes])
+        for shape in shapes {
+            let w = std.json.Writer.new()
+            zonda.doc.write_timed_shape_layer(shape, mut w)
+            t.put(["timed_shape", id.clone(), shape.id.clone()], w.finish())
+        }
+    }
+    for id in here.project.timed_texts.keys_view() {
+        let texts = here.project.timed_texts.lookup(id) ?? []
+        if (other.project.timed_texts.lookup(id) ?? []) == texts { continue }
+        t.put_order(["timed_text_order", id.clone()], [one.id.clone() for one in texts])
+        for text in texts {
+            let w = std.json.Writer.new()
+            zonda.doc.write_timed_text_layer(text, mut w)
+            t.put(["timed_text", id.clone(), text.id.clone()], w.finish())
+        }
+    }
+    for id in here.project.variables.keys_view() {
+        let .Some(it) = here.project.variables.get_view(id) else { continue }
+        if other.project.variables.get_view(id) is .Some(there) && there == it { continue }
+        let w = std.json.Writer.new()
+        let written = try zonda.doc.write_variable(it, mut w)
+        t.put(["variable", id.clone()], if written is .Ok(_) { w.finish() } else { quoted(std.text.show(it.value)) })
+    }
+    for id in here.project.deliverables.keys_view() {
+        let .Some(it) = here.project.deliverables.get_cloned(id) else { continue }
+        if other.project.deliverables.get_view(id) is .Some(there) && there == it { continue }
+        let bare = it.clone()
+        bare.copy_docs = []
+        let w = std.json.Writer.new()
+        zonda.doc.write_deliverable(bare, mut w)
+        t.put(["deliverable", id.clone()], w.finish())
+        for doc in it.copy_docs {
+            let w = std.json.Writer.new()
+            zonda.doc.write_copy_doc(doc, mut w)
+            t.put(["copy_doc_attachment", id.clone(), doc.id.clone()], w.finish())
+        }
+    }
+    for id in here.project.media.keys_view() {
+        let .Some(it) = here.project.media.get_view(id) else { continue }
+        if other.project.media.get_view(id) is .Some(there) && there == it { continue }
+        let w = std.json.Writer.new()
+        zonda.doc.write_smart_media(it, mut w)
+        t.put(["media", id.clone()], w.finish())
+    }
+    for id in here.project.transcripts.keys_view() {
+        let .Some(it) = here.project.transcripts.get_view(id) else { continue }
+        if other.project.transcripts.get_view(id) is .Some(there) && there == it { continue }
+        let w = std.json.Writer.new()
+        zonda.doc.write_transcript_asset(it, mut w)
+        t.put(["transcript", id.clone()], w.finish())
+    }
+    if here.project.variable_bindings != other.project.variable_bindings {
+        for b in here.project.variable_bindings {
+            t.put_bound(["layer", b.composition_id.clone(), b.page_id.clone(), b.layer_id.clone()], "variable for ${b.property.as_str()}", b.variable_id.raw)
+        }
+    }
+    for name in here.project.ext.keys_view() {
+        let raw = here.project.ext.lookup(name) ?? ""
+        if !other.project.ext.contains(name) || (other.project.ext.lookup(name) ?? "") != raw { t.put_ext(name, raw) }
+    }
+    for path in here.docs.keys_view() {
+        let content = here.docs.lookup(path) ?? ""
+        if !other.docs.contains(path) || (other.docs.lookup(path) ?? "") != content { t.put(["copy_doc", path.clone()], quoted(content)) }
+    }
+    for id in here.transcripts.keys_view() {
+        let .Some(it) = here.transcripts.get_view(id) else { continue }
+        if other.transcripts.get_view(id) is .Some(same) && same == it { continue }
+        let w = std.json.Writer.new()
+        zonda.doc.write_transcript_document(it, mut w)
+        t.put(["transcript_doc", id.clone()], w.finish())
+    }
+    t
+}
+
+/// `json` without its member `name`, a list that was emptied because what was in it are things of their own. In text
+/// of the document the quotes would be escaped.
+priv fn without_empty(json: str, name: str) -> str { json.replace(",\"${name}\":[]", "").replace("\"${name}\":[],", "").replace("\"${name}\":[]", "") }
+
+/// The JSON object `json`, which has members, with one more in front.
+priv fn with_track(json: str, track: str) -> str { "{\"track_id\":${quoted(track)},${json[1..json.len()]}" }
+
+priv fn Things.put_composition(mut t: Things, c: zonda.doc.Composition, there: Option<zonda.doc.Composition>) {
+    let bare = c.clone()
+    let inside = match c.body {
+        .Static { pages } => {
+            bare.body = .Static { pages: [] }
+            t.put_order(["page_order", c.id.clone()], [p.id.clone() for p in pages])
+            let old = if there is .Some(o) { o.pages() } else { [] }
+            for page in pages { if !old.contains(page) { t.put_page(c.id, page) } }
+            "pages"
+        }
+        .Timed { timeline } => {
+            let empty = timeline.clone()
+            empty.tracks = []
+            bare.body = .Timed { timeline: empty }
+            t.put_order(["track_order", c.id.clone()], [one.id.clone() for one in timeline.tracks])
+            // A clip can go from one track to another, so all of them are looked at together.
+            for track in timeline.tracks { t.put_track(c.id, track) }
+            "tracks"
+        }
+    }
+    let w = std.json.Writer.new()
+    zonda.doc.write_composition(bare, mut w)
+    t.put(["composition", c.id.clone()], without_empty(w.finish(), inside))
+}
+
+priv fn Things.put_page(mut t: Things, composition: str, page: zonda.doc.Page) {
+    let bare = page.clone()
+    bare.layers = []
+    let w = std.json.Writer.new()
+    zonda.doc.write_page(bare, mut w)
+    t.put(["page", composition.clone(), page.id.clone()], without_empty(w.finish(), "layers"))
+    t.put_order(["layer_order", composition.clone(), page.id.clone()], [l.id.clone() for l in page.layers])
+    for layer in page.layers {
+        let w = std.json.Writer.new()
+        zonda.doc.write_layer(layer, mut w)
+        t.put(["layer", composition.clone(), page.id.clone(), layer.id.clone()], w.finish())
+    }
+}
+
+priv fn Things.put_track(mut t: Things, composition: str, track: zonda.doc.Track) {
+    let bare = track.clone()
+    bare.clips = []
+    let w = std.json.Writer.new()
+    zonda.doc.write_track(bare, mut w)
+    t.put(["track", composition.clone(), track.id.clone()], without_empty(w.finish(), "clips"))
+    for clip in track.clips {
+        let w = std.json.Writer.new()
+        zonda.doc.write_clip(clip, mut w)
+        t.put(["clip", composition.clone(), clip.id.clone()], with_track(w.finish(), track.id))
+    }
+}
+
+priv fn Things.put_audio_track(mut t: Things, composition: str, track: zonda.doc.AudioTrack) {
+    let bare = track.clone()
+    bare.clips = []
+    let w = std.json.Writer.new()
+    zonda.doc.write_audio_track(bare, mut w)
+    t.put(["audio_track", composition.clone(), track.id.clone()], without_empty(w.finish(), "clips"))
+    for clip in track.clips {
+        let w = std.json.Writer.new()
+        zonda.doc.write_audio_clip(clip, mut w)
+        t.put(["audio_clip", composition.clone(), clip.id.clone()], with_track(w.finish(), track.id))
+    }
+}
+
+// ---- Extensions ----
+
+/// How deep a value of an extension lies that counts as one thing, where nothing else is known of it.
+const EXT_DEPTH: u64 = 3
+/// Names in an extension may be of any length. From here on they are kept as a checksum.
+const MAX_EXT_PATH_BYTES: u64 = 512
+
+const EXT_CHECKSUM: str = "sha256:"
+
+/// A short name for `text`. What looks like one already gets one too, so no two have the same.
+priv fn ext_checksum(text: str) -> str { "${EXT_CHECKSUM}${zonda.doc.sha256_bytes(std.bytes.of_str(text))}" }
+
+/// The name of an extension in the key of a thing.
+fn ext_name(name: str) -> str { if name.len() > MAX_EXT_PATH_BYTES || name.starts_with(EXT_CHECKSUM) { ext_checksum(name) } else { name.clone() } }
+
+/// The entries of an extension. Those about a clip, a layer or a composition belong to that.
+priv fn Things.put_ext(mut t: Things, name: str, raw: str) {
+    let read = try zonda.acp.parse_json_strict(raw)
+    match move read {
+        .Ok(value) => t.put_ext_value(name, [], value),
+        .Err(_) => t.put(["ext", ext_name(name)], quoted(raw)),
+    }
+}
+
+priv fn Things.put_ext_value(mut t: Things, name: str, path: Vec<str>, value: std.json.Value) {
+    // It comes and goes with the entries, and says nothing about them.
+    if path.len() == 1 && path[0] == "schema_version" { return }
+    let depth = if path.is_empty() { EXT_DEPTH } else { ext_depth(name, path[0]) }
+    if value is .Object { keys, values } && path.len() < depth {
+        for i in 0..keys.len() {
+            let deeper = path.clone()
+            deeper.push(keys[i].clone())
+            t.put_ext_value(name, deeper, values[i])
+        }
+        return
+    }
+    let text = zonda.acp.encode_json_value_canonical(value)
+    if name == zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE && path.len() == 2 && path[0] == "transitions" && value is .List { items } {
+        for i in 0..items.len() {
+            let one = items[i]
+            for end in ["from_clip_id", "to_clip_id"] {
+                t.put_beside(["clip", path[1].clone(), json_text_in(one, end)], "transition ${json_text_in(one, "id")}", zonda.acp.encode_json_value_canonical(one))
+            }
+        }
+        return
+    }
+    if ext_owner(name, path) is .Some((owner, what)) { t.put_beside(owner, what, text); return }
+    let parts: Vec<str> = ["ext", ext_name(name)]
+    let size: u64 = 0
+    for one in path { size += one.len() }
+    if size > MAX_EXT_PATH_BYTES || (path.len() == 1 && path[0].starts_with(EXT_CHECKSUM)) { parts.push(ext_checksum(thing_key(path))) }
+    else { for one in path { parts.push(one.clone()) } }
+    t.put(parts, text)
+}
+
+/// How deep the entries of part `first` of an extension lie.
+priv fn ext_depth(name: str, first: str) -> u64 {
+    if name == zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE { return if first == "clip_filters" || first == "layer_filters" { 4 } else { 2 } }
+    if name == zonda.doc.SOUND_EXT_NAMESPACE || (name == zonda.doc.CAMERA_EXT_NAMESPACE && first == "films") { return 2 }
+    EXT_DEPTH
+}
+
+/// What an entry of one of Zonda's own extensions is about, and what it says of it.
+priv fn ext_owner(name: str, path: Vec<str>) -> Option<(Vec<str>, str)> {
+    if path.len() < 2 { return .None }
+    let composition = path[1].clone()
+    if name == zonda.doc.SOUND_EXT_NAMESPACE && path[0] == "compositions" { return .Some((["composition", composition], "sound")) }
+    if name == zonda.doc.CAMERA_EXT_NAMESPACE && path[0] == "films" { return .Some((["composition", composition], "camera")) }
+    if path.len() < 3 { return .None }
+    if name == zonda.doc.CAMERA_EXT_NAMESPACE && path[0] == "clips" { return .Some((["clip", composition, path[2].clone()], "camera")) }
+    if name == zonda.doc.CAPTION_STYLE_EXT_NAMESPACE && path[0] == "tracks" { return .Some((["track", composition, path[2].clone()], "caption style")) }
+    if name == zonda.doc.MOTION_EXT_NAMESPACE {
+        let kind = match path[0] { "clips" => "clip", "shapes" => "timed_shape", "texts" => "timed_text", _ => return .None }
+        return .Some(([kind, composition, path[2].clone()], "motion"))
+    }
+    if path.len() < 4 || name != zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE { return .None }
+    match path[0] {
+        "clip_filters" => .Some((["clip", composition, path[3].clone()], "filters")),
+        "layer_filters" => .Some((["layer", composition, path[2].clone(), path[3].clone()], "filters")),
+        _ => .None,
+    }
+}
+
+fn json_member(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = value else { return .None }
+    for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } }
+    .None
+}
+
+/// The text of member `name` of an object, or `""`.
+fn json_text_in(value: std.json.Value, name: str) -> str { if json_member(value, name) is .Some(.Str { value: text }) { text } else { "" } }
+
+/// A checksum of a thing and all that is said of it, or `""` when it isn't there.
+fn thing_sha256(project: zonda.doc.Project, key: str) -> str {
+    let .Some(it) = all_things(Contents { project: project.clone(), docs: Map.new() }).all.get_cloned(key) else { return "" }
+    let parts: Vec<str> = [it.main]
+    for (group, said) in [("beside", it.beside), ("bound", it.bound)] {
+        for name in zonda.doc.sorted_keys(said) {
+            parts.push(group.clone())
+            parts.push(name.clone())
+            parts.push(said.lookup(name) ?? "")
+        }
+    }
+    zonda.doc.sha256_bytes(std.bytes.of_str(thing_key(parts)))
+}
+
+// ---- Two states ----
+
+/// What it takes to get from the things of `old` to those of `new`, which leave out the same parts.
+fn touched(old: Things, new: Things) -> Vec<Touch> {
+    let out: Vec<Touch> = []
+    for key in new.all.keys_view() {
+        let .Some(now) = new.all.get_view(key) else { continue }
+        let .Some(was) = old.all.get_view(key) else {
+            // An order comes with its first item, and what is only said beside something is a change of that.
+            let kind: TouchKind = if new.orders.contains(key) && !lone_order(key, new, old) { .Listed } else if now.main == "" { .Changed } else { .Added }
+            out.push(Touch { key: key.clone(), kind, main: now.main != "", beside: !now.beside.is_empty(), bound: !now.bound.is_empty() })
+            continue
+        }
+        if new.orders.get_view(key) is .Some(after) && old.orders.get_view(key) is .Some(before) {
+            if before != after { touch_order(key, before, after, mut out) }
+            continue
+        }
+        let (main, beside, bound) = (was.main != now.main, was.beside != now.beside, was.bound != now.bound)
+        if !main && !beside && !bound { continue }
+        let kind: TouchKind = if was.main == "" && now.main != "" { .Added } else if was.main != "" && now.main == "" { .Removed } else { .Changed }
+        out.push(Touch { key: key.clone(), kind, main, beside, bound })
+    }
+    for key in old.all.keys_view() {
+        let .Some(was) = old.all.get_view(key) else { continue }
+        if new.all.contains(key) { continue }
+        let kind: TouchKind = if old.orders.contains(key) && !lone_order(key, old, new) { .Listed } else if was.main == "" { .Changed } else { .Removed }
+        out.push(Touch { key: key.clone(), kind, main: was.main != "", beside: !was.beside.is_empty(), bound: !was.bound.is_empty() })
+    }
+    out
+}
+
+/// Whether an order that only `here` has is there because what it is in is only `here`, too. Otherwise its last item
+/// went, or its first one came.
+priv fn lone_order(key: str, here: Things, there: Things) -> bool {
+    let parts = key_parts(key)
+    if parts.len() < 2 { return true }
+    let owner = if parts[0] == "layer_order" && parts.len() > 2 { thing_key(["page", parts[1].clone(), parts[2].clone()]) } else { thing_key(["composition", parts[1].clone()]) }
+    here.all.contains(owner) && !there.all.contains(owner)
+}
+
+/// What another order does to the order itself and to what stands in it. An item is shifted when any other has gone
+/// to its other side, also when it is still the third of five.
+priv fn touch_order(key: str, before: Vec<str>, after: Vec<str>, mut out: Vec<Touch>) {
+    let ranks: Map<str, u64> = Map.new()
+    for i in 0..before.len() { ranks.insert(before[i].clone(), i) }
+    let stands = [id.clone() for id in after if ranks.contains(id)]
+    let was = [ranks.lookup(id) ?? 0 for id in stands]
+    let shifted = [false for _ in stands]
+    let top: u64 = 0
+    for i in 0..was.len() { if was[i] < top { shifted[i] = true } else { top = was[i] } }
+    let low = before.len()
+    for i in 0..was.len() {
+        let k = was.len() - 1 - i
+        if was[k] > low { shifted[k] = true } else { low = was[k] }
+    }
+    out.push(Touch { key: key.clone(), kind: if shifted.contains(true) { .Changed } else { .Listed } })
+    let parts = key_parts(key)
+    if parts.is_empty() { return }
+    let kind = parts[0].replace("_order", "")
+    for i in 0..stands.len() {
+        if !shifted[i] { continue }
+        let one: Vec<str> = [kind.clone()]
+        for at in 1..parts.len() { one.push(parts[at].clone()) }
+        one.push(stands[i].clone())
+        out.push(Touch { key: thing_key(one), kind: .Shifted })
+    }
+}

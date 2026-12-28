@@ -44,15 +44,15 @@ fn work_edits(
     loop {
         let job = jobs.recv() ?? return
         let EditJob { project, session, work } = move job
-        let desk = Desk { project: project.clone(), session: move session }
-        // The chat room whose turn the change belongs to.
-        let room = work.room(chats)
+        let WatchedWork { room, watch, job, late } = chats.with { mut c => c.start_work(project, work) }
+        let desk = Desk { project: project.clone(), session: move session, watch: move watch, job }
         if work.transcribes() && work.heard is .None {
             // Listening to the audio takes long, so nobody waits for it here (`transcripts/listen.blood`).
             let during = chats.with({ mut c => c.live_turn(room) }) ?? ""
             let who = work.who
             let turn = work.turn
             let planned = try desk.plan_transcription(work, during, plugin_cache)
+            desk.settle(chats, project, false)
             let Desk { session: kept, reread, .. } = move desk
             let ended = EditDone { project: project.clone(), folder: project.clone(), session: move kept, who, turn, reply: Reply { status: 200, body: "" }, change: .None, reread }
             match move planned {
@@ -66,6 +66,7 @@ fn work_edits(
         if work.found is .Some(found) {
             // Nobody waits for the answer. A project that can't be changed now is looked at again with its next change.
             let change = try desk.take_files(found)
+            desk.settle(chats, project, change is .Ok(.Some(_)))
             let Desk { session: kept, reread, .. } = move desk
             let _ = done.send(Done.Edited { done: EditDone { project: project.clone(), folder: project, session: move kept, who: work.who, turn: work.turn, reply: Reply { status: 200, body: "" }, change: change.ok() ?? .None, reread } })
             waker.wake()
@@ -84,7 +85,7 @@ fn work_edits(
             match move committed { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
         } else {
             match tool {
-                .Some(call) => desk.use_tool(call, facts, registry_lock, plugin_cache, chats),
+                .Some(call) => if late { (transcript_refusal(tool, EditError.Refused { status: 409, message: "the chat ended before its edit was made" }), .None) } else { desk.use_tool(call, facts, registry_lock, plugin_cache, chats) },
                 .None => {
                     let found: Result<(Reply, Option<Change>), EditError> = try {
                         if request.path == CLEAR_CACHE_PATH { (desk.clear_cache_alone(request.body.view_of(), facts, chats)?, .None) }
@@ -94,11 +95,15 @@ fn work_edits(
                 }
             }
         }
+        desk.settle(chats, project, answered.1 is .Some(_))
         if answered.0.status == 200 && may_keep_state(request.path, tool) { rooms.prune_checkpoints(project) }
         // Before the agent hears of it, so that the turn cannot end first.
-        if chat_turn != "" { rooms.note_changes(room, project, chat_turn) }
+        if chat_turn != "" {
+            let own: u64 = if answered.1 is .Some(c) && c.project == project && c.revision > c.base { c.revision - c.base } else { 0 }
+            rooms.note_changes(room, project, chat_turn, own)
+        }
         let (reply, change) = move answered
-        let Desk { project: folder, session: kept, reread } = move desk
+        let Desk { project: folder, session: kept, reread, .. } = move desk
         let _ = done.send(Done.Edited { done: EditDone { project, folder, session: move kept, who, turn, reply, change, reread } })
         waker.wake()
     }
@@ -110,14 +115,31 @@ fn may_keep_state(path: str, tool: Option<ToolCall>) -> bool {
     match path { "/v1/projects/snapshots/create" | "/v1/projects/snapshots/restore" | "/v1/chats/undo-turn" => true, _ => false }
 }
 
+/// What an agent is refused that it has not seen. A transcription has been worked out on the project as it is.
+fn EditWork.refuses(w: EditWork) -> Refuses {
+    if w.tool is .Some(_) { return if w.heard is .None { .Everything } else { .Nothing } }
+    if w.agent != "" && w.request.path == "/v1/projects/tx" { .Placed } else { .Nothing }
+}
+
 /// The chat room whose agent the work is done for, if it may change the project, or 0.
-fn EditWork.room(w: EditWork, chats: std.sync.Mutex<Chats>) -> u64 {
+fn EditWork.room(w: EditWork, c: Chats) -> u64 {
     match w.tool {
         .Some(call) => if call.work.edits() { call.room } else { 0 },
         // Looking at a change is not one: no snapshot is taken for the turn.
-        .None => if w.request.path != PREVIEW_PATH && w.agent != "" && chats.with({ mut c => c.caller(w.agent) }) is .Some(.Agent { room: asking, .. }) { asking } else { 0 },
+        .None => if w.request.path != PREVIEW_PATH && w.agent != "" && c.caller(w.agent) is .Some(.Agent { room: asking, .. }) { asking } else { 0 },
     }
 }
+
+/// Whether a request is made by one of our job workers for an agent, and whether that agent still has its token.
+@derive(Copy, Eq)
+enum AgentJob { None, InChat, ChatOver }
+
+/// What such a request says besides its transaction: the key of the thing that the transaction changes, and its
+/// checksum when the job began ([[thing_sha256]]). Then the asset that the job worked on, and what its file was.
+const JOB_TARGET: str = "job_target"
+const JOB_TARGET_SHA256: str = "job_target_sha256"
+const JOB_SOURCE: str = "job_source"
+const JOB_SOURCE_SHA256: str = "job_source_sha256"
 
 /// A worker's view of the project it works on.
 struct Desk {
@@ -125,6 +147,9 @@ struct Desk {
     session: Option<Session>,
     /// The revision that somebody else's change left the open project at.
     reread: Option<u64> = .None,
+    /// What the agents of the project have seen of it, when it has any.
+    watch: Option<Watch> = .None,
+    job: AgentJob = AgentJob.None,
 }
 
 /// Opens the project at `path`, or makes sure that the open one is what is on disk
@@ -136,15 +161,27 @@ fn Desk.open(mut d: Desk, path: str) needs { std.sys.Clock, std.sys.Fs } fails {
     } catch { e => fail EditError.Doc(e) }
     if real != d.project { fail EditError.Busy { reason: "the project moved while the request waited" } }
     let was_open = d.session is .Some(_)
+    let was: Option<ProjectState> = .None
     // Somebody may be writing the files right now. Each round reads them again.
     for round in 0..5u64 {
         if round > 0 { std.sys.Clock.sleep(std.time.millis(20)) }
         let before = project_hashes(d.project)?
         let kept = if d.session is .Some(s) { s.seen == before } else { false }
-        if kept { return }
+        if kept {
+            if std.mem.replace(mut d.watch, .None) is .Some(w) {
+                if d.session is .Some(s) && w.before is .None { w.opened(.None, s) }
+                d.watch = .Some(move w)
+            }
+            return
+        }
+        if d.watch is .Some(_) && d.session is .Some(s) { was = .Some(state_of(s)) }
         d.session = .None
         let fresh = Session.open(d.project)?
         if fresh.seen != before { continue }
+        if std.mem.replace(mut d.watch, .None) is .Some(w) {
+            w.opened(was, fresh)
+            d.watch = .Some(move w)
+        }
         if was_open { d.reread = .Some(fresh.store.revision()) }
         d.session = .Some(move fresh)
         return
@@ -215,9 +252,11 @@ fn Desk.answer(
             (Reply { status: 200, body: "{\"project_dir\":${quoted(d.project)},\"snapshot\":${taken.to_json()}}" }, .None)
         }
         "/v1/projects/tx" => {
-            let asked = read_edit_body(body, ["project_dir", TRANSACTION], [], request.limit)?
+            let more: Vec<str> = if d.job is .None { [] } else { [JOB_TARGET, JOB_TARGET_SHA256, JOB_SOURCE, JOB_SOURCE_SHA256] }
+            let asked = read_edit_body(body, ["project_dir", TRANSACTION], more, request.limit)?
             let .Some(tx) = asked.transaction else { fail EditError.Refused { status: 400, message: "malformed JSON payload: missing field `transaction`" } }
             d.open(asked.text("project_dir"))?
+            d.check_job(tx, asked.texts)?
             d.change(.Commit { tx: tx.clone() })?
         }
         path if path == PREVIEW_PATH => {
@@ -283,6 +322,45 @@ fn not_open() -> EditError { EditError.Busy { reason: "the project is not open" 
 /// The ways to change a project.
 enum ChangeWork { Commit { tx: zonda.proto.Transaction }, Undo, Redo, Restore { id: str } }
 
+/// Whether the change puts an earlier state back, which a transaction can do too.
+fn ChangeWork.goes_back(w: ChangeWork) -> bool {
+    let .Commit { tx } = w else { return true }
+    tx.commands.any(|c| c is .RestoreDocument { .. } || c is .RestoreTranscriptDocs { .. })
+}
+
+/// Refuses the change of an agent's job when the file it worked on is another one by now. Once the chat is over, also
+/// when anything it changes is not as it was when the job began. Until then [[Watch.check]] does that better: it knows
+/// what the agent did itself.
+fn Desk.check_job(d: Desk, tx: zonda.proto.Transaction, says: Map<str, str>) fails { EditError } {
+    if d.job is .None { return }
+    let changes = [key for command in tx.commands if job_change(command) is .Some(key)]
+    if changes.is_empty() { return }
+    let project = d.open_project()?
+    if says.get_view(JOB_SOURCE) is .Some(id) && source_sha256(project, id) != (says.get_cloned(JOB_SOURCE_SHA256) ?? "") { fail job_too_late("the file that the job worked on") }
+    if d.job is .InChat { return }
+    let target = says.get_cloned(JOB_TARGET) ?? ""
+    if changes.any(|key| key != target) || thing_sha256(project, target) != (says.get_cloned(JOB_TARGET_SHA256) ?? "") { fail job_too_late("what the job was to change") }
+}
+
+priv fn job_too_late(what: str) -> EditError { .Refused { status: 409, message: "${CONFLICT}${what} is not as it was when the job began" } }
+
+/// The key of what a command of a job changes that was there before. The rest only adds.
+fn job_change(command: zonda.proto.Command) -> Option<str> {
+    match command {
+        .UpdateLayer { composition_id, page_id, layer_id, .. } => .Some(thing_key(["layer", composition_id.clone(), page_id.clone(), layer_id.clone()])),
+        .UpdateTimeline { composition_id, .. } => .Some(thing_key(["composition", composition_id.clone()])),
+        _ => .None,
+    }
+}
+
+/// What to say instead of `because` when others added or removed what a tool is about since its agent last saw it.
+fn Desk.explained(mut d: Desk, targets: Vec<str>, because: EditError) -> EditError {
+    let .Some(w) = std.mem.replace(mut d.watch, .None) else { return because.clone() }
+    let told = if d.session is .Some(s) { w.explain_things(s, targets, [], because) } else { because.clone() }
+    d.watch = .Some(move w)
+    told
+}
+
 /// Changes the open project, and answers as the `/v1/projects` requests do (`TxResponse`).
 fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let diff = d.apply(work)?
@@ -295,14 +373,9 @@ fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs {
 fn Desk.apply(mut d: Desk, work: ChangeWork) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
     let before = s.seen.clone()
-    let made = try {
-        match work {
-            .Commit { tx } => try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail EditError.Engine(move e) },
-            .Undo => try { s.store.undo()? } catch { e => fail EditError.Engine(move e) },
-            .Redo => try { s.store.redo()? } catch { e => fail EditError.Engine(move e) },
-            .Restore { id } => s.restore(id)?,
-        }
-    }
+    let watch = std.mem.replace(mut d.watch, .None)
+    let made = try s.changed(work, mut watch)
+    d.watch = move watch
     let kept = try s.wrote()
     if kept is .Ok(_) && (made is .Ok(_) || s.seen == before) { d.session = .Some(move s) }
     made?
@@ -316,10 +389,7 @@ fn snapshot_before_turn(project: str, thread: str, turn: str) -> str needs { std
         let .Some(link) = t.snapshot_link else {
             fail EditError.Chat(.HostRejected { reason: "chat turn `${turn}` has no pre-turn snapshot link to undo" })
         }
-        let checked = zonda.snapshots.TurnSnapshotLink {
-            pre_snapshot_id: link.pre_snapshot_id.clone(), post_snapshot_id: link.post_snapshot_id.clone(),
-            pre_revision: link.pre_revision, post_revision: link.post_revision,
-        }
+        let checked = snapshot_link(link)
         try { checked.validate()? } catch { e => fail EditError.Snapshot(e) }
         return checked.pre_snapshot_id
     }
