@@ -139,14 +139,16 @@ static bool test_wayland_horizontal_and_smooth_scroll(void) {
     kbd_mods(&s, NULL, 1, ctrl, 0, 0, 0);
     HostEvent scratch[4];
     (void)drain_inbox(&s, scratch, 4);
+    // libinput's detent is 15 units, not 10: axis_discrete says that it is one notch.
     ptr_axis(&s, NULL, 10, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(15.0));
+    ptr_discrete(&s, NULL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, 1);
     ptr_source(&s, NULL, WL_POINTER_AXIS_SOURCE_WHEEL);
     ptr_frame(&s, NULL);
 
     HostEvent ev[8];
     CHECK(drain_inbox(&s, ev, 8) == 1u);
     CHECK(ev[0].kind == EV_SCROLL);
-    CHECK(ev[0].a == clamp_fp16(-36.0) && ev[0].b == 0);
+    CHECK(ev[0].a == clamp_fp16(-72.0) && ev[0].b == 0);
     CHECK(ev[0].mods == MOD_PRIMARY);
 
     // 2. Smooth touchpad diagonal scroll (FINGER): BEGAN -> CHANGED -> ENDED.
@@ -180,13 +182,145 @@ static bool test_wayland_horizontal_and_smooth_scroll(void) {
     ptr_axis(&s, NULL, 50, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(10.0));
     ptr_frame(&s, NULL);
     CHECK(drain_inbox(&s, ev, 8) == 1u);
-    CHECK(ev[0].kind == EV_SCROLL && ev[0].b == clamp_fp16(-24.0) && (ev[0].mods & UI_WHEEL_PRECISE) == 0u);
+    CHECK(ev[0].kind == EV_SCROLL && ev[0].b == clamp_fp16(-72.0) && (ev[0].mods & UI_WHEEL_PRECISE) == 0u);
 
     // 4. wl_seat < v5 emits directly in ptr_axis without waiting for ptr_frame.
     s.wl_seat_ver = 4u;
     ptr_axis(&s, NULL, 60, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(-10.0));
     CHECK(drain_inbox(&s, ev, 8) == 1u);
-    CHECK(ev[0].kind == EV_SCROLL && ev[0].a == clamp_fp16(24.0) && ev[0].b == 0);
+    CHECK(ev[0].kind == EV_SCROLL && ev[0].a == clamp_fp16(72.0) && ev[0].b == 0);
+
+    fini_shell(&s);
+    return true;
+}
+
+// --- Test 2b: a wheel's notch is 72 pt, whole or in parts, on every version of wl_seat ---
+static uint32_t bound_seat(uint32_t offered) {
+    // A socket nobody answers on: libwayland keeps the version that the host asked for.
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 0u;
+    LinuxShell s;
+    init_shell(&s);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    s.wl_reg = wl_display_get_registry(s.wl_dpy);
+    WaylandRegistry reg = { .shell = &s };
+    reg_l.global(&reg, s.wl_reg, 1, wl_seat_interface.name, offered);
+    uint32_t bound = s.wl_seat ? wl_seat_get_version(s.wl_seat) : 0u;
+    if (bound != s.wl_seat_ver) bound = 0u;
+    fini_shell(&s);
+    close(sv[1]);
+    return bound;
+}
+
+static bool test_wheel_notches(void) {
+    CHECK(bound_seat(4u) == 4u && bound_seat(5u) == 5u && bound_seat(7u) == 7u);
+
+    LinuxShell s;
+    init_shell(&s);
+    HostEvent ev[8];
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    // axis_value120 comes from v8 on, and the host wants no newer seat.
+    CHECK(bound_seat(8u) == 8u && bound_seat(10u) == 8u);
+    s.wl_seat_ver = 8u;
+
+    // Whole notches, both ways and on both axes, whatever the compositor's axis units are.
+    const struct { uint32_t axis; double units; int32_t v120; double a, b; } turns[] = {
+        { WL_POINTER_AXIS_VERTICAL_SCROLL, 15.0, 120, 0.0, -72.0 },
+        { WL_POINTER_AXIS_VERTICAL_SCROLL, -10.0, -120, 0.0, 72.0 },
+        { WL_POINTER_AXIS_HORIZONTAL_SCROLL, 10.0, 120, -72.0, 0.0 },
+        { WL_POINTER_AXIS_HORIZONTAL_SCROLL, -15.0, -240, 144.0, 0.0 },
+    };
+    for (size_t i = 0; i < sizeof turns / sizeof turns[0]; i++) {
+        ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_WHEEL);
+        ptr_l.axis_value120(&s, NULL, turns[i].axis, turns[i].v120);
+        ptr_l.axis(&s, NULL, 1, turns[i].axis, wl_fixed_from_double(turns[i].units));
+        ptr_l.frame(&s, NULL);
+        CHECK(drain_inbox(&s, ev, 8) == 1u);
+        CHECK(ev[0].kind == EV_SCROLL && ev[0].mods == 0u);
+        CHECK(ev[0].a == clamp_fp16(turns[i].a) && ev[0].b == clamp_fp16(turns[i].b));
+    }
+
+    // An eighth of a notch is 9 pt, and any split of a notch adds up to exactly 72 pt.
+    for (int32_t part = 1; part <= 120; part++) {
+        if (120 % part != 0) continue;
+        int32_t sum = 0;
+        for (int32_t at = 0; at < 120; at += part) {
+            ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, part);
+            ptr_l.axis(&s, NULL, 2, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(part / 8.0));
+            ptr_l.frame(&s, NULL);
+            CHECK(drain_inbox(&s, ev, 8) == 1u);
+            if (part == 15) CHECK(ev[0].b == clamp_fp16(-9.0));
+            sum += ev[0].b;
+        }
+        CHECK(sum == clamp_fp16(-72.0));
+    }
+
+    // Two events of one frame add up. The next frame starts from nothing.
+    ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 60);
+    ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 60);
+    ptr_l.frame(&s, NULL);
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].b == clamp_fp16(-72.0));
+
+    // A finger moves the page by what it moved itself, even next to a value120.
+    ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_FINGER);
+    ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 120);
+    ptr_l.axis(&s, NULL, 3, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(5.0));
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 1u);
+    CHECK(ev[0].b == clamp_fp16(-5.0) && (ev[0].mods & UI_WHEEL_PRECISE) != 0u);
+
+    // What a part of a notch left is gone when the wheel turns back, the pointer leaves, the mouse is
+    // unplugged, or a finger scrolls: the next 1/120 is 9/16 pt, as the first one is.
+    for (int how = 0; how < 5; how++) {
+        int32_t turn = how == 0 ? 3 : -3; // leaves the most: 96/120 of a 1/16 pt
+        ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, turn);
+        ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, turn);
+        ptr_l.frame(&s, NULL);
+        if (how == 1) pointer_left(&s);
+        else if (how == 2) { s.ptr_inside = false; release_wl_pointer(&s); }
+        else if (how == 3) {
+            ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_FINGER);
+            ptr_l.axis(&s, NULL, 5, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(5.0));
+            ptr_l.frame(&s, NULL);
+        } else if (how == 4) {
+            ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+            ptr_l.axis_stop(&s, NULL, 5, WL_POINTER_AXIS_VERTICAL_SCROLL);
+            ptr_l.frame(&s, NULL);
+        }
+        (void)drain_inbox(&s, ev, 8);
+        ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, -1);
+        ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, -1);
+        ptr_l.frame(&s, NULL);
+        CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].a == 9 && ev[0].b == 9);
+        s.axis_rest_x = s.axis_rest_y = 0;
+    }
+
+    // Parts of one frame that cancel out are no turn, whatever the axis says.
+    ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 60);
+    ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, -60);
+    ptr_l.axis(&s, NULL, 6, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(2.5));
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 0u);
+#endif
+
+    // However much one frame says, it ends at what an event can hold, and keeps its direction.
+    for (int i = 0; i < 40000; i++) ptr_l.axis_discrete(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, INT32_MAX);
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].b == clamp_fp16(-1e300));
+    s.axis_rest_y = 0;
+
+    // v5 to v7 count whole notches in axis_discrete. No whole one yet: the axis says how far.
+    s.wl_seat_ver = 5u;
+    ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_WHEEL);
+    ptr_l.axis_discrete(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, -2);
+    ptr_l.axis(&s, NULL, 4, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-30.0));
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].b == clamp_fp16(144.0));
+    ptr_l.axis_discrete(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 0);
+    ptr_l.axis(&s, NULL, 7, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(5.0));
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].b == clamp_fp16(-36.0));
 
     fini_shell(&s);
     return true;
@@ -468,9 +602,9 @@ static bool test_x11_input_paths(void) {
     CHECK(ev[1].kind == EV_UP && ev[1].mods == (MOD_ALT | (UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT)));
     // Each scroll says first where the pointer is.
     CHECK(ev[2].kind == EV_MOVE && ev[2].a == 30 * 16 && ev[2].b == 20 * 16 && ev[2].mods == MOD_SHIFT);
-    CHECK(ev[3].kind == EV_SCROLL && ev[3].a == 24 * 16 && ev[3].b == 0 && ev[3].mods == MOD_SHIFT);
+    CHECK(ev[3].kind == EV_SCROLL && ev[3].a == 72 * 16 && ev[3].b == 0 && ev[3].mods == MOD_SHIFT);
     CHECK(ev[4].kind == EV_MOVE && ev[4].a == 0 && ev[4].b == 0 && ev[4].mods == MOD_PRIMARY);
-    CHECK(ev[5].kind == EV_SCROLL && ev[5].a == -24 * 16 && ev[5].b == 0 && ev[5].mods == MOD_PRIMARY);
+    CHECK(ev[5].kind == EV_SCROLL && ev[5].a == -72 * 16 && ev[5].b == 0 && ev[5].mods == MOD_PRIMARY);
     CHECK(ev[6].kind == EV_TEXT && ev[6].b == 'a' && (ev[6].mods & MOD_REPEAT) != 0u);
     CHECK(ev[7].kind == UI_EV_KEY_UP && ev[7].a == 'a' && ev[7].b == KEY_A + 8 && ev[7].mods == MOD_SHIFT);
     CHECK(ev[8].kind == EV_MOVE && ev[8].a == -16 && ev[8].b == -16 && ev[8].mods == MOD_PRIMARY);
@@ -484,6 +618,7 @@ int main(void) {
     struct { const char *name; bool (*fn)(void); } cases[] = {
         { "wayland_mods_and_buttons", test_wayland_mods_and_buttons },
         { "wayland_horizontal_and_smooth_scroll", test_wayland_horizontal_and_smooth_scroll },
+        { "wheel_notches", test_wheel_notches },
         { "dead_keys_compose_and_nul_less_keymap", test_dead_keys_compose_and_nul_less_keymap },
         { "wayland_text_input_v3", test_wayland_text_input_v3 },
         { "wayland_keyup_drag_leave_and_cursors", test_wayland_keyup_drag_leave_and_cursors },

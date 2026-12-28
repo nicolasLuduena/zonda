@@ -115,6 +115,73 @@ test "zoom with the buttons, the keys and the wheel, and see all of it again" {
     assert seen(s).is_whole(secs(2))
 }
 
+test "a notch of the wheel zooms like a press of +, and moves along by a part of what is seen" {
+    let s = reel()?
+    let notch = kit.wheel_notch_pt()
+    let r = s.get("video-playhead-track")?.rect
+    let ruler = "\"x\": ${r[0] + r[2] / 2.0}, \"y\": ${r[1] + 8.0}, \"precise\": false"
+    s.play("[{\"type\": \"wheel\", $ruler, \"dy\": $notch}]")?
+    assert (seen(s).span.to_f64() / secs(2).value.to_f64() - 1.0 / 1.5).abs() < 0.001
+    s.play("[{\"type\": \"wheel\", $ruler, \"dy\": ${-notch}}]")?
+    assert (seen(s).span.to_f64() / secs(2).value.to_f64() - 1.0).abs() < 0.001
+    // Eight eighths of a notch come to the same.
+    s.app.panels.timeline.show_part(0, secs(2).value, secs(2))
+    for _i in 0..8 { s.play("[{\"type\": \"wheel\", $ruler, \"dy\": ${notch / 8.0}}]")? }
+    assert (seen(s).span.to_f64() / secs(2).value.to_f64() - 1.0 / 1.5).abs() < 0.001
+
+    // Tilted, over the ruler and over the lanes: 15 % of what is seen, however wide that is.
+    let lanes = s.get("timeline-tracks-container")?.rect
+    let over = "\"x\": ${lanes[0] + lanes[2] / 2.0}, \"y\": ${lanes[1] + 20.0}, \"precise\": false"
+    for turn in ["$ruler, \"dx\": ${-notch}", "$over, \"dx\": ${-notch}"] {
+        s.app.panels.timeline.show_part(0, SEC, secs(2))
+        s.scene.invalidate()
+        s.pass(0.1)
+        s.play("[{\"type\": \"wheel\", $turn}]")?
+        assert (seen(s).from - SEC * 15 / 100).abs() < SEC / 1000 && seen(s).span == SEC
+    }
+}
+
+/// What one turn does with these keys held, over the ruler or over lanes that are 1000 points wide, at their middle.
+priv fn turned(dx: f32, dy: f32, mods: ui.Mods, over_ruler: bool, precise: bool = false) -> ui.Reply<Msg> {
+    let lead = if over_ruler { 0.0f32 } else { TIMELINE_LABEL_W + TIMELINE_LANE_GAP }
+    wheel_reply(ui.InputEvent { kind: .Wheel { dx, dy, precise }, x: lead + 500.0, y: 10.0, rect: ui.Rect { x: 0.0, y: 0.0, w: lead + 1000.0, h: 100.0 }, mods, time_ns: 0 }, over_ruler)
+}
+
+test "with Shift the wheel moves along and with Ctrl it zooms, over the lanes and over the ruler" {
+    let notch = kit.wheel_notch_pt()
+    let shift = ui.Mods { shift: true }
+    for over_ruler in [false, true] {
+        for (dy, by) in [(notch, 0.15f64), (-notch, -0.15), (notch / 4.0, 0.0375)] {
+            let reply = turned(0.0, dy, shift, over_ruler)
+            assert reply is .Send(.MovePart(part)) && (part - by).abs() < 0.0001
+        }
+        // `ui` calls Ctrl `cmd` on Linux, and a finger goes as far as it moves.
+        for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+            for (dy, by) in [(-notch, 1.5f64), (notch, 1.0 / 1.5), (-100.0 * notch, std.f64.exp(1.0))] {
+                let reply = turned(0.0, dy, mods, over_ruler)
+                assert reply is .Send(.Zoom { factor, place: .Some(place) }) && (factor - by).abs() < 0.0001 && (place - 0.5).abs() < 0.0001
+            }
+        }
+        let finger = turned(0.0, 50.0, shift, over_ruler, true)
+        assert finger is .Send(.MovePart(part)) && (part - 0.05).abs() < 0.0001
+    }
+    // Without a key the lanes scroll by themselves.
+    assert turned(0.0, notch, ui.Mods {}, false) is .Pass
+}
+
+test "a notch scrolls the lanes by its points" {
+    // As many tracks as don't fit.
+    let tracks: Vec<str> = []
+    for i in 0u64..12 { tracks.push("{\"id\":\"v$i\",\"name\":\"Video $i\",\"kind\":\"video\",\"visible\":true,\"clips\":[]},") }
+    let s = make_stage_with_json(HOUR_FILM.replace("\"tracks\":[", "\"tracks\":[${std.text.join(tracks, "")}"), "/projects/Long", "en", .Some("d"))?
+    let lanes = s.get("timeline-tracks-container")?.rect
+    let before = s.get("timeline-lane-video")?.rect[1]
+    let notch = kit.wheel_notch_pt().to_f64()
+    s.play("[{\"type\": \"wheel\", \"x\": ${lanes[0] + 20.0}, \"y\": ${lanes[1] + 4.0}, \"dy\": ${-notch}, \"precise\": false}]")?
+    s.pass(0.5)
+    assert (before - s.get("timeline-lane-video")?.rect[1] - notch).abs() < 0.51
+}
+
 test "zoomed, a clip is pulled by as much as the pointer goes, and the ruler finds the right moment" {
     let s = reel()?
     s.app.panels.timeline.show_part(SEC / 2, SEC, secs(2))

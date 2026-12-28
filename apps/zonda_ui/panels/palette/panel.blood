@@ -14,7 +14,7 @@ pub struct State {
     extra_sources: Vec<(str, Vec<PaletteItem>)> = []
     /// The scope that the bar is about to open in.
     next_scope: Option<Scope> = .None
-    /// How far a trackpad went since the last whole row.
+    /// How much of a row a wheel or a finger went on since the last whole one.
     wheel: f32 = 0.0
     /// The row that was last told to be pointed at.
     pointed: str = ""
@@ -201,6 +201,7 @@ pub fn on_open(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmd
     let scope = std.mem.replace(mut s.next_scope, .None)
     s.picked = pick_name(desk)
     s.palette.open(build_items(s, desk), scope, trailing_items(desk, ""))
+    s.wheel = 0.0
     s.pointed = ""
     s.tell_pointed(mut out)
     cmds.focus(input_id())
@@ -219,9 +220,26 @@ priv fn once_closed(mut cmds: ui.Cmds<zonda_ui.Msg>, move msg: zonda_ui.Msg) { c
 /// Called by `Shell` when the Command Palette overlay closes.
 pub fn on_close(mut s: State, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     s.palette.close()
+    s.wheel = 0.0
     s.tell_pointed(mut out)
     s.next_scope = .None
     cmds.focus(ui.Id.none())
+}
+
+/// So many rows at most for one event of a wheel. On Windows a notch can be a whole page.
+priv const MOST_NOTCHES: f32 = 3.0
+/// The parts of a notch, each rounded, can come to a little less than all of it.
+priv const NEARLY: f32 = 0.001
+
+/// Goes through the rows as far as the wheel turned, or a finger moved. Less than a row waits for the next time.
+fn State.turn(mut s: State, dy: f32, precise: bool) {
+    if !std.f32.is_finite(dy) { return }
+    s.wheel += if precise { dy / ROW_H } else { std.f32.clamp(kit.wheel_notches(dy), -MOST_NOTCHES, MOST_NOTCHES) }
+    let rows = std.f32.trunc(s.wheel + if s.wheel < 0.0 { -NEARLY } else { NEARLY })
+    s.wheel -= rows
+    // `step` stops at the first and the last row.
+    let steps = std.num.min(std.f32.abs(rows), s.palette.filtered.len().to_f32()).to_u64()
+    for _ in 0u64..steps { s.palette.step(rows > 0.0) }
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
@@ -234,11 +252,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         // The keys go back to the field, in case Tab had taken them to a row.
         .MoveUp => { s.palette.move_up(); cmds.focus(input_id()) }
         .MoveDown => { s.palette.move_down(); cmds.focus(input_id()) }
-        .Wheel { dy, precise } => {
-            s.wheel += if precise { dy } else if dy > 0.0 { ROW_H } else if dy < 0.0 { -ROW_H } else { 0.0 }
-            while s.wheel >= ROW_H { s.wheel -= ROW_H; s.palette.step(true) }
-            while s.wheel <= -ROW_H { s.wheel += ROW_H; s.palette.step(false) }
-        }
+        .Wheel { dy, precise } => s.turn(dy, precise)
         .ConfirmSelected => {
             if s.palette.confirm_selected() is .Some(action) {
                 out.ask(.Close)
