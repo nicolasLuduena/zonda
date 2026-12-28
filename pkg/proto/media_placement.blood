@@ -16,20 +16,19 @@ pub struct TimedVisualPlacement {
     pub explicit_time: bool = false,
     pub lane_track_id: Option<str> = .None,
     pub lane_empty: bool = false,
+    /// It always lies over the film, on a track of its own kind: a sticker never takes a place on a video lane.
+    pub overlay_only: bool = false,
+    /// The file has sound: a sound, or a video that isn't silent.
+    pub has_sound: bool = false,
     pub track_name_video: str = "Video",
     pub track_name_overlay: str = "Overlay",
+    pub track_name_audio: str = "Audio",
 }
 
-/// Planned commands and allocated IDs from [[plan_timed_visual_placement]].
+/// Planned commands from [[plan_timed_visual_placement]], and how long the item stays.
 pub struct TimedVisualPlan {
     pub commands: Vec<Command>,
-    pub tracks: Set<str>,
-    pub clips: Set<str>,
-    pub start: zonda.time.Ticks,
     pub duration: zonda.time.Ticks,
-    pub range: zonda.time.TimeRange,
-    pub sounds: Vec<zonda.doc.AudioTrack>,
-    pub one: zonda.time.Rational,
 }
 
 /// Returns `base`, or `base-2`, `base-3`, ... when already present in `taken`.
@@ -126,7 +125,8 @@ pub fn clear_room_for_clip(
     (commands, last)
 }
 
-/// Computes timed-reel placement commands (timeline extension, ripple shift, and visual clip/track).
+/// Computes timed-reel placement commands: timeline extension, ripple shift, and the clip of its picture and of its
+/// sound, each on a track with room for it or else on a new one. Only a video lane makes room, by moving what is there.
 pub fn plan_timed_visual_placement(
     project: zonda.doc.Project,
     timeline: zonda.doc.Timeline,
@@ -136,7 +136,8 @@ pub fn plan_timed_visual_placement(
         fail zonda.time.TimeError.InvalidRange { start: input.start, end: timeline.duration }
     }
     let left = timeline.duration.value - input.start.value
-    let onto: Option<zonda.doc.Track> = if input.lane_track_id is .Some(tid) {
+    let takes_lane = !input.overlay_only && input.media.kind != .Audio
+    let onto: Option<zonda.doc.Track> = if takes_lane && input.lane_track_id is .Some(tid) {
         let found: Option<zonda.doc.Track> = .None
         for t in timeline.tracks {
             if t.id == tid && (t.kind is .Video) { found = .Some(t.clone()); break }
@@ -173,7 +174,8 @@ pub fn plan_timed_visual_placement(
     let one = zonda.time.Rational.new(1, 1)?
     if input.media.kind != .Audio {
         let has_lane = input.lane_track_id is .Some(_) || input.lane_empty
-        let goes_video = if input.media.kind == .Video || has_lane { true }
+        let goes_video = if input.overlay_only { false }
+            else if input.media.kind == .Video || has_lane { true }
             else if input.at is .Some(_) || input.explicit_time { false }
             else if timeline.tracks.all(|t| t.kind is .Caption) { true }
             else { timeline.tracks.any(|t| t.kind is .Video && t.visible && t.clips.all(|c| leaves_free(try c.timeline_range(), range))) }
@@ -215,5 +217,37 @@ pub fn plan_timed_visual_placement(
         }
     }
 
-    TimedVisualPlan { commands, tracks, clips, start: input.start, duration, range, sounds, one }
+    if input.has_sound {
+        let clip = zonda.doc.AudioClip {
+            id: free_doc_id("aclip-${input.media.id}", clips),
+            name: input.clip_name.clone(),
+            media_id: input.media.id.clone(),
+            timeline_in: input.start,
+            duration,
+            source_in: zonda.time.ZERO,
+            playback_rate: one,
+            gain: 1.0f32,
+        }
+        commands.push(sound_command(project, input, sounds, tracks, range, move clip))
+    }
+
+    TimedVisualPlan { commands, duration }
+}
+
+/// Puts the sound on the first track that is heard and has room there, or on a new one. A guide track isn't heard.
+priv fn sound_command(
+    project: zonda.doc.Project,
+    input: TimedVisualPlacement,
+    sounds: Vec<zonda.doc.AudioTrack>,
+    taken: Set<str>,
+    range: zonda.time.TimeRange,
+    move clip: zonda.doc.AudioClip,
+) -> Command {
+    for t in sounds {
+        if t.muted || zonda.doc.is_guide_track(project, input.comp_id, t.id) { continue }
+        if !t.clips.all(|c| leaves_free(try c.timeline_range(), range)) { continue }
+        return .AddAudioClip { composition_id: input.comp_id.clone(), track_id: t.id.clone(), clip }
+    }
+    let track = zonda.doc.AudioTrack { id: free_doc_id("track-audio", taken), name: input.track_name_audio.clone(), gain: 1.0f32, clips: [move clip] }
+    .AddAudioTrack { composition_id: input.comp_id.clone(), track }
 }

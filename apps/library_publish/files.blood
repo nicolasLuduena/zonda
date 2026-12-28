@@ -1,0 +1,146 @@
+/// The files of one item: checks that they open and are what the item says, and measures them.
+namespace library_publish
+
+/// The longest side of a thumbnail.
+const THUMBNAIL_SIDE: u64 = 480
+
+/// The name, before its ending, of the small file that plays while a clip or a sound is pointed at. A person makes it:
+/// two computers would encode it differently, and publish it again each time.
+const PREVIEW_STEM: str = "preview"
+
+/// How far before the end of a clip a frame has to be there, so that one that was cut off is refused.
+const NEAR_END_TICKS: i64 = zonda.time.TICKS_PER_SECOND / 2
+
+struct ItemFiles {
+    file: zonda.doc.LibraryMediaFile
+    thumbnail: Option<zonda.doc.LibraryMediaFile> = .None
+    preview: Option<zonda.doc.LibraryMediaFile> = .None
+    duration: Option<zonda.time.Ticks> = .None
+    uploads: Vec<ContentFile> = []
+}
+
+fn read_item_files(dir: str, kind: zonda.doc.LibraryKind) -> ItemFiles needs { frames.FramesFfi, media_import.MediaImportFfi, std.sys.Fs } fails { Refusal } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail Refusal { message: "its folder can't be read: ${e.kind.message()}" } }
+    let names: Vec<str> = []
+    let previews: Vec<str> = []
+    for e in entries {
+        if e.name == ITEM_JSON || e.name.starts_with(".") { continue }
+        if kind.runs_in_time() && e.name.starts_with("$PREVIEW_STEM.") { previews.push(e.name.clone()) } else { names.push(e.name.clone()) }
+    }
+    let besides = if kind.runs_in_time() { "$ITEM_JSON and its preview" } else { ITEM_JSON }
+    if names.len() != 1 { fail Refusal { message: "it needs exactly one file besides $besides, but has ${names.len()}" } }
+    if previews.len() > 1 { fail Refusal { message: "it has more than one preview" } }
+    if !kind.runs_in_time() { return read_picture(dir, names[0], kind)? }
+
+    let whole = read_timed(dir, names[0], kind, kind.max_file_bytes())?
+    let out = ItemFiles { file: whole.file.clone(), duration: .Some(whole.duration), uploads: [whole.upload] }
+    if kind is .Clip {
+        let small = first_frame(std.path.join(dir, names[0]), names[0], whole.duration)?
+        out.thumbnail = .Some(preview_file(small))
+        out.uploads.push(preview_upload(small))
+    }
+    if previews.is_empty() {
+        if kind is .Clip || whole.file.size_bytes > zonda.doc.MAX_LIBRARY_PREVIEW_BYTES {
+            fail Refusal { message: "it needs a small file named `$PREVIEW_STEM`, which plays while it is pointed at" }
+        }
+        return out
+    }
+    let preview = read_timed(dir, previews[0], kind, zonda.doc.MAX_LIBRARY_PREVIEW_BYTES)?
+    out.preview = .Some(preview.file)
+    out.uploads.push(preview.upload)
+    out
+}
+
+priv struct Timed {
+    file: zonda.doc.LibraryMediaFile
+    duration: zonda.time.Ticks
+    upload: ContentFile
+}
+
+/// Reads a clip or a sound.
+priv fn read_timed(dir: str, name: str, kind: zonda.doc.LibraryKind, max: u64) -> Timed needs { media_import.MediaImportFfi, std.sys.Fs } fails { Refusal } {
+    let path = std.path.join(dir, name)
+    let bytes = read_ordinary_file(path, max, name)?
+    let .Some(format) = zonda.doc.library_file_type(kind, bytes) else { fail wrong_format(name, kind) }
+    // Its message has the whole path in it, which says nothing to who edits items.
+    let (found, width, height, duration) = try { media_import.probe_container(path)? } catch {
+        _ => fail Refusal { message: "$name can't be used: it can't be opened" },
+    }
+    if found != kind.media_kind() { fail wrong_format(name, kind) }
+    let .Some(length) = duration else { fail Refusal { message: "$name can't be used: it doesn't say how long it is" } }
+    let sha256 = zonda.doc.sha256_bytes(bytes)
+    Timed {
+        file: zonda.doc.LibraryMediaFile { sha256: sha256.clone(), size_bytes: bytes.len(), width, height },
+        duration: length,
+        upload: ContentFile { sha256, mime_type: format.mime_type, source: .Path(path) },
+    }
+}
+
+priv fn wrong_format(name: str, kind: zonda.doc.LibraryKind) -> Refusal {
+    let wanted = match kind {
+        .Photo => "a photo is a JPEG, PNG or WebP",
+        .Clip => "a clip is an MP4 with a picture",
+        .Sound => "a sound is an MP3, M4A, WAV, OGG or FLAC",
+        .Sticker => "a sticker is a PNG or WebP",
+    }
+    Refusal { message: "$name can't be used: $wanted" }
+}
+
+/// The picture of a clip in the list. Also refuses a clip whose end is missing.
+priv fn first_frame(path: str, name: str, duration: zonda.time.Ticks) -> zonda.picture.Preview needs { frames.FramesFfi } fails { Refusal } {
+    let near_end = zonda.time.Ticks.new(std.num.max(duration.value - NEAR_END_TICKS, 0i64))
+    let pixels = try {
+        let _ = frames.decode_frame_at(path, near_end)?
+        let first = frames.decode_frame_at(path, zonda.time.ZERO)?
+        zonda.picture.RgbaImageBuffer { width: first.width, height: first.height, pixels: first.to_rgba8()? }
+    } catch {
+        _ => fail Refusal { message: "$name can't be used: not all of its pictures can be read" },
+    }
+    small_picture(move pixels, name)?
+}
+
+/// Reads a photo or a sticker, decodes all of it, and makes its thumbnail.
+priv fn read_picture(dir: str, name: str, kind: zonda.doc.LibraryKind) -> ItemFiles needs { std.sys.Fs } fails { Refusal } {
+    let path = std.path.join(dir, name)
+    let bytes = read_ordinary_file(path, kind.max_file_bytes(), name)?
+    let .Some(format) = zonda.doc.library_file_type(kind, bytes) else { fail wrong_format(name, kind) }
+    let (width, height, size_bytes, sha256) = try { zonda.doc.probe_image_bytes(bytes, bytes.len(), name)? } catch {
+        e => fail Refusal { message: "$name can't be used: ${plain(e)}" },
+    }
+    let (pixels, _) = try { zonda.picture.decode_raster_image_bytes(bytes)? } catch {
+        e => fail Refusal { message: "$name can't be used: ${e.message()}" },
+    }
+    if pixels.width != width || pixels.height != height {
+        fail Refusal { message: "$name can't be used: its size is not the one it says it has" }
+    }
+    if kind is .Sticker && !has_clear_pixels(pixels) { fail Refusal { message: "$name can't be used: a sticker needs a transparent background" } }
+    let small = small_picture(move pixels, name)?
+    ItemFiles {
+        file: zonda.doc.LibraryMediaFile { sha256: sha256.clone(), size_bytes, width, height },
+        thumbnail: .Some(preview_file(small)),
+        uploads: [ContentFile { sha256, mime_type: format.mime_type, source: .Path(path) }, preview_upload(small)],
+    }
+}
+
+priv fn has_clear_pixels(img: zonda.picture.RgbaImageBuffer) -> bool {
+    let at: u64 = 3
+    while at < img.pixels.len() {
+        if img.pixels[at] == 0u8 { return true }
+        at += 4
+    }
+    false
+}
+
+priv fn small_picture(move pixels: zonda.picture.RgbaImageBuffer, name: str) -> zonda.picture.Preview fails { Refusal } {
+    try { zonda.picture.encode_preview(move pixels, zonda.doc.MAX_LIBRARY_THUMBNAIL_BYTES, THUMBNAIL_SIDE)? } catch {
+        e => fail Refusal { message: "$name can't be used: ${e.message()}" },
+    }
+}
+
+priv fn preview_file(p: zonda.picture.Preview) -> zonda.doc.LibraryMediaFile {
+    zonda.doc.LibraryMediaFile { sha256: zonda.doc.sha256_bytes(p.bytes), size_bytes: p.bytes.len(), width: p.width, height: p.height }
+}
+
+priv fn preview_upload(p: zonda.picture.Preview) -> ContentFile {
+    ContentFile { sha256: zonda.doc.sha256_bytes(p.bytes), mime_type: p.mime_type.clone(), source: .Bytes(p.bytes.clone()) }
+}

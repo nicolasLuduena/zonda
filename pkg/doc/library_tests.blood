@@ -7,10 +7,10 @@ priv const SAMPLE_SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 priv const SAMPLE_SHA_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
 priv fn sample_index_json() -> str {
-    "{\"schema_version\":1,\"items\":[{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\",\"beach\",\"ocean\"],\"es\":[\"atardecer\",\"playa\",\"océano\"]},\"file\":{\"sha256\":\"${SAMPLE_SHA_A}\",\"size_bytes\":123456,\"width\":1920,\"height\":1080},\"thumbnail\":{\"sha256\":\"${SAMPLE_SHA_B}\",\"size_bytes\":12345,\"width\":320,\"height\":180},\"author\":\"María López\",\"source_page\":\"https://example.org/photos/sunset\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-20\"},{\"id\":\"future-drum\",\"kind\":\"sound\",\"title\":\"Drum Loop\",\"duration_ms\":4000,\"extra_nested\":{\"a\":1}},{\"id\":\"future-pack\",\"kind\":\"template\",\"slots\":[\"a\",\"b\"]}]}"
+    "{\"schema_version\":1,\"items\":[{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\",\"beach\",\"ocean\"],\"es\":[\"atardecer\",\"playa\",\"océano\"]},\"file\":{\"sha256\":\"${SAMPLE_SHA_A}\",\"size_bytes\":123456,\"width\":1920,\"height\":1080},\"thumbnail\":{\"sha256\":\"${SAMPLE_SHA_B}\",\"size_bytes\":12345,\"width\":320,\"height\":180},\"author\":\"María López\",\"source_page\":\"https://example.org/photos/sunset\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-20\"},{\"id\":\"future-drum\",\"kind\":\"hologram\",\"title\":\"Drum Loop\",\"duration_ms\":4000,\"extra_nested\":{\"a\":1}},{\"id\":\"future-pack\",\"kind\":\"template\",\"slots\":[\"a\",\"b\"]}]}"
 }
 
-test "library index decodes photos and skips unknown item kinds cleanly" {
+test "library index decodes its items and skips unknown item kinds cleanly" {
     let idx = LibraryIndex.from_json_bytes(sample_index_json())?
     assert idx.schema_version == 1u32
     assert idx.items.len() == 1
@@ -18,7 +18,7 @@ test "library index decodes photos and skips unknown item kinds cleanly" {
     assert item.id == "sunset-beach"
     assert item.title == "Sunset Beach"
     assert item.file.sha256 == SAMPLE_SHA_A
-    assert item.thumbnail.sha256 == SAMPLE_SHA_B
+    assert item.thumbnail is .Some(thumbnail) && thumbnail.sha256 == SAMPLE_SHA_B
     assert item.author == "María López"
     assert item.licence == "CC0-1.0"
     assert item.date_checked == "2026-12-20"
@@ -129,4 +129,84 @@ test "decoding an index counts the items of unknown kinds that it skips" {
     assert idx.items.len() == 1 && skipped == 2
     let (_, none) = LibraryIndex.from_json_bytes_counting(idx.to_json_str()?)?
     assert none == 0
+}
+
+/// An index with one item of `kind`, which has these fields besides those that every item has.
+priv fn index_of(kind: str, fields: str) -> str {
+    "{\"schema_version\":1,\"items\":[{\"id\":\"one\",\"kind\":\"$kind\",\"title\":\"One\",\"keywords\":{\"en\":[\"rain\"],\"es\":[\"lluvia\"]},$fields,\"author\":\"Ana\",\"source_page\":\"https://example.org/one\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://example.org/cc0\",\"date_checked\":\"2026-12-20\"}]}"
+}
+
+priv fn file_json(name: str, sha: str, size_bytes: u64, side: u32) -> str {
+    let pixels = if side == 0u32 { "" } else { ",\"width\":$side,\"height\":$side" }
+    "\"$name\":{\"sha256\":\"$sha\",\"size_bytes\":$size_bytes$pixels}"
+}
+
+test "library index carries sounds, clips and stickers and writes them back unchanged" {
+    let small = MAX_LIBRARY_PREVIEW_BYTES
+    let sound = index_of("sound", "${file_json("file", SAMPLE_SHA_A, small, 0u32)},\"duration\":705600000")
+    let music = index_of("sound", "${file_json("file", SAMPLE_SHA_A, small + 1, 0u32)},${file_json("preview", SAMPLE_SHA_B, 9, 0u32)},\"duration\":705600000")
+    let clip = index_of("clip", "${file_json("file", SAMPLE_SHA_A, MAX_LIBRARY_CLIP_BYTES, 1080u32)},${file_json("thumbnail", SAMPLE_SHA_B, 9, 48u32)},${file_json("preview", SAMPLE_SHA_C, 9, 96u32)},\"duration\":1411200000")
+    let sticker = index_of("sticker", "${file_json("file", SAMPLE_SHA_A, 10, 64u32)},${file_json("thumbnail", SAMPLE_SHA_B, 9, 32u32)}")
+    for (json, kind, played) in [(sound, LibraryKind.Sound, SAMPLE_SHA_A), (music, LibraryKind.Sound, SAMPLE_SHA_B), (clip, LibraryKind.Clip, SAMPLE_SHA_C), (sticker, LibraryKind.Sticker, "")] {
+        let index = LibraryIndex.from_json_bytes(json)?
+        let item = index.items[0]
+        assert item.kind == kind
+        if kind is .Clip { assert item.duration == .Some(zonda.time.Ticks.new(1411200000)) }
+        assert (if item.played_file() is .Some(file) { file.sha256.clone() } else { "" }) == played
+        assert LibraryIndex.from_json_bytes(index.to_json_str()?)? == index
+    }
+}
+
+test "library index refuses items whose files or length don't fit their kind" {
+    let file = file_json("file", SAMPLE_SHA_A, 10, 64u32)
+    let heard = file_json("file", SAMPLE_SHA_A, 10, 0u32)
+    let thumbnail = file_json("thumbnail", SAMPLE_SHA_B, 9, 32u32)
+    let preview = file_json("preview", SAMPLE_SHA_C, 9, 32u32)
+    for (kind, fields) in [
+        ("clip", "$file,$thumbnail,\"duration\":5"),
+        ("clip", "$file,$thumbnail,$preview"),
+        ("clip", "$file,$thumbnail,$preview,\"duration\":0"),
+        ("clip", "$file,$preview,\"duration\":5"),
+        ("clip", "${file_json("file", SAMPLE_SHA_A, MAX_LIBRARY_CLIP_BYTES + 1, 64u32)},$thumbnail,$preview,\"duration\":5"),
+        ("clip", "$file,$thumbnail,${file_json("preview", SAMPLE_SHA_C, MAX_LIBRARY_PREVIEW_BYTES + 1, 32u32)},\"duration\":5"),
+        ("sound", "$heard"),
+        ("sound", "$heard,$thumbnail,\"duration\":5"),
+        ("sound", "$file,\"duration\":5"),
+        ("sound", "${file_json("file", SAMPLE_SHA_A, MAX_LIBRARY_PREVIEW_BYTES + 1, 0u32)},\"duration\":5"),
+        ("sticker", "$file"),
+        ("sticker", "$file,$thumbnail,\"duration\":5"),
+        ("photo", "$file,$thumbnail,$preview"),
+        ("photo", "$heard,$thumbnail"),
+    ] {
+        assert (try LibraryIndex.from_json_bytes(index_of(kind, fields))) is .Err(.InvalidField { .. })
+    }
+}
+
+test "a file's first bytes say whether an item of a kind may have it" {
+    let png = b"\x89PNG\r\n\x1a\n1234"
+    let jpg = b"\xff\xd8\xff\xe012345678"
+    let mp4 = b"\x00\x00\x00\x20ftypisom"
+    assert ext_of(LibraryKind.Photo, jpg) == "jpg"
+    assert ext_of(LibraryKind.Photo, png) == "png"
+    assert ext_of(LibraryKind.Photo, b"RIFF1234WEBP") == "webp"
+    assert ext_of(LibraryKind.Photo, mp4) == ""
+    assert ext_of(LibraryKind.Sticker, png) == "png"
+    assert ext_of(LibraryKind.Sticker, b"RIFF1234WEBP") == "webp"
+    assert ext_of(LibraryKind.Sticker, jpg) == ""
+    assert ext_of(LibraryKind.Clip, mp4) == "mp4"
+    assert ext_of(LibraryKind.Clip, b"\x00\x00\x00\x14ftypqt  ") == ""
+    assert ext_of(LibraryKind.Clip, b"#EXTM3U\n1234") == ""
+    assert ext_of(LibraryKind.Sound, b"RIFF1234WAVE") == "wav"
+    assert ext_of(LibraryKind.Sound, b"ID3\x04") == "mp3"
+    assert ext_of(LibraryKind.Sound, b"\xff\xfb\x90\x00") == "mp3"
+    assert ext_of(LibraryKind.Sound, b"OggS") == "ogg"
+    assert ext_of(LibraryKind.Sound, b"fLaC") == "flac"
+    assert ext_of(LibraryKind.Sound, mp4) == "m4a"
+    assert ext_of(LibraryKind.Sound, b"") == ""
+    assert ext_of(LibraryKind.Sound, png) == ""
+}
+
+/// The name ending of the format, or empty when an item of the kind can't have it.
+priv fn ext_of(kind: LibraryKind, bytes: [u8]) -> str {
+    if library_file_type(kind, bytes) is .Some(found) { found.ext } else { "" }
 }

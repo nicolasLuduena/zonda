@@ -19,8 +19,14 @@ pub const MAX_LIBRARY_INDEX_DEPTH: u64 = 16
 /// Maximum total items (including skipped unknown kinds) accepted in `index.json`.
 pub const MAX_LIBRARY_INDEX_ITEMS: u64 = 4_096
 
-/// Maximum byte size of a downloadable Library photo file (25 MiB).
+/// Maximum byte size of a downloadable Library photo, sticker or sound (25 MiB).
 pub const MAX_LIBRARY_PHOTO_BYTES: u64 = 25 * 1024 * 1024
+
+/// Maximum byte size of a downloadable Library clip (50 MiB).
+pub const MAX_LIBRARY_CLIP_BYTES: u64 = 50 * 1024 * 1024
+
+/// Maximum byte size of what is fetched to play a clip or a sound while it is pointed at (4 MiB).
+pub const MAX_LIBRARY_PREVIEW_BYTES: u64 = 4 * 1024 * 1024
 
 /// Maximum byte size of a downloadable Library thumbnail file (2 MiB).
 pub const MAX_LIBRARY_THUMBNAIL_BYTES: u64 = 2 * 1024 * 1024
@@ -40,34 +46,71 @@ pub const MAX_LIBRARY_URL_BYTES: u64 = 1_024
 /// Maximum number of Library provenance records stored in `ext["zonda.library"]`.
 pub const MAX_LIBRARY_EXT_RECORDS: u64 = 4_096
 
-/// Licences a published photo may have: everything in the Library is free to use without credit.
-pub const LIBRARY_PHOTO_LICENCES: [str; 2] = ["CC0-1.0", "Public domain"]
+/// Licences a published item may have: everything in the Library is free to use without credit.
+pub const LIBRARY_LICENCES: [str; 2] = ["CC0-1.0", "Public domain"]
 
-pub fn is_accepted_library_photo_licence(licence: str) -> bool {
-    for accepted in LIBRARY_PHOTO_LICENCES {
+pub fn is_accepted_library_licence(licence: str) -> bool {
+    for accepted in LIBRARY_LICENCES {
         if licence == accepted { return true }
     }
     false
 }
 
-/// Content-addressed media asset reference (full file or thumbnail) inside a Library index item.
+/// What a Library item is, in the order in which the Library shows them. Music is a `Sound`.
+@derive(Copy, Eq, Show)
+pub enum LibraryKind { Photo, Clip, Sound, Sticker }
+
+pub const LIBRARY_KINDS: [LibraryKind; 4] = [LibraryKind.Photo, LibraryKind.Clip, LibraryKind.Sound, LibraryKind.Sticker]
+
+/// The kind's name in `index.json` and `item.json`.
+pub fn LibraryKind.as_str(kind: LibraryKind) -> str {
+    match kind { .Photo => "photo", .Clip => "clip", .Sound => "sound", .Sticker => "sticker" }
+}
+
+/// The kind with this name, or `None` for one that only a newer version knows.
+pub fn LibraryKind.parse(name: str) -> Option<LibraryKind> {
+    for kind in LIBRARY_KINDS {
+        if kind.as_str() == name { return .Some(kind) }
+    }
+    .None
+}
+
+/// What the file of such an item is once it is in a project.
+pub fn LibraryKind.media_kind(kind: LibraryKind) -> MediaKind {
+    match kind { .Photo | .Sticker => .Image, .Clip => .Video, .Sound => .Audio }
+}
+
+/// Clips and sounds take time, so they only fit in a video and have a duration.
+pub fn LibraryKind.runs_in_time(kind: LibraryKind) -> bool { kind is .Clip | .Sound }
+
+pub fn LibraryKind.max_file_bytes(kind: LibraryKind) -> u64 {
+    if kind is .Clip { MAX_LIBRARY_CLIP_BYTES } else { MAX_LIBRARY_PHOTO_BYTES }
+}
+
+/// Content-addressed file of a Library index item. A sound has no size in pixels: both are 0.
 @derive(Eq, Show)
 pub struct LibraryMediaFile {
     pub sha256: str
     pub size_bytes: u64
-    pub width: u32
-    pub height: u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
 }
 
-/// A ready-made photo entry in the Library index.
+/// A ready-made entry in the Library index.
 @derive(Eq, Show)
-pub struct LibraryPhotoItem {
+pub struct LibraryItem {
+    pub kind: LibraryKind = LibraryKind.Photo
     pub id: str
     pub title: str
     /// Search keywords keyed by BCP-47 language tag (e.g. `"en"`, `"es"`).
     pub keywords: Map<str, Vec<str>>
     pub file: LibraryMediaFile
-    pub thumbnail: LibraryMediaFile
+    /// The picture in the list. Everything but a sound has one.
+    pub thumbnail: Option<LibraryMediaFile> = .None
+    /// The small file that plays while a clip or a large sound is pointed at.
+    pub preview: Option<LibraryMediaFile> = .None
+    /// How long a clip or a sound is.
+    pub duration: Option<zonda.time.Ticks> = .None
     pub author: str
     pub source_page: str
     pub licence: str
@@ -75,11 +118,11 @@ pub struct LibraryPhotoItem {
     pub date_checked: str
 }
 
-/// Decoded Library index containing all supported photo items (unknown kinds skipped).
+/// Decoded Library index containing all supported items (unknown kinds skipped).
 @derive(Eq, Show)
 pub struct LibraryIndex {
     pub schema_version: u32 = LIBRARY_INDEX_SCHEMA_VERSION
-    pub items: Vec<LibraryPhotoItem> = []
+    pub items: Vec<LibraryItem> = []
 }
 
 /// Licence and attribution provenance persisted in `Project.ext["zonda.library"]` for an added item.
@@ -102,7 +145,7 @@ pub struct LibraryExt {
     pub media: Map<str, LibraryLicenceRecord> = Map.new()
 }
 
-pub fn LibraryPhotoItem.licence_record(item: LibraryPhotoItem) -> LibraryLicenceRecord {
+pub fn LibraryItem.licence_record(item: LibraryItem) -> LibraryLicenceRecord {
     LibraryLicenceRecord {
         item_id: item.id.clone(),
         title: item.title.clone(),
@@ -112,6 +155,14 @@ pub fn LibraryPhotoItem.licence_record(item: LibraryPhotoItem) -> LibraryLicence
         licence_page: item.licence_page.clone(),
         date_checked: item.date_checked.clone(),
     }
+}
+
+/// What plays while the item is pointed at: its preview, or a sound that is small enough itself.
+/// `None` for what has nothing to play.
+pub fn LibraryItem.played_file(item: LibraryItem) -> Option<LibraryMediaFile> {
+    if !item.kind.runs_in_time() { return .None }
+    if item.preview is .Some(preview) { return .Some(preview.clone()) }
+    .Some(item.file.clone())
 }
 
 /// Returns a copy of `ext` with `record` associated with `media_id`.
@@ -265,17 +316,46 @@ pub fn validate_iso_date(date: str, field: str) fails { DocError } {
     }
 }
 
-pub fn LibraryMediaFile.validate(f: LibraryMediaFile, max_bytes: u64, field: str) fails { DocError } {
+/// `is_seen` is whether the file has a size in pixels.
+pub fn LibraryMediaFile.validate(f: LibraryMediaFile, max_bytes: u64, field: str, is_seen: bool = true) fails { DocError } {
     if !is_valid_lower_sha256(f.sha256) {
         fail .InvalidField { field: "${field}.sha256", reason: "sha256 must be a 64-character lowercase hex digest" }
     }
     if f.size_bytes == 0 || f.size_bytes > max_bytes {
         fail .InvalidField { field: "${field}.size_bytes", reason: "file size must be between 1 and ${max_bytes} bytes" }
     }
-    validate_dimensions(f.width, f.height, "${field}.dimensions")?
+    if is_seen {
+        validate_dimensions(f.width, f.height, "${field}.dimensions")?
+    } else if f.width != 0 || f.height != 0 {
+        fail .InvalidField { field: "${field}.dimensions", reason: "a sound has no width or height" }
+    }
 }
 
-pub fn LibraryPhotoItem.validate(item: LibraryPhotoItem) fails { DocError } {
+/// Checks which files the item has, for its kind, and how long it is.
+priv fn LibraryItem.validate_files(item: LibraryItem) fails { DocError } {
+    let is_seen = !(item.kind is .Sound)
+    item.file.validate(item.kind.max_file_bytes(), "library.item.file", is_seen)?
+    match item.thumbnail {
+        .Some(thumbnail) if is_seen => thumbnail.validate(MAX_LIBRARY_THUMBNAIL_BYTES, "library.item.thumbnail")?,
+        .Some(_) => fail .InvalidField { field: "library.item.thumbnail", reason: "a sound has no thumbnail" },
+        .None if is_seen => fail .InvalidField { field: "library.item.thumbnail", reason: "the thumbnail is missing" },
+        .None => (),
+    }
+    if item.kind.runs_in_time() != (item.duration is .Some(d) && d > zonda.time.ZERO) {
+        fail .InvalidField { field: "library.item.duration", reason: "clips and sounds have a duration, and nothing else has" }
+    }
+    match item.preview {
+        .Some(preview) if item.kind.runs_in_time() => preview.validate(MAX_LIBRARY_PREVIEW_BYTES, "library.item.preview", is_seen)?,
+        .Some(_) => fail .InvalidField { field: "library.item.preview", reason: "only clips and sounds have a preview" },
+        .None if item.kind is .Clip => fail .InvalidField { field: "library.item.preview", reason: "a clip needs a preview" },
+        .None if item.kind is .Sound && item.file.size_bytes > MAX_LIBRARY_PREVIEW_BYTES => {
+            fail .InvalidField { field: "library.item.preview", reason: "a sound over ${MAX_LIBRARY_PREVIEW_BYTES / (1024 * 1024)} MiB needs a preview" }
+        },
+        .None => (),
+    }
+}
+
+pub fn LibraryItem.validate(item: LibraryItem) fails { DocError } {
     validate_identifier(item.id, "library.item.id")?
     if item.id.len() > 128 {
         fail .InvalidField { field: "library.item.id", reason: "item id exceeds maximum allowed length" }
@@ -294,8 +374,7 @@ pub fn LibraryPhotoItem.validate(item: LibraryPhotoItem) fails { DocError } {
             validate_library_text(w, "library.item.keywords")?
         }
     }
-    item.file.validate(MAX_LIBRARY_PHOTO_BYTES, "library.item.file")?
-    item.thumbnail.validate(MAX_LIBRARY_THUMBNAIL_BYTES, "library.item.thumbnail")?
+    item.validate_files()?
     validate_library_text(item.author, "library.item.author")?
     validate_library_https_url(item.source_page, "library.item.source_page")?
     validate_library_text(item.licence, "library.item.licence")?
@@ -344,461 +423,5 @@ pub fn LibraryExt.validate(ext: LibraryExt) fails { DocError } {
         if ext.media.get_view(media_id) is .Some(rec) {
             rec.validate()?
         }
-    }
-}
-
-// ---- JSON Codec for LibraryIndex ----
-
-/// Decodes and validates a Library `index.json` payload with strict byte, depth, and item-count caps.
-/// Unknown item `kind` values are skipped gracefully so future item kinds do not break older apps.
-pub fn LibraryIndex.from_json_bytes(bytes: [u8]) -> LibraryIndex fails { DocError } {
-    let (idx, _) = LibraryIndex.from_json_bytes_counting(bytes)?
-    idx
-}
-
-/// [[LibraryIndex.from_json_bytes]], and how many items of unknown kinds it skipped. Whoever writes
-/// the index back has to know, since those items would be lost.
-pub fn LibraryIndex.from_json_bytes_counting(bytes: [u8]) -> (LibraryIndex, u64) fails { DocError } {
-    if bytes.len > MAX_LIBRARY_INDEX_BYTES {
-        fail .FileTooLarge { actual: bytes.len, max: MAX_LIBRARY_INDEX_BYTES }
-    }
-    validate_json_depth(bytes, MAX_LIBRARY_INDEX_DEPTH)?
-    let text = try {
-        std.text.from_utf8_slice(bytes)?
-    } catch {
-        std.Malformed { at } => {
-            let valid = utf8_valid_up_to(bytes, at)
-            fail .InvalidUtf8 { valid_up_to: valid, detail: "invalid utf-8 sequence at byte $valid" }
-        },
-    }
-    let r = JsonReader.new(text)
-    let skipped: u64 = 0
-    let idx = decode_library_index(mut r, mut skipped)?
-    r.expect_eof()?
-    idx.validate()?
-    (idx, skipped)
-}
-
-priv fn decode_library_index(mut r: JsonReader, mut skipped: u64) -> LibraryIndex fails { DocError } {
-    r.begin_object()?
-    let schema_version: Option<u32> = .None
-    let items: Option<Vec<LibraryPhotoItem>> = .None
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        match key {
-            "schema_version" => {
-                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
-                schema_version = .Some(r.read_u32()?)
-            },
-            "items" => {
-                if items is .Some(_) { fail malformed(.Data, "duplicate field `items`") }
-                items = .Some(decode_library_items(mut r, mut skipped)?)
-            },
-            _ => fail malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
-    let .Some(list) = items else { fail malformed(.Data, "missing field `items`") }
-    LibraryIndex { schema_version: sv, items: move list }
-}
-
-priv fn decode_library_items(mut r: JsonReader, mut skipped: u64) -> Vec<LibraryPhotoItem> fails { DocError } {
-    r.begin_array()?
-    let out: Vec<LibraryPhotoItem> = []
-    let total_seen: u64 = 0
-    let first = true
-    while r.next_elem(first)? {
-        first = false
-        total_seen += 1
-        if total_seen > MAX_LIBRARY_INDEX_ITEMS {
-            fail .InvalidField { field: "library.items", reason: "index exceeds maximum allowed item count" }
-        }
-        let raw_item = r.read_raw_value()?
-        let kind = peek_item_kind(raw_item)?
-        if kind == "photo" {
-            let ir = JsonReader.new(raw_item)
-            let photo = decode_library_photo_item(mut ir)?
-            ir.expect_eof()?
-            out.push(move photo)
-        } else {
-            skipped += 1
-        }
-    }
-    out
-}
-
-/// Scans a bounded item JSON object to read and validate its `"kind"` field.
-priv fn peek_item_kind(raw_item: str) -> str fails { DocError } {
-    let r = JsonReader.new(raw_item)
-    r.begin_object()?
-    let kind: Option<str> = .None
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        if key == "kind" {
-            if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
-            kind = .Some(r.read_str()?)
-        } else {
-            let _ = r.read_raw_value()?
-        }
-    }
-    r.expect_eof()?
-    let .Some(k) = kind else { fail malformed(.Data, "missing field `kind`") }
-    if is_blank(k) || contains_nul(k) || contains_control(k) {
-        fail .InvalidField { field: "library.item.kind", reason: "item kind must be a non-empty string" }
-    }
-    k
-}
-
-priv fn decode_library_photo_item(mut r: JsonReader) -> LibraryPhotoItem fails { DocError } {
-    r.begin_object()?
-    let id: Option<str> = .None
-    let seen_kind = false
-    let title: Option<str> = .None
-    let keywords: Option<Map<str, Vec<str>>> = .None
-    let file: Option<LibraryMediaFile> = .None
-    let thumbnail: Option<LibraryMediaFile> = .None
-    let author: Option<str> = .None
-    let source_page: Option<str> = .None
-    let licence: Option<str> = .None
-    let licence_page: Option<str> = .None
-    let date_checked: Option<str> = .None
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        match key {
-            "id" => {
-                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
-                id = .Some(r.read_str()?)
-            },
-            "kind" => {
-                if seen_kind { fail malformed(.Data, "duplicate field `kind`") }
-                seen_kind = true
-                let k = r.read_str()?
-                if k != "photo" { fail malformed(.Data, "expected kind `photo`") }
-            },
-            "title" => {
-                if title is .Some(_) { fail malformed(.Data, "duplicate field `title`") }
-                title = .Some(r.read_str()?)
-            },
-            "keywords" => {
-                if keywords is .Some(_) { fail malformed(.Data, "duplicate field `keywords`") }
-                keywords = .Some(decode_library_keywords(mut r)?)
-            },
-            "file" => {
-                if file is .Some(_) { fail malformed(.Data, "duplicate field `file`") }
-                file = .Some(decode_library_media_file(mut r)?)
-            },
-            "thumbnail" => {
-                if thumbnail is .Some(_) { fail malformed(.Data, "duplicate field `thumbnail`") }
-                thumbnail = .Some(decode_library_media_file(mut r)?)
-            },
-            "author" => {
-                if author is .Some(_) { fail malformed(.Data, "duplicate field `author`") }
-                author = .Some(r.read_str()?)
-            },
-            "source_page" => {
-                if source_page is .Some(_) { fail malformed(.Data, "duplicate field `source_page`") }
-                source_page = .Some(r.read_str()?)
-            },
-            "licence" => {
-                if licence is .Some(_) { fail malformed(.Data, "duplicate field `licence`") }
-                licence = .Some(r.read_str()?)
-            },
-            "licence_page" => {
-                if licence_page is .Some(_) { fail malformed(.Data, "duplicate field `licence_page`") }
-                licence_page = .Some(r.read_str()?)
-            },
-            "date_checked" => {
-                if date_checked is .Some(_) { fail malformed(.Data, "duplicate field `date_checked`") }
-                date_checked = .Some(r.read_str()?)
-            },
-            _ => fail malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
-    if !seen_kind { fail malformed(.Data, "missing field `kind`") }
-    let .Some(titlev) = title else { fail malformed(.Data, "missing field `title`") }
-    let .Some(kwv) = keywords else { fail malformed(.Data, "missing field `keywords`") }
-    let .Some(filev) = file else { fail malformed(.Data, "missing field `file`") }
-    let .Some(thumbv) = thumbnail else { fail malformed(.Data, "missing field `thumbnail`") }
-    let .Some(authorv) = author else { fail malformed(.Data, "missing field `author`") }
-    let .Some(srcv) = source_page else { fail malformed(.Data, "missing field `source_page`") }
-    let .Some(licv) = licence else { fail malformed(.Data, "missing field `licence`") }
-    let .Some(licpv) = licence_page else { fail malformed(.Data, "missing field `licence_page`") }
-    let .Some(datev) = date_checked else { fail malformed(.Data, "missing field `date_checked`") }
-    LibraryPhotoItem {
-        id: move idv,
-        title: move titlev,
-        keywords: move kwv,
-        file: move filev,
-        thumbnail: move thumbv,
-        author: move authorv,
-        source_page: move srcv,
-        licence: move licv,
-        licence_page: move licpv,
-        date_checked: move datev,
-    }
-}
-
-priv fn decode_library_keywords(mut r: JsonReader) -> Map<str, Vec<str>> fails { DocError } {
-    r.begin_object()?
-    let out: Map<str, Vec<str>> = Map.new()
-    let first = true
-    while r.next_key(first)? is .Some(lang) {
-        first = false
-        if out.contains(lang) { fail malformed(.Data, "duplicate keyword language `$lang`") }
-        if out.len() >= MAX_LIBRARY_KEYWORD_LANGS {
-            fail .InvalidField { field: "library.item.keywords", reason: "too many keyword languages" }
-        }
-        r.begin_array()?
-        let words: Vec<str> = []
-        let wf = true
-        while r.next_elem(wf)? {
-            wf = false
-            if words.len() >= MAX_LIBRARY_KEYWORDS_PER_LANG {
-                fail .InvalidField { field: "library.item.keywords", reason: "too many keywords for language `$lang`" }
-            }
-            words.push(r.read_str()?)
-        }
-        out.insert(move lang, move words)
-    }
-    out
-}
-
-priv fn decode_library_media_file(mut r: JsonReader) -> LibraryMediaFile fails { DocError } {
-    r.begin_object()?
-    let sha256: Option<str> = .None
-    let size_bytes: Option<u64> = .None
-    let width: Option<u32> = .None
-    let height: Option<u32> = .None
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        match key {
-            "sha256" => {
-                if sha256 is .Some(_) { fail malformed(.Data, "duplicate field `sha256`") }
-                sha256 = .Some(r.read_str()?)
-            },
-            "size_bytes" => {
-                if size_bytes is .Some(_) { fail malformed(.Data, "duplicate field `size_bytes`") }
-                size_bytes = .Some(r.read_u64()?)
-            },
-            "width" => {
-                if width is .Some(_) { fail malformed(.Data, "duplicate field `width`") }
-                width = .Some(r.read_u32()?)
-            },
-            "height" => {
-                if height is .Some(_) { fail malformed(.Data, "duplicate field `height`") }
-                height = .Some(r.read_u32()?)
-            },
-            _ => fail malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(shav) = sha256 else { fail malformed(.Data, "missing field `sha256`") }
-    let .Some(sizev) = size_bytes else { fail malformed(.Data, "missing field `size_bytes`") }
-    let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
-    let .Some(hv) = height else { fail malformed(.Data, "missing field `height`") }
-    LibraryMediaFile { sha256: move shav, size_bytes: sizev, width: wv, height: hv }
-}
-
-pub fn LibraryIndex.to_json_str(idx: LibraryIndex) -> str fails { DocError } {
-    idx.validate()?
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_u64("schema_version", idx.schema_version.to_u64())
-    w.key("items")
-    w.begin_array()
-    for item in idx.items {
-        write_library_photo_item(item, mut w)
-    }
-    w.end_array()
-    w.end_object()
-    w.finish()
-}
-
-pub fn write_library_photo_item(item: LibraryPhotoItem, mut w: std.json.Writer) {
-    w.begin_object()
-    w.field_str("id", item.id)
-    w.field_str("kind", "photo")
-    w.field_str("title", item.title)
-    w.key("keywords")
-    w.begin_object()
-    for lang in sorted_keys(item.keywords) {
-        let .Some(words) = item.keywords.get_view(lang) else { continue }
-        w.key(lang)
-        w.begin_array()
-        for word in words.view_of() { w.str(word) }
-        w.end_array()
-    }
-    w.end_object()
-    w.key("file")
-    write_library_media_file(item.file, mut w)
-    w.key("thumbnail")
-    write_library_media_file(item.thumbnail, mut w)
-    w.field_str("author", item.author)
-    w.field_str("source_page", item.source_page)
-    w.field_str("licence", item.licence)
-    w.field_str("licence_page", item.licence_page)
-    w.field_str("date_checked", item.date_checked)
-    w.end_object()
-}
-
-priv fn write_library_media_file(f: LibraryMediaFile, mut w: std.json.Writer) {
-    w.begin_object()
-    w.field_str("sha256", f.sha256)
-    w.field_u64("size_bytes", f.size_bytes)
-    w.field_u64("width", f.width.to_u64())
-    w.field_u64("height", f.height.to_u64())
-    w.end_object()
-}
-
-// ---- JSON Codec for Project.ext["zonda.library"] ----
-
-/// Reads and validates `Project.ext["zonda.library"]` if present.
-pub fn read_library_ext(project: Project) -> Option<LibraryExt> fails { DocError } {
-    let .Some(raw) = project.ext.lookup(LIBRARY_EXT_NAMESPACE) else { return .None }
-    let r = JsonReader.new(raw)
-    let parsed = decode_library_ext(mut r)?
-    r.expect_eof()?
-    parsed.validate()?
-    .Some(parsed)
-}
-
-/// Validates and writes `ext` into `Project.ext["zonda.library"]`.
-pub fn write_library_ext(mut project: Project, ext: LibraryExt) fails { DocError } {
-    project.ext.insert(LIBRARY_EXT_NAMESPACE.clone(), ext.to_ext_value()?)
-}
-
-/// Canonical compact JSON payload for `Command.SetProjectExt` / `Project.ext["zonda.library"]`.
-pub fn LibraryExt.to_ext_value(ext: LibraryExt) -> str fails { DocError } {
-    ext.validate()?
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_u64("schema_version", ext.schema_version.to_u64())
-    w.key("media")
-    w.begin_object()
-    for media_id in sorted_keys(ext.media) {
-        let .Some(rec) = ext.media.get_view(media_id) else { continue }
-        w.key(media_id)
-        w.begin_object()
-        w.field_str("item_id", rec.item_id)
-        w.field_str("title", rec.title)
-        w.field_str("author", rec.author)
-        w.field_str("source_page", rec.source_page)
-        w.field_str("licence", rec.licence)
-        w.field_str("licence_page", rec.licence_page)
-        w.field_str("date_checked", rec.date_checked)
-        w.end_object()
-    }
-    w.end_object()
-    w.end_object()
-    let compact = w.finish()
-    let r = JsonReader.new(compact)
-    let value = r.read_canonical_value()?
-    r.expect_eof()?
-    value
-}
-
-priv fn decode_library_ext(mut r: JsonReader) -> LibraryExt fails { DocError } {
-    r.begin_object()?
-    let schema_version: Option<u32> = .None
-    let media: Option<Map<str, LibraryLicenceRecord>> = .None
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        match key {
-            "schema_version" => {
-                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
-                schema_version = .Some(r.read_u32()?)
-            },
-            "media" => {
-                if media is .Some(_) { fail malformed(.Data, "duplicate field `media`") }
-                media = .Some(decode_library_ext_media(mut r)?)
-            },
-            _ => fail malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
-    let .Some(map) = media else { fail malformed(.Data, "missing field `media`") }
-    LibraryExt { schema_version: sv, media: move map }
-}
-
-priv fn decode_library_ext_media(mut r: JsonReader) -> Map<str, LibraryLicenceRecord> fails { DocError } {
-    r.begin_object()?
-    let out: Map<str, LibraryLicenceRecord> = Map.new()
-    let first = true
-    while r.next_key(first)? is .Some(media_id) {
-        first = false
-        if out.contains(media_id) { fail malformed(.Data, "duplicate media key `$media_id`") }
-        if out.len() >= MAX_LIBRARY_EXT_RECORDS {
-            fail .InvalidField { field: "zonda.library.media", reason: "too many library provenance records" }
-        }
-        let rec = decode_library_licence_record(mut r)?
-        out.insert(move media_id, move rec)
-    }
-    out
-}
-
-priv fn decode_library_licence_record(mut r: JsonReader) -> LibraryLicenceRecord fails { DocError } {
-    r.begin_object()?
-    let item_id: Option<str> = .None
-    let title: Option<str> = .None
-    let author: Option<str> = .None
-    let source_page: Option<str> = .None
-    let licence: Option<str> = .None
-    let licence_page: Option<str> = .None
-    let date_checked: Option<str> = .None
-    let first = true
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        match key {
-            "item_id" => {
-                if item_id is .Some(_) { fail malformed(.Data, "duplicate field `item_id`") }
-                item_id = .Some(r.read_str()?)
-            },
-            "title" => {
-                if title is .Some(_) { fail malformed(.Data, "duplicate field `title`") }
-                title = .Some(r.read_str()?)
-            },
-            "author" => {
-                if author is .Some(_) { fail malformed(.Data, "duplicate field `author`") }
-                author = .Some(r.read_str()?)
-            },
-            "source_page" => {
-                if source_page is .Some(_) { fail malformed(.Data, "duplicate field `source_page`") }
-                source_page = .Some(r.read_str()?)
-            },
-            "licence" => {
-                if licence is .Some(_) { fail malformed(.Data, "duplicate field `licence`") }
-                licence = .Some(r.read_str()?)
-            },
-            "licence_page" => {
-                if licence_page is .Some(_) { fail malformed(.Data, "duplicate field `licence_page`") }
-                licence_page = .Some(r.read_str()?)
-            },
-            "date_checked" => {
-                if date_checked is .Some(_) { fail malformed(.Data, "duplicate field `date_checked`") }
-                date_checked = .Some(r.read_str()?)
-            },
-            _ => fail malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(iid) = item_id else { fail malformed(.Data, "missing field `item_id`") }
-    let .Some(tv) = title else { fail malformed(.Data, "missing field `title`") }
-    let .Some(av) = author else { fail malformed(.Data, "missing field `author`") }
-    let .Some(sv) = source_page else { fail malformed(.Data, "missing field `source_page`") }
-    let .Some(lv) = licence else { fail malformed(.Data, "missing field `licence`") }
-    let .Some(lpv) = licence_page else { fail malformed(.Data, "missing field `licence_page`") }
-    let .Some(dv) = date_checked else { fail malformed(.Data, "missing field `date_checked`") }
-    LibraryLicenceRecord {
-        item_id: move iid,
-        title: move tv,
-        author: move av,
-        source_page: move sv,
-        licence: move lv,
-        licence_page: move lpv,
-        date_checked: move dv,
     }
 }

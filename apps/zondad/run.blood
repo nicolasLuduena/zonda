@@ -4,7 +4,8 @@ namespace zondad
 const INSTALL_WORKERS: u64 = 4
 
 /// How many services may be asked at once what there is to choose of them.
-const SERVICE_READERS: u64 = 2
+/// One more than the thumbnails a window asks for at once, so that a preview doesn't wait for them.
+const SERVICE_READERS: u64 = 5
 
 /// How long chats and jobs may take to save and end once the daemon stops.
 const STOP_MS: u64 = 10_000
@@ -126,7 +127,7 @@ fn run(
                     2 => work_services(service_jobs, done, lk, pc, op, waker),
                     3 => follow_plugins(live_plugins, done, waker, pc, config_dir),
                     4 => work_exports(export_jobs, done, waker, export_cancel),
-                    _ => read_services(service_reads, done, op, waker),
+                    _ => read_services(service_reads, done, op, agent_cells, waker),
                 }
             })
         }
@@ -192,7 +193,7 @@ fn work(
         let result: Done = match move job {
             // A folder that is not there yet goes by the name it was given.
             .Resolve { who, path } => Done.Resolved { who, path: if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path } else { path } },
-            .Sign_in { .. } | .Library_prepare { .. } => continue,
+            .Sign_in { .. } | .Library_prepare { .. } | .Library_preview { .. } => continue,
             .Forget_plugins { project } => { forget_project_plugins(plugin_cache, project); continue },
             .Check_agent_updates { agents_dir } => {
                 let kinds: Vec<zonda.acp.AgentProfileKind> = [.ClaudeCode, .GeminiCli, .Codex, .OpenCode]
@@ -274,25 +275,31 @@ fn work_services(
     }
 }
 
-/// Asks services what there is to choose, and fetches samples of their voices. It changes nothing, so it runs beside
+/// Asks services what there is to choose, fetches samples of their voices, and files of the Library. It changes nothing, so it runs beside
 /// everything that does.
 fn read_services(
     jobs: std.sync.Channel<Job>,
     done: std.sync.Channel<Done>,
     options: view std.sync.Shared<std.sync.Mutex<OptionsCache>>,
+    cells: Vec<std.sync.Atomic<u64>>,
     waker: std.sys.Waker,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     loop {
         let job = jobs.recv() ?? return
         match move job {
+            .Library_preview { who, request, facts, ticket } => {
+                let reply = answer_library_reads(request, facts, endpoint_policy(), || -> bool { agent_cell(cells, PREVIEW_CELL) != ticket || agent_cell(cells, STOP_CELL) != 0 })
+                let _ = done.send(Done.Answered { who, reply })
+                waker.wake()
+            }
             .Library_prepare { who, request, facts } => {
-                let prepared = prepare_library_add(request.body.view_of(), facts, endpoint_policy())
+                let prepared = prepare_library_add(request.body.view_of(), facts, endpoint_policy(), || -> bool { agent_cell(cells, STOP_CELL) != 0 })
                 let _ = done.send(Done.Library_prepared { who, result: move prepared })
                 waker.wake()
             }
             .Answer { who, group, request, facts } => {
                 let reply = if group == "library" {
-                    answer_library_reads(request, facts, endpoint_policy())
+                    answer_library_reads(request, facts, endpoint_policy(), || -> bool { agent_cell(cells, STOP_CELL) != 0 })
                 } else {
                     answer_service_reads(request, facts, zonda.tools.bundled_service_recipes(), endpoint_policy(), options)
                 }

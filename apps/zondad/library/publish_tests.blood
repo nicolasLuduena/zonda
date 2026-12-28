@@ -3,7 +3,7 @@ namespace zondad
 
 test "the app lists, previews and adds a photo that tools/library published" {
     provide {
-        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
     } {
         let td = std.test.TempDir.with_prefix("zondad_lib_publish_")?
@@ -36,7 +36,7 @@ test "the app lists, previews and adds a photo that tools/library published" {
         let base: Option<str> = .Some(srv.base_url.clone())
         let list = handle_library_index(facts, policy, base)
         assert list.status == 200u16 && list.body.contains("\"sunset-beach\"") && list.body.contains("\"playa\"")
-        let preview = handle_library_thumbnail(std.bytes.of_str("{\"item_id\":\"sunset-beach\"}").view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
+        let preview = handle_library_thumbnail(std.bytes.of_str("{\"item_id\":\"sunset-beach\"}").view_of(), facts, policy, || false, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
         assert preview.status == 200u16
 
         let project = make_test_project_with_page(root)?
@@ -46,4 +46,153 @@ test "the app lists, previews and adds a photo that tools/library published" {
         assert added.status == 200u16
         assert zonda.doc.load_project_dir(project)?.media.len() == 1
     }
+}
+
+priv fn put_library_item(root: str, kind: str, title: str, files: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "content/$kind")
+    std.sys.Fs.make_dir_all(dir)?
+    for (name, bytes) in files { std.sys.Fs.write(std.path.join(dir, name), bytes)? }
+    std.sys.write_text(std.path.join(dir, "item.json"), "{\"id\":\"one-$kind\",\"kind\":\"$kind\",\"title\":\"$title\",\"keywords\":{\"en\":[\"rain\"],\"es\":[\"lluvia\"]},\"author\":\"Ana\",\"source_page\":\"https://example.org/p\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\",\"approved_by\":\"Nico\",\"approved_on\":\"2026-12-21\"}")?
+}
+
+/// A red square with a clear border.
+priv fn clear_png() -> Vec<u8> fails { zonda.picture.PictureError } {
+    let pixels = Vec.filled<u8>(64 * 64 * 4, 0u8)
+    for i in 1000..3000u64 { pixels[i * 4] = 255u8; pixels[i * 4 + 3] = 255u8 }
+    zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer { width: 64u32, height: 64u32, pixels })?
+}
+
+priv fn reel_of(project_dir: str) -> (zonda.doc.Timeline, Vec<zonda.doc.AudioTrack>) needs { std.sys.Fs } fails { zonda.doc.DocError, Failure } {
+    let project = zonda.doc.load_project_dir(project_dir)?
+    let .Some(comp) = project.compositions.get_view("comp-reel") else { fail Failure { message: "no reel" } }
+    let .Timed { timeline } = comp.body else { fail Failure { message: "not a reel" } }
+    (timeline.clone(), project.audio_tracks_for("comp-reel"))
+}
+
+test "published clips, sounds and stickers play small, go on tracks of their own, and come out in one undo" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_kinds_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let film = std.sys.Fs.read("tests/fixtures/p5_av_sample.mp4")?
+        let small = std.sys.Fs.read("tests/fixtures/media_quads.mp4")?
+        let song = std.sys.Fs.read("tests/fixtures/media_cover.mp3")?
+        put_library_item(root, "clip", "Street", [("street.mp4", film), ("preview.mp4", small.clone())])?
+        put_library_item(root, "sound", "Rain", [("rain.mp3", song.clone())])?
+        put_library_item(root, "sticker", "Star", [("star.png", clear_png()?)])?
+        let content = library_publish.check_content(std.path.join(root, "content"))?
+        assert content.problems == []
+        let store = library_publish.Store { url: "${srv.base_url}/library", key: library_publish.AccessKey { id: "id", secret: "secret" }, policy }
+        // The clip has three files and the sound one. The sticker is so small that its thumbnail is the same file.
+        assert library_publish.publish(store, content, store.published()?)? == 5
+
+        let facts = lib_facts(root)
+        let base: Option<str> = .Some(srv.base_url.clone())
+        let list = handle_library_index(facts, policy, base)
+        for kind in ["clip", "sound", "sticker"] { assert list.body.contains("\"kind\":\"$kind\"") }
+
+        // Pointing at a clip fetches only its small file, and the second time nothing.
+        let before = count_log_lines(srv.log_path)
+        for (kind, sha) in [("clip", zonda.doc.sha256_bytes(small)), ("sound", zonda.doc.sha256_bytes(song))] {
+            let body = std.bytes.of_str("{\"item_id\":\"one-$kind\"}")
+            let first = handle_library_preview(body.view_of(), facts, policy, || false, LIBRARY_PREVIEW_CACHE_MAX_BYTES, base)
+            assert first.status == 200u16 && first.body.contains("/previews/$sha.media") && first.body.contains("\"cached\":false")
+            assert handle_library_preview(body.view_of(), facts, policy, || false, LIBRARY_PREVIEW_CACHE_MAX_BYTES, base).body.contains("\"cached\":true")
+        }
+        assert count_log_lines(srv.log_path) == before + 2
+        assert handle_library_preview(std.bytes.of_str("{\"item_id\":\"one-sticker\"}").view_of(), facts, policy, || false, LIBRARY_PREVIEW_CACHE_MAX_BYTES, base).status == 400u16
+
+        // A second in, over a clip and its sound that run from 2 s to 6 s.
+        let reel = make_test_timed_project(root, "reel", true)?
+        let (film_before, sound_before) = reel_of(reel)?
+        let desk = Desk { project: reel.clone(), session: .None }
+        for kind in ["sound", "clip", "sticker"] {
+            let body = "{\"project_dir\":${quoted(reel)},\"item_id\":\"one-$kind\",\"placement\":{\"composition_id\":\"comp-reel\",\"playhead_ticks\":${zonda.time.TICKS_PER_SECOND * 3},\"track_name_audio\":\"Sonido\"}}"
+            let (added, _) = run_library_add(mut desk, std.bytes.of_str(body).view_of(), facts, policy, base)?
+            assert added.status == 200u16
+            let (film_now, sound_now) = reel_of(reel)?
+            // What was there has not moved, and is as long as it was.
+            assert film_now.duration == film_before.duration
+            assert film_now.tracks.any(|t| t.id == "track-video" && t.clips == film_before.tracks[0].clips)
+            assert sound_now[0].clips == sound_before[0].clips
+            assert film_now.tracks.len() == (if kind == "sound" { 1u64 } else { 2 })
+            assert sound_now.len() == (if kind == "sticker" { 1u64 } else { 2 })
+            if kind == "sound" { assert sound_now[1].name == "Sonido" && sound_now[1].clips[0].timeline_in.value == zonda.time.TICKS_PER_SECOND * 3 }
+            if kind == "sticker" { assert film_now.tracks.any(|t| t.kind == .Overlay) }
+            assert zonda.doc.load_project_dir(reel)?.media.len() == 2
+            let _ = desk.apply(.Undo)?
+            assert reel_of(reel)? == (film_before.clone(), sound_before.clone())
+            assert zonda.doc.load_project_dir(reel)?.media.len() == 1
+        }
+
+        // A page takes the sticker as an image, and says no to what runs in time before it fetches anything.
+        let page = make_test_project_with_page(root)?
+        let on_page = Desk { project: page.clone(), session: .None }
+        let asked = count_log_lines(srv.log_path)
+        for (kind, status) in [("clip", 400u16), ("sound", 400), ("sticker", 200)] {
+            assert count_log_lines(srv.log_path) == asked
+            let body = "{\"project_dir\":${quoted(page)},\"item_id\":\"one-$kind\",\"placement\":{\"composition_id\":\"comp-1\"}}"
+            let (reply, _) = run_library_add(mut on_page, std.bytes.of_str(body).view_of(), facts, policy, base)?
+            assert reply.status == status
+            if status == 400u16 { assert reply.body.contains("only be added to a video") }
+        }
+        assert zonda.doc.load_project_dir(page)?.media.len() == 1
+    }
+}
+
+test "a preview that nobody waits for any more ends at once, and a file of the wrong kind is refused" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_stop_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let base: Option<str> = .Some(srv.base_url.clone())
+        let facts = lib_facts(root)
+        // It has a picture, and the list calls it a sound.
+        let film = std.sys.Fs.read("tests/fixtures/p5_av_sample.mp4")?
+        let sha = zonda.doc.sha256_bytes(film)
+        std.sys.Fs.write(std.path.join(srv.serve_dir, sha), film)?
+        std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), "{\"schema_version\":1,\"items\":[{\"id\":\"odd\",\"kind\":\"sound\",\"title\":\"Odd\",\"keywords\":{\"en\":[\"odd\"]},\"file\":{\"sha256\":\"$sha\",\"size_bytes\":${film.len()}},\"duration\":705600000,\"author\":\"A\",\"source_page\":\"https://example.org/a\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}]}")?
+        let _ = handle_library_index(facts, policy, base)
+
+        std.sys.write_text(srv.mode_path, "slow")?
+        let from = std.sys.Clock.now()
+        let body = std.bytes.of_str("{\"item_id\":\"odd\"}")
+        let ended = handle_library_preview(body.view_of(), facts, policy, || std.sys.Clock.now() - from > 200_000_000, LIBRARY_PREVIEW_CACHE_MAX_BYTES, base)
+        assert ended.status == 409u16
+        assert std.sys.Clock.now() - from < 3_000_000_000
+        let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
+        assert !(std.sys.Fs.exists(std.path.join(cache_dir, "previews/$sha.media"))?)
+        std.sys.write_text(srv.mode_path, "ok")?
+
+        let reel = make_test_timed_project(root, "reel", false)?
+        let desk = Desk { project: reel.clone(), session: .None }
+        let (refused, _) = run_library_add(mut desk, std.bytes.of_str("{\"project_dir\":${quoted(reel)},\"item_id\":\"odd\"}").view_of(), facts, policy, base)?
+        assert refused.status == 422u16
+        assert zonda.doc.load_project_dir(reel)?.media.len() == 0
+        assert (std.sys.Fs.list(std.path.join(reel, "assets")) ?? []).is_empty()
+    }
+}
+
+test "a newer preview, a client that left and the daemon's end stop the one before" {
+    let s = SignIns {}
+    let first = s.begin_preview()
+    let second = s.begin_preview()
+    assert second != first && s.preview == second && !s.any()
+    // The first one's client goes, which is nothing to the second.
+    s.drop_ticket(first)
+    assert s.preview == second
+    s.drop_ticket(second)
+    assert s.preview == 0 && s.marks == [(PREVIEW_CELL, first), (PREVIEW_CELL, second), (PREVIEW_CELL, 0)]
 }

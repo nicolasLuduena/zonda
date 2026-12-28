@@ -4,7 +4,10 @@
 namespace zondad
 
 const LIBRARY_INDEX_TIMEOUT_MS: u64 = 15_000
+/// What every file gets, and besides that as long as it takes at the slowest speed that is still of use. The
+/// client waits a little longer than for the largest file (`pkg/client/security.blood`).
 const LIBRARY_FILE_TIMEOUT_MS: u64 = 30_000
+const LIBRARY_SLOWEST_BYTES_PER_SECOND: u64 = 512 * 1024
 
 /// Resolves the Library base URL (`https://<LIBRARY_HOST>` in production, or the validated
 /// loopback override `ZONDA_LIBRARY_BASE_URL` strictly when `policy.allows_loopback_for_tests()`).
@@ -71,17 +74,20 @@ pub fn fetch_library_index(
     }
 }
 
-/// Fetches a content-addressed photo or thumbnail (`<base_url>/<sha256>`), verifying:
+/// Fetches the content-addressed file (`<base_url>/<sha256>`) of an item of this `kind`, verifying:
 /// 1. No redirects, no private/SSRF targets, strict byte cap;
 /// 2. Exact byte length matching `expected.size_bytes`;
 /// 3. Exact SHA-256 digest matching `expected.sha256`;
-/// 4. Valid still image magic bytes and decodable structure (`probe_image_bytes`).
+/// 4. A format that such an item may have, and for a picture a whole image of the size that was announced.
+/// A thumbnail is a `Photo`. It ends early once `stopped` says so.
 pub fn fetch_library_bytes(
     base_url: str,
+    kind: zonda.doc.LibraryKind,
     expected: zonda.doc.LibraryMediaFile,
     max_bytes: u64,
     policy: zonda.tools.HttpEndpointPolicy,
-) -> Result<Vec<u8>, LibraryError> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    stopped: || -> bool,
+) -> Result<LibraryFetched, LibraryError> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     if !zonda.doc.is_valid_lower_sha256(expected.sha256) {
         return .Err(.HashMismatch)
     }
@@ -93,21 +99,21 @@ pub fn fetch_library_bytes(
         .Err(_) => return .Err(.ConnectionFailed),
     }
     let url = "${base_url}/${expected.sha256}"
-    let sent = try zonda.https_client.send_http_request_raw(zonda.https_client.HttpRequest {
+    let sent = try zonda.https_client.send_http_request_raw_until(zonda.https_client.HttpRequest {
         url,
         url_mode: .ManifestEndpoint,
         method: .Get,
         headers: [],
         body: .None,
-        timeout_ms: LIBRARY_FILE_TIMEOUT_MS,
+        timeout_ms: LIBRARY_FILE_TIMEOUT_MS + expected.size_bytes * 1000 / LIBRARY_SLOWEST_BYTES_PER_SECOND,
         max_response_bytes: std.num.min(expected.size_bytes, max_bytes),
         policy,
         tls,
         redactions: [],
-    })
+    }, stopped)
     let resp = match move sent {
         .Ok(.Response(r)) => r,
-        .Ok(.Cancelled) => return .Err(.ConnectionFailed),
+        .Ok(.Cancelled) => return .Err(.Cancelled),
         .Err(err) => return .Err(map_library_https_error(err)),
     }
     if resp.status >= 300u16 && resp.status < 400u16 {
@@ -126,46 +132,24 @@ pub fn fetch_library_bytes(
     if actual_sha != expected.sha256 {
         return .Err(.HashMismatch)
     }
-    if !media_import.is_known_image_magic(resp.body.view_of()) {
-        return .Err(.HashMismatch)
+    let .Some(format) = zonda.doc.library_file_type(kind, resp.body.view_of()) else { return .Err(.HashMismatch) }
+    if kind.media_kind() == .Image {
+        let probed = try zonda.doc.probe_image_bytes(resp.body.view_of(), resp.body.len(), expected.sha256)
+        let (probed_w, probed_h, _, _) = match probed {
+            .Ok(info) => info,
+            .Err(_) => return .Err(.HashMismatch),
+        }
+        if probed_w != expected.width || probed_h != expected.height {
+            return .Err(.HashMismatch)
+        }
     }
-    let probed = try zonda.doc.probe_image_bytes(resp.body.view_of(), resp.body.len(), expected.sha256)
-    let (probed_w, probed_h, _, _) = match probed {
-        .Ok(info) => info,
-        .Err(_) => return .Err(.HashMismatch),
-    }
-    if probed_w != expected.width || probed_h != expected.height {
-        return .Err(.HashMismatch)
-    }
-    .Ok(resp.body)
+    .Ok(LibraryFetched { bytes: resp.body, ext: format.ext })
 }
 
-/// Infers a clean image file extension from verified magic bytes.
-pub fn sniff_image_ext(bytes: [u8]) -> str {
-    if bytes.len() >= 8
-        && bytes[0] == 0x89u8
-        && bytes[1] == 'P'
-        && bytes[2] == 'N'
-        && bytes[3] == 'G'
-    {
-        return "png"
-    }
-    if bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 {
-        return "jpg"
-    }
-    if bytes.len() >= 12
-        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
-        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
-    {
-        return "webp"
-    }
-    if bytes.len() >= 2 && bytes[0] == 'B' && bytes[1] == 'M' {
-        return "bmp"
-    }
-    if bytes.len() >= 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' {
-        return "gif"
-    }
-    "jpg"
+/// A verified file, and the ending that its name gets.
+pub struct LibraryFetched {
+    pub bytes: Vec<u8>,
+    pub ext: str,
 }
 
 priv fn map_library_https_error(err: zonda.https_client.HttpsError) -> LibraryError {
