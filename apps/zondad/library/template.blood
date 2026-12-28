@@ -27,11 +27,70 @@ pub struct PreparedTemplateApply {
     pub item: zonda.doc.LibraryItem,
     pub template: zonda.doc.TemplateDocument,
     pub file_paths: Vec<str>,
+    pub text_overrides: Map<str, str> = Map.new(),
     pub output_name: Option<str> = .None,
     pub tx_label: Option<str> = .None,
     pub runtime_assets: Vec<PreparedTemplateAsset> = [],
     pub cancel_cell: u64 = 0,
     pub cancel_ticket: u64 = 0,
+}
+
+/// `POST /v1/library/template/inspect` (runs on `service_reads`, off `EDIT_WORKERS`):
+/// fetches & validates `template.json` from the starter library or CDN (size + SHA-256 + untrusted
+/// limits) and returns it so the UI can display editable text places and live canvas preview.
+pub fn handle_library_template_inspect(
+    body: [u8],
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str> = .None,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let req = match decode_library_file_request(body) {
+        .Ok(r) => r,
+        .Err(err) => return err.to_reply(),
+    }
+    if stopped() { return LibraryError.Cancelled.to_reply() }
+    let cache_dir = match resolve_library_cache_dir(facts) {
+        .Ok(d) => d,
+        .Err(err) => return err.to_reply(),
+    }
+    let starter = StarterLibrary.open(facts)
+    let item = match starter.item_or_listed(req.item_id, cache_dir, policy, stopped, base_override) {
+        .Ok(found) => found,
+        .Err(err) => return err.to_reply(),
+    }
+    if !(item.kind is .Template) {
+        return LibraryError.InvalidRequest { reason: "That library item is not a template." }.to_reply()
+    }
+    if !zonda.doc.template_features_supported(item.required_features.view_of()) {
+        return LibraryError.InvalidRequest { reason: "This template requires a newer version of Zonda." }.to_reply()
+    }
+    if stopped() { return LibraryError.Cancelled.to_reply() }
+    let tpl_fetched = match starter.bytes(.Template, item.file) {
+        .Some(f) => f,
+        .None => match fetch_hosted_bytes(.Template, item.file, zonda.doc.MAX_TEMPLATE_JSON_BYTES, policy, stopped, base_override) {
+            .Ok(f) => f,
+            .Err(err) => return err.to_reply(),
+        },
+    }
+    let tpl = match (try zonda.doc.TemplateDocument.from_json_bytes(tpl_fetched.bytes.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => return LibraryError.MalformedIndex.to_reply(),
+    }
+    let canonical = match (try tpl.to_json_str()) {
+        .Ok(s) => s,
+        .Err(_) => return LibraryError.MalformedIndex.to_reply(),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("item_id", item.id)
+    w.key("template")
+    match (try w.raw(canonical)) {
+        .Ok(_) => {},
+        .Err(_) => return LibraryError.MalformedIndex.to_reply(),
+    }
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
 }
 
 /// Removes any staged temp files left on `prepared` (e.g. if the HTTP client disconnected/cancelled
@@ -297,6 +356,7 @@ pub fn prepare_template_apply(
         item,
         template: move tpl,
         file_paths: move validated_user_files,
+        text_overrides: req.text_overrides,
         output_name: req.output_name,
         tx_label: req.tx_label,
         runtime_assets: move runtime_assets,
@@ -444,6 +504,7 @@ pub fn Desk.commit_prepared_template_apply(
         template: prepared.template.clone(),
         picked: move picked_list,
         runtime_assets: move runtime_map,
+        text_overrides: prepared.text_overrides.clone(),
         output_name: prepared.output_name.clone(),
         tx_label: label,
         licence: .Some(prepared.item.licence_record()),

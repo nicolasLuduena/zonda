@@ -1,14 +1,35 @@
-/// "Add your clips" dialog for applying a Library template: displays template summary, song
-/// title/artist with a safe "Listen" link, one primary "Choose videos and photos" button, and
+/// "Add your clips" side sheet for applying a Library template: displays template summary, song
+/// title/artist with a safe "Listen" link, optional editable text places (with live canvas preview,
+/// shrink-to-fit, and overflow warning), one primary "Choose videos and photos" button, and
 /// non-blocking progress + Cancel while `zondad` creates the new beat-cut reel.
 namespace zonda_ui.panels.media
 
 pub const TAG_TEMPLATE_PICK: str = "media-template-pick"
 pub const TAG_TEMPLATE_LISTEN_PREFIX: str = "media-template-listen "
+pub const TAG_TEMPLATE_INSPECT_PREFIX: str = "media-template-inspect-"
 
-/// Active state of the "Add your clips" dialog for a selected Library template.
+priv const TEMPLATE_SHEET_MAX_W: f32 = 390.0
+
+/// Editable draft state for one Text Template Slot in the "Add your clips" sheet.
+pub struct TemplateTextDraft {
+    pub slot: zonda.doc.TemplateSlot
+    /// User-entered text; empty/blank skips this place and keeps `slot.example_text`.
+    pub value: str = ""
+    /// Base font size declared on the template's `TimedTextLayer`.
+    pub base_font_size: f32 = 48.0f32
+}
+
+/// Active state of the "Add your clips" sheet for a selected Library template.
 pub struct TemplatePrompt {
     pub item: zonda.doc.LibraryItem
+    /// Validated `TemplateDocument` returned by `POST /v1/library/template/inspect`.
+    pub template: Option<zonda.doc.TemplateDocument> = .None
+    /// Tag of the in-flight `POST /v1/library/template/inspect` request, if still loading.
+    pub inspect_tag: Option<str> = .None
+    /// Editable drafts for the template's Text places, in template order.
+    pub text_drafts: Vec<TemplateTextDraft> = []
+    /// Whether a text input in the sheet currently holds keyboard focus.
+    pub typing_text: bool = false
     /// Tag of the in-flight `POST /v1/library/template/apply` request, if currently applying.
     pub applying_tag: Option<str> = .None
     /// Plain-sentence error message from a failed apply attempt (project remains unchanged).
@@ -25,12 +46,25 @@ pub struct TemplateApplyReply {
     pub revision: u64
 }
 
+/// Decoded payload of `POST /v1/library/template/inspect`.
+@derive(Eq, Show)
+pub struct TemplateInspectReply {
+    pub item_id: str
+    pub template: zonda.doc.TemplateDocument
+}
+
+/// Returns `true` when the canvas should display the live interactive template preview.
+pub fn State.shows_template_canvas_preview(s: State) -> bool {
+    s.library.template_prompt is .Some(p) && p.template is .Some(_)
+}
+
 /// Builds the strict JSON request payload for `POST /v1/library/template/apply`.
 pub fn build_template_apply_body(
     project_dir: str,
     item_id: str,
     file_paths: [str],
     tx_label: str,
+    text_overrides: Map<str, str> = Map.new(),
 ) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -40,9 +74,46 @@ pub fn build_template_apply_body(
     w.begin_array()
     for p in file_paths { w.str(p) }
     w.end_array()
+    if !text_overrides.is_empty() {
+        w.key("text_overrides")
+        w.begin_object()
+        for slot_id in zonda.doc.sorted_keys(text_overrides) {
+            if text_overrides.get_view(slot_id) is .Some(val) {
+                w.field_str(slot_id, val)
+            }
+        }
+        w.end_object()
+    }
     w.field_str("tx_label", tx_label)
     w.end_object()
     w.finish()
+}
+
+pub fn decode_template_inspect_reply(body: str) -> TemplateInspectReply fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(body)
+    r.begin_object()?
+    let item_id: Option<str> = .None
+    let template_raw: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "item_id" => {
+                if item_id is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `item_id`") }
+                item_id = .Some(r.read_str()?)
+            },
+            "template" => {
+                if template_raw is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `template`") }
+                template_raw = .Some(r.read_raw_value()?)
+            },
+            _ => { let _ = r.read_raw_value()? },
+        }
+    }
+    r.expect_eof()?
+    let .Some(id) = item_id else { fail zonda.doc.malformed(.Data, "missing field `item_id`") }
+    let .Some(raw) = template_raw else { fail zonda.doc.malformed(.Data, "missing field `template`") }
+    let tpl = zonda.doc.TemplateDocument.from_json_str(raw)?
+    TemplateInspectReply { item_id: id, template: move tpl }
 }
 
 pub fn decode_template_apply_reply(body: str) -> TemplateApplyReply fails { zonda.doc.DocError } {
@@ -69,26 +140,95 @@ pub fn decode_template_apply_reply(body: str) -> TemplateApplyReply fails { zond
     TemplateApplyReply { project_dir, item_id, deliverable_id, composition_id, revision }
 }
 
-/// Opens the "Add your clips" dialog for template `item_id`.
-fn open_template_prompt(mut s: State, item_id: str) {
+/// Opens the "Add your clips" sheet for template `item_id` and starts inspecting its `template.json`
+/// off the edit worker so editable text places and live canvas preview appear immediately.
+fn open_template_prompt(mut s: State, item_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let _ = s.dismiss_hover()
     s.menu = .None
     s.library.about = .None
+    if s.library.template_prompt is .Some(prev) && prev.inspect_tag is .Some(old_tag) {
+        out.ask(.CancelCall { tag: old_tag.clone() })
+    }
     let .Some(entry) = s.find_library_entry(item_id) else { return }
     if !(entry.item.kind is .Template) { return }
-    s.library.template_prompt = .Some(TemplatePrompt { item: entry.item })
+    let prompt = TemplatePrompt { item: entry.item.clone() }
+    if desk.is_connected() {
+        let tag = next_tag(mut s, "media-template-inspect")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("item_id", entry.item.id)
+        w.end_object()
+        prompt.inspect_tag = .Some(tag.clone())
+        out.call(tag, "/v1/library/template/inspect", .Some(w.finish()))
+    }
+    s.library.template_prompt = .Some(move prompt)
+}
+
+/// Applies a decoded `TemplateDocument` to the active `TemplatePrompt`, populating editable text drafts.
+pub fn hydrate_template_prompt(mut s: State, item_id: str, tpl: zonda.doc.TemplateDocument) {
+    let .Some(held) = s.library.template_prompt.clone() else { return }
+    if held.item.id != item_id { return }
+    let p = held
+    p.inspect_tag = .None
+    let existing_vals: Map<str, str> = Map.new()
+    for d in p.text_drafts { existing_vals.insert(d.slot.id.clone(), d.value.clone()) }
+    let drafts: Vec<TemplateTextDraft> = []
+    for slot in tpl.text_slots() {
+        let base_size = kit.TYPE_TITLE_PT
+        for tt in tpl.timed_texts {
+            if tt.id == slot.text_id {
+                base_size = tt.style.font_size
+                break
+            }
+        }
+        drafts.push(TemplateTextDraft {
+            slot: slot.clone(),
+            value: existing_vals.lookup(slot.id) ?? "",
+            base_font_size: base_size,
+        })
+    }
+    p.text_drafts = move drafts
+    p.template = .Some(tpl.clone())
+    s.library.template_prompt = .Some(move p)
+}
+
+/// Handles a `POST /v1/library/template/inspect` daemon response.
+fn handle_template_inspect_answer(mut s: State, tag: str, result: Result<str, str>) {
+    let matches = s.library.template_prompt is .Some(p) && p.inspect_tag == .Some(tag.clone())
+    if !matches { return }
+    match result {
+        .Ok(body) => {
+            if (try decode_template_inspect_reply(body)) is .Ok(reply) {
+                hydrate_template_prompt(mut s, reply.item_id, reply.template)
+                return
+            }
+        },
+        .Err(_) => {},
+    }
+    if s.library.template_prompt is .Some(held) {
+        let p = held.clone()
+        p.inspect_tag = .None
+        s.library.template_prompt = .Some(move p)
+    }
 }
 
 /// Starts a non-blocking `POST /v1/library/template/apply` request on the background bridge thread
-/// with the user's picked video/photo files (never blocking the UI thread, even for 10× 4K files).
+/// with the user's picked video/photo files and any edited text places.
 fn start_template_apply(mut s: State, paths: Vec<str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if paths.is_empty() { return }
     let .Some(m) = desk.mirror else { return }
     let .Some(prompt) = s.library.template_prompt.clone() else { return }
     if prompt.applying_tag is .Some(_) { return }
 
+    let overrides: Map<str, str> = Map.new()
+    for d in prompt.text_drafts {
+        if !zonda.doc.is_blank(d.value) {
+            overrides.insert(d.slot.id.clone(), d.value.clone())
+        }
+    }
+
     let tx_label = desk.say_about("media-template-tx-apply", "name", prompt.item.title)
-    let body = build_template_apply_body(m.project_dir, prompt.item.id, paths.view_of(), tx_label)
+    let body = build_template_apply_body(m.project_dir, prompt.item.id, paths.view_of(), tx_label, overrides)
     dismiss_turn_compare_if_active(desk, mut out)
     out.ask(.Say(""))
     s.model.error = .None
@@ -107,10 +247,15 @@ fn start_template_apply(mut s: State, paths: Vec<str>, desk: zonda_ui.Desk, mut 
     out.call_project_edit(desk, tag, "/v1/library/template/apply", .Some(body))
 }
 
-/// Cancels any in-flight template apply request and closes the "Add your clips" dialog, leaving
-/// the project unchanged.
+/// Cancels any in-flight template inspect/apply request and closes the "Add your clips" sheet,
+/// leaving the project unchanged.
 fn cancel_template_prompt(mut s: State, mut out: zonda_ui.Out) {
+    let was_typing = false
     if s.library.template_prompt is .Some(prompt) {
+        was_typing = prompt.typing_text
+        if prompt.inspect_tag is .Some(itag) {
+            out.ask(.CancelCall { tag: itag.clone() })
+        }
         if prompt.applying_tag is .Some(tag) {
             out.ask(.CancelCall { tag: tag.clone() })
             if s.in_flight.remove(tag) is .Some(_) {
@@ -120,12 +265,35 @@ fn cancel_template_prompt(mut s: State, mut out: zonda_ui.Out) {
         }
     }
     s.library.template_prompt = .None
+    if was_typing { out.ask(.Typing(s.typing || s.search_typing)) }
 }
 
 /// Handles template-apply messages on `panels.media.State`. Returns `true` when handled.
 fn on_template_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
     match msg {
-        .OpenTemplate(id) => { open_template_prompt(mut s, id); true }
+        .OpenTemplate(id) => { open_template_prompt(mut s, id, desk, mut out); true }
+        .TemplateTextChanged { slot_id, value } => {
+            if s.library.template_prompt is .Some(held) {
+                let p = held.clone()
+                for i in 0u64..p.text_drafts.len() {
+                    if p.text_drafts[i].slot.id == slot_id {
+                        p.text_drafts[i].value = value.clone()
+                        break
+                    }
+                }
+                s.library.template_prompt = .Some(move p)
+            }
+            true
+        }
+        .TemplateTextTyping(yes) => {
+            if s.library.template_prompt is .Some(held) {
+                let p = held.clone()
+                p.typing_text = yes
+                s.library.template_prompt = .Some(move p)
+            }
+            out.ask(.Typing(s.typing || s.search_typing || yes))
+            true
+        }
         .PickTemplateClips => {
             if s.library.template_prompt is .Some(prompt) && prompt.applying_tag is .None {
                 out.ask(.PickFiles {
@@ -167,7 +335,11 @@ fn handle_template_apply_answer(
             match move decoded {
                 .Ok(reply) => {
                     if !desk.is_open(reply.project_dir) { return }
-                    if matches_prompt { s.library.template_prompt = .None }
+                    if matches_prompt {
+                        let was_typing = s.library.template_prompt is .Some(p) && p.typing_text
+                        s.library.template_prompt = .None
+                        if was_typing { out.ask(.Typing(s.typing || s.search_typing)) }
+                    }
                     dismiss_turn_compare_if_active(desk, mut out)
                     out.ask(.Say(""))
                     s.model.error = .None
@@ -212,82 +384,356 @@ priv fn set_template_prompt_error(mut s: State, msg: str) {
     }
 }
 
-/// Renders the centered "Add your clips" dialog over the window.
+/// Renders the right-anchored "Add your clips" sheet so the center canvas stays unobstructed and
+/// updates immediately as the user types in any template text field.
 pub fn view_template_dialog(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let .Some(prompt) = s.library.template_prompt else { return }
     let t = desk.theme
     let item = prompt.item
     let applying = prompt.applying_tag is .Some(_)
-    let spec = kit.DialogSpec { width: 420.0, dismiss_on_scrim: !applying, dismiss_on_escape: false }
-    let room = spec.width - 2.0 * kit.SPACE_MD
-    kit.dialog(mut v, "media-template-dialog", true, desk.say("media-template-title"), spec, t, Msg.CloseTemplate) { mut v =>
-        v.col("media-template-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }) { mut v =>
-            probe.name(mut v, "media-template-body")
+    let title = desk.say("media-template-title")
+    let sheet_w = std.num.min(TEMPLATE_SHEET_MAX_W, std.num.max(v.width() - 2.0 * kit.SPACE_GAP, 260.0))
+    let room = sheet_w - 2.0 * kit.SPACE_MD
+    let locale = desk.i18n.active_locale_tag()
 
-            // Template header: thumbnail + title + duration/places summary.
-            v.row("template-summary", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
-                library_picture(mut v, desk, item, true, 72.0, 96.0)
-                v.col("template-info", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
-                    v.text_box("media-template-name", item.title, .Fill, .Hug, v.style(ui.Style { font: kit.font_ui_medium(), color: .Some(t.text_primary) }))
-                    probe.name(mut v, "media-template-name")
-                    let details: Vec<str> = []
-                    if item.slot_count is .Some(sc) {
-                        details.push(count_words(desk, "media-template-places", sc.to_u64()))
+    v.stack("media-template-backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        // Transparent hit catcher beside the sheet leaves the live canvas unobstructed.
+        let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("scrim-hit", ui.Box { w: .Fill, h: .Fill, style: hit_st })
+        v.decorative()
+        if !applying {
+            v.on_input(|move ev| match ev.kind {
+                .Down { button: .Left, clicks: _ } => .Send(Msg.CloseTemplate),
+                _ => .Pass,
+            })
+        }
+
+        v.row("align", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(kit.SPACE_GAP) }) { mut v =>
+            let panel_st = v.style(ui.Style { clip_children: true, ..kit.float_style(t) })
+            v.col("media-template-dialog", ui.Box { w: .Fixed { pt: sheet_w }, h: .Fill, style: panel_st }) { mut v =>
+                probe.name(mut v, "media-template-dialog")
+                probe.note(mut v, .Role, "dialog")
+                probe.note(mut v, .Label, title)
+                v.on_input(|move ev| match ev.kind {
+                    .Down { .. } => .Take,
+                    _ => .Pass,
+                })
+
+                // Header
+                let close_lbl = desk.say("media-template-close")
+                v.stack("media-template-header", ui.Box { w: .Fill, h: .Fixed { pt: zonda_ui.DRAWER_HEAD_H } }) { mut v =>
+                    v.col("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                        zonda_ui.hairline(mut v, "line", t)
                     }
-                    if item.duration is .Some(d) {
-                        details.push(zonda_ui.panels.player.format_length(d))
+                    v.row("in", ui.Box {
+                        w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM,
+                        style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }),
+                    }) { mut v =>
+                        zonda_ui.line(mut v, "title", title, kit.font_name(), t.text_primary, room - kit.SPACE_SM - kit.button_width(mut v, close_lbl, zonda_ui.QUIET))
+                        if !applying {
+                            kit.button(mut v, "btn-template-close", close_lbl, zonda_ui.QUIET, t, Msg.CloseTemplate)
+                        }
                     }
-                    if !details.is_empty() {
-                        v.text_box("media-template-meta", std.text.join(details, " · "), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
-                        probe.name(mut v, "media-template-meta")
+                }
+
+                // Scrollable body
+                v.scroll("media-template-scroll", ui.Box {
+                    w: .Fill, h: .Fill, gap: kit.SPACE_MD,
+                    style: v.style(ui.Style { pad: ui.Insets.all(kit.SPACE_MD) }),
+                }) { mut v =>
+                    v.col("media-template-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }) { mut v =>
+                        probe.name(mut v, "media-template-body")
+
+                        // Template header: thumbnail + title + duration/places summary.
+                        v.row("template-summary", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
+                            library_picture(mut v, desk, item, true, 72.0, 96.0)
+                            v.col("template-info", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+                                v.text_box("media-template-name", item.title, .Fill, .Hug, v.style(ui.Style { font: kit.font_ui_medium(), color: .Some(t.text_primary) }))
+                                probe.name(mut v, "media-template-name")
+                                let details: Vec<str> = []
+                                if item.slot_count is .Some(sc) {
+                                    details.push(count_words(desk, "media-template-places", sc.to_u64()))
+                                }
+                                if item.duration is .Some(d) {
+                                    details.push(zonda_ui.panels.player.format_length(d))
+                                }
+                                if !details.is_empty() {
+                                    v.text_box("media-template-meta", std.text.join(details, " · "), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+                                    probe.name(mut v, "media-template-meta")
+                                }
+                                v.text_box("media-template-subtitle", desk.say("media-template-subtitle"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                            }
+                        }
+
+                        // Song card with safe "Listen" link when the template has a song record.
+                        if item.song is .Some(song) && !song.is_empty() {
+                            let song_name = (zonda.doc.SongToAdd { title: song.title.clone(), artist: song.artist.clone() }).name()
+                            let has_page = !song.page.is_empty() && zonda.doc.is_plain_page(song.page)
+                            if !song_name.is_empty() || has_page {
+                                let card_style = v.style(ui.Style {
+                                    bg: .Some(t.bg_surface_raised),
+                                    radius: kit.RADIUS_CONTROL,
+                                    pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS),
+                                })
+                                v.row("media-template-song-card", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM, style: card_style }) { mut v =>
+                                    probe.name(mut v, "media-template-song-card")
+                                    v.col("song-text", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+                                        if !song_name.is_empty() {
+                                            v.text_box("media-template-song-name", song_name, .Fill, .Hug, v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.text_primary) }))
+                                            probe.name(mut v, "media-template-song-name")
+                                        }
+                                        if song.start is .Some(at) {
+                                            v.text_box("media-template-song-start", desk.say_about("export-song-start", "time", zonda.doc.song_time(at)), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+                                        }
+                                    }
+                                    if has_page {
+                                        kit.button(mut v, "btn-template-listen", desk.say("media-template-listen"), zonda_ui.QUIET, t, Msg.OpenTemplateSongPage(song.page.clone()))
+                                    }
+                                }
+                            }
+                        }
+
+                        // Editable text places (optional; skipping keeps example text).
+                        if !prompt.text_drafts.is_empty() {
+                            v.col("media-template-texts", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+                                probe.name(mut v, "media-template-texts")
+                                kit.section_heading(mut v, "media-template-texts-heading", desk.say("media-template-texts-heading"), "", t) { mut _v => }
+                                v.text_box("media-template-texts-hint", desk.say("media-template-texts-hint"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+
+                                for draft in prompt.text_drafts {
+                                    let seg = zonda_ui.panels.presets.sanitize_key_segment(draft.slot.id)
+                                    let slot_id = draft.slot.id.clone()
+                                    let lbl = draft.slot.label_for_locale(locale)
+                                    let active_text = if zonda.doc.is_blank(draft.value) { draft.slot.example_text.clone() } else { draft.value.clone() }
+                                    let fit = zonda.doc.fit_template_text(draft.base_font_size, active_text, draft.slot.max_length)
+
+                                    v.col("media-template-text-row-$seg", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+                                        probe.name(mut v, "media-template-text-row-$seg")
+                                        v.text_box("media-template-text-label-$seg", lbl, .Fill, .Hug, v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.text_primary) }))
+                                        probe.name(mut v, "media-template-text-label-$seg")
+
+                                        kit.text_field(
+                                            mut v,
+                                            "media-template-text-input-$seg",
+                                            draft.slot.example_text,
+                                            draft.value,
+                                            kit.TextFieldSpec { disabled: applying },
+                                            t,
+                                        ) { move text => Msg.TemplateTextChanged { slot_id: slot_id.clone(), value: move text } }
+                                        probe.note(mut v, .Label, lbl)
+                                        zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+                                        zonda_ui.tell_typing(mut v, Msg.TemplateTextTyping(true), Msg.TemplateTextTyping(false))
+
+                                        match fit {
+                                            .Fits { .. } => {},
+                                            .Shrunk { char_len, max_length, .. } => {
+                                                let args = zonda.i18n.Args.new()
+                                                args.number("count", char_len.to_i64())
+                                                args.number("max", max_length.to_i64())
+                                                v.text_box(
+                                                    "media-template-text-fit-$seg",
+                                                    desk.say_with("media-template-text-shrunk", args),
+                                                    .Fill,
+                                                    .Hug,
+                                                    v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }),
+                                                )
+                                                probe.name(mut v, "media-template-text-fit-$seg")
+                                            },
+                                            .Overflow { char_len, max_length, .. } => {
+                                                let args = zonda.i18n.Args.new()
+                                                args.number("count", char_len.to_i64())
+                                                args.number("max", max_length.to_i64())
+                                                v.text_box(
+                                                    "media-template-text-fit-$seg",
+                                                    desk.say_with("media-template-text-overflow", args),
+                                                    .Fill,
+                                                    .Hug,
+                                                    v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.status_warn) }),
+                                                )
+                                                probe.name(mut v, "media-template-text-fit-$seg")
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if prompt.error is .Some(err) {
+                            zonda_ui.banner(mut v, "media-template-error", .Error, err, room, desk, text_msg)
+                        }
+
+                        // Primary action: one button ("Choose videos and photos") or non-blocking progress + Cancel.
+                        v.row("media-template-actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
+                            if applying {
+                                v.text_box("media-template-working", desk.say("media-template-applying"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                                probe.name(mut v, "media-template-working")
+                                kit.button(mut v, "btn-template-cancel", desk.say("media-template-cancel"), kit.ButtonSpec { kind: .Secondary }, t, Msg.CancelTemplateApply)
+                            } else {
+                                v.col("pick-wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                    kit.button(mut v, "btn-template-pick", desk.say("media-template-pick"), kit.ButtonSpec { kind: .Primary, fill: true }, t, Msg.PickTemplateClips)
+                                }
+                            }
+                        }
                     }
-                    v.text_box("media-template-subtitle", desk.say("media-template-subtitle"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
                 }
             }
+        }
+    }
+}
 
-            // Song card with safe "Listen" link when the template has a song record.
-            if item.song is .Some(song) && !song.is_empty() {
-                let song_name = (zonda.doc.SongToAdd { title: song.title.clone(), artist: song.artist.clone() }).name()
-                let has_page = !song.page.is_empty() && zonda.doc.is_plain_page(song.page)
-                if !song_name.is_empty() || has_page {
-                    let card_style = v.style(ui.Style {
-                        bg: .Some(t.bg_surface_raised),
-                        radius: kit.RADIUS_CONTROL,
-                        pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS),
+/// Renders the live interactive template canvas preview while "Add your clips" is open, showing
+/// every typed text immediately with live shrink-to-fit sizing and active Brand Kit colors/fonts.
+pub fn view_template_canvas_preview(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    pane_w: f32,
+    pane_h: f32,
+    min_h: f32,
+) {
+    let .Some(prompt) = s.library.template_prompt else { return }
+    let .Some(tpl) = prompt.template else { return }
+    let .Timed { timeline } = tpl.composition.body else { return }
+    let t = desk.theme
+
+    let vars: Map<str, zonda.doc.Variable> = match desk.mirror {
+        .Some(m) => m.project.variables.clone(),
+        .None => Map.new(),
+    }
+
+    // Index text drafts by TimedTextLayer.id so live text overrides map in O(1).
+    let draft_by_text_id: Map<str, TemplateTextDraft> = Map.new()
+    for d in prompt.text_drafts {
+        draft_by_text_id.insert(d.slot.text_id.clone(), d.clone())
+    }
+
+    let cw = std.num.max(timeline.width, 1u32).to_f32()
+    let ch = std.num.max(timeline.height, 1u32).to_f32()
+    let bar_h = kit.CONTROL_LG
+    let min_stage = 2.0 * kit.ROW_TWO_LINES
+    let avail_w = std.num.max(pane_w - 2.0 * kit.SPACE_MD, min_stage)
+    let avail_h = std.num.max(pane_h - bar_h - 2.0 * kit.SPACE_MD, min_stage)
+    let scale = std.num.min(avail_w / cw, avail_h / ch)
+    let surf_w = std.num.max(cw * scale, kit.ROW_TWO_LINES)
+    let surf_h = std.num.max(ch * scale, kit.ROW_TWO_LINES)
+
+    v.col("slot-canvas-viewport", ui.Box { w: .Fill, h: .Fill, min_h, style: v.style(ui.Style { bg: .Some(t.bg_canvas) }) }) { mut v =>
+        probe.name(mut v, "slot-canvas-viewport")
+        probe.name(mut v, "canvas-template-preview-root")
+
+        // Top preview bar (left-aligned so badge and dimensions stay clear of the right-anchored sheet)
+        v.row("canvas-template-preview-bar", ui.Box {
+            w: .Fill, h: .Fixed { pt: bar_h }, align: .Center, gap: kit.SPACE_SM,
+            style: v.style(ui.Style { bg: .Some(t.bg_surface), pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }),
+        }) { mut v =>
+            probe.name(mut v, "canvas-template-preview-bar")
+            let pill_st = v.style(ui.Style {
+                bg: .Some(t.accent),
+                radius: kit.RADIUS_SMALL,
+                pad: ui.Insets.xy(kit.SPACE_XS, kit.SPACE_HAIR),
+            })
+            v.row("canvas-template-preview-badge", ui.Box { w: .Hug, h: .Hug, style: pill_st }) { mut v =>
+                probe.name(mut v, "canvas-template-preview-badge")
+                let bfont = kit.font_small_medium()
+                zonda_ui.unbroken(mut v, "label", desk.say("media-template-preview-badge"), bfont, v.style(ui.Style { font: bfont, color: .Some(t.accent_ink) }))
+            }
+            zonda_ui.line(mut v, "title", prompt.item.title, kit.font_ui_medium(), t.text_primary, std.num.max(pane_w * 0.4, min_stage))
+            let dim_font = kit.numbers(kit.TYPE_TINY_PT)
+            zonda_ui.unbroken(mut v, "dims", "${timeline.width} × ${timeline.height}", dim_font, v.style(ui.Style { font: dim_font, color: .Some(t.text_muted) }))
+        }
+
+        // Centered template stage
+        v.col("stage-center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { pad: ui.Insets.all(kit.SPACE_MD) }) }) { mut v =>
+            let bg = ui.Color { r: timeline.background.r, g: timeline.background.g, b: timeline.background.b, a: timeline.background.a }
+            let surf_st = v.style(ui.Style {
+                bg: .Some(bg),
+                clip_children: true,
+                border_w: 1.0,
+                border: .Some(t.border_strong),
+                radius: kit.RADIUS_SMALL,
+            })
+            v.stack("canvas-template-preview", ui.Box { w: .Fixed { pt: surf_w }, h: .Fixed { pt: surf_h }, style: surf_st }) { mut v =>
+                probe.name(mut v, "canvas-template-preview")
+
+                // Backdrop: template thumbnail if loaded
+                let shot_id = library_shot_id(prompt.item.id)
+                if desk.shots.of_file(shot_id) is .Some(.Still(thumb)) {
+                    v.image("backdrop", ui.Size { w: surf_w, h: surf_h }, thumb)
+                }
+
+                // Live timed shapes (with active Brand Kit fill color resolved where allowed)
+                for sh in tpl.timed_shapes {
+                    if !sh.visible || sh.opacity <= 0.0f32 { continue }
+                    let fill_col: Option<zonda.doc.ColorRgba> = .None
+                    if sh.fill_variable is .Some(vid) && vars.get_view(vid) is .Some(var) && var.value is .Color(c) {
+                        fill_col = .Some(c)
+                    } else if sh.shape.fill is .Solid(c) {
+                        fill_col = .Some(c)
+                    }
+                    let .Some(fc) = fill_col else { continue }
+                    let (sw, sh_h, cr) = match sh.shape.geometry {
+                        .Rect { width, height, corner_radius } => (width * sh.transform.scale_x * scale, height * sh.transform.scale_y * scale, corner_radius * scale),
+                        .Ellipse { width, height } => (width * sh.transform.scale_x * scale, height * sh.transform.scale_y * scale, std.num.min(width, height) * 0.5f32 * scale),
+                        .Line { .. } => continue,
+                    }
+                    let left = std.num.max(sh.transform.x * scale - sw * 0.5f32, 0.0f32)
+                    let top = std.num.max(sh.transform.y * scale - sh_h * 0.5f32, 0.0f32)
+                    let shape_st = v.style(ui.Style {
+                        bg: .Some(ui.Color { r: fc.r, g: fc.g, b: fc.b, a: fc.a * sh.opacity }),
+                        radius: cr,
                     })
-                    v.row("media-template-song-card", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM, style: card_style }) { mut v =>
-                        probe.name(mut v, "media-template-song-card")
-                        v.col("song-text", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
-                            if !song_name.is_empty() {
-                                v.text_box("media-template-song-name", song_name, .Fill, .Hug, v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.text_primary) }))
-                                probe.name(mut v, "media-template-song-name")
-                            }
-                            if song.start is .Some(at) {
-                                v.text_box("media-template-song-start", desk.say_about("export-song-start", "time", zonda.doc.song_time(at)), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
-                            }
-                        }
-                        if has_page {
-                            kit.button(mut v, "btn-template-listen", desk.say("media-template-listen"), zonda_ui.QUIET, t, Msg.OpenTemplateSongPage(song.page.clone()))
-                        }
+                    v.col("shape-pos-${sh.id}", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left, top } }) }) { mut v =>
+                        v.rect("shape-${sh.id}", ui.Box { w: .Fixed { pt: sw }, h: .Fixed { pt: sh_h }, style: shape_st })
                     }
                 }
-            }
 
-            if prompt.error is .Some(err) {
-                zonda_ui.banner(mut v, "media-template-error", .Error, err, room, desk, text_msg)
-            }
-
-            // Primary action: one button ("Choose videos and photos") or non-blocking progress + Cancel.
-            v.row("media-template-actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
-                if applying {
-                    v.text_box("media-template-working", desk.say("media-template-applying"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
-                    probe.name(mut v, "media-template-working")
-                    kit.button(mut v, "btn-template-cancel", desk.say("media-template-cancel"), kit.ButtonSpec { kind: .Secondary }, t, Msg.CancelTemplateApply)
-                } else {
-                    v.col("pick-wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        kit.button(mut v, "btn-template-pick", desk.say("media-template-pick"), kit.ButtonSpec { kind: .Primary, fill: true }, t, Msg.PickTemplateClips)
+                // Live timed texts (showing typed text, shrink-to-fit font size, and Brand Kit color/font)
+                for tt in tpl.timed_texts {
+                    if !tt.visible || tt.opacity <= 0.0f32 { continue }
+                    let (resolved_style, _, _) = zonda.proto.resolve_template_text_variables(vars, tt)
+                    let live_text = tt.text.clone()
+                    let max_len = 0u32
+                    let key_id = tt.id.clone()
+                    if draft_by_text_id.get_cloned(tt.id) is .Some(draft) {
+                        key_id = draft.slot.id.clone()
+                        max_len = draft.slot.max_length
+                        live_text = if zonda.doc.is_blank(draft.value) { draft.slot.example_text.clone() } else { draft.value.clone() }
                     }
-                    kit.button(mut v, "btn-template-close", desk.say("media-template-close"), kit.ButtonSpec { kind: .Quiet }, t, Msg.CloseTemplate)
+                    let fit = zonda.doc.fit_template_text(resolved_style.font_size, live_text, max_len)
+                    let pt = std.f32.clamp(fit.font_size() * scale * tt.transform.scale_y, kit.TYPE_TINY_PT, surf_h)
+                    let face = if resolved_style.font_weight >= 600u16 { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+                    let font = ui.Font.sized(pt, face)
+                    let text_col = ui.Color {
+                        r: resolved_style.color.r,
+                        g: resolved_style.color.g,
+                        b: resolved_style.color.b,
+                        a: resolved_style.color.a * tt.opacity,
+                    }
+                    let box_w = match resolved_style.max_width {
+                        .Some(mw) => std.num.min(mw * scale, surf_w - kit.SPACE_SM),
+                        .None => surf_w - kit.SPACE_LG,
+                    }
+                    let left = std.f32.clamp(tt.transform.x * scale - box_w * 0.5f32, kit.SPACE_XS, std.num.max(surf_w - box_w - kit.SPACE_XS, kit.SPACE_XS))
+                    let top = std.f32.clamp(tt.transform.y * scale - pt * 0.6f32, kit.SPACE_XS, std.num.max(surf_h - pt - kit.SPACE_XS, kit.SPACE_XS))
+                    let seg = zonda_ui.panels.presets.sanitize_key_segment(key_id)
+                    let align_mode: ui.Align = match resolved_style.alignment {
+                        .Center => .Center,
+                        .End | .Right => .End,
+                        _ => .Start,
+                    }
+                    v.col("tpl-text-pos-$seg", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left, top } }) }) { mut v =>
+                        v.col("tpl-text-box-$seg", ui.Box { w: .Fixed { pt: box_w }, h: .Hug, align: align_mode }) { mut v =>
+                            v.text_box(
+                                "canvas-template-text-$seg",
+                                live_text,
+                                .Fill,
+                                .Hug,
+                                v.style(ui.Style { font, color: .Some(text_col) }),
+                            )
+                            probe.name(mut v, "canvas-template-text-$seg")
+                            probe.note(mut v, .Label, live_text)
+                        }
+                    }
                 }
             }
         }

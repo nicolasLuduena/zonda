@@ -1,0 +1,113 @@
+/// UI behavior tests for Export panel "Example text" markers and warn-once non-blocking export
+/// when a template-created deliverable still has skipped example text.
+namespace zonda_ui.panels.export
+
+priv fn make_template_reel_project(with_example_text: bool) -> zonda.doc.Project fails {
+    zonda.doc.DocError, zonda.time.TimeError
+} {
+    let p = zonda.doc.Project.new("Template Export Test", "2026-12-28T10:00:00Z")?
+    let sec = zonda.time.TICKS_PER_SECOND
+    p.compositions.insert("comp-reel", zonda.doc.Composition {
+        id: "comp-reel",
+        name: "Beat Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1080,
+                height: 1920,
+                background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                duration: zonda.time.Ticks.new(sec * 2),
+                tracks: [],
+            },
+        },
+    })
+    p.timed_texts.insert("comp-reel", [
+        zonda.doc.TimedTextLayer {
+            id: "txt-sub",
+            name: "Subtitle",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.new(sec * 2),
+            visible: true,
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 540.0f32, y: 500.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            text: if with_example_text { "Example Subtitle" } else { "Real Subtitle" },
+            language: "en",
+            style: zonda.doc.TextStyle {
+                font_family: "Liberation Sans",
+                font_size: 48.0f32,
+                font_weight: 700u16,
+                color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+                alignment: .Center,
+                max_width: .Some(800.0f32),
+            },
+        },
+    ])
+    p.deliverables.insert("deliv-reel", zonda.doc.Deliverable {
+        id: "deliv-reel",
+        name: "Beat Reel",
+        composition_id: "comp-reel",
+        format: .Mp4,
+        width: 1080,
+        height: 1920,
+    })
+    let labels: Map<str, str> = Map.new()
+    labels.insert("en", "Subtitle")
+    labels.insert("es", "Subtítulo")
+    let slots_ext = zonda.doc.TemplateSlotsExt {}
+    slots_ext.set_slots("comp-reel", [
+        zonda.doc.TemplateSlot {
+            id: "ts-1",
+            name: "Subtitle",
+            kind: .Text,
+            text_id: "txt-sub",
+            labels,
+            example_text: "Example Subtitle",
+            max_length: 20u32,
+            still_example: with_example_text,
+        },
+    ])
+    zonda.doc.write_template_slots_ext(mut p, slots_ext)?
+    p
+}
+
+test "Export panel marks skipped template text as Example text and warns once without blocking" {
+    let proj = make_template_reel_project(true)?
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    desk.status = .Connected { pid: 1u32, port: 4000u16 }
+    desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/tmp/zonda-export-example-text",
+        revision: 1,
+        project: proj.clone(),
+    })
+    desk.overlay = .Some(.Export)
+
+    // 1. Helper detects example text in both en and es.
+    assert example_text_labels_for_deliverable(proj, "deliv-reel", "en") == ["Subtitle"]
+    assert example_text_labels_for_deliverable(proj, "deliv-reel", "es") == ["Subtítulo"]
+
+    // 2. First StartExport warns once AND does NOT block (immediately dispatches /v1/exports/start).
+    let state = State {}
+    state.ensure_initialized(proj, .Some("deliv-reel"))
+    let out1 = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut state, .StartExport, desk, mut out1, mut cmds)
+    let asks1 = out1.take()
+    assert asks1.any(|p| p.1 is .Call { route, .. } && route == "/v1/exports/start")
+    assert state.example_text_warning is .Some(w) && w.contains("Subtitle")
+    // Non-blocking warning must NOT masquerade as a red error notice in `desk.notice`.
+    assert !asks1.any(|p| p.1 is .Say(msg) && msg != "")
+
+    // 3. Simulate completion of first start request, then click Export a second time:
+    //    exports immediately again and does NOT warn a second time!
+    state.starting.clear()
+    let out2 = zonda_ui.Out.new()
+    on(mut state, .StartExport, desk, mut out2, mut cmds)
+    let asks2 = out2.take()
+    assert asks2.any(|p| p.1 is .Call { route, .. } && route == "/v1/exports/start")
+    assert state.example_text_warning is .None
+    assert !asks2.any(|p| p.1 is .Say(msg) && msg.contains("Subtitle"))
+
+    // 4. Deliverable with NO example text left has no marker and no warning.
+    let clean = make_template_reel_project(false)?
+    assert example_text_labels_for_deliverable(clean, "deliv-reel", "en").is_empty()
+}

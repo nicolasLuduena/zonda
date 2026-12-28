@@ -123,13 +123,127 @@ test "template_slots ext round-trips through Project.ext and rejects malformed i
     )
     assert (try unknown.validate()) is .Err(.MalformedJson { .. })
 
-    // Text kind is refused in media-only version.
-    let text_slot = Project.new("TextSlot", "2026-12-28T10:00:00Z")?
-    text_slot.ext.insert(
+    // Text slot carrying media-only fields is refused.
+    let bad_text_slot = Project.new("TextSlot", "2026-12-28T10:00:00Z")?
+    bad_text_slot.ext.insert(
         TEMPLATE_SLOTS_EXT_NAMESPACE.clone(),
         "{\"schema_version\":1,\"compositions\":{\"c\":[{\"id\":\"s1\",\"name\":\"A\",\"kind\":\"text\",\"track_id\":\"t\",\"clip_ids\":[\"c1\"]}]}}",
     )
-    assert (try text_slot.validate()) is .Err(.MalformedJson { .. })
+    assert (try bad_text_slot.validate()) is .Err(.MalformedJson { .. })
+}
+
+test "text template slots round-trip with en/es labels, example_text, max_length, still_example, and fit_template_text" {
+    let labels: Map<str, str> = Map.new()
+    labels.insert("en", "Headline")
+    labels.insert("es", "Titular")
+    let slot = TemplateSlot {
+        id: "t-headline",
+        name: "Headline",
+        kind: .Text,
+        text_id: "txt-1",
+        labels,
+        example_text: "Summer Drop",
+        max_length: 20u32,
+        still_example: true,
+    }
+    assert slot.label_for_locale("en-US") == "Headline"
+    assert slot.label_for_locale("es-AR") == "Titular"
+    assert slot.label_for_locale("fr") == "Headline"
+    assert slot.is_example_text()
+
+    let p = Project.new("Text Slots", "2026-12-28T10:00:00Z")?
+    let ext = TemplateSlotsExt {}
+    ext.set_slots("comp-1", [slot])
+    write_template_slots_ext(mut p, ext)?
+    let loaded = Project.from_json_str(p.to_json_pretty()?)?
+    let .Some(read) = read_template_slots_ext(loaded)? else { assert false; return () }
+    assert read.example_text_slots("comp-1").len() == 1
+    assert read.mark_text_edited("comp-1", "txt-1")
+    assert read.example_text_slots("comp-1").is_empty()
+
+    // Missing Spanish label is refused.
+    let no_es = Project.new("NoEs", "2026-12-28T10:00:00Z")?
+    no_es.ext.insert(
+        TEMPLATE_SLOTS_EXT_NAMESPACE.clone(),
+        "{\"schema_version\":1,\"compositions\":{\"c\":[{\"id\":\"s1\",\"name\":\"Title\",\"kind\":\"text\",\"text_id\":\"t1\",\"labels\":{\"en\":\"Title\"},\"example_text\":\"Hi\",\"max_length\":12,\"still_example\":true}]}}",
+    )
+    assert (try no_es.validate()) is .Err(.InvalidField { .. })
+
+    // fit_template_text: fits, shrinks cleanly, or warns on overflow (never truncates).
+    let fits = fit_template_text(64.0f32, "Hello", 12u32)
+    assert fits is .Fits { font_size } && font_size == 64.0f32 && !fits.needs_warning()
+    let shrunk = fit_template_text(64.0f32, "Hello world today", 12u32)
+    assert shrunk is .Shrunk { font_size, char_len: 17u32, max_length: 12u32 } && font_size < 64.0f32 && font_size >= 35.0f32 && !shrunk.needs_warning()
+    let over = fit_template_text(64.0f32, "This headline is way too long to fit cleanly even when shrunk", 12u32)
+    assert over is .Overflow { font_size, max_length: 12u32, .. } && font_size < 64.0f32 && over.needs_warning()
+}
+
+test "TemplateDocument with timed_texts, text slots, brand variables, and motion round-trips and evaluates" {
+    let tpl = sample_template()?
+    tpl.required_features = ["media_slots", "text_slots", "motion"]
+    tpl.timed_texts = [
+        TimedTextLayer {
+            id: "txt-title",
+            name: "Title",
+            timeline_in: tpl_ticks(0),
+            duration: tpl_ticks(2_000),
+            visible: true,
+            opacity: 1.0f32,
+            transform: Transform2D { x: 540.0f32, y: 400.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            text: "New Arrival",
+            language: "en",
+            style: TextStyle {
+                font_family: "Liberation Sans",
+                font_size: 72.0f32,
+                font_weight: 700u16,
+                color: ColorRgba.from_u8(255, 255, 255, 255),
+                alignment: .Center,
+                max_width: .Some(900.0f32),
+            },
+            font_variable: .Some("font.heading"),
+            color_variable: .Some("color.primary"),
+        },
+    ]
+    let labels: Map<str, str> = Map.new()
+    labels.insert("en", "Main title")
+    labels.insert("es", "Título principal")
+    tpl.slots.push(TemplateSlot {
+        id: "slot-title",
+        name: "Main title",
+        kind: .Text,
+        text_id: "txt-title",
+        labels,
+        example_text: "New Arrival",
+        max_length: 18u32,
+        still_example: true,
+    })
+    tpl.motion.clips.insert("c-1", ItemMotion {
+        enter: .Some(EdgeMotion { kind: .Zoom, length: tpl_ticks(400) }),
+        hold: .Some(HoldMotion { kind: .ZoomIn, strength: 0.08f32 }),
+    })
+    tpl.motion.texts.insert("txt-title", ItemMotion {
+        enter: .Some(EdgeMotion { kind: .SlideBottom, length: tpl_ticks(400) }),
+    })
+
+    let encoded = tpl.to_json_str()?
+    let decoded = TemplateDocument.from_json_str(encoded)?
+    assert decoded == tpl
+    assert decoded.media_slot_count() == 2
+    assert decoded.text_slots().len() == 1
+
+    let proj = decoded.to_project()?
+    proj.validate()?
+    let frame = eval_with_policy(proj, "comp-tpl", tpl_ticks(200), .Built_in)?
+    assert frame.frame.layers.any(|l| l is .Text(t) && t.text == "New Arrival" && t.transform.y > 400.0f32)
+
+    // Broken motion reference and over-limit timed_texts/motion are refused.
+    let bad_motion = decoded.clone()
+    bad_motion.motion.texts.insert("missing-text", ItemMotion { enter: .Some(EdgeMotion { kind: .Fade }) })
+    assert (try bad_motion.validate()) is .Err(.MissingReference { .. })
+
+    let bad_text_slot = decoded.clone()
+    bad_text_slot.slots[2].text_id = "missing-text"
+    assert (try bad_text_slot.validate()) is .Err(.MissingReference { .. })
 }
 
 test "TemplateDocument round-trips, materializes a valid Project, and computes runtime_media_ids" {
@@ -195,7 +309,7 @@ test "hostile templates are refused: traversal paths, shaders, repeated ids, bro
 
     // 6. Unsupported required capability
     let future_tpl = sample_template()?
-    future_tpl.required_features = ["media_slots", "text_slots"]
+    future_tpl.required_features = ["media_slots", "future_3d_camera"]
     assert (try future_tpl.validate()) is .Err(.InvalidField { .. })
 
     // 7. Excessive byte size and JSON depth before decoding
@@ -261,8 +375,8 @@ test "LibraryIndex decodes templates, searches song title/artist, and hides temp
     let hay = library_item_search_haystack(decoded.items[0])
     assert matches_folded_tokens(hay, split_search_tokens("midnight aria").view_of())
 
-    // Inject a second template requiring "text_slots" (unsupported in this version): must be skipped, not shown!
-    let future_raw = "{\"id\":\"future-text-tpl\",\"kind\":\"template\",\"title\":\"Future\",\"keywords\":{},\"file\":{\"sha256\":\"${tpl_sha("4")}\",\"size_bytes\":1024,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${tpl_sha("5")}\",\"size_bytes\":1024,\"width\":270,\"height\":480},\"duration\":705600000,\"requires\":[\"media_slots\",\"text_slots\"],\"slot_count\":2,\"author\":\"Zonda\",\"source_page\":\"https://example.org/t\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}"
+    // Inject a second template requiring "future_3d_camera" (unsupported in this version): must be skipped, not shown!
+    let future_raw = "{\"id\":\"future-text-tpl\",\"kind\":\"template\",\"title\":\"Future\",\"keywords\":{},\"file\":{\"sha256\":\"${tpl_sha("4")}\",\"size_bytes\":1024,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${tpl_sha("5")}\",\"size_bytes\":1024,\"width\":270,\"height\":480},\"duration\":705600000,\"requires\":[\"media_slots\",\"future_3d_camera\"],\"slot_count\":2,\"author\":\"Zonda\",\"source_page\":\"https://example.org/t\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}"
     let mixed = encoded.replace("]}", ",$future_raw]}")
     let (filtered, skipped_count) = LibraryIndex.from_json_bytes_counting(mixed)?
     assert skipped_count == 1
