@@ -1,0 +1,254 @@
+/// The song of a reel: the card under a finished export that says which one to add and where it starts, and the
+/// fields in which its name, its page and its start are written.
+namespace zonda_ui.panels.export
+
+/// The number of the edit comes after it.
+priv const TAG_SONG: str = "export-song-"
+/// The address that could not be shown comes after it.
+priv const TAG_SONG_PAGE: str = "export-song-page "
+/// What the names of the fields have, so that the fields stand below each other.
+priv const SONG_NAMES_W: f32 = 80.0
+
+@derive(Copy, Eq, Show)
+pub enum SongField { Title, Artist, Page, Start }
+
+pub enum SongAct {
+    /// Shows the fields, or folds them away.
+    Fold
+    Typing
+    Write { composition_id: str, field: SongField, text: str }
+    /// The person is done with a field.
+    Done
+    /// Copies the name, for the search of whatever app the reel is posted with.
+    Copy(str)
+    OpenPage(str)
+}
+
+/// What is typed about the song of one composition and isn't in the project yet.
+struct SongDraft {
+    composition_id: str
+    title: Option<str> = .None
+    artist: Option<str> = .None
+    page: Option<str> = .None
+    start: Option<str> = .None
+    /// The field that is being typed in: only once the person is done with it, it is said what is wrong there.
+    writing: Option<SongField> = .None
+    /// The song that the guide track was when this was typed.
+    guide: Option<str> = .None
+    /// On its way into the project, as the edit `song_seq`.
+    sent: Option<zonda.doc.Song> = .None
+}
+
+fn State.on_song(mut s: State, act: SongAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match act {
+        .Fold => { s.keep_song(desk, mut out); s.song_open = !s.song_open }
+        .Typing => out.ask(.Typing(true))
+        .Write { composition_id, field, text } => {
+            if s.song_draft is .Some(d) && d.composition_id != composition_id { s.keep_song(desk, mut out); s.song_draft = .None }
+            let d = s.song_draft.clone() ?? SongDraft { composition_id: composition_id.clone() }
+            match field {
+                .Title => d.title = .Some(text.clone())
+                .Artist => d.artist = .Some(text.clone())
+                .Page => d.page = .Some(text.clone())
+                .Start => d.start = .Some(text.clone())
+            }
+            d.writing = .Some(field)
+            if desk.mirror is .Some(m) { d.guide = guide_media(m.project, desk.sound_of(m.project), composition_id) }
+            s.song_draft = .Some(move d)
+        }
+        .Done => { out.ask(.Typing(false)); s.keep_song(desk, mut out) }
+        .Copy(name) => out.ask(.WriteClipboard { tag: zonda_ui.TAG_COPY_TEXT, text: name.clone() })
+        .OpenPage(url) => if zonda.doc.is_plain_page(url) { out.ask(.OpenPage { tag: "$TAG_SONG_PAGE$url", url: url.clone() }) }
+    }
+}
+
+/// Puts what is typed into the project, as one step to undo. What can't be used stays in its field.
+fn State.keep_song(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(d) = s.song_draft.clone() else { return }
+    let .Some(m) = desk.mirror else { return }
+    if !desk.is_connected() { return }
+    d.writing = .None
+    let has = desk.sound_of(m.project).song(d.composition_id)
+    let wants = d.on(has)
+    if wants == has && d.sent is .None {
+        d.forget_what_is_in(has)
+        s.song_draft = if d.is_empty() { .None } else { .Some(move d) }
+        return
+    }
+    if d.sent != .Some(wants.clone()) {
+        let made = try zonda.proto.set_song_command(m.project, d.composition_id, wants)
+        if made is .Ok(command) && (try zonda.proto.Transaction.single(desk.say("export-song-tx"), command.clone())) is .Ok(tx) && (try tx.to_json_pretty()) is .Ok(wire) {
+            s.song_seq += 1
+            out.ask(.Edit { tag: "$TAG_SONG${s.song_seq}", transaction: "${wire.trim()}" })
+            d.sent = .Some(move wants)
+        }
+    }
+    s.song_draft = .Some(move d)
+}
+
+/// The keyboard is somewhere else, or the window is about to close: what is typed is kept now.
+pub fn State.finish_writing(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) { s.keep_song(desk, mut out) }
+
+/// The drawer has closed. What couldn't be used is given up; what is on its way stays until the answer.
+fn State.forget_wrong_song(mut s: State) {
+    let .Some(d) = s.song_draft.clone() else { return }
+    if d.sent is .None { s.song_draft = .None; return }
+    if d.page is .Some(text) && is_wrong(.Page, text) { d.page = .None }
+    if d.start is .Some(text) && is_wrong(.Start, text) { d.start = .None }
+    s.song_draft = .Some(move d)
+}
+
+/// The project has changed. What was typed about a film that is gone, or about another guide song, means nothing now.
+fn State.song_synced(mut s: State, project: zonda.doc.Project, desk: zonda_ui.Desk) {
+    let .Some(d) = s.song_draft.clone() else { return }
+    let guide = guide_media(project, desk.sound_of(project), d.composition_id)
+    if !project.compositions.contains(d.composition_id) || d.guide is .Some(_) && d.guide != guide { s.song_draft = .None; return }
+    d.guide = move guide
+    s.song_draft = .Some(move d)
+}
+
+priv fn guide_media(project: zonda.doc.Project, sound: zonda.doc.SoundExt, composition_id: str) -> Option<str> {
+    if sound.first_guide_clip(project, composition_id) is .Some(clip) { .Some(clip.media_id.clone()) } else { .None }
+}
+
+/// Whether `tag` was about the song. An edit that did not work can be tried again.
+fn State.song_answered(mut s: State, tag: str, failed: bool, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
+    if tag.starts_with(TAG_SONG_PAGE) {
+        if failed {
+            s.trouble = .None
+            out.ask(.Say(desk.say_about("service-why-browser", "url", "${tag[TAG_SONG_PAGE.len()..]}")))
+        }
+        return true
+    }
+    if !tag.starts_with(TAG_SONG) { return false }
+    // The latest edit has all that is in the ones before it. By its answer the project has it, or somebody's newer words.
+    if tag == "$TAG_SONG${s.song_seq}" && s.song_draft is .Some(held) {
+        let d = held.clone()
+        if !failed && d.sent is .Some(kept) { d.forget_what_is_in(kept.clone()) }
+        d.sent = .None
+        s.song_draft = if d.is_empty() { .None } else { .Some(move d) }
+    }
+    true
+}
+
+priv fn SongDraft.is_empty(d: SongDraft) -> bool { d.title is .None && d.artist is .None && d.page is .None && d.start is .None }
+
+/// `song` with what is typed and can be used.
+priv fn SongDraft.on(d: SongDraft, song: zonda.doc.Song) -> zonda.doc.Song {
+    let out = song.clone()
+    if d.title is .Some(text) { out.title = zonda.doc.song_text(text) }
+    if d.artist is .Some(text) { out.artist = zonda.doc.song_text(text) }
+    if d.page is .Some(text) && !is_wrong(.Page, text) { out.page = "${text.trim()}" }
+    if d.start is .Some(text) && !is_wrong(.Start, text) { out.start = zonda.doc.parse_song_time(text) }
+    out
+}
+
+priv fn SongDraft.forget_what_is_in(mut d: SongDraft, song: zonda.doc.Song) {
+    if d.title is .Some(text) && zonda.doc.song_text(text) == song.title { d.title = .None }
+    if d.artist is .Some(text) && zonda.doc.song_text(text) == song.artist { d.artist = .None }
+    if d.page is .Some(text) && !is_wrong(.Page, text) && text.trim() == song.page { d.page = .None }
+    if d.start is .Some(text) && !is_wrong(.Start, text) && zonda.doc.parse_song_time(text) == song.start { d.start = .None }
+}
+
+/// An empty field is fine: nothing is known then.
+priv fn is_wrong(field: SongField, text: str) -> bool {
+    let plain = "${text.trim()}"
+    if plain.is_empty() { return false }
+    match field {
+        .Page => !zonda.doc.is_plain_page(plain)
+        .Start => zonda.doc.parse_song_time(plain) is .None
+        .Title | .Artist => false
+    }
+}
+
+/// What to do about the song when posting, in a sentence for each thing.
+pub fn song_words(song: zonda.doc.SongToAdd, desk: zonda_ui.Desk) -> str {
+    let said: Vec<str> = []
+    if song.title.is_empty() && song.artist.is_empty() { said.push(desk.say("export-song-add-yours")) }
+    else if song.title.is_empty() { said.push(desk.say_about("export-song-add-by", "artist", song.artist)) }
+    else if song.artist.is_empty() { said.push(desk.say_about("export-song-add-title", "title", song.title)) }
+    else {
+        let args = zonda.i18n.Args.new()
+        args.text("title", song.title)
+        args.text("artist", song.artist)
+        said.push(desk.say_with("export-song-add", args))
+    }
+    if song.start is .Some(at) { said.push(desk.say_about("export-song-start", "time", zonda.doc.song_time(at))) }
+    if song.comes_in_words() is .Some(when) { said.push(desk.say_about("export-song-comes-in", "time", when)) }
+    std.text.join(said, " ")
+}
+
+/// The card under the finished export at `idx`.
+fn view_song_card(mut v: ui.View<Msg>, idx: u64, song: zonda.doc.SongToAdd, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let look = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL, pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS) })
+    v.col("export-song-card-$idx", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, style: look }) { mut v =>
+        probe.name(mut v, "export-song-card-$idx")
+        v.text_box("export-song-words-$idx", song_words(song, desk), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_primary) }))
+        probe.name(mut v, "export-song-words-$idx")
+        let name = song.name()
+        if name.is_empty() && song.page.is_empty() { return }
+        v.row("does", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_XS }) { mut v =>
+            if !name.is_empty() { kit.button(mut v, "btn-copy-export-song-$idx", desk.say("export-song-copy"), zonda_ui.QUIET, t, Msg.Song(.Copy(name))) }
+            if !song.page.is_empty() { kit.button(mut v, "btn-open-export-song-$idx", desk.say("export-song-open-page"), zonda_ui.QUIET, t, Msg.Song(.OpenPage(song.page.clone()))) }
+        }
+    }
+}
+
+/// The song of the output that is looked at: in one line, and with its fields when that is pressed.
+fn view_song_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(id) = s.effective_focused_id(m.project, desk.layout.selection.selected_deliverable_id) else { return }
+    if deliverable_target_kind(m.project, id) != .Some(.Timed) { return }
+    let .Some(deliv) = m.project.deliverables.get_view(id) else { return }
+    let comp_id = deliv.composition_id.clone()
+    let t = desk.theme
+    let sound = desk.sound_of(m.project)
+    let has = sound.song(comp_id)
+    let draft = if s.song_draft is .Some(d) && d.composition_id == comp_id { d.clone() } else { SongDraft { composition_id: comp_id.clone() } }
+    let wants = draft.on(has)
+    let heading = desk.say("export-song-heading")
+    v.col("export-song-section", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        probe.name(mut v, "export-song-section")
+        let named = (zonda.doc.SongToAdd { title: wants.title.clone(), artist: wants.artist.clone() }).name()
+        let room = WORDS_W - v.measure_text(heading, kit.font_small()) - kit.ICON_ARROW - 4.0 * kit.SPACE_SM
+        let shown = zonda_ui.cut(mut v, if named.is_empty() { desk.say("export-song-unnamed") } else { named }, kit.font_small_medium(), room)
+        view_fold_line(mut v, "btn-export-song", heading, shown, s.song_open, t, Msg.Song(.Fold))
+        if !s.song_open { return }
+
+        view_song_field(mut v, .Title, "title", draft.title.clone() ?? has.title, comp_id, desk)
+        view_song_field(mut v, .Artist, "artist", draft.artist.clone() ?? has.artist, comp_id, desk)
+        view_song_field(mut v, .Page, "page", draft.page.clone() ?? has.page, comp_id, desk)
+        if draft.writing != .Some(.Page) && draft.page is .Some(text) && is_wrong(.Page, text) { view_song_note(mut v, "export-song-page-wrong", desk.say("export-song-page-wrong"), t.status_error) }
+
+        // With a guide track the song starts where that is trimmed to.
+        if sound.first_guide_clip(m.project, comp_id) is .Some(clip) {
+            view_song_note(mut v, "export-song-from-guide", desk.say_about("export-song-from-guide", "time", zonda.doc.song_time(clip.source_in)), t.text_secondary)
+            return
+        }
+        let start = if has.start is .Some(at) { zonda.doc.song_time(at) } else { "" }
+        view_song_field(mut v, .Start, "start", draft.start.clone() ?? start, comp_id, desk)
+        if draft.writing != .Some(.Start) && draft.start is .Some(text) && is_wrong(.Start, text) { view_song_note(mut v, "export-song-start-wrong", desk.say("export-song-start-wrong"), t.status_error) }
+    }
+}
+
+priv fn view_song_field(mut v: ui.View<Msg>, field: SongField, key: str, value: str, composition_id: str, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let name = desk.say(match field { .Title => "export-song-title", .Artist => "export-song-artist", .Page => "export-song-page", .Start => "export-song-start-at" })
+    let font = kit.font_small()
+    v.row("row-$key", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM, pad: ui.Insets { left: zonda_ui.WORDS_IN } }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed { pt: SONG_NAMES_W }, h: .Hug }) { mut v =>
+            zonda_ui.line(mut v, "words", name, font, t.text_secondary, SONG_NAMES_W)
+        }
+        let hint = match field { .Page => "https://", .Start => "0:42", .Title | .Artist => "" }
+        let comp = composition_id.clone()
+        zonda_ui.line_field(mut v, zonda_ui.LineField { box_key: "export-song-$key-box", key: "export-song-$key", hint, value: value.clone() }, t, Msg.Song(.Done), Msg.Nothing, Msg.Song(.Typing), Msg.Song(.Done)) {
+            move text => Msg.Song(.Write { composition_id: comp.clone(), field, text })
+        }
+    }
+}
+
+priv fn view_song_note(mut v: ui.View<Msg>, key: str, words: str, color: ui.Color) {
+    v.text_box(key, words, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(color), pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }))
+    probe.name(mut v, key)
+}
