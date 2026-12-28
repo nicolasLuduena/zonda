@@ -1,0 +1,196 @@
+/// Beats set and clips cut to them, on a real document. Every step can be undone.
+namespace zonda.engine
+
+priv const CB_AT: str = "2026-12-28T06:00:00Z"
+
+priv fn cb_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * (zonda.time.TICKS_PER_SECOND / 1_000)) }
+
+priv fn cb_clip(id: str, media_id: str, from: i64, long: i64) -> zonda.doc.Clip fails { zonda.time.TimeError } {
+    zonda.doc.Clip {
+        id: id.clone(), name: id.clone(), media_id: media_id.clone(), timeline_in: cb_ms(from), duration: cb_ms(long), source_in: zonda.time.ZERO
+        playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32, transform: zonda.doc.Transform2D.identity()
+    }
+}
+
+priv fn cb_sound(id: str, media_id: str, from: i64, long: i64) -> zonda.doc.AudioClip fails { zonda.time.TimeError } {
+    zonda.doc.AudioClip { id: id.clone(), name: id.clone(), media_id: media_id.clone(), timeline_in: cb_ms(from), duration: cb_ms(long), source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1, 1)?, gain: 0.5f32 }
+}
+
+priv fn cb_media(id: str, kind: zonda.doc.MediaKind, long: i64) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(), kind, storage: .CopiedAsset, asset_path: "assets/$id.bin", sha256: "a".repeat(64), size_bytes: 128, width: 1080, height: 1920
+        duration: if long > 0 { .Some(cb_ms(long)) } else { Option<zonda.time.Ticks>.None }
+    }
+}
+
+/// A film of 12 s: a photo at 0 s, a video of 1.2 s at 3 s, a photo at 5 s and one more at 7 s, 1 s each but the first.
+/// The video has its sound on a track where a voice follows it.
+priv fn cb_bus(num: u32, den: u32) -> CommandBus fails { EngineError, zonda.doc.DocError, zonda.time.TimeError } {
+    let p = zonda.doc.Project.new("Beats", CB_AT)?
+    p.media.insert("m-photo", cb_media("m-photo", .Image, 0))
+    p.media.insert("m-short", cb_media("m-short", .Video, 1_200))
+    p.compositions.insert("reel", zonda.doc.Composition { id: "reel", name: "Reel", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 1080, height: 1920, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(num, den)?, duration: cb_ms(12_000)
+        tracks: [zonda.doc.Track { id: "v1", name: "Video", kind: .Video, visible: true, clips: [
+            cb_clip("a", "m-photo", 0, 2_000)?, cb_clip("b", "m-short", 3_000, 1_000)?, cb_clip("c", "m-photo", 5_000, 1_000)?, cb_clip("d", "m-photo", 7_000, 1_000)?,
+        ] }]
+    } } })
+    p.audio_tracks.insert("reel", [zonda.doc.AudioTrack { id: "a1", name: "Sound", gain: 1.0f32, clips: [cb_sound("b-sound", "m-short", 3_000, 1_000)?] }])
+    CommandBus.new(p)?
+}
+
+priv fn cb_tx(commands: Vec<zonda.proto.Command>) -> zonda.proto.Transaction fails { zonda.proto.ProtoError } { zonda.proto.Transaction.new("Beats", commands.clone())? }
+
+/// Marks a beat every `gap` ms from 0.
+priv fn cb_beats(mut bus: CommandBus, gap: i64, count: i64) fails { EngineError, zonda.proto.ProtoError, zonda.doc.DocError } {
+    let beats: Vec<zonda.time.Ticks> = [cb_ms(i * gap) for i in 0i64..count]
+    let _ = bus.commit(cb_tx([zonda.proto.set_beats_command(bus.project(), "reel", beats)?])?, CB_AT)?
+}
+
+priv fn cb_timeline(bus: CommandBus) -> zonda.doc.Timeline fails { EngineError } { find_timeline(bus.project(), "reel")? }
+
+/// Commits the cut, then takes it back in one step and does it again.
+priv fn cb_cut(mut bus: CommandBus, ids: Vec<str>, per_clip: u64) needs { std.test.Asserts } fails { EngineError, zonda.proto.ProtoError, zonda.doc.DocError, zonda.proto.BeatCutError } {
+    let before = bus.project().to_json_pretty()?
+    let commands = zonda.proto.plan_cut_to_beats(bus.project(), "reel", cb_timeline(bus)?, ids, per_clip)?
+    let _ = bus.commit(cb_tx(commands)?, CB_AT)?
+    let after = bus.project().to_json_pretty()?
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == after
+}
+
+/// `id@from+long` of each clip, in ms rounded down.
+priv fn cb_places(bus: CommandBus) -> str fails { EngineError } {
+    let unit = zonda.time.TICKS_PER_SECOND / 1_000
+    let clips = cb_timeline(bus)?.tracks[0].clips.clone()
+    clips.sort_by(|a, b| a.timeline_in.value.cmp(b.timeline_in.value))
+    std.text.join(["${c.id}@${c.timeline_in.value / unit}+${c.duration.value / unit}" for c in clips], " ")
+}
+
+priv fn cb_sounds(bus: CommandBus) -> str {
+    let unit = zonda.time.TICKS_PER_SECOND / 1_000
+    let out: Vec<str> = []
+    for t in bus.project().audio_tracks_for("reel") { for c in t.clips { out.push("${t.id}/${c.id}@${c.timeline_in.value / unit}+${c.duration.value / unit}") } }
+    std.text.join(out, " ")
+}
+
+test "photos go one after another on the beat, and the one after them makes room" {
+    let bus = cb_bus(30, 1)?
+    cb_beats(mut bus, 1_000, 12)?
+    cb_cut(mut bus, ["c", "a"], 4)?
+    // The video and the last photo came after the first of them, and keep the 4 s between them.
+    assert cb_places(bus)? == "a@0+4000 c@4000+4000 b@8000+1000 d@12000+1000"
+    assert cb_timeline(bus)?.duration == cb_ms(13_000)
+    assert cb_sounds(bus) == "a1/b-sound@8000+1000"
+}
+
+test "a cut on a beat lands on the frame nearest to it at every rate" {
+    for rate in [(24u32, 1u32), (25u32, 1u32), (30_000u32, 1_001u32), (30u32, 1u32), (60u32, 1u32)] {
+        let bus = cb_bus(rate.0, rate.1)?
+        // 137 bpm falls on no frame.
+        cb_beats(mut bus, 438, 24)?
+        cb_cut(mut bus, ["a", "c", "d"], 3)?
+        let fps = zonda.time.FrameRate.new(rate.0, rate.1)?
+        let clips = cb_timeline(bus)?.tracks[0].clips
+        for (id, beat) in [("c", 3i64), ("d", 6i64)] {
+            for clip in clips {
+                if clip.id != id { continue }
+                let off = (clip.timeline_in.value - cb_ms(438 * beat).value).abs()
+                let frame = fps.ticks_to_frame_floor(clip.timeline_in)?
+                assert fps.frame_to_ticks(frame)? == clip.timeline_in
+                assert off * 2 <= fps.ticks_per_frame()?.value
+            }
+        }
+    }
+}
+
+test "a video shorter than its beats plays again from its start, and its sound with it" {
+    let bus = cb_bus(30, 1)?
+    cb_beats(mut bus, 500, 24)?
+    cb_cut(mut bus, ["b"], 5)?
+    // From 3 s to 5.5 s: 1.2 s, 1.2 s and what is left.
+    assert cb_places(bus)? == "a@0+2000 b@3000+1200 b-2@4200+1200 b-3@5400+100 c@5500+1000 d@7500+1000"
+    assert cb_sounds(bus) == "a1/b-sound@3000+1200 a1/b-sound-2@4200+1200 a1/b-sound-3@5400+100"
+    for clip in cb_timeline(bus)?.tracks[0].clips { assert clip.source_in == zonda.time.ZERO }
+}
+
+test "a video that plays again comes in once and goes out once, and looks the same all along" {
+    let bus = cb_bus(30, 1)?
+    cb_beats(mut bus, 500, 24)?
+    let whole = zonda.doc.ItemMotion { enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }), hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn }), leave: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft }) }
+    let camera = zonda.doc.CameraMotion { drift: .Some(zonda.doc.CameraDrift { seed: 4 }) }
+    let _ = bus.commit(cb_tx([.SetMotion { composition_id: "reel", item: .clip("b"), motion: .Some(whole) }, .SetCamera { composition_id: "reel", clip_id: .Some("b"), camera: .Some(camera.clone()) }])?, CB_AT)?
+    cb_cut(mut bus, ["b"], 5)?
+    let motions = zonda.doc.read_motion_ext(bus.project())? ?? zonda.doc.AppliedMotionExt {}
+    assert motions.of("reel", .clip("b")) == .Some(zonda.doc.ItemMotion { enter: whole.enter, hold: whole.hold })
+    assert motions.of("reel", .clip("b-2")) == .Some(zonda.doc.ItemMotion { hold: whole.hold })
+    assert motions.of("reel", .clip("b-3")) == .Some(zonda.doc.ItemMotion { hold: whole.hold, leave: whole.leave })
+    let cameras = zonda.doc.read_camera_ext(bus.project())? ?? zonda.doc.AppliedCameraExt {}
+    assert cameras.of("reel", .Some("b-2")) == .Some(camera.clone()) && cameras.of("reel", .Some("b-3")) == .Some(camera)
+}
+
+test "every time that a video plays again it has the same filters" {
+    let bus = cb_bus(30, 1)?
+    cb_beats(mut bus, 500, 24)?
+    let ext = zonda.doc.AppliedShaderEffectsExt.default()
+    ext.shaders.insert("soft", zonda.doc.ShaderAsset { id: "soft", name: "Soft", kind: .Filter, source: .AssetFile { path: "assets/soft.wgsl" }, sha256: .Some("b".repeat(64)) })
+    let filters: Vec<zonda.doc.ShaderFilterBinding> = [zonda.doc.ShaderFilterBinding { id: "f1", shader_id: "soft" }]
+    let clips: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    clips.insert("b", filters)
+    let tracks: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    tracks.insert("v1", clips)
+    ext.clip_filters.insert("reel", tracks)
+    let _ = bus.commit(cb_tx([.SetProjectExt { r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), value: .Some(ext.to_ext_value()?) }])?, CB_AT)?
+    cb_cut(mut bus, ["b"], 5)?
+    let .Some(after) = zonda.doc.read_shader_effects_ext(bus.project())? else { assert false; return }
+    let .Some(by_track) = after.clip_filters.lookup("reel") else { assert false; return }
+    let .Some(by_clip) = by_track.lookup("v1") else { assert false; return }
+    for id in ["b", "b-2", "b-3"] {
+        let .Some(own) = by_clip.lookup(id) else { assert false; return }
+        assert own.len() == 1 && own[0].id == "f1" && own[0].shader_id == "soft"
+    }
+}
+
+test "a clip that starts late in the song is cut on the beats from there" {
+    let bus = cb_bus(30, 1)?
+    cb_beats(mut bus, 1_000, 12)?
+    cb_cut(mut bus, ["c", "d"], 1)?
+    assert cb_places(bus)? == "a@0+2000 b@3000+1000 c@5000+1000 d@6000+1000"
+    // The end of the film is the last cut when no beat is left.
+    cb_cut(mut bus, ["d"], 6)?
+    assert cb_places(bus)? == "a@0+2000 b@3000+1000 c@5000+1000 d@6000+6000"
+}
+
+test "a cut that can't be made says why and changes nothing" {
+    let bus = cb_bus(30, 1)?
+    let p = bus.project()
+    let film = cb_timeline(bus)?
+    assert (try zonda.proto.plan_cut_to_beats(p, "reel", film, ["a"], 1)) is .Err(.TooFewBeats { needed: 2, marked: 0 })
+    cb_beats(mut bus, 1_000, 4)?
+    let p = bus.project()
+    assert (try zonda.proto.plan_cut_to_beats(p, "reel", film, [], 1)) is .Err(.NoClips)
+    assert (try zonda.proto.plan_cut_to_beats(p, "reel", film, ["a", "nope"], 1)) is .Err(.NotFound { .. })
+    assert (try zonda.proto.plan_cut_to_beats(p, "reel", film, ["a"], 0)) is .Err(.BadBeatsPerClip)
+    assert (try zonda.proto.plan_cut_to_beats(p, "reel", film, ["a"], std.u64.MAX)) is .Err(.BadBeatsPerClip)
+    assert (try zonda.proto.plan_cut_to_beats(p, "reel", film, ["a", "b", "c"], 2)) is .Err(.TooFewBeats { needed: 7, marked: 4 })
+    let _ = bus.commit(cb_tx([zonda.proto.set_beats_command(p, "reel", [cb_ms(0), cb_ms(1), cb_ms(2), cb_ms(3)])?])?, CB_AT)?
+    assert (try zonda.proto.plan_cut_to_beats(bus.project(), "reel", film, ["a"], 1)) is .Err(.BeatsTooClose)
+}
+
+test "setting, changing and clearing beats are steps of their own and leave the guide track alone" {
+    let bus = cb_bus(30, 1)?
+    let plain = bus.project().to_json_pretty()?
+    cb_beats(mut bus, 500, 4)?
+    assert zonda.doc.beats_of(bus.project(), "reel") == [cb_ms(0), cb_ms(500), cb_ms(1_000), cb_ms(1_500)]
+    let _ = bus.commit(cb_tx([zonda.proto.set_beats_command(bus.project(), "reel", [])?])?, CB_AT)?
+    assert bus.project().to_json_pretty()? == plain
+    let _ = bus.undo()?
+    assert zonda.doc.beats_of(bus.project(), "reel").len() == 4
+    // The beats of a film that is taken away go with it, and come back with it.
+    let _ = bus.commit(cb_tx([.RemoveComposition { composition_id: "reel" }])?, CB_AT)?
+    assert zonda.doc.read_sound_ext(bus.project())? is .None
+    let _ = bus.undo()?
+    assert zonda.doc.beats_of(bus.project(), "reel").len() == 4
+}

@@ -1,0 +1,120 @@
+/// The beats of a composition's song, as exact ticks from its start: what a list of them may be, and the arithmetic of
+/// evening out, moving and finding them. `SoundExt` stores them.
+namespace zonda.doc
+
+/// An hour at 160 beats a minute has 9 600.
+pub const MAX_BEATS: u64 = 10_000
+
+/// `beats` in order and without two at one tick or any before the start, at most `MAX_BEATS`.
+pub fn sorted_beats(beats: Vec<zonda.time.Ticks>) -> Vec<zonda.time.Ticks> {
+    let all = [b for b in beats if b >= zonda.time.ZERO]
+    all.sort_by(|a, b| a.value.cmp(b.value))
+    let out: Vec<zonda.time.Ticks> = []
+    for b in all {
+        if out.len() == MAX_BEATS { break }
+        if out.is_empty() || out[out.len() - 1] < b { out.push(b) }
+    }
+    out
+}
+
+priv fn validate_beats(beats: Vec<zonda.time.Ticks>) fails { DocError } {
+    if beats.len() > MAX_BEATS { fail .InvalidField { field: "sound.beats", reason: "too many beats in a composition" } }
+    for i in 0..beats.len() {
+        if beats[i] < zonda.time.ZERO { fail .InvalidField { field: "sound.beats", reason: "beats cannot be before the start" } }
+        if i > 0 && beats[i] <= beats[i - 1] {
+            fail .InvalidField { field: "sound.beats", reason: "beats must be unique and in ascending order" }
+        }
+    }
+}
+
+/// One steady tempo fitted to `taps`, from the first of them to `end`. A tap may be missing and one that came twice
+/// counts once. Taps without a tempo, fewer than two, stay as they are.
+pub fn even_out(taps: Vec<zonda.time.Ticks>, end: zonda.time.Ticks) -> Vec<zonda.time.Ticks> {
+    let marked = sorted_beats(taps)
+    let even: Option<Option<Vec<zonda.time.Ticks>>> = try steady(marked, end)
+    (even ?? .None) ?? marked
+}
+
+/// Least squares in whole ticks. What is fitted is how far each tap is from a first guess, the middle one of the gaps,
+/// for those numbers stay small.
+priv fn steady(taps: Vec<zonda.time.Ticks>, end: zonda.time.Ticks) -> Option<Vec<zonda.time.Ticks>> fails { zonda.time.TimeError, std.Overflow } {
+    if taps.len() < 2 { return .None }
+    let gaps: Vec<i64> = [taps[i].value - taps[i - 1].value for i in 1..taps.len()]
+    gaps.sort()
+    let guess = gaps[gaps.len() / 2]
+    let first = taps[0].value
+
+    // Which beat each tap is, and how far it is from there.
+    let places: Vec<i64> = [0i64]
+    let offs: Vec<i64> = [0i64]
+    let last = first
+    for i in 1..taps.len() {
+        let gap = taps[i].value - last
+        if gap < guess - guess / 2 { continue }
+        let steps = gap / guess + (if gap % guess >= guess - guess / 2 { 1i64 } else { 0i64 })
+        let place = places[places.len() - 1].checked_add(steps)?
+        last = taps[i].value
+        places.push(place)
+        offs.push((last - first).checked_sub(place.checked_mul(guess)?)?)
+    }
+    let n = places.len().to_i64()
+    if n < 2 { return .None }
+
+    let sum_place = 0i64
+    let sum_off = 0i64
+    for i in 0..places.len() { sum_place = sum_place.checked_add(places[i])?; sum_off = sum_off.checked_add(offs[i])? }
+    let mid_place = sum_place / n
+    let mid_off = sum_off / n
+    let square = 0i64
+    let product = 0i64
+    let rest_place = 0i64
+    let rest_off = 0i64
+    for i in 0..places.len() {
+        let p = places[i] - mid_place
+        let o = offs[i].checked_sub(mid_off)?
+        square = square.checked_add(p.checked_mul(p)?)?
+        product = product.checked_add(p.checked_mul(o)?)?
+        rest_place += p
+        rest_off = rest_off.checked_add(o)?
+    }
+    // Both middles were rounded down, which these make up for.
+    let over = square.checked_mul(n)?.checked_sub(rest_place.checked_mul(rest_place)?)?
+    let slope = zonda.time.Ticks.new(product.checked_sub(rest_place.checked_mul(rest_off)? / n)?)
+        .checked_mul_rational(zonda.time.Rational.new(n, over)?)?.value
+    let period = guess.checked_add(slope)?
+    if period <= 0 { return .None }
+    let start = first.checked_add(sum_off.checked_sub(slope.checked_mul(sum_place)?)? / n)?
+
+    let out: Vec<zonda.time.Ticks> = []
+    let at = start
+    while at < end.value && out.len() < MAX_BEATS {
+        if at >= 0 { out.push(zonda.time.Ticks.new(at)) }
+        let .Ok(next) = (try at.checked_add(period)) else { break }
+        at = next
+    }
+    // Nothing is left when every tap came after the end.
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The index of the beat nearest to `at`, the earlier of two as near.
+pub fn nearest_beat(beats: Vec<zonda.time.Ticks>, at: zonda.time.Ticks) -> Option<u64> {
+    if beats.is_empty() { return .None }
+    let low = 0u64
+    let high = beats.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if beats[middle] < at { low = middle + 1 } else { high = middle }
+    }
+    if low == beats.len() { return .Some(low - 1) }
+    if low > 0 && at.value.saturating_sub(beats[low - 1].value) <= beats[low].value.saturating_sub(at.value) { return .Some(low - 1) }
+    .Some(low)
+}
+
+/// `beats` moved by `by`. Those that would be before the start are gone.
+pub fn shifted_beats(beats: Vec<zonda.time.Ticks>, by: zonda.time.Ticks) -> Vec<zonda.time.Ticks> {
+    let out: Vec<zonda.time.Ticks> = []
+    for b in beats {
+        if (try b.checked_add(by)) is .Ok(to) && to >= zonda.time.ZERO { out.push(to) }
+    }
+    out
+}

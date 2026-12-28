@@ -1,0 +1,376 @@
+/// Beats of a timed composition as commands: what stores them, and what cuts its clips to them. `zondad` and `zonda_ui`
+/// both ask here, so an agent and a person get the same cut.
+namespace zonda.proto
+
+/// The most beats that a clip can be asked to last.
+pub const MAX_BEATS_PER_CLIP: u64 = 64
+
+/// Why clips can't be cut to the beat.
+@derive(Eq, Show)
+pub enum BeatCutError {
+    /// No clip was named.
+    NoClips
+    NotFound { id: str }
+    /// They aren't all on one video or overlay track.
+    NotOneTrack
+    /// A clip lasts from one to `MAX_BEATS_PER_CLIP` beats.
+    BadBeatsPerClip
+    TooFewBeats { needed: u64, marked: u64 }
+    /// Two of the cuts would be on one frame.
+    BeatsTooClose
+    /// More than one transaction can hold.
+    TooMuchAtOnce
+    /// What the project keeps about its clips can't be read.
+    Doc(zonda.doc.DocError)
+    Time(zonda.time.TimeError)
+}
+
+/// For an agent, which can do something about it.
+pub fn BeatCutError.message(e: BeatCutError) -> str {
+    match e {
+        .NoClips => "name at least one clip to cut to the beat"
+        .NotFound { id } => "clip `$id` not found in the composition"
+        .NotOneTrack => "the clips must all be on one video or overlay track"
+        .BadBeatsPerClip => "a clip lasts from 1 to $MAX_BEATS_PER_CLIP beats"
+        .TooFewBeats { needed, marked } => "the clips need $needed beats from the start of the first one, and $marked are marked; set more beats or fewer beats per clip"
+        .BeatsTooClose => "two cuts would be on one frame; use more beats per clip"
+        .TooMuchAtOnce => "the cut needs more commands than one transaction holds; cut fewer clips at once"
+        .Doc(why) => why.message()
+        .Time(_) => "a time in the cut is out of range"
+    }
+}
+
+/// The command that makes `beats` all the beats of `composition_id`.
+pub fn set_beats_command(project: zonda.doc.Project, composition_id: str, beats: Vec<zonda.time.Ticks>) -> Command fails { zonda.doc.DocError } {
+    let ext = zonda.doc.read_sound_ext(project)? ?? zonda.doc.SoundExt {}
+    ext.set_beats(composition_id, beats)
+    .SetProjectExt { r#namespace: zonda.doc.SOUND_EXT_NAMESPACE.clone(), value: ext.to_ext_value()? }
+}
+
+/// Where a clip goes that is on the track already.
+priv struct Moved { clip: zonda.doc.Clip, to: zonda.time.TimeRange }
+
+/// Puts the clips `ids` one after another in the order of the film, `per_clip` beats each. The first starts where it is,
+/// and each cut is on the frame nearest to its beat. A video that is too short plays again from its start. What came
+/// after them on the track moves out of the way, and the sound of a video stays with it.
+pub fn plan_cut_to_beats(
+    project: zonda.doc.Project,
+    composition_id: str,
+    timeline: zonda.doc.Timeline,
+    ids: Vec<str>,
+    per_clip: u64,
+) -> Vec<Command> fails { BeatCutError } {
+    if per_clip == 0 || per_clip > MAX_BEATS_PER_CLIP { fail .BadBeatsPerClip }
+    let (track, clips) = clips_on_one_track(timeline, ids)?
+    let ext = (try { zonda.doc.read_sound_ext(project)? } catch { e => fail .Doc(e) }) ?? zonda.doc.SoundExt {}
+    let slots = beat_slots(ext.beats(composition_id), timeline, clips[0].timeline_in, clips.len(), per_clip)?
+    try { commands_of_cut(project, composition_id, timeline, track, clips, slots, ext.guide_track(composition_id))? } catch {
+        zonda.time.TimeError.Overflow => fail .Time(.Overflow)
+        zonda.time.TimeError.InvalidRange { start, end } => fail .Time(.InvalidRange { start, end })
+        zonda.time.TimeError.NegativeDuration { duration } => fail .Time(.NegativeDuration { duration })
+        zonda.time.TimeError.ZeroDenominator | zonda.time.TimeError.NonPositiveFrameRate { .. } | zonda.time.TimeError.NonExactTicksPerFrame { .. } => fail .Time(.ZeroDenominator)
+        e => fail e
+    }
+}
+
+priv fn clips_on_one_track(timeline: zonda.doc.Timeline, ids: Vec<str>) -> (zonda.doc.Track, Vec<zonda.doc.Clip>) fails { BeatCutError } {
+    if ids.is_empty() { fail .NoClips }
+    for id in ids { if !timeline.tracks.any(|t| t.clips.any(|c| c.id == id)) { fail .NotFound { id: id.clone() } } }
+    for track in timeline.tracks {
+        let clips = [c.clone() for c in track.clips if ids.contains(c.id)]
+        if clips.is_empty() { continue }
+        if track.kind is .Caption || !ids.all(|id| clips.any(|c| c.id == id)) { fail .NotOneTrack }
+        clips.sort_by(|a, b| a.timeline_in.value.cmp(b.timeline_in.value))
+        return (track.clone(), clips)
+    }
+    fail .NoClips
+}
+
+/// The place of each clip. They are counted from the beat nearest to `start`; the end of the film can be the last cut.
+priv fn beat_slots(beats: Vec<zonda.time.Ticks>, timeline: zonda.doc.Timeline, start: zonda.time.Ticks, count: u64, per_clip: u64) -> Vec<zonda.time.TimeRange> fails { BeatCutError } {
+    if count > DEFAULT_MAX_COMMANDS_PER_TX { fail .TooMuchAtOnce }
+    let first = zonda.doc.nearest_beat(beats, start) ?? 0
+    let needed = first + count * per_clip + 1
+    let ends_film = needed == beats.len() + 1 && !beats.is_empty() && beats[beats.len() - 1] < timeline.duration
+    if needed > beats.len() && !ends_film { fail .TooFewBeats { needed: count * per_clip + 1, marked: beats.len() - std.num.min(first, beats.len()) } }
+    let out: Vec<zonda.time.TimeRange> = []
+    let from = start
+    for i in 1..count + 1 {
+        let at = first + i * per_clip
+        let to = if at == beats.len() { timeline.duration } else {
+            try { timeline.frame_rate.nearest_frame_start(beats[at])? } catch { e => fail .Time(e) }
+        }
+        if to <= from { fail .BeatsTooClose }
+        out.push(zonda.time.TimeRange { start: from, end: to })
+        from = to
+    }
+    out
+}
+
+priv fn commands_of_cut(
+    project: zonda.doc.Project,
+    comp_id: str,
+    timeline: zonda.doc.Timeline,
+    track: zonda.doc.Track,
+    clips: Vec<zonda.doc.Clip>,
+    slots: Vec<zonda.time.TimeRange>,
+    guide: Option<str>,
+) -> Vec<Command> fails { BeatCutError, zonda.time.TimeError } {
+    let whole = zonda.time.TimeRange.new(slots[0].start, slots[slots.len() - 1].end)?
+    let sounds = project.audio_tracks_for(comp_id)
+    let taken = ids_of_clips(timeline, sounds)
+
+    // The parts of each clip: more than one when what it shows is shorter than its place.
+    let parts: Vec<Vec<zonda.time.TimeRange>> = []
+    let count = 0u64
+    for i in 0..clips.len() {
+        let own = parts_of_slot(project, timeline.frame_rate, clips[i], slots[i])?
+        count += own.len()
+        if count > DEFAULT_MAX_COMMANDS_PER_TX { fail .TooMuchAtOnce }
+        parts.push(own)
+    }
+
+    // The sound of these clips is taken out and comes back in the same parts, so it is in nothing's way meanwhile.
+    let out_of_way: Vec<Command> = []
+    let back: Vec<(str, zonda.doc.AudioClip)> = []
+    let other_sounds: Vec<zonda.doc.AudioTrack> = []
+    for t in sounds {
+        if guide == .Some(t.id.clone()) { continue }
+        let others: Vec<zonda.doc.AudioClip> = []
+        for sound in t.clips {
+            let of: Option<u64> = .None
+            for i in 0..clips.len() { if of is .None && is_heard_with(sound, clips[i]) { of = .Some(i) } }
+            let .Some(i) = of else { others.push(sound.clone()); continue }
+            out_of_way.push(.RemoveAudioClip { composition_id: comp_id.clone(), track_id: t.id.clone(), clip_id: sound.id.clone() })
+            for one in sound_parts(sound, clips[i], parts[i], mut taken)? { back.push((t.id.clone(), one.clone())) }
+        }
+        other_sounds.push(zonda.doc.AudioTrack { id: t.id.clone(), name: t.name.clone(), gain: t.gain, muted: t.muted, clips: others })
+    }
+
+    let rest = zonda.doc.Track { id: track.id.clone(), name: track.name.clone(), kind: track.kind, visible: track.visible, clips: [c.clone() for c in track.clips if !clips.any(|own| own.id == c.id)] }
+    let (cleared, last) = clear_room_for_clip(comp_id, rest, other_sounds, whole)?
+    let moves: Vec<Moved> = []
+    let sound_moves: Vec<Command> = []
+    for i in 0..clips.len() { moves.push(Moved { clip: clips[i].clone(), to: parts[i][0] }) }
+    for cmd in cleared {
+        match cmd {
+            .MoveClip { clip_id, new_timeline_in, .. } => {
+                for c in rest.clips { if c.id == clip_id { moves.push(Moved { clip: c.clone(), to: zonda.time.TimeRange.from_start_duration(new_timeline_in, c.duration)? }) } }
+            }
+            _ => sound_moves.push(cmd.clone())
+        }
+    }
+
+    let end = std.num.max(std.num.max(whole.end.value, last.value), timeline.duration.value)
+    let (placed, reach) = in_free_order(comp_id, track.id, move moves, zonda.time.Ticks.new(end))?
+    let commands: Vec<Command> = []
+    if reach > timeline.duration { commands.push(.UpdateTimeline { composition_id: comp_id.clone(), duration: .Some(reach) }) }
+    for cmd in out_of_way { commands.push(cmd.clone()) }
+    for cmd in placed { commands.push(cmd.clone()) }
+    for cmd in sound_moves { commands.push(cmd.clone()) }
+    let copies: Vec<(str, Vec<str>)> = []
+    for i in 0..clips.len() {
+        if parts[i].len() > 1 { copies.push((clips[i].id.clone(), repeat_clip(project, comp_id, track.id, clips[i], parts[i], mut taken, mut commands)?)) }
+    }
+    if filters_for(project, comp_id, track.id, copies)? is .Some(filters) { commands.push(filters) }
+    put_sounds_back(comp_id, other_sounds, cleared, back, mut commands)?
+    if reach.value > end { commands.push(.UpdateTimeline { composition_id: comp_id.clone(), duration: .Some(zonda.time.Ticks.new(end)) }) }
+    if commands.len() > DEFAULT_MAX_COMMANDS_PER_TX { fail .TooMuchAtOnce }
+    commands
+}
+
+priv fn ids_of_clips(timeline: zonda.doc.Timeline, sounds: Vec<zonda.doc.AudioTrack>) -> Set<str> {
+    let taken: Set<str> = Set.new()
+    for t in timeline.tracks { for c in t.clips { let _ = taken.insert(c.id.clone()) } }
+    for t in sounds { for c in t.clips { let _ = taken.insert(c.id.clone()) } }
+    taken
+}
+
+/// The place `slot` cut into the times that `clip` plays in it. Each time but the last ends on a frame where one fits.
+priv fn parts_of_slot(project: zonda.doc.Project, fps: zonda.time.FrameRate, clip: zonda.doc.Clip, slot: zonda.time.TimeRange) -> Vec<zonda.time.TimeRange> fails { BeatCutError, zonda.time.TimeError } {
+    let .Some(media) = project.media.get_view(clip.media_id) else { fail .NotFound { id: clip.media_id.clone() } }
+    if !(media.kind is .Video) { return [slot] }
+    // How long there is to see, by the film's time. A video that doesn't say lasts what the clip already shows.
+    let rate = clip.playback_rate
+    let long = if media.duration is .Some(all) { all.checked_sub(clip.source_in)?.checked_mul_rational(zonda.time.Rational.new(rate.den(), rate.num())?)? } else { clip.duration }
+    if long <= zonda.time.ZERO { return [slot] }
+    let out: Vec<zonda.time.TimeRange> = []
+    let from = slot.start
+    while slot.end.checked_sub(from)? > long {
+        if out.len() == DEFAULT_MAX_COMMANDS_PER_TX { fail .TooMuchAtOnce }
+        let latest = from.checked_add(long)?
+        let frame = fps.frame_to_ticks(fps.ticks_to_frame_floor(latest)?)?
+        let to = if frame > from { frame } else { latest }
+        out.push(zonda.time.TimeRange { start: from, end: to })
+        from = to
+    }
+    out.push(zonda.time.TimeRange { start: from, end: slot.end })
+    out
+}
+
+/// The sound of `clip` that plays while the clip does.
+priv fn is_heard_with(sound: zonda.doc.AudioClip, clip: zonda.doc.Clip) -> bool {
+    if !is_sound_of(sound, clip) { return false }
+    let (.Ok(a), .Ok(b)) = (try zonda.time.TimeRange.from_start_duration(sound.timeline_in, sound.duration), try clip.timeline_range()) else { return false }
+    a.intersects(b)
+}
+
+/// The sound of `clip` for each of its new parts. One that came in late or stopped early still does.
+priv fn sound_parts(sound: zonda.doc.AudioClip, clip: zonda.doc.Clip, parts: Vec<zonda.time.TimeRange>, mut taken: Set<str>) -> Vec<zonda.doc.AudioClip> fails { zonda.time.TimeError } {
+    let late = zonda.time.Ticks.new(std.num.max(sound.timeline_in.checked_sub(clip.timeline_in)?.value, 0))
+    let stop = sound.timeline_in.checked_add(sound.duration)?.checked_sub(clip.timeline_in)?
+    let stops_early = stop < clip.duration
+    let source_in = if sound.timeline_in < clip.timeline_in { clip.source_in } else { sound.source_in }
+    let out: Vec<zonda.doc.AudioClip> = []
+    for part in parts {
+        let from = part.start.checked_add(late)?
+        let to = if stops_early { zonda.time.Ticks.new(std.num.min(part.end.value, part.start.checked_add(stop)?.value)) } else { part.end }
+        if to <= from { continue }
+        let one = sound.clone()
+        if !out.is_empty() { one.id = free_doc_id(sound.id, taken); let _ = taken.insert(one.id.clone()) }
+        one.timeline_in = from
+        one.duration = to.checked_sub(from)?
+        one.source_in = source_in
+        out.push(move one)
+    }
+    out
+}
+
+/// The commands that bring each clip to its place, in an order where none is ever put onto another. Clips that keep their
+/// order always have one. Two that change places don't, so one of them waits past the end, and `reach` is how far.
+priv fn in_free_order(comp_id: str, track_id: str, move moves: Vec<Moved>, end: zonda.time.Ticks) -> (Vec<Command>, zonda.time.Ticks) fails { BeatCutError, zonda.time.TimeError } {
+    let out: Vec<Command> = []
+    let reach = end
+    let now: Vec<zonda.time.TimeRange> = []
+    for m in moves { now.push(zonda.time.TimeRange.from_start_duration(m.clip.timeline_in, m.clip.duration)?) }
+    let done: Vec<bool> = Vec.filled<bool>(moves.len(), false)
+    let left = moves.len()
+    while left > 0 {
+        let went = false
+        for i in 0..moves.len() {
+            if done[i] { continue }
+            let free = for j in 0..moves.len() { if j != i && moves[i].to.intersects(now[j]) { break false } } else { true }
+            if !free { continue }
+            if now[i] != moves[i].to {
+                out.push(.TrimClip {
+                    composition_id: comp_id.clone(),
+                    track_id: track_id.clone(),
+                    clip_id: moves[i].clip.id.clone(),
+                    timeline_in: moves[i].to.start,
+                    duration: moves[i].to.end.checked_sub(moves[i].to.start)?,
+                    source_in: moves[i].clip.source_in,
+                })
+            }
+            now[i] = moves[i].to
+            done[i] = true
+            left -= 1
+            went = true
+        }
+        if went { continue }
+        for i in 0..moves.len() {
+            if done[i] || now[i].start >= end { continue }
+            now[i] = zonda.time.TimeRange.from_start_duration(reach, moves[i].clip.duration)?
+            out.push(.MoveClip { composition_id: comp_id.clone(), track_id: track_id.clone(), clip_id: moves[i].clip.id.clone(), new_timeline_in: reach })
+            reach = now[i].end
+            break
+        }
+        if out.len() > DEFAULT_MAX_COMMANDS_PER_TX { fail .TooMuchAtOnce }
+    }
+    (out, reach)
+}
+
+/// Adds the other parts of `clip`, which look and move as it does. Only the first comes in, and only the last goes out.
+priv fn repeat_clip(
+    project: zonda.doc.Project,
+    comp_id: str,
+    track_id: str,
+    clip: zonda.doc.Clip,
+    parts: Vec<zonda.time.TimeRange>,
+    mut taken: Set<str>,
+    mut commands: Vec<Command>,
+) -> Vec<str> fails { zonda.time.TimeError, BeatCutError } {
+    let motions = (try { zonda.doc.read_motion_ext(project)? } catch { e => fail .Doc(e) }) ?? zonda.doc.AppliedMotionExt {}
+    let cameras = (try { zonda.doc.read_camera_ext(project)? } catch { e => fail .Doc(e) }) ?? zonda.doc.AppliedCameraExt {}
+    let motion = motions.of(comp_id, .clip(clip.id))
+    let camera = cameras.of(comp_id, .Some(clip.id.clone()))
+    let ids: Vec<str> = []
+    for i in 1..parts.len() {
+        let one = clip.clone()
+        one.id = free_doc_id(clip.id, taken)
+        let _ = taken.insert(one.id.clone())
+        ids.push(one.id.clone())
+        one.timeline_in = parts[i].start
+        one.duration = parts[i].end.checked_sub(parts[i].start)?
+        commands.push(.AddClip { composition_id: comp_id.clone(), track_id: track_id.clone(), clip: move one })
+    }
+    if motion is .Some(whole) {
+        if whole.leave is .Some(_) { commands.push(set_motion(comp_id, clip.id, zonda.doc.ItemMotion { enter: whole.enter, hold: whole.hold })) }
+        for i in 0..ids.len() {
+            let own = zonda.doc.ItemMotion { hold: whole.hold, leave: if i + 1 == ids.len() { whole.leave } else { Option<zonda.doc.EdgeMotion>.None } }
+            if !own.is_empty() { commands.push(set_motion(comp_id, ids[i], own)) }
+        }
+    }
+    if camera is .Some(_) { for id in ids { commands.push(.SetCamera { composition_id: comp_id.clone(), clip_id: .Some(id.clone()), camera: camera.clone() }) } }
+    ids
+}
+
+/// The filters of each clip on its copies too. None when no such clip has any.
+priv fn filters_for(project: zonda.doc.Project, comp_id: str, track_id: str, copies: Vec<(str, Vec<str>)>) -> Option<Command> fails { BeatCutError } {
+    if copies.is_empty() { return .None }
+    let .Some(ext) = (try { zonda.doc.read_shader_effects_ext(project)? } catch { e => fail .Doc(e) }) else { return .None }
+    let .Some(tracks) = ext.clip_filters.lookup(comp_id) else { return .None }
+    let .Some(clips) = tracks.lookup(track_id) else { return .None }
+    let more = false
+    for (id, ids) in copies {
+        let .Some(filters) = clips.lookup(id) else { continue }
+        for copy in ids { clips.insert(copy.clone(), filters.clone()); more = true }
+    }
+    if !more { return .None }
+    tracks.insert(track_id.clone(), clips)
+    ext.clip_filters.insert(comp_id.clone(), tracks)
+    let value = try { ext.to_ext_value()? } catch { e => fail .Doc(e) }
+    .Some(.SetProjectExt { r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), value: .Some(value) })
+}
+
+priv fn set_motion(comp_id: str, clip_id: str, motion: zonda.doc.ItemMotion) -> Command {
+    .SetMotion { composition_id: comp_id.clone(), item: .clip(clip_id), motion: if motion.is_empty() { Option<zonda.doc.ItemMotion>.None } else { .Some(motion) } }
+}
+
+/// Each sound goes back to its track, or to a new one where another sound is in the way.
+priv fn put_sounds_back(comp_id: str, others: Vec<zonda.doc.AudioTrack>, cleared: Vec<Command>, back: Vec<(str, zonda.doc.AudioClip)>, mut commands: Vec<Command>) fails { zonda.time.TimeError } {
+    let held: Map<str, Vec<zonda.time.TimeRange>> = Map.new()
+    let names: Set<str> = Set.new()
+    for t in others {
+        let _ = names.insert(t.id.clone())
+        let ranges: Vec<zonda.time.TimeRange> = []
+        for c in t.clips {
+            let from = c.timeline_in
+            for cmd in cleared { if cmd is .UpdateAudioClip { clip_id, timeline_in: .Some(to), .. } && clip_id == c.id { from = to } }
+            ranges.push(zonda.time.TimeRange.from_start_duration(from, c.duration)?)
+        }
+        held.insert(t.id.clone(), ranges)
+    }
+    // One track more for each that has no room.
+    let beside: Map<str, str> = Map.new()
+    for (track_id, clip) in back {
+        let range = zonda.time.TimeRange.from_start_duration(clip.timeline_in, clip.duration)?
+        let ranges = held.lookup(track_id) ?? []
+        if ranges.all(|r| !r.intersects(range)) {
+            ranges.push(range)
+            held.insert(track_id.clone(), ranges)
+            commands.push(.AddAudioClip { composition_id: comp_id.clone(), track_id: track_id.clone(), clip: clip.clone() })
+            continue
+        }
+        if beside.lookup(track_id) is .Some(other) {
+            commands.push(.AddAudioClip { composition_id: comp_id.clone(), track_id: other, clip: clip.clone() })
+            continue
+        }
+        for t in others {
+            if t.id != track_id { continue }
+            let id = free_doc_id(t.id, names)
+            let _ = names.insert(id.clone())
+            beside.insert(track_id.clone(), id.clone())
+            commands.push(.AddAudioTrack { composition_id: comp_id.clone(), track: zonda.doc.AudioTrack { id, name: t.name.clone(), gain: t.gain, muted: t.muted, clips: [clip.clone()] } })
+        }
+    }
+}
