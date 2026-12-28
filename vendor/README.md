@@ -122,16 +122,16 @@ complete the install, or run `blood/tools/vendor-blood abort` to restore the pre
 and `vendor/blood.commit` while keeping `.blood/` and `pkg/ui/linux/third_party/lib/`. Until then
 `vendor-blood diff` refuses, because `vendor/blood` may be missing or half updated.
 
-## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image, SQLite, walk, watch, color, lua, audio, motion and noise packages
+## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image, SQLite, walk, watch, color, lua, audio, motion, noise, SVG and XML packages
 
-`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image`, `bsqlite`, `walk`, `watch`, `color`, `lua`, `audio`, `motion` and `noise` come from
+`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image`, `bsqlite`, `walk`, `watch`, `color`, `lua`, `audio`, `motion`, `noise`, `svg` and `xml` come from
 [anomalyco/blood](https://github.com/anomalyco/blood) at tag `v0.0.25` (commit `427981f`). They do not
 sit in `vendor/blood/` because they must be members of the pure workspace in `pkg/`, and Blood refuses
 workspace members outside its folder. The manifests `pkg/workspace.blood` and `workspace.blood` list
 them; `../tools/vendor-libs fetch` installs them and `../tools/vendor-libs diff` prints every difference
 from upstream apart from the omissions below (no output means they match).
 
-Our packages use `http`, `md`, `image`, `bsqlite`, `watch`, `color` (`apps/render` only, for `.cube` color tables), `lua` (`pkg/code_mode` only, for the sandboxed Code Mode spike), `audio` (`apps/mix`, for bandlimited sinc resampling, BS.1770-4 loudness mastering / 4x true-peak limiting, click repair, and adaptive speech pause segmentation), and `motion` and `noise` (`pkg/doc`, for closed-form springs, analytic easing, and deterministic procedural noise). The others are there because those need them:
+Our packages use `http`, `md`, `image`, `bsqlite`, `watch`, `color` (`apps/render` only, for `.cube` color tables), `lua` (`pkg/code_mode` only, for the sandboxed Code Mode spike), `audio` (`apps/mix`, for bandlimited sinc resampling, BS.1770-4 loudness mastering / 4x true-peak limiting, click repair, and adaptive speech pause segmentation), `motion` and `noise` (`pkg/doc`, for closed-form springs, analytic easing, and deterministic procedural noise), and `svg` and `xml` (`pkg/picture` only: `xml` to look through an SVG before anything is drawn, `svg` to draw it). The others are there because those need them:
 `http` needs `html`, `schedule`, `tls` and `tls.io`, `md` needs `ansi` and `html`, and `watch` needs `walk`.
 Only `apps/zondad` may use `watch` (`apps/zondad/live`): `pkg/doc` and the other pure packages never look at
 the disk by themselves.
@@ -163,3 +163,5 @@ TLS stack, the `cabi` packages export C ABIs, `audio/sfx` is an unused procedura
 | `audio` | MIT, © Anomaly | `.Fs` in the manifest only, for WAV file I/O (`write_wav` / `read_wav_*`); all DSP, resampling, LUFS mastering, true-peak limiting, declick, and speech segmentation are pure Blood with zero FFI and no dependencies |
 | `motion` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies (closed-form springs, designer spring tokens, analytic easing, flow combinators) |
 | `noise` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies (deterministic seeded value/Perlin/simplex/Worley/fractal/curl/wiggle/periodic noise) |
+| `svg` | MIT, © Anomaly | none (`caps: []`), pure. Needs `color` and `xml`. It leaves out what it doesn't draw without a word, so call it through `zonda.picture` |
+| `xml` | MIT, © Anomaly | none (`caps: []`), pure. A scanner that expands no entities and opens nothing |
