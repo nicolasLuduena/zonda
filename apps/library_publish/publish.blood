@@ -1,0 +1,74 @@
+/// Compares checked content with what is published, and publishes the difference.
+namespace library_publish
+
+/// What publishing would do. Items are named by id, in order.
+pub struct Plan {
+    pub added: Vec<str>
+    pub changed: Vec<str>
+    pub removed: Vec<str>
+    pub unchanged: u64
+}
+
+pub fn Plan.of(content: Content, old: Option<Published>) -> Plan {
+    let before: Map<str, zonda.doc.LibraryPhotoItem> = Map.new()
+    if old is .Some(published) {
+        for item in published.index.items { before.insert(item.id.clone(), item.clone()) }
+    }
+    let plan = Plan { added: [], changed: [], removed: [], unchanged: 0 }
+    for item in content.index.items {
+        match before.remove(item.id) {
+            .None => plan.added.push(item.id.clone()),
+            .Some(was) if was == item => plan.unchanged += 1,
+            .Some(_) => plan.changed.push(item.id.clone()),
+        }
+    }
+    plan.removed = zonda.doc.sorted_keys(before)
+    plan
+}
+
+pub fn Plan.is_empty(plan: Plan) -> bool {
+    plan.added.is_empty() && plan.changed.is_empty() && plan.removed.is_empty()
+}
+
+/// One line for each item that changes.
+pub fn Plan.text(plan: Plan) -> str {
+    let out = ""
+    for id in plan.added { out.push("add     $id\n") }
+    for id in plan.changed { out.push("change  $id\n") }
+    for id in plan.removed { out.push("remove  $id\n") }
+    out.push("${plan.added.len()} to add, ${plan.changed.len()} to change, ${plan.removed.len()} to remove, ${plan.unchanged} unchanged\n")
+    out
+}
+
+/// Publishes `content` in place of `old`, and answers how many files it uploaded. The list goes last, so
+/// a failure on the way leaves the published one as it was, and running again carries on.
+/// Files of removed items stay, for apps that still have an older list.
+pub fn publish(store: Store, content: Content, old: Option<Published>) -> u64 needs { std.sys.Clock, std.sys.Fs, zonda.https_client.HttpsFfi } fails { Refusal } {
+    if !content.problems.is_empty() { fail Refusal { message: "the content has problems" } }
+    if Plan.of(content, old).is_empty() { return 0 }
+    let json = index_json(content.index)?
+
+    let there: Set<str> = Set.new()
+    if old is .Some(published) {
+        for item in published.index.items {
+            there.insert(item.file.sha256.clone())
+            there.insert(item.thumbnail.sha256.clone())
+        }
+    }
+    let uploaded: u64 = 0
+    for file in content.files {
+        if !there.insert(file.sha256.clone()) { continue }
+        if store.add_file(file, file.read()?)? { uploaded += 1 }
+    }
+    store.replace_index(json, old)?
+    uploaded
+}
+
+priv fn ContentFile.read(file: ContentFile) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    let bytes = match file.source {
+        .Bytes(bytes) => return bytes.clone(),
+        .Path(path) => read_ordinary_file(path, zonda.doc.MAX_LIBRARY_PHOTO_BYTES, path)?,
+    }
+    if zonda.doc.sha256_bytes(bytes) != file.sha256 { fail Refusal { message: "a file changed while publishing. Run the command again" } }
+    bytes
+}

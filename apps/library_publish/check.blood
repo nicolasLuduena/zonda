@@ -1,0 +1,295 @@
+/// Reads a content folder: one folder per item, holding its file and an `item.json`. Uses neither the
+/// network nor a key. `zonda.doc` owns the index and its rules; this adds what only publishing needs:
+/// an approval, an accepted licence, words in both languages, and files that open.
+namespace library_publish
+
+const ITEM_JSON: str = "item.json"
+const MAX_ITEM_JSON_BYTES: u64 = 64 * 1024
+const MAX_ITEM_JSON_DEPTH: u64 = 8
+
+/// The longest side of a thumbnail.
+const THUMBNAIL_SIDE: u64 = 480
+
+/// The languages every item needs search words in.
+const REQUIRED_LANGUAGES: [str; 2] = ["en", "es"]
+
+/// Why the command can't go on, in one sentence.
+@derive(Eq, Show)
+pub struct Refusal {
+    pub message: str
+}
+
+/// What a person writes in `item.json`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ItemJson {
+    id: Option<str> = .None
+    kind: Option<str> = .None
+    title: Option<str> = .None
+    keywords: Map<str, Vec<str>> = Map.new()
+    author: Option<str> = .None
+    source_page: Option<str> = .None
+    licence: Option<str> = .None
+    licence_page: Option<str> = .None
+    date_checked: Option<str> = .None
+    approved_by: Option<str> = .None
+    approved_on: Option<str> = .None
+}
+
+/// A file that the index names, and where its bytes are.
+pub struct ContentFile {
+    pub sha256: str
+    pub mime_type: str
+    pub source: FileSource
+}
+
+pub enum FileSource {
+    /// In the content folder. Photos are large, so they are read again when they are uploaded.
+    Path(str)
+    /// Made by the check.
+    Bytes(Vec<u8>)
+}
+
+/// A checked content folder. It may be published when it has no `problems`.
+pub struct Content {
+    /// Its items are sorted by id, so equal content gives an equal index.
+    pub index: zonda.doc.LibraryIndex
+    pub files: Vec<ContentFile>
+    /// One sentence each, starting with the name of the item's folder.
+    pub problems: Vec<str>
+}
+
+priv struct CheckedItem {
+    item: zonda.doc.LibraryPhotoItem
+    file: ContentFile
+    thumbnail: ContentFile
+}
+
+pub fn check_content(dir: str) -> Content needs { std.sys.Fs } fails { Refusal } {
+    let root = try { zonda.doc.canonicalize_existing(dir)? } catch {
+        e => fail Refusal { message: "can't read the content folder $dir: ${plain(e)}" },
+    }
+    let entries = try { std.sys.Fs.list(root)? } catch {
+        e => fail Refusal { message: "can't read the content folder $dir: ${e.kind.message()}" },
+    }
+    let folders: Vec<str> = []
+    let problems: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { folders.push(e.name.clone()) }
+        if e.kind is .Symlink { problems.push("${e.name}: it is a link, not a folder with an item") }
+    }
+    if folders.is_empty() && problems.is_empty() { fail Refusal { message: "there are no items in $dir" } }
+    folders.sort()
+    problems.sort()
+
+    let items: Vec<zonda.doc.LibraryPhotoItem> = []
+    let files: Vec<ContentFile> = []
+    let id_owner: Map<str, str> = Map.new()
+    let file_owner: Map<str, str> = Map.new()
+    for folder in folders {
+        let found: Vec<str> = []
+        let inside = try zonda.doc.verify_existing_child_within_root(root, folder)
+        let .Ok(.Some(item_dir)) = inside else {
+            problems.push("$folder: its folder can't be read")
+            continue
+        }
+        let checked = check_item(item_dir, mut found)
+        for problem in found { problems.push("$folder: $problem") }
+        let .Some(CheckedItem { item, file, thumbnail }) = move checked else { continue }
+        if id_owner.get_view(item.id) is .Some(owner) {
+            problems.push("$folder: its id `${item.id}` is already used by $owner")
+            continue
+        }
+        if file_owner.get_view(file.sha256) is .Some(owner) {
+            problems.push("$folder: it has the same file as $owner")
+            continue
+        }
+        id_owner.insert(item.id.clone(), folder.clone())
+        file_owner.insert(file.sha256.clone(), folder.clone())
+        items.push(move item)
+        files.push(move file)
+        files.push(move thumbnail)
+    }
+    items.sort_by(|a, b| a.id.cmp(b.id))
+    let index = zonda.doc.LibraryIndex { items: move items }
+    if problems.is_empty() && (try index_json(index)) is .Err(e) { problems.push(e.message) }
+    Content { index: move index, files: move files, problems: move problems }
+}
+
+/// The `index.json` for `index`. Refuses one that is over the app's limits.
+fn index_json(index: zonda.doc.LibraryIndex) -> str fails { Refusal } {
+    let json = try { index.to_json_str()? } catch { e => fail Refusal { message: "the list can't be made: ${plain(e)}" } }
+    if json.len() > zonda.doc.MAX_LIBRARY_INDEX_BYTES { fail Refusal { message: "the list is too large for the app" } }
+    json
+}
+
+/// Checks the item in `dir`. Adds a sentence to `problems` for everything a person has to fix, and
+/// answers the item when there is nothing.
+priv fn check_item(dir: str, mut problems: Vec<str>) -> Option<CheckedItem> needs { std.sys.Fs } {
+    let raw = match (try read_item_json(std.path.join(dir, ITEM_JSON))) {
+        .Ok(raw) => raw,
+        .Err(e) => {
+            problems.push("$ITEM_JSON can't be read: ${e.message}")
+            return .None
+        },
+    }
+    let kind = required(raw.kind, "kind", mut problems)
+    if kind != "" && kind != "photo" { problems.push("the kind `$kind` is not supported") }
+    let id = required(raw.id, "id", mut problems)
+    let title = required(raw.title, "title", mut problems)
+    for lang in REQUIRED_LANGUAGES {
+        if !has_words(raw.keywords, lang) { problems.push("it has no `$lang` search words") }
+    }
+    let author = required(raw.author, "author", mut problems)
+    let source_page = required(raw.source_page, "source_page", mut problems)
+    let licence = required(raw.licence, "licence", mut problems)
+    if licence != "" && !zonda.doc.is_accepted_library_photo_licence(licence) {
+        let accepted: Vec<str> = []
+        for name in zonda.doc.LIBRARY_PHOTO_LICENCES { accepted.push(name.clone()) }
+        problems.push("the licence `$licence` is not accepted (use ${std.text.join(accepted, " or ")})")
+    }
+    let licence_page = required(raw.licence_page, "licence_page", mut problems)
+    let date_checked = required(raw.date_checked, "date_checked", mut problems)
+    if zonda.doc.is_blank(raw.approved_by ?? "") { problems.push("nobody has approved it (`approved_by`)") }
+    let approved_on = required(raw.approved_on, "approved_on", mut problems)
+    if approved_on != "" {
+        if (try zonda.doc.validate_iso_date(approved_on, "approved_on")) is .Err(e) { problems.push(plain(e)) }
+    }
+
+    let picture = match (try read_picture(dir)) {
+        .Ok(picture) => picture,
+        .Err(e) => {
+            problems.push(e.message)
+            return .None
+        },
+    }
+    if !problems.is_empty() { return .None }
+    let item = zonda.doc.LibraryPhotoItem {
+        id,
+        title,
+        keywords: raw.keywords.clone(),
+        file: picture.file,
+        thumbnail: picture.thumbnail,
+        author,
+        source_page,
+        licence,
+        licence_page,
+        date_checked,
+    }
+    if (try item.validate()) is .Err(e) {
+        problems.push(plain(e))
+        return .None
+    }
+    .Some(CheckedItem {
+        file: ContentFile { sha256: item.file.sha256.clone(), mime_type: picture.mime_type, source: .Path(picture.path) },
+        thumbnail: ContentFile {
+            sha256: item.thumbnail.sha256.clone(),
+            mime_type: picture.thumbnail_mime_type,
+            source: .Bytes(picture.thumbnail_bytes),
+        },
+        item,
+    })
+}
+
+priv fn required(value: Option<str>, name: str, mut problems: Vec<str>) -> str {
+    let text = value ?? ""
+    if zonda.doc.is_blank(text) {
+        problems.push("`$name` is missing")
+        return ""
+    }
+    text.clone()
+}
+
+priv fn has_words(keywords: Map<str, Vec<str>>, lang: str) -> bool {
+    let .Some(words) = keywords.get_view(lang) else { return false }
+    !words.is_empty()
+}
+
+priv fn read_item_json(path: str) -> ItemJson needs { std.sys.Fs } fails { Refusal } {
+    let bytes = read_ordinary_file(path, MAX_ITEM_JSON_BYTES, ITEM_JSON)?
+    if (try zonda.doc.validate_json_depth(bytes, MAX_ITEM_JSON_DEPTH)) is .Err(e) { fail Refusal { message: plain(e) } }
+    let text = try { std.text.from_utf8(bytes)? } catch { _ => fail Refusal { message: "it is not UTF-8 text" } }
+    try { std.json.decode<ItemJson>(text)? } catch {
+        e => fail Refusal {
+            message: match e.field {
+                .Some(name) => "there is a mistake at byte ${e.at}, near `$name`",
+                .None => "there is a mistake at byte ${e.at}",
+            },
+        },
+    }
+}
+
+/// Reads a whole file that is at most `max` bytes. Never follows a link, so an item can't publish a file
+/// from elsewhere on this computer.
+fn read_ordinary_file(path: str, max: u64, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Refusal } {
+    let opened = try { zonda.doc.open_regular_file(path)? } catch {
+        zonda.doc.DocError.PathTraversal { .. } => fail Refusal { message: "$name is not an ordinary file" },
+        e => fail Refusal { message: plain(e) },
+    }
+    let .Some((fd, stat)) = move opened else { fail Refusal { message: "$name is not an ordinary file" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let limit = if max < 1024 * 1024 { "${max / 1024} KiB" } else { "${max / (1024 * 1024)} MiB" }
+    if stat.len > max { fail Refusal { message: "$name is larger than $limit" } }
+    let bytes = try { zonda.doc.read_fd_at_most(fd, max + 1, path)? } catch { e => fail Refusal { message: plain(e) } }
+    if bytes.len() > max { fail Refusal { message: "$name is larger than $limit" } }
+    bytes
+}
+
+priv struct Picture {
+    path: str
+    mime_type: str
+    file: zonda.doc.LibraryMediaFile
+    thumbnail: zonda.doc.LibraryMediaFile
+    thumbnail_mime_type: str
+    thumbnail_bytes: Vec<u8>
+}
+
+/// Reads the one file beside `item.json`, decodes all of it, and makes its thumbnail.
+priv fn read_picture(dir: str) -> Picture needs { std.sys.Fs } fails { Refusal } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail Refusal { message: "its folder can't be read: ${e.kind.message()}" } }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name != ITEM_JSON && !e.name.starts_with(".") { names.push(e.name.clone()) }
+    }
+    if names.len() != 1 { fail Refusal { message: "it needs exactly one file besides $ITEM_JSON, but has ${names.len()}" } }
+    let name = names[0]
+    let path = std.path.join(dir, name)
+    let bytes = read_ordinary_file(path, zonda.doc.MAX_LIBRARY_PHOTO_BYTES, name)?
+    let (width, height, size_bytes, sha256) = try { zonda.doc.probe_image_bytes(bytes, bytes.len(), name)? } catch {
+        e => fail Refusal { message: "$name can't be used: ${plain(e)}" },
+    }
+    let (pixels, ext) = try { zonda.picture.decode_raster_image_bytes(bytes)? } catch {
+        e => fail Refusal { message: "$name can't be used: ${e.message()}" },
+    }
+    if pixels.width != width || pixels.height != height {
+        fail Refusal { message: "$name can't be used: its size is not the one it says it has" }
+    }
+    let small = try {
+        zonda.picture.encode_preview(move pixels, zonda.doc.MAX_LIBRARY_THUMBNAIL_BYTES, THUMBNAIL_SIDE)?
+    } catch {
+        e => fail Refusal { message: "$name can't be used: ${e.message()}" },
+    }
+    Picture {
+        path,
+        mime_type: match ext { "png" => "image/png", "webp" => "image/webp", _ => "image/jpeg" },
+        file: zonda.doc.LibraryMediaFile { sha256, size_bytes, width, height },
+        thumbnail: zonda.doc.LibraryMediaFile {
+            sha256: zonda.doc.sha256_bytes(small.bytes),
+            size_bytes: small.bytes.len(),
+            width: small.width,
+            height: small.height,
+        },
+        thumbnail_mime_type: small.mime_type,
+        thumbnail_bytes: small.bytes,
+    }
+}
+
+/// `e` for a person who edits items, without the words about projects.
+fn plain(e: zonda.doc.DocError) -> str {
+    match e {
+        .InvalidField { field, reason } => "${field.replace("library.item.", "")}: $reason",
+        .InvalidImage { reason, .. } => reason.clone(),
+        _ => e.message(),
+    }
+}

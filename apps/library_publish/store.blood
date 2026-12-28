@@ -1,0 +1,135 @@
+/// The Library's file store: a bucket with S3's interface, such as Cloudflare R2.
+namespace library_publish
+
+const INDEX_NAME: str = "index.json"
+const INDEX_TIMEOUT_MS: u64 = 30_000
+/// Long enough for the largest photo on a slow connection.
+const UPLOAD_TIMEOUT_MS: u64 = 600_000
+const MAX_ANSWER_BYTES: u64 = 64 * 1024
+
+pub struct Store {
+    /// The bucket's address, such as `https://<account>.r2.cloudflarestorage.com/<bucket>`.
+    pub url: str
+    pub key: AccessKey
+    pub policy: zonda.tools.HttpEndpointPolicy = zonda.tools.HttpEndpointPolicy.strict()
+}
+
+/// The index in the store.
+pub struct Published {
+    pub index: zonda.doc.LibraryIndex
+    /// Names this version of the index, so that it's only replaced while it is still there.
+    priv etag: str
+}
+
+/// The store's index, or `None` before the first one.
+pub fn Store.published(store: Store) -> Option<Published> needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { Refusal } {
+    let answer = store.send(.Get, INDEX_NAME, [], [], INDEX_TIMEOUT_MS, zonda.doc.MAX_LIBRARY_INDEX_BYTES)?
+    // A wrong address or bucket answers 404 too. Taking that for an empty Library would be a mistake.
+    if answer.status == 404u16 && std.text.from_utf8_lossy(answer.body).contains("<Code>NoSuchKey</Code>") { return .None }
+    if answer.status != 200u16 { fail unexpected(answer.status, "reading the published list") }
+    let (index, skipped) = try { zonda.doc.LibraryIndex.from_json_bytes_counting(answer.body)? } catch {
+        e => fail Refusal { message: "the published list can't be read, so nothing was changed: ${plain(e)}" },
+    }
+    // Publishing without the items of unknown kinds would remove them.
+    if skipped > 0 {
+        fail Refusal { message: "the published list has items that this version of tools/library doesn't know. Update Zonda's repository and try again" }
+    }
+    for h in answer.headers {
+        let value = h.value.trim()
+        if std.text.ascii_lower_str(h.name) == "etag" && value != "" { return .Some(Published { index, etag: value.clone() }) }
+    }
+    fail Refusal { message: "the store sent no ETag with the published list, so it can't be replaced safely" }
+}
+
+/// Stores `bytes` under their hash. Answers `false` when the store already has that file, which is
+/// then left as it is.
+fn Store.add_file(store: Store, file: ContentFile, bytes: Vec<u8>) -> bool needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { Refusal } {
+    let status = store.put(file.sha256, bytes, file.mime_type, "If-None-Match", "*", UPLOAD_TIMEOUT_MS)?
+    if status == 412u16 { return false }
+    if status != 200u16 { fail unexpected(status, "uploading ${file.sha256}") }
+    true
+}
+
+/// Replaces the index that `old` was read from.
+fn Store.replace_index(store: Store, json: str, old: Option<Published>) needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { Refusal } {
+    let (condition, value) = match old {
+        .Some(published) => ("If-Match", published.etag.clone()),
+        .None => ("If-None-Match", "*"),
+    }
+    let status = store.put(INDEX_NAME, std.bytes.of_str(json), "application/json", condition, value, INDEX_TIMEOUT_MS)?
+    if status == 412u16 { fail Refusal { message: "someone else published in the meantime. Run the command again" } }
+    if status != 200u16 { fail unexpected(status, "uploading the list") }
+}
+
+priv fn Store.put(store: Store, name: str, body: Vec<u8>, mime_type: str, condition: str, value: str, timeout_ms: u64) -> u16 needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { Refusal } {
+    let headers: Vec<zonda.https_client.HttpHeader> = [
+        zonda.https_client.HttpHeader { name: "Content-Type", value: mime_type.clone() },
+        zonda.https_client.HttpHeader { name: condition.clone(), value: value.clone() },
+    ]
+    store.send(.Put, name, headers, body, timeout_ms, MAX_ANSWER_BYTES)?.status
+}
+
+/// The bucket's address without a slash at the end. Refuses one that isn't just a bucket.
+priv fn Store.bucket_url(store: Store) -> str fails { Refusal } {
+    let end = store.url.len()
+    while end > 0 && store.url.byte(end - 1) == '/' { end -= 1 }
+    let url = "${store.url[0..end]}"
+    if url.contains("?") || url.contains("#") { fail Refusal { message: "the store's address can't have a `?` or `#`" } }
+    let parsed = try { zonda.tools.parse_validated_http_endpoint_url(url, store.policy)? } catch {
+        e => fail Refusal { message: "the store's address can't be used: ${e.message()}" },
+    }
+    if parsed.path_and_query == "/" { fail Refusal { message: "the store's address has to end with the bucket's name" } }
+    url
+}
+
+priv fn Store.send(
+    store: Store,
+    method: zonda.tools.HttpMethod,
+    name: str,
+    headers: Vec<zonda.https_client.HttpHeader>,
+    body: Vec<u8>,
+    timeout_ms: u64,
+    max_response_bytes: u64,
+) -> zonda.https_client.HttpResponse needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { Refusal } {
+    let url = "${store.bucket_url()?}/$name"
+    let parsed = try { zonda.tools.parse_validated_http_endpoint_url(url, store.policy)? } catch {
+        e => fail Refusal { message: "the store's address can't be used: ${e.message()}" },
+    }
+    let signed = signed_headers(ToSign {
+        method,
+        host: parsed.host_header,
+        path: parsed.path_and_query,
+        headers: headers.clone(),
+        body: body.clone(),
+        store_region: "auto",
+        at: std.sys.Clock.wall(),
+    }, store.key)
+    let sent = try {
+        zonda.https_client.send_http_request_raw(zonda.https_client.HttpRequest {
+            url,
+            method,
+            headers: signed,
+            body: if method is .Put { .Some(body.clone()) } else { .None },
+            timeout_ms,
+            max_response_bytes,
+            policy: store.policy,
+            redactions: [store.key.secret.clone(), store.key.id.clone()],
+        })?
+    } catch {
+        e => fail Refusal { message: "the store can't be reached: ${e.message()}" },
+    }
+    match move sent {
+        .Response(answer) => answer,
+        .Cancelled => fail Refusal { message: "stopped" },
+    }
+}
+
+/// The store's own text stays out: it can repeat parts of the signed request.
+priv fn unexpected(status: u16, doing: str) -> Refusal {
+    let hint = match status {
+        401u16 | 403u16 => ". Check the access key",
+        404u16 => ". Check the address and the bucket's name",
+        _ => "",
+    }
+    Refusal { message: "the store answered $status when $doing$hint" }
+}

@@ -1,0 +1,53 @@
+/// Signs requests with AWS Signature Version 4, which S3 and Cloudflare R2 ask for.
+namespace library_publish
+
+/// An access key of the store. It has no `Show`, so it can't end up in a message by accident.
+pub struct AccessKey {
+    pub id: str
+    pub secret: str
+}
+
+pub struct ToSign {
+    pub method: zonda.tools.HttpMethod
+    /// The `Host` header that is going to be sent, with the port when it isn't the usual one.
+    pub host: str
+    /// The path of the URL. Ours need no percent-encoding.
+    pub path: str
+    /// Headers to send besides `Host` and those that signing adds.
+    pub headers: Vec<zonda.https_client.HttpHeader>
+    pub body: Vec<u8>
+    pub store_region: str
+    pub at: std.time.Timestamp
+}
+
+/// The headers to send: those of `req`, and the ones that prove who sends them.
+pub fn signed_headers(req: ToSign, key: AccessKey) -> Vec<zonda.https_client.HttpHeader> {
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: req.at.ns / 1_000_000_000 * 1_000_000_000 }).replace("-", "").replace(":", "")
+    let day = "${time[0..8]}"
+    let body_sha256 = zonda.doc.sha256_bytes(req.body)
+    let out = req.headers.clone()
+    out.push(zonda.https_client.HttpHeader { name: "x-amz-content-sha256", value: body_sha256.clone() })
+    out.push(zonda.https_client.HttpHeader { name: "x-amz-date", value: time.clone() })
+
+    let values: Map<str, str> = Map.new()
+    values.insert("host", req.host.clone())
+    for h in out { values.insert(std.text.ascii_lower_str(h.name), h.value.trim()) }
+    let names = zonda.doc.sorted_keys(values)
+    let lines = ""
+    for name in names { lines.push("$name:${values.get_cloned(name) ?? ""}\n") }
+    let signed = std.text.join(names, ";")
+    let request = "${req.method.as_str()}\n${req.path}\n\n$lines\n$signed\n$body_sha256"
+    let scope = "$day/${req.store_region}/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$time\n$scope\n${zonda.doc.sha256_bytes(std.bytes.of_str(request))}"
+
+    let k = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${key.secret}"), std.bytes.of_str(day))
+    k = std.crypto.hmac_sha256(k, std.bytes.of_str(req.store_region))
+    k = std.crypto.hmac_sha256(k, b"s3")
+    k = std.crypto.hmac_sha256(k, b"aws4_request")
+    let signature = std.enc.hex_32(std.crypto.hmac_sha256(k, std.bytes.of_str(text)))
+    out.push(zonda.https_client.HttpHeader {
+        name: "Authorization",
+        value: "AWS4-HMAC-SHA256 Credential=${key.id}/$scope,SignedHeaders=$signed,Signature=$signature",
+    })
+    out
+}
