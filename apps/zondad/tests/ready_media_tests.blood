@@ -95,12 +95,108 @@ test "without a service every tool says which ones to connect, and where" {
         let tools = installed_media_tools(config, project, settings.policy)
         let where = " in Settings, under Connected Services"
         assert said(try plan_image(place, ImageGenRequest { prompt: "x" }, settings)).ends_with("connect OpenAI or fal.ai · Flux & Kling$where")
-        for asked in [Option<str>.None, .Some("zonda.tool.video-gen-byok")] {
-            let refused = said(try plan_video(place, VideoGenRequest { prompt: "x", tool_id: asked.clone() }, settings))
-            assert refused.starts_with("400 ") && refused.ends_with("connect fal.ai · Flux & Kling$where")
-        }
+        assert said(try plan_video(place, VideoGenRequest { prompt: "x" }, settings)) == "400 invalid media tool request: no video_gen media tool is configured; connect fal.ai · Flux & Kling$where"
         assert (try audio_synth_tool(.None, tools)) is .Err(e) && e.message().ends_with("connect ElevenLabs or OpenAI$where")
         assert said(try plan_sound(place, SoundEffectRequest { prompt: "x" }, settings)).ends_with("connect ElevenLabs$where")
         assert connect_hint(.MatteSegment) == "connect fal.ai · Flux & Kling or Local Cutout$where"
+    }
+}
+
+/// One's own picture service, whose request also says `extra` and names `reference`.
+fn own_images(id: str, extra: str, reference: str) -> str {
+    "{\"schema_version\":1,\"id\":\"$id\",\"name\":\"Own\",\"version\":\"1.0.0\",\"kind\":\"image_gen\",\"binary\":\"\",\"args_template\":[],\"timeout_ms\":1000,\"max_output_bytes\":1000,\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"https://images.example.com/v1\",\"method\":\"POST\",\"headers\":{},\"body_template\":{\"prompt\":\"{prompt}\",\"extra\":\"$extra\",\"list\":[{\"who\":\"$reference\"}]}},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":1000,\"max_response_bytes\":1000,\"max_download_bytes\":1000}}"
+}
+
+test "one's own tool is ready with a file that runs and the keys its body names, however long that is, and never while the keys can't be read" {
+    provide { Machine } {
+        let td = zondad_test_temp_dir("zondad_own_ready_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "project")?
+        let config = std.path.join(td.path(), "own")
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+        connect_all(config, [])?
+        std.sys.Fs.make_dir_all(std.path.join(config, "plugins"))?
+        let plain = std.path.join(td.path(), "plain")
+        put_text(plain, "x")?
+        set_mode(plain, 0o600u32)?
+        let program = std.path.join(td.path(), "speak")
+        put_text(program, "x")?
+        set_mode(program, 0o700u32)?
+        let mine = std.path.join(config, "plugins/mine.json")
+        let voice = voice_tool_manifest("own.voice", plain, ["{output_path}"], .Some("wav"))
+        for (binary, runs) in [(std.sys.Fs.resolve(td.path())?, false), (plain.clone(), false), (program.clone(), true)] {
+            let one = voice.clone()
+            one.backend = .Some(.Subprocess(zonda.tools.SubprocessBackendConfig { binary: binary.clone(), args_template: ["{output_path}"], env: Map.new(), timeout_ms: 1000, max_output_bytes: 1000, output_extension: .Some("wav") }))
+            put_text(mine, one.to_json_str())?
+            assert (ready_ids(ready_media(config, project, strict)) == ["own.voice"]) == runs
+        }
+
+        let long = std.text.repeat("x", 40 * 1024)
+        for (reference, is_there) in [("$${secret:openai_api_key}", true), ("$${secret:nobody_has_it}", false), ("plain", true)] {
+            put_text(mine, own_images("own.images", long, reference))?
+            assert find_media_tool("own.images", config, project, strict) is .Some(_)
+            assert (ready_ids(ready_media(config, project, strict)) == ["own.images"]) == is_there
+        }
+        // It needs no key, but no job runs while the keys can't be read.
+        std.sys.write_text(std.path.join(config, "secrets.json"), "{")?
+        assert ready_ids(ready_media(config, project, strict)).is_empty()
+    }
+}
+
+test "a project's own tools tell nothing of this computer, and don't hide what is connected" {
+    provide { Machine } {
+        let td = zondad_test_temp_dir("zondad_oracle_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "project")?
+        let config = std.path.join(td.path(), "own")
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+        connect_all(config, ["openai"])?
+        let before = ready_media(config, project, strict)
+        std.sys.Fs.make_dir_all(std.path.join(project, "plugins"))?
+        for i in 0..40 { put_text(std.path.join(project, "plugins/a$i.json"), own_images("a.images$i", "", "$${secret:fal_api_key}"))? }
+        let after = ready_media(config, project, strict)
+        assert find_media_tool("a.images0", config, project, strict) is .Some(_)
+        assert ready_ids(after) == ready_ids(before) && after.not_connected == before.not_connected
+    }
+}
+
+test "a transcriber behind HTTP in the place of the built-in one is not what transcribe_media takes" {
+    let own = zonda.tools.MediaToolManifest.from_json_str(own_images(zonda.tools.BUILTIN_WHISPER_TOOL_ID, "", ""))?
+    own.kind = .Transcribe
+    assert unnamed_tool([InstalledTool { tool: zonda.tools.builtin_whisper_media_tool_manifest(), rank: 0 }], .Transcribe) == .Some(zonda.tools.BUILTIN_WHISPER_TOOL_ID.clone())
+    assert unnamed_tool([InstalledTool { tool: own.clone(), rank: 1 }], .Transcribe) is .None && agent_tool_for(own) == "run_media_tool"
+}
+
+test "the video template is neither listed nor started, until the user puts a tool of their own in its place" {
+    provide { Machine } {
+        let td = zondad_test_temp_dir("zondad_template_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "project")?
+        let config = std.path.join(td.path(), "own")
+        std.sys.Fs.make_dir_all(std.path.join(config, "plugins"))?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(config.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let id = zonda.tools.BUILTIN_VIDEO_GEN_STARTER_TOOL_ID
+        let start = "{\"project_dir\":${quoted(project)},\"tool_id\":\"$id\"}"
+        assert !plugins_payload_for_kind(discover_plugins_registry(config, .Some(project.clone()), false)?, .Some("media_tools"))?.contains(id)
+        assert plan_media_call(MEDIA_START_PATH, std.bytes.of_str(start), settings) is .Refuse(reply) && reply.status == 404
+        let asked = call_text("run_media_tool", "{\"project_dir\":${quoted(project)},\"tool_name\":\"start_media_job\",\"args\":{\"tool_id\":\"$id\"}}")
+        assert sort_call(std.bytes.of_str(asked), .Owner, settings) is .Answered { reply } && reply.body.contains("media tool `$id` not found")
+
+        put_text(std.path.join(config, "plugins/mine.json"), tool_named(id, .VideoGen).to_json_str())?
+        assert discover_plugins_registry(config, .Some(project.clone()), false)?.media_tool(id) is .Some(_)
+        assert said(try plan_video(JobPlace { project_dir: project }, VideoGenRequest { prompt: "x" }, settings)) == id
+    }
+}
+
+test "media_status tells of the project's media without a folder of settings" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_no_config_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let d = desk_for(init_project(std.path.join(td.path(), "p"), "Bare", "2026-01-01T00:00:00Z")?.folder)?
+        let (said, _) = d.called("media_status", "{}")?
+        assert said.contains("\"total_media\":0") && ai_media_of(said)? == (zonda.acp.MediaProviders { not_connected: service_capabilities() })
     }
 }

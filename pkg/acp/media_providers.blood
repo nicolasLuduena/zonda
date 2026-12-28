@@ -1,12 +1,17 @@
 /// The AI media tools that are ready, as agents hear of them: in the session context and from `media_status`.
 namespace zonda.acp
 
-/// The most tools that the session context names.
-const MAX_CONTEXT_MEDIA_PROVIDERS: u64 = 32
-const MAX_PROVIDER_NAME_BYTES: u64 = 120
+/// The most tools that agents are told of.
+const MAX_MEDIA_PROVIDERS: u64 = 32
+const MAX_NOT_CONNECTED: u64 = 16
+/// As long as an identifier may be.
+const MAX_PROVIDER_FIELD_BYTES: u64 = 128
+/// The most of a session context that they take, so that the brand and the skills have their room.
+const MAX_MEDIA_SECTION_BYTES: u64 = 8 * 1024
 
 /// A tool that would run if it was called now. It never holds a key, the name of one, or an address.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct MediaProvider {
     /// What it does: `images`, `video`, `voiceover`, `sfx`, `cutout`, `captions` or `inpaint`.
     pub capability: str
@@ -21,6 +26,7 @@ pub struct MediaProvider {
 }
 
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct MediaProviders {
     pub ready: Vec<MediaProvider> = []
     /// What a service could do, but none that is ready does.
@@ -29,18 +35,42 @@ pub struct MediaProviders {
 
 pub fn MediaProviders.encode_json(m: MediaProviders) -> str { std.json.encode(m) }
 
-/// The section of the session context, in at most `budget` bytes, with what of `m` it names, and whether something
-/// was left out. It is `""` when not even the shortest one fits.
-fn MediaProviders.fitted(m: MediaProviders, budget: u64) -> (MediaProviders, str, bool) {
-    let kept = MediaProviders { not_connected: m.not_connected.clone() }
-    let is_cut = m.ready.len() > MAX_CONTEXT_MEDIA_PROVIDERS
-    for i in 0..std.num.min<u64>(m.ready.len(), MAX_CONTEXT_MEDIA_PROVIDERS) {
-        let one = m.ready[i].clone()
-        let (name, cut) = sanitize_single_line(one.name, MAX_PROVIDER_NAME_BYTES)
-        one.name = neutralize_context_tags(name)
-        is_cut = is_cut || cut
-        kept.ready.push(one)
+/// `m` as agents may read it, and whether something was left out: bounded, each field on one line without the marks
+/// that end a quote or a section. Those at the end go first. A `tool_id` that had to change would call nothing, so its
+/// tool is left out.
+pub fn MediaProviders.normalized(m: MediaProviders) -> (MediaProviders, bool) {
+    let out = MediaProviders {}
+    let is_cut = false
+    for one in m.ready {
+        let clean = MediaProvider {
+            capability: provider_field(one.capability), tool: provider_field(one.tool), tool_id: provider_field(one.tool_id),
+            name: provider_field(one.name), runs_on: provider_field(one.runs_on), is_default: one.is_default,
+        }
+        if out.ready.len() == MAX_MEDIA_PROVIDERS || clean.tool_id == "" || clean.tool_id != one.tool_id { is_cut = true; continue }
+        is_cut = is_cut || clean != one
+        out.ready.push(clean)
     }
+    for one in m.not_connected {
+        let clean = provider_field(one)
+        if out.not_connected.len() == MAX_NOT_CONNECTED || clean == "" { is_cut = true; continue }
+        is_cut = is_cut || clean != one
+        out.not_connected.push(clean)
+    }
+    (out, is_cut)
+}
+
+priv fn provider_field(raw: str) -> str {
+    let visible = ""
+    for ch in raw.chars() { if !is_unsafe_format_char(ch) { std.text.push_scalar(mut visible, ch) } }
+    let (line, _) = sanitize_single_line(visible.replace("`", "'").replace("<", "(").replace(">", ")"), MAX_PROVIDER_FIELD_BYTES)
+    line
+}
+
+/// The section of the session context, in at most `room` bytes, with what of `m` it names, and whether something
+/// was left out. It is `""` when not even the shortest one fits.
+fn MediaProviders.fitted(m: MediaProviders, room: u64) -> (MediaProviders, str, bool) {
+    let budget = std.num.min<u64>(room, MAX_MEDIA_SECTION_BYTES)
+    let (kept, is_cut) = m.normalized()
     loop {
         let section = render_media_providers(kept)
         if section.len() <= budget { return (kept, section, is_cut) }
@@ -54,7 +84,7 @@ fn MediaProviders.fitted(m: MediaProviders, budget: u64) -> (MediaProviders, str
 priv fn render_media_providers(m: MediaProviders) -> str {
     let lines: Vec<str> = ["<zonda-ai-media>", "## AI media tools"]
     if m.ready.is_empty() { lines.push("No AI media tool is ready.") } else {
-        lines.push("These are ready to use. For pictures, video, voices and sounds that a person would film, paint or record, use them before you draw or synthesize something with code. The default one runs when a call names no tool_id. Zonda may ask the user before a cloud one runs.")
+        lines.push("These are ready to use. For pictures, video, voices and sounds that a person would film, paint or record, use them before you draw or synthesize something with code. The default one runs when a call names no tool_id; where none is, name it. Zonda may ask the user before a cloud one runs.")
         for one in m.ready {
             lines.push("- ${one.capability}: ${one.name} (tool `${one.tool}`, tool_id `${one.tool_id}`, ${one.runs_on}${if one.is_default { ", default" } else { "" }})")
         }

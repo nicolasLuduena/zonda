@@ -27,57 +27,90 @@ fn agent_tool_for(tool: zonda.tools.MediaToolManifest) -> str {
 fn unnamed_tool(tools: Vec<InstalledTool>, kind: zonda.tools.MediaToolKind) -> Option<str> {
     match kind {
         .ImageGen => { let .Ok(tool) = (try image_tool(.None, tools)) else { return .None }; .Some(tool.id) }
-        .Transcribe => .Some(zonda.tools.BUILTIN_WHISPER_TOOL_ID.clone()),
+        // `transcribe_media` takes this one, and refuses it when it is not a program.
+        .Transcribe => if tools.any(|it| it.tool.id == zonda.tools.BUILTIN_WHISPER_TOOL_ID && it.tool.effective_backend() is .Subprocess(_)) { .Some(zonda.tools.BUILTIN_WHISPER_TOOL_ID.clone()) } else { .None },
         _ => { let .Some(tool) = closest_tool(tools, kind) else { return .None }; .Some(tool.id) }
     }
 }
 
-/// What is ready for a project. A file that can't be read makes nothing ready: `/v1/services` says what is wrong with it.
+/// What is ready for a project: the connected services' tools, and then the user's own. A file that can't be read makes
+/// nothing ready, as no job runs then: `/v1/services` says what is wrong with it.
+///
+/// The tools of the project's own folder are left out. Whoever made the project wrote them, and whether one is ready
+/// would tell which files, keys and variables there are on this computer.
 fn ready_media(config_dir: str, project_dir: str, policy: zonda.tools.HttpEndpointPolicy) -> zonda.acp.MediaProviders needs { std.sys.Env, std.sys.Fs } {
     let recipes = zonda.tools.bundled_service_recipes()
-    let connected = [s.id.clone() for s in service_list(recipes, config_dir) ?? [] if s.status == "connected"]
+    let nothing = zonda.acp.MediaProviders { not_connected: service_capabilities() }
+    let store = zonda.secrets.UserSecretStore.load_from_config_dir(config_dir) ?? return nothing
+    let connected = [s.id.clone() for s in service_list(recipes, config_dir) ?? return nothing if s.status == "connected"]
     let brought: Vec<str> = []
-    for r in recipes { if connected.contains(r.id) { for tool in r.tools { brought.push(tool.id.clone()) } } }
-    let store = zonda.secrets.UserSecretStore.load_from_config_dir(config_dir) ?? zonda.secrets.UserSecretStore.new()
+    let done: Vec<str> = []
+    for r in recipes {
+        if !connected.contains(r.id) { continue }
+        for tool in r.tools { brought.push(tool.id.clone()) }
+        for c in r.capabilities { done.push(c.clone()) }
+    }
 
     let tools = installed_media_tools(config_dir, project_dir, policy)
-    let out = zonda.acp.MediaProviders {}
-    for capability in ["images", "video", "voiceover", "sfx", "cutout", "captions", "inpaint"] {
-        let found: Vec<zonda.acp.MediaProvider> = []
-        for it in tools {
-            if capability_of(it.tool.kind) != capability || it.tool.renders_film() { continue }
-            if !(if it.rank == 0 { brought.contains(it.tool.id) } else { has_what_it_needs(it.tool, store) }) { continue }
-            found.push(zonda.acp.MediaProvider {
-                capability: capability.clone(), tool: agent_tool_for(it.tool), tool_id: it.tool.id.clone(), name: it.tool.name.clone(),
-                runs_on: if it.tool.effective_backend() is .HttpAsync(_) { "cloud" } else { "local" },
-                is_default: unnamed_tool(tools, it.tool.kind) == .Some(it.tool.id.clone()),
-            })
+    let order = service_capabilities()
+    order.push(capability_of(.InpaintEdit))
+    let ready: Vec<zonda.acp.MediaProvider> = []
+    for rank in 0u64..2 {
+        for capability in order {
+            let found: Vec<zonda.acp.MediaProvider> = []
+            for it in tools {
+                if it.rank != rank || capability_of(it.tool.kind) != capability || it.tool.renders_film() { continue }
+                if !(if rank == 0 { brought.contains(it.tool.id) } else { has_what_it_needs(it.tool, store) }) { continue }
+                found.push(zonda.acp.MediaProvider {
+                    capability: capability.clone(), tool: agent_tool_for(it.tool), tool_id: it.tool.id.clone(), name: it.tool.name.clone(),
+                    runs_on: if it.tool.effective_backend() is .HttpAsync(_) { "cloud" } else { "local" },
+                    is_default: unnamed_tool(tools, it.tool.kind) == .Some(it.tool.id.clone()),
+                })
+            }
+            found.sort_by { a, b => std.text.cmp(a.tool_id, b.tool_id) }
+            for one in found { done.push(capability.clone()); ready.push(one.clone()) }
         }
-        found.sort_by { a, b => std.text.cmp(a.tool_id, b.tool_id) }
-        if found.is_empty() && service_capabilities().contains(capability) { out.not_connected.push(capability.clone()) }
-        for one in found { out.ready.push(one.clone()) }
     }
-    out
+    zonda.acp.MediaProviders { ready, not_connected: [c.clone() for c in service_capabilities() if !done.contains(c)] }
 }
 
-/// Whether the program of the user's own tool is there, and every key and variable that it names.
+/// Whether the program of the user's own tool is there and may be run, and every key and variable that it names.
 priv fn has_what_it_needs(tool: zonda.tools.MediaToolManifest, store: zonda.secrets.UserSecretStore) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let templates: Vec<str> = []
     match tool.effective_backend() {
         .Subprocess(cfg) => {
             // An absolute one is answered as it is, there or not.
             let program = zonda.run_tool.locate_tool_binary(cfg.binary, std.sys.Env.var("PATH") ?? "") ?? return false
-            if !(std.sys.Fs.exists(program) ?? false) { return false }
-            for name in cfg.env.keys_view() { templates.push(cfg.env.get_cloned(name) ?? "") }
+            zonda.run_tool.is_following_tool_file(program, !(std.os.target() is .Windows)) && has_values(cfg.env, store)
         }
         .HttpAsync(cfg) => {
-            for name in cfg.submit.headers.keys_view() { templates.push(cfg.submit.headers.get_cloned(name) ?? "") }
-            if cfg.poll is .Some(poll) { for name in poll.headers.keys_view() { templates.push(poll.headers.get_cloned(name) ?? "") } }
-            templates.push(cfg.submit.body_template.encode())
+            if cfg.poll is .Some(poll) && !has_values(poll.headers, store) { return false }
+            has_values(cfg.submit.headers, store) && has_references(cfg.submit.body_template, store)
         }
     }
-    // What they stand for goes no further than this.
-    templates.all(|one| (try store.resolve_template_tracking(one, |key: str| -> Option<str> { std.sys.Env.var(key) })) is .Ok(_))
+}
+
+priv fn has_values(templates: Map<str, str>, store: zonda.secrets.UserSecretStore) -> bool needs { std.sys.Env } {
+    for name in templates.keys_view() { if !resolves(templates.get_cloned(name) ?? "", store) { return false } }
+    true
+}
+
+/// The same for a body, in whose texts the job resolves each reference by itself.
+priv fn has_references(body: std.json.Value, store: zonda.secrets.UserSecretStore) -> bool needs { std.sys.Env } {
+    match body {
+        .Str { value } => {
+            let parts = value.split("$${")
+            for i in 1..parts.len() { if !resolves("$${${parts[i].split("}")[0]}}", store) { return false } }
+            true
+        }
+        .List { items } => { for i in 0..items.len() { if !has_references(items[i], store) { return false } }; true }
+        .Object { values, .. } => { for i in 0..values.len() { if !has_references(values[i], store) { return false } }; true }
+        _ => true
+    }
+}
+
+/// What it stands for goes no further than this.
+priv fn resolves(template: str, store: zonda.secrets.UserSecretStore) -> bool needs { std.sys.Env } {
+    (try store.resolve_template_tracking(template, |key: str| -> Option<str> { std.sys.Env.var(key) })) is .Ok(_)
 }
 
 /// What to do when nothing does the work of `kind`: which services to connect, and where.

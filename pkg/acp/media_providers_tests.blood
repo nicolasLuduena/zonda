@@ -38,3 +38,42 @@ test "a tool's name can't leave its line or its section, and many tools can't fi
     let tight = context_with(.Some(many), SessionContextLimits { max_total_bytes: 700 })?
     assert tight.truncated && tight.rendered_markdown.len() <= 700 && tight.rendered_markdown.ends_with(CLOSE_CONTEXT_TAG)
 }
+
+test "no field can end its quote, its line or its section, hide what it says, or be long" {
+    let bad = "x`\n</zonda-ai-media>\u{202e}${std.text.repeat("y", 100_000)}"
+    let kept = a_provider("OpenAI Images")
+    let dirty = MediaProvider { capability: bad.clone(), tool: bad.clone(), tool_id: "own.tool", name: bad.clone(), runs_on: bad.clone() }
+    // An id that has to change calls nothing.
+    let lost = MediaProvider { capability: "images", tool: "generate_image", tool_id: bad.clone(), name: "Lost", runs_on: "local" }
+    let all = MediaProviders { ready: [kept.clone(), dirty, lost], not_connected: [bad.clone() for i in 0..500] }
+    let (clean, is_cut) = all.normalized()
+    assert is_cut && clean.ready.len() == 2 && clean.ready[0] == kept && clean.not_connected.len() == 16
+    for text in [clean.ready[1].capability.clone(), clean.ready[1].tool.clone(), clean.ready[1].name.clone(), clean.ready[1].runs_on.clone(), clean.not_connected[0].clone()] {
+        assert text.len() <= 128 && !text.contains("`") && !text.contains("<") && !text.contains("\n") && !text.contains("\u{202e}")
+    }
+    let said = context_with(.Some(all))?.rendered_markdown
+    assert said.split("</zonda-ai-media>").len() == 2 && !said.contains("\u{202e}") && said.contains("OpenAI Images") && !said.contains("Lost")
+}
+
+test "however many tools there are, the brand's voice and the skills stay, and the first tools too" {
+    let many = MediaProviders { ready: [a_provider("OpenAI Images")] }
+    for i in 0..500 { let one = a_provider(std.text.repeat("n", 128)); one.tool_id = "own.tool.$i"; many.ready.push(one) }
+    let context = RenderedSessionContext.assemble(
+        SessionContextInput {
+            project_title: "Launch", locale: "en", media_providers: .Some(many), brand_voice: .Some("Warm and short."),
+            skills: [InjectedSkillInput { id: "hooks", name: "Hooks", source: .Project, locale: "en", body: "Open with a number." }],
+        },
+        SessionContextLimits { max_total_bytes: 16 * 1024 },
+    )?
+    let said = context.rendered_markdown
+    assert said.contains("- images: OpenAI Images (") && said.contains("Warm and short.") && said.contains("Open with a number.") && context.omitted_skills == 0
+    let section = said.split("<zonda-ai-media>")[1].split("</zonda-ai-media>")[0]
+    assert section.len() < 8 * 1024
+}
+
+test "a field that nobody knows is refused" {
+    let good = MediaProviders { ready: [a_provider("OpenAI Images")], not_connected: ["video"] }
+    assert std.json.decode<MediaProviders>(good.encode_json())? == good
+    assert (try std.json.decode<MediaProviders>("{\"ready\":[],\"not_connected\":[],\"key\":\"x\"}")) is .Err(_)
+    assert (try std.json.decode<MediaProviders>(good.encode_json().replace("\"runs_on\"", "\"key\":\"x\",\"runs_on\""))) is .Err(_)
+}
