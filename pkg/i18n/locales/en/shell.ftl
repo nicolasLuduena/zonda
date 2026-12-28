@@ -922,6 +922,8 @@ media-job-cancel-button = Cancel Job
 media-job-progress-percent = { $percent }%
 media-job-active-indicator = Media Jobs ({ $count })
 media-jobs-action-failed = Media job action failed: { $reason }
+media-gen-busy-button = Generating…
+media-gen-no-reason = the generator gave no reason
 
 # AI Background Removal & Cutout (matte_segment)
 cmd-category-layer = Layer
@@ -944,11 +946,16 @@ image-gen-prompt-placeholder = Describe the image to generate…
 image-gen-negative-prompt-label = Negative prompt (optional)
 image-gen-aspect-ratio-label = Aspect ratio
 image-gen-place-on-page-label = Place on active page
+image-gen-place-no-page-hint = No page is open to place it on. The image is added to Media only.
 image-gen-submit-button = Generate Image
 image-gen-setup-hint-title = No image generator configured
 image-gen-setup-hint-body = Add an image generator to your plugins folder, then save its key in Settings, under Advanced.
 image-gen-open-providers-button = Open Settings
 image-gen-started-notice = Image generation started. Watch progress in Media Jobs.
+image-gen-running-notice = Generating the image… { $percent }%
+image-gen-succeeded-notice = Image generated. Find it in Media.
+image-gen-failed-notice = Image generation failed: { $reason }
+image-gen-cancelled-notice = Image generation cancelled.
 image-gen-err-empty-prompt = Enter a prompt before generating an image.
 image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
 image-gen-err-negative-prompt-too-long = Negative prompt exceeds the maximum supported length.
@@ -999,6 +1006,10 @@ video-gen-err-negative-start-ticks = Timeline start position cannot be negative.
 video-gen-err-no-timed-deliverable = Select or create a timed Deliverable before placing a video clip on the Timeline.
 video-gen-err-invalid-field = One or more optional identifiers are invalid.
 video-gen-started-notice = Video generation job { $jobId } started.
+video-gen-running-notice = Generating the video… { $percent }%
+video-gen-succeeded-notice = Video generated. Find it in Media.
+video-gen-failed-notice = Video generation failed: { $reason }
+video-gen-cancelled-notice = Video generation cancelled.
 
 # AI Image Inpaint & Magic Erase (inpaint_edit) Mask Overlay Mode
 inpaint-mask-overlay-title = Mark what should change
