@@ -84,17 +84,21 @@ enum Turn {
     /// Connecting a service, which tries a key on the internet, disconnecting one, or choosing something
     /// of it: the one before it.
     Service
-    /// What can be chosen of a service, or a sample of a voice, which the service is asked for: until fewer
-    /// than [[LOOKS]] are running.
+    /// What a service offers, a sample of a voice, and the Library's list and pictures: until fewer than [[LOOKS]] run.
     Look
+    /// What plays while an item of the Library is pointed at: until only the one before it is still ending.
+    Preview
+    /// Adding such an item: the one before it.
+    Fetch
 }
 
 /// Whether `order` is done beside the worker, and what it waits for then.
 fn turn_of(order: Order) -> Option<Turn> {
     if order is .Patch { route, .. } { return if route.starts_with("/v1/services/") { .Some(.Service) } else { .None } }
-    if order is .Call { route, body: .None } && route.starts_with("/v1/services/") { return .Some(.Look) }
+    if order is .Call { route, body: .None } && (route.starts_with("/v1/services/") || route == "/v1/library/index") { return .Some(.Look) }
     let .Call { route, body: .Some(body) } = order else { return .None }
     if zonda.client.agent_call_limit_ms(route) is .Some(_) { return .Some(.Agent) }
+    if route.starts_with("/v1/library/") { return .Some(match route { "/v1/library/add" => .Fetch, "/v1/library/preview" => .Preview, _ => .Look }) }
     if route == "/v1/services/connect" || route == "/v1/services/disconnect" { return .Some(.Service) }
     if route != "/v1/chats/prompt" && route != "/v1/chats/config" { return .None }
     let parsed = std.json.Value.parse(body) ?? return .None
@@ -115,7 +119,8 @@ priv linear struct SideTask { id: u64, project_dir: Option<str>, turn: Turn, met
 
 priv fn has_turn(running: Vec<SideTask>, turn: Turn) -> bool {
     match turn {
-        .Chat(_) | .Service => !running.any(|t| t.turn == turn)
+        .Chat(_) | .Service | .Fetch => !running.any(|t| t.turn == turn)
+        .Preview => running.count(|t| t.turn is .Preview) < 2
         .Agent => running.count(|t| t.turn is .Agent) < AGENT_CALLS
         .Look => running.count(|t| t.turn is .Look) < LOOKS
     }
@@ -299,7 +304,7 @@ fn work(
         if is_aborted(abort) {
             wanted.with { mut calls => calls.clear() }
         } else {
-            for t in running { if t.turn is .Agent | .Look { hang_up(wanted, t.id) } }
+            for t in running { if t.turn is .Agent | .Look | .Preview | .Fetch { hang_up(wanted, t.id) } }
             let until = std.sys.Clock.now().saturating_add(LAST_CALLS_NS)
             while (wanted.with { mut calls => !calls.is_empty() }) {
                 let now = std.sys.Clock.now()

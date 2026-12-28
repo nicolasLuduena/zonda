@@ -1,0 +1,327 @@
+/// Clips, sounds and stickers of the Library beside its photos: how they are listed and found, what plays while one is
+/// pointed at, and where they can be added.
+namespace zonda_ui.panels.media
+
+/// `count` items of this kind, whose ids are `kind-0`, `kind-1` and so on. All of them are about rain.
+fn items_of(kind: str, count: u64) -> Vec<str> {
+    let (sha_a, sha_b, sha_c) = (LIB_UI_SHA_A, LIB_UI_SHA_B, LIB_UI_SHA_C)
+    let seen = "\"width\":320,\"height\":180"
+    let files = match kind {
+        "sound" => "\"file\":{\"sha256\":\"$sha_a\",\"size_bytes\":4096},\"duration\":7056000000"
+        "clip" => "\"file\":{\"sha256\":\"$sha_a\",\"size_bytes\":9000000,\"width\":1920,\"height\":1080},\"thumbnail\":{\"sha256\":\"$sha_b\",\"size_bytes\":512,$seen},\"preview\":{\"sha256\":\"$sha_c\",\"size_bytes\":900,$seen},\"duration\":1411200000"
+        _ => "\"file\":{\"sha256\":\"$sha_a\",\"size_bytes\":4096,\"width\":640,\"height\":360},\"thumbnail\":{\"sha256\":\"$sha_b\",\"size_bytes\":512,$seen}"
+    }
+    let out: Vec<str> = []
+    for i in 0..count {
+        out.push("{\"id\":\"$kind-$i\",\"kind\":\"$kind\",\"title\":\"Rainy $kind $i\",\"keywords\":{\"en\":[\"rain\",\"only-$kind\"],\"es\":[\"lluvia\"]},$files,\"author\":\"Ana\",\"source_page\":\"https://example.org/p\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}")
+    }
+    out
+}
+
+fn library_of(items: Vec<str>) -> str {
+    "{\"configured\":true,\"schema_version\":1,\"offline\":false,\"error_code\":null,\"error\":null,\"items\":[${std.text.join(items, ",")}],\"cached_thumbs\":{}}"
+}
+
+/// The window on this output with this many items of each kind. The catalogue mixes them up.
+priv fn library_window(output: str, each: u64) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let s = media_window(output)?
+    s.app.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    let all: Vec<str> = []
+    for kind in ["sticker", "sound", "photo", "clip"] { all.append_move(items_of(kind, each)) }
+    feed_library_index(mut s, library_of(all))?
+    s.app.errands.clear()
+    s
+}
+
+priv fn seek(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, words: str) {
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.media, .SearchChanged(words.clone()), s.app.desk, mut out, mut cmds)
+    s.scene.invalidate()
+    s.pass(0.016)
+}
+
+/// Scrolls the list until the whole tile is in sight.
+priv fn bring(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) {
+    for _ in 0u64..100 {
+        let up = false
+        if s.tree().find(key) is .Some(e) {
+            up = e.rect[1] < 150.0
+            if !up && e.rect[1] + e.rect[3] < zonda_ui.WINDOW_H.to_f64() - 40.0 { return }
+        }
+        s.scene.input(mut s.app, .Wheel { x: 120.0, y: 400.0, dy: if up { -80.0 } else { 80.0 }, precise: true })
+        zonda_ui.look(mut s)
+    }
+}
+
+/// The preview calls that were asked for and not hung up on, and how many were asked for. Clears what was asked.
+priv fn take_previews(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, mut open: Vec<str>) -> u64 {
+    let asked: u64 = 0
+    s.app.settle()
+    for e in s.app.errands {
+        if e.ask is .Call { tag, route, .. } && route == "/v1/library/preview" { open.push(tag.clone()); asked += 1 }
+        if e.ask is .CancelCall { tag } { if open.find_index(|t| t == tag) is .Some(i) { let _ = open.try_remove(i) } }
+    }
+    s.app.errands.clear()
+    asked
+}
+
+priv fn answer(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, tag: str, result: Result<str, str>) {
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: tag.clone(), result: result.clone() }, s.app.desk, mut out)
+    s.scene.invalidate()
+    s.pass(0.016)
+}
+
+test "with nothing typed each kind has a row of its own, and a search finds every kind in both languages" {
+    let s = library_window("b-reel", 1)?
+    let above: f64 = 0.0
+    for (row, item) in [("photos", "photo"), ("clips", "clip"), ("sounds", "sound"), ("stickers", "sticker")] {
+        let heading = s.get("media-library-row-$row")?.rect
+        let tile = s.get("library-item-$item-0")?.rect
+        assert heading[1] + heading[3] <= tile[1]
+        assert above < heading[1]
+        above = tile[1]
+    }
+    // A sound and a clip say how long they are.
+    assert s.app.panels.media.find_library_entry("sound-0") is .Some(e) && e.meta.contains("0:10") && e.meta.contains("Ana")
+    assert s.app.panels.media.find_library_entry("sticker-0") is .Some(e) && e.meta == "Ana"
+
+    seek(mut s, "LLUVIA")
+    for kind in ["photo", "clip", "sound", "sticker"] { assert s.tree().find("library-item-$kind-0") is .Some(_) }
+    assert s.tree().find("media-library-row-sounds") is .None
+    for kind in ["clip", "sound", "sticker"] {
+        seek(mut s, "only-$kind")
+        for other in ["photo", "clip", "sound", "sticker"] { assert (s.tree().find("library-item-$other-0") is .Some(_)) == (kind == other) }
+    }
+}
+
+test "a sound that is pointed at is fetched, plays at once, and is silent after leaving" {
+    let s = library_window("b-reel", 1)?
+    let open: Vec<str> = []
+    let t0: u64 = 1_000_000_000
+    bring(mut s, "library-item-sound-0")
+    hover_over(mut s, "library-item-sound-0", t0)?
+    assert take_previews(mut s, mut open) == 0
+    hover_step(mut s, t0 + HOVER_DELAY_NS)
+    assert take_previews(mut s, mut open) == 1 && open.len() == 1
+    assert !s.app.panels.media.hover_wants_sound()
+    answer(mut s, open[0], .Ok("{\"item_id\":\"sound-0\",\"sha256\":\"x\",\"path\":\"/cache/rain.media\",\"cached\":false}"))
+    assert s.app.panels.media.hover_wants_sound()
+    // The project's own film stops for it (`Shell.tend_player`).
+    assert s.app.panels.media.take_just_unmuted()
+    move_away(mut s, t0 + 2 * HOVER_DELAY_NS)
+    assert !s.app.panels.media.hover_wants_sound() && s.app.panels.media.hover.needs_stop
+
+    // A clip plays without its sound until somebody asks for it.
+    bring(mut s, "library-item-clip-0")
+    hover_over(mut s, "library-item-clip-0", 2 * t0)?
+    hover_step(mut s, 2 * t0 + HOVER_DELAY_NS)
+    open.clear()
+    assert take_previews(mut s, mut open) == 1
+    answer(mut s, open[0], .Ok("{\"item_id\":\"clip-0\",\"sha256\":\"x\",\"path\":\"/cache/street.media\",\"cached\":true}"))
+    assert s.app.panels.media.is_hover_active() && s.app.panels.media.hover_is_muted() && !s.app.panels.media.take_just_unmuted()
+    move_away(mut s, 2 * t0 + 2 * HOVER_DELAY_NS)
+
+    // A sticker is a picture, and has nothing to fetch but its thumbnail.
+    bring(mut s, "library-item-sticker-0")
+    hover_over(mut s, "library-item-sticker-0", 3 * t0)?
+    hover_step(mut s, 3 * t0 + HOVER_DELAY_NS)
+    assert s.app.panels.media.is_hover_active() && take_previews(mut s, mut open) == 0
+}
+
+/// Goes on until this many previews can be heard, or for three seconds.
+priv fn tend_until_audio(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, mut sh: ui.Window, count: u64) needs { player.Media, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000u64
+    loop {
+        let _ = s.app.tend_hover(mut sh)
+        if player.hover_stats().active_audio == count || std.sys.Clock.now() > deadline { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "the fetched file of a sound is heard while it is pointed at, the film stops for it, and nothing sounds after" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        defer player.hover_close()
+        let s = library_window("b-reel", 1)?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "library-sound", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer { s.app.shut_down(mut sh); sh.close() }
+        let td = std.r#test.TempDir.with_prefix("zonda_library_sound")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        // The daemon's cache keeps files under a name that doesn't say what they are.
+        let path = std.path.join(std.sys.Fs.resolve(td.path())?, "rain.media")
+        std.sys.Fs.write(path, std.sys.Fs.read("tests/fixtures/media_cover.mp3")?)?
+
+        s.app.panels.player.playing = true
+        let t0: u64 = 1_000_000_000
+        bring(mut s, "library-item-sound-0")
+        hover_over(mut s, "library-item-sound-0", t0)?
+        hover_step(mut s, t0 + HOVER_DELAY_NS)
+        let _ = s.app.tend_hover(mut sh)
+        assert player.hover_stats().active_decoders == 0
+        let open: Vec<str> = []
+        let _ = take_previews(mut s, mut open)
+        answer(mut s, open[0], .Ok("{\"item_id\":\"sound-0\",\"sha256\":\"x\",\"path\":\"$path\",\"cached\":false}"))
+        let _ = s.app.tend_player(mut sh, ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }, t0 + HOVER_DELAY_NS)
+        assert !s.app.panels.player.playing
+        tend_until_audio(mut s, mut sh, 1)
+        assert player.hover_stats().active_audio == 1
+        move_away(mut s, 2 * t0)
+        tend_until_audio(mut s, mut sh, 0)
+        assert player.hover_stats().active_audio == 0
+    }
+}
+
+test "a clip whose preview can't be fetched decodes nothing, though its thumbnail is there, and wakes nobody" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live
+    } {
+        defer player.hover_close()
+        let s = library_window("b-reel", 1)?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "library-fault", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer { s.app.panels.media.close_hover(mut sh); sh.close() }
+        let td = std.r#test.TempDir.with_prefix("zonda_library_fault")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let thumb = std.path.join(std.sys.Fs.resolve(td.path())?, "street.img")
+        std.sys.Fs.write(thumb, std.sys.Fs.read("tests/fixtures/a2_sample_quad.png")?)?
+        s.app.panels.media.library.thumb_paths.insert(LIB_UI_SHA_B.clone(), thumb)
+
+        let t0: u64 = 1_000_000_000
+        bring(mut s, "library-item-clip-0")
+        hover_over(mut s, "library-item-clip-0", t0)?
+        s.app.settle()
+        s.app.errands.clear()
+        hover_step(mut s, t0 + HOVER_DELAY_NS)
+        // The call is sent in the next round, which must not wait for as long as a window at rest does.
+        assert s.app.is_busy()
+        let open: Vec<str> = []
+        assert take_previews(mut s, mut open) == 1
+        answer(mut s, open[0], .Err("Needs internet."))
+        for _ in 0u64..3 { let _ = s.app.tend_hover(mut sh) }
+        assert player.hover_stats().active_decoders == 0
+        assert s.app.panels.media.hover.active is .Some(a) && a.failed && !a.decoder_started && a.fault == .Some("media-library-needs-internet")
+        assert !s.app.panels.media.is_hover_busy()
+    }
+}
+
+test "a preview that can't be fetched says why, and an answer that comes too late plays nothing" {
+    let s = library_window("b-reel", 1)?
+    let open: Vec<str> = []
+    let t0: u64 = 1_000_000_000
+    bring(mut s, "library-item-sound-0")
+    hover_over(mut s, "library-item-sound-0", t0)?
+    hover_step(mut s, t0 + HOVER_DELAY_NS)
+    let _ = take_previews(mut s, mut open)
+    answer(mut s, open[0], .Err("Needs internet."))
+    assert s.app.panels.media.hover.active is .Some(a) && a.failed && a.fault == .Some("media-library-needs-internet")
+    assert s.tree().find("media-hover-preview") is .Some(_) && s.tree().find("media-hover-preview-speaker") is .None
+
+    move_away(mut s, 2 * t0)
+    bring(mut s, "library-item-sound-0")
+    hover_over(mut s, "library-item-sound-0", 3 * t0)?
+    hover_step(mut s, 3 * t0 + HOVER_DELAY_NS)
+    open.clear()
+    let _ = take_previews(mut s, mut open)
+    let late = open[0].clone()
+    move_away(mut s, 4 * t0)
+    let _ = take_previews(mut s, mut open)
+    assert open.is_empty()
+    answer(mut s, late, .Ok("{\"item_id\":\"sound-0\",\"sha256\":\"x\",\"path\":\"/cache/rain.media\",\"cached\":false}"))
+    assert !s.app.panels.media.is_hover_active() && !s.app.panels.media.hover_wants_sound() && !s.app.panels.media.take_just_unmuted()
+}
+
+test "sweeping over 50 sounds and clips leaves nothing playing and nothing being fetched" {
+    let s = library_window("b-reel", 25)?
+    let now: u64 = 1_000_000_000
+    let step_ns: u64 = 60_000_000
+    for lingers in [false, true] {
+        let open: Vec<str> = []
+        let asked: u64 = 0
+        s.scene.input(mut s.app, .Wheel { x: 120.0, y: 400.0, dy: -99999.0, precise: true })
+        zonda_ui.look(mut s)
+        for kind in ["clip", "sound"] {
+            for i in 0u64..25 {
+                let key = "library-item-$kind-$i"
+                bring(mut s, key)
+                now += step_ns
+                // An open preview lies over the next tile, and stays while it is pointed at.
+                if lingers { move_away(mut s, now) }
+                hover_over(mut s, key, now)?
+                // Never more than the one that is pointed at.
+                if lingers { now += HOVER_DELAY_NS; hover_step(mut s, now); assert s.app.panels.media.is_hover_active() }
+                asked += take_previews(mut s, mut open)
+                assert open.len() == (if lingers { 1u64 } else { 0 })
+            }
+        }
+        assert asked == (if lingers { 50u64 } else { 0 })
+        move_away(mut s, now + step_ns)
+        let _ = take_previews(mut s, mut open)
+        assert open.is_empty()
+        assert !s.app.panels.media.is_hover_active() && !s.app.panels.media.is_hover_pending() && !s.app.panels.media.hover_wants_sound()
+        now += 1_000_000_000
+    }
+}
+
+test "clips and sounds can be heard but not added to a page, and everything can be added to a reel" {
+    for (output, fits) in [("a-poster", false), ("b-reel", true)] {
+        let s = library_window(output, 1)?
+        for (kind, anywhere) in [("photo", true), ("clip", false), ("sound", false), ("sticker", true)] {
+            bring(mut s, "library-item-$kind-0")
+            s.play("[{\"key\": \"library-item-$kind-0\"}]")?
+            assert complete_pending_library_add(mut s, "$kind-0") == (fits || anywhere)
+        }
+        let t0: u64 = 1_000_000_000
+        bring(mut s, "library-item-sound-0")
+        hover_over(mut s, "library-item-sound-0", t0)?
+        hover_step(mut s, t0 + HOVER_DELAY_NS)
+        let open: Vec<str> = []
+        assert take_previews(mut s, mut open) == 1
+    }
+}
+
+/// How many Library tiles the window has, seen or not.
+priv fn tiles_built(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> u64 {
+    let built: u64 = 0
+    for e in s.tree().elements { if !e.exiting && e.name is .Some(name) && name.starts_with("library-item-") { built += 1 } }
+    built
+}
+
+test "a longer Library builds no more tiles for a frame" {
+    let built: Vec<Vec<u64>> = []
+    for each in [100u64, 1000] {
+        let s = library_window("b-reel", each)?
+        let counts: Vec<u64> = []
+        for _ in 0u64..12 {
+            counts.push(tiles_built(mut s))
+            s.scene.input(mut s.app, .Wheel { x: 120.0, y: 400.0, dy: 300.0, precise: true })
+            zonda_ui.look(mut s)
+        }
+        built.push(counts)
+    }
+    assert built[0] == built[1]
+    for count in built[1] { assert count > 0 && count <= 48 }
+}
+
+/// Must build a frame of 120 Hz in time, also in this slower test build; a shared CI runner took 8.35 ms, a desktop 3 ms.
+/// That the time doesn't grow with the Library is for the test above, which runs everywhere.
+@tag("gpu")
+test "scrolling through 1,000 items of all kinds builds each frame in time" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let s = library_window("b-reel", 250)?
+        let took: Vec<u64> = []
+        for i in 0u64..120 {
+            s.scene.input(mut s.app, .Wheel { x: 120.0, y: 400.0, dy: 300.0, precise: true })
+            let begun = std.sys.Clock.now()
+            zonda_ui.look(mut s)
+            took.push(std.sys.Clock.now() - begun)
+        }
+        took.sort()
+        std.sys.Stdio.eprintln("1,000 Library items: a frame took ${took[60] / 1000} us, the slowest ${took[119] / 1000} us")
+        assert took[60] < 8_330_000
+    }
+}

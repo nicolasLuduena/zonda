@@ -1,4 +1,4 @@
-/// `/v1/library/*`: ready-made photo index, bounded thumbnail cache, and verified photo add.
+/// `/v1/library/*`: index of ready-made files, bounded thumbnail and preview caches, and verified add.
 namespace zondad
 
 /// Fixed production host for the Library CDN (empty until the hosting domain is configured).
@@ -10,14 +10,18 @@ pub const LIBRARY_INDEX_REFRESH_SECS: i64 = 86_400
 /// Maximum total bytes kept in the user's Library thumbnail cache (128 MiB).
 pub const LIBRARY_THUMB_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024
 
+/// Maximum total bytes kept of clips and sounds that were pointed at (128 MiB).
+pub const LIBRARY_PREVIEW_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024
+
 pub const LIBRARY_INDEX_PATH: str = "/v1/library/index"
 pub const LIBRARY_THUMBNAIL_PATH: str = "/v1/library/thumbnail"
+pub const LIBRARY_PREVIEW_PATH: str = "/v1/library/preview"
 pub const LIBRARY_ADD_PATH: str = "/v1/library/add"
 
 pub fn library() -> Group {
     Group {
         name: "library",
-        paths: [LIBRARY_INDEX_PATH, LIBRARY_THUMBNAIL_PATH, LIBRARY_ADD_PATH],
+        paths: [LIBRARY_INDEX_PATH, LIBRARY_THUMBNAIL_PATH, LIBRARY_PREVIEW_PATH, LIBRARY_ADD_PATH],
     }
 }
 
@@ -31,6 +35,10 @@ pub enum LibraryError {
     HashMismatch
     MalformedIndex
     ConnectionFailed
+    /// Nobody waits for it any more.
+    Cancelled
+    /// A clip or a sound on a design that doesn't run in time.
+    NeedsVideo
     ItemNotFound { item_id: str }
     InvalidRequest { reason: str }
     CacheIo { detail: str }
@@ -45,6 +53,8 @@ pub fn LibraryError.code(e: LibraryError) -> str {
         .HashMismatch => "hash_mismatch",
         .MalformedIndex => "malformed_index",
         .ConnectionFailed => "connection_failed",
+        .Cancelled => "cancelled",
+        .NeedsVideo => "needs_video",
         .ItemNotFound { .. } => "item_not_found",
         .InvalidRequest { .. } => "invalid_request",
         .CacheIo { .. } => "cache_io",
@@ -59,6 +69,8 @@ pub fn LibraryError.http_status(e: LibraryError) -> u16 {
         .HashMismatch | .MalformedIndex => 422u16,
         .ItemNotFound { .. } => 404u16,
         .InvalidRequest { .. } => 400u16,
+        .Cancelled => 409u16,
+        .NeedsVideo => 400u16,
         .CacheIo { .. } => 500u16,
     }
 }
@@ -70,10 +82,12 @@ pub fn LibraryError.plain_message(e: LibraryError) -> str {
         .NeedsInternet => "Needs internet.",
         .RedirectBlocked => "The library server redirected the request, which is not allowed.",
         .Oversized => "The library file was larger than allowed, so nothing was changed.",
-        .HashMismatch => "The downloaded photo did not match its expected checksum, so nothing was changed.",
+        .HashMismatch => "The downloaded file did not match its expected checksum, so nothing was changed.",
         .MalformedIndex => "The library catalogue could not be read, so the previous list was kept.",
         .ConnectionFailed => "Could not reach the library right now.",
-        .ItemNotFound { .. } => "That library photo is no longer in the catalogue.",
+        .ItemNotFound { .. } => "That library item is no longer in the catalogue.",
+        .Cancelled => "This download was ended or replaced by a newer one.",
+        .NeedsVideo => "Clips and sounds can only be added to a video.",
         .InvalidRequest { reason } => reason.clone(),
         .CacheIo { .. } => "Could not store the library cache on disk.",
     }
@@ -83,9 +97,9 @@ pub fn LibraryError.to_reply(e: LibraryError) -> Reply {
     Reply.error(e.http_status(), e.plain_message())
 }
 
-/// Request payload for `POST /v1/library/thumbnail`.
+/// Request payload for `POST /v1/library/thumbnail` and `POST /v1/library/preview`.
 @derive(Eq, Show)
-pub struct LibraryThumbnailRequest {
+pub struct LibraryFileRequest {
     pub item_id: str,
 }
 
@@ -106,6 +120,7 @@ pub struct LibraryAddPlacement {
     pub still_ticks: Option<i64> = .None,
     pub track_name_video: Option<str> = .None,
     pub track_name_overlay: Option<str> = .None,
+    pub track_name_audio: Option<str> = .None,
     pub tx_label: Option<str> = .None,
 }
 
@@ -118,18 +133,19 @@ pub struct LibraryAddRequest {
     pub placement: Option<LibraryAddPlacement> = .None,
 }
 
-/// Handles read-only Library endpoints (`GET /v1/library/index`, `POST /v1/library/thumbnail`)
-/// on the non-blocking reader worker pool.
+/// Handles the Library endpoints that change no project (index, thumbnail, preview) on the non-blocking reader
+/// worker pool. A download ends once `stopped` says so.
 pub fn answer_library_reads(
     request: Request,
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
-    thumb_max_bytes: u64 = LIBRARY_THUMB_CACHE_MAX_BYTES,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    stopped: || -> bool,
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     match (request.path, request.method) {
-        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy),
-        (path, .Post) if path == LIBRARY_THUMBNAIL_PATH => handle_library_thumbnail(request.body.view_of(), facts, policy, thumb_max_bytes),
-        (path, _) if path == LIBRARY_INDEX_PATH || path == LIBRARY_THUMBNAIL_PATH => Reply.error(405, "method not allowed"),
+        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy, stopped),
+        (path, .Post) if path == LIBRARY_THUMBNAIL_PATH => handle_library_thumbnail(request.body.view_of(), facts, policy, stopped),
+        (path, .Post) if path == LIBRARY_PREVIEW_PATH => handle_library_preview(request.body.view_of(), facts, policy, stopped),
+        (path, _) if path == LIBRARY_INDEX_PATH || path == LIBRARY_THUMBNAIL_PATH || path == LIBRARY_PREVIEW_PATH => Reply.error(405, "method not allowed"),
         _ => Reply.error(404, "not found"),
     }
 }
@@ -138,6 +154,7 @@ pub fn answer_library_reads(
 pub fn handle_library_index(
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
     base_override: Option<str> = .None,
 ) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     let base_opt: Option<str> = match base_override {
@@ -167,7 +184,7 @@ pub fn handle_library_index(
     let error: Option<LibraryError> = .None
 
     if stale {
-        let fetched = fetch_library_index(base_url, policy)
+        let fetched = fetch_library_index(base_url, policy, stopped)
         match move fetched {
             .Ok(fresh) => {
                 let _ = save_cached_index(cache_dir, fresh, now_s)
@@ -193,10 +210,36 @@ pub fn handle_library_thumbnail(
     body: [u8],
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
-    thumb_max_bytes: u64 = LIBRARY_THUMB_CACHE_MAX_BYTES,
+    stopped: || -> bool,
+    max_total_bytes: u64 = LIBRARY_THUMB_CACHE_MAX_BYTES,
     base_override: Option<str> = .None,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
-    let req = match decode_library_thumbnail_request(body) {
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    answer_library_file(.Thumbs, body, facts, policy, stopped, max_total_bytes, base_override)
+}
+
+/// `POST /v1/library/preview`: returns canonical local cache path for what plays while a clip or a sound is pointed at.
+pub fn handle_library_preview(
+    body: [u8],
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    max_total_bytes: u64 = LIBRARY_PREVIEW_CACHE_MAX_BYTES,
+    base_override: Option<str> = .None,
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    answer_library_file(.Previews, body, facts, policy, stopped, max_total_bytes, base_override)
+}
+
+/// The item's file for this shelf, from the shelf (also offline) or else fetched and put there.
+priv fn answer_library_file(
+    shelf: LibraryShelf,
+    body: [u8],
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    max_total_bytes: u64,
+    base_override: Option<str>,
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let req = match decode_library_file_request(body) {
         .Ok(r) => r,
         .Err(err) => return err.to_reply(),
     }
@@ -204,7 +247,7 @@ pub fn handle_library_thumbnail(
         .Ok(d) => d,
         .Err(err) => return err.to_reply(),
     }
-    let idx_opt = match load_or_refresh_index(cache_dir, policy, base_override) {
+    let idx_opt = match load_or_refresh_index(cache_dir, policy, stopped, base_override) {
         .Ok(opt) => opt,
         .Err(err) => return err.to_reply(),
     }
@@ -214,10 +257,17 @@ pub fn handle_library_thumbnail(
     let .Some(item) = find_library_item(idx, req.item_id) else {
         return LibraryError.ItemNotFound { item_id: req.item_id }.to_reply()
     }
-
-    // Check thumbnail cache first (works offline!).
-    if lookup_cached_thumb_path(cache_dir, item.thumbnail) is .Some(existing) {
-        return Reply { status: 200, body: encode_library_thumbnail_reply(item.id, item.thumbnail.sha256, existing, true) }
+    let (wanted, kind, max_bytes): (Option<zonda.doc.LibraryMediaFile>, zonda.doc.LibraryKind, u64) = match shelf {
+        .Thumbs => (item.thumbnail.clone(), .Photo, zonda.doc.MAX_LIBRARY_THUMBNAIL_BYTES),
+        .Previews => (item.played_file(), item.kind, zonda.doc.MAX_LIBRARY_PREVIEW_BYTES),
+    }
+    let .Some(file) = wanted else {
+        return LibraryError.InvalidRequest { reason: "That library item has no such file." }.to_reply()
+    }
+    if lookup_library_file(cache_dir, shelf, file) is .Some(existing) {
+        // The list may have changed since the shelf got it, and call the same file something else.
+        if shelf is .Previews && probe_library_preview(existing, kind, file) is .Err(err) { return err.to_reply() }
+        return Reply { status: 200, body: encode_library_file_reply(item.id, file.sha256, existing, true) }
     }
 
     let base_url = match base_override {
@@ -228,18 +278,47 @@ pub fn handle_library_thumbnail(
             .Err(err) => return err.to_reply(),
         },
     }
-    let bytes = match fetch_library_bytes(base_url, item.thumbnail, zonda.doc.MAX_LIBRARY_THUMBNAIL_BYTES, policy) {
-        .Ok(b) => b,
+    let fetched = match fetch_library_bytes(base_url, kind, file, max_bytes, policy, stopped) {
+        .Ok(f) => f,
         .Err(err) => return err.to_reply(),
     }
-    let saved_path = match store_cached_thumb(cache_dir, item.thumbnail.sha256, bytes.view_of(), thumb_max_bytes) {
+    if shelf is .Previews && check_library_preview(cache_dir, kind, file, fetched) is .Err(err) { return err.to_reply() }
+    let saved_path = match store_library_file(cache_dir, shelf, file.sha256, fetched.bytes.view_of(), max_total_bytes) {
         .Ok(p) => p,
         .Err(err) => return err.to_reply(),
     }
-    Reply { status: 200, body: encode_library_thumbnail_reply(item.id, item.thumbnail.sha256, saved_path, false) }
+    Reply { status: 200, body: encode_library_file_reply(item.id, file.sha256, saved_path, false) }
 }
 
-pub fn find_library_item(idx: zonda.doc.LibraryIndex, item_id: str) -> Option<zonda.doc.LibraryPhotoItem> {
+/// Whether a fetched preview is what the list says, before the shelf keeps it.
+priv fn check_library_preview(
+    cache_dir: str,
+    kind: zonda.doc.LibraryKind,
+    expected: zonda.doc.LibraryMediaFile,
+    fetched: LibraryFetched,
+) -> Result<(), LibraryError> needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs } {
+    let tmp_dir = ensure_library_subdir(cache_dir, LIBRARY_TMP_DIR)?
+    let path = write_unique_temp_private(tmp_dir, expected.sha256, fetched.ext, fetched.bytes.view_of())?
+    defer { let _ = remove_media_file_quiet(path) }
+    probe_library_preview(path, kind, expected)
+}
+
+/// Opens a preview the way an added file is opened: a film may be listed as a sound, or have another size than the list
+/// says.
+priv fn probe_library_preview(
+    path: str,
+    kind: zonda.doc.LibraryKind,
+    expected: zonda.doc.LibraryMediaFile,
+) -> Result<(), LibraryError> needs { media_import.MediaImportFfi } {
+    let (found, width, height, _) = match (try media_import.probe_container(path)) {
+        .Ok(probed) => probed,
+        .Err(_) => return .Err(.HashMismatch),
+    }
+    if found != kind.media_kind() || width != expected.width || height != expected.height { return .Err(.HashMismatch) }
+    .Ok(())
+}
+
+pub fn find_library_item(idx: zonda.doc.LibraryIndex, item_id: str) -> Option<zonda.doc.LibraryItem> {
     for item in idx.items {
         if item.id == item_id { return .Some(item.clone()) }
     }
@@ -261,12 +340,12 @@ priv fn decode_library_json_body(body: [u8]) -> Result<str, LibraryError> {
     }
 }
 
-pub fn decode_library_thumbnail_request(body: [u8]) -> Result<LibraryThumbnailRequest, LibraryError> {
+pub fn decode_library_file_request(body: [u8]) -> Result<LibraryFileRequest, LibraryError> {
     let text = match decode_library_json_body(body) {
         .Ok(s) => s,
         .Err(err) => return .Err(err),
     }
-    let parsed: Result<LibraryThumbnailRequest, zonda.doc.DocError> = try {
+    let parsed: Result<LibraryFileRequest, zonda.doc.DocError> = try {
         let r = zonda.doc.JsonReader.new(text)
         r.begin_object()?
         let item_id: Option<str> = .None
@@ -284,7 +363,7 @@ pub fn decode_library_thumbnail_request(body: [u8]) -> Result<LibraryThumbnailRe
         r.expect_eof()?
         let .Some(id) = item_id else { fail zonda.doc.malformed(.Data, "missing field `item_id`") }
         zonda.doc.validate_identifier(id, "item_id")?
-        LibraryThumbnailRequest { item_id: move id }
+        LibraryFileRequest { item_id: move id }
     }
     match move parsed {
         .Ok(req) => .Ok(req),
@@ -362,6 +441,7 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
     let still_ticks: Option<i64> = .None
     let track_name_video: Option<str> = .None
     let track_name_overlay: Option<str> = .None
+    let track_name_audio: Option<str> = .None
     let tx_label: Option<str> = .None
     let seen: Set<str> = Set.new()
     let first = true
@@ -380,6 +460,7 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
             "still_ticks" => still_ticks = r.read_opt_i64()?,
             "track_name_video" => track_name_video = zonda.doc.read_opt_str(mut r)?,
             "track_name_overlay" => track_name_overlay = zonda.doc.read_opt_str(mut r)?,
+            "track_name_audio" => track_name_audio = zonda.doc.read_opt_str(mut r)?,
             "tx_label" => tx_label = zonda.doc.read_opt_str(mut r)?,
             _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
         }
@@ -400,6 +481,7 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
         still_ticks,
         track_name_video,
         track_name_overlay,
+        track_name_audio,
         tx_label,
     }
 }
@@ -437,7 +519,7 @@ priv fn encode_library_index_reply(
     w.key("items")
     w.begin_array()
     for item in idx.items {
-        zonda.doc.write_library_photo_item(item, mut w)
+        zonda.doc.write_library_item(item, mut w)
     }
     w.end_array()
     w.key("cached_thumbs")
@@ -452,7 +534,7 @@ priv fn encode_library_index_reply(
     w.finish()
 }
 
-fn encode_library_thumbnail_reply(item_id: str, sha256: str, path: str, cached: bool) -> str {
+fn encode_library_file_reply(item_id: str, sha256: str, path: str, cached: bool) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("item_id", item_id)

@@ -1,0 +1,139 @@
+/// What was added from the Library is in the files that a project exports.
+namespace zondad
+
+priv fn pixel(img: render.RgbaImageBuffer, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * img.width.to_u64() + x) * 4
+    (img.pixels[at], img.pixels[at + 1], img.pixels[at + 2])
+}
+
+priv fn apart(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+/// Whether it has this colour, but for what a codec changes.
+priv fn is_near(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    apart(a.0, b.0) < 40 && apart(a.1, b.1) < 40 && apart(a.2, b.2) < 40
+}
+
+/// A Library with one item of each kind, published to `srv`.
+priv fn publish_each_kind(root: str, srv: LibServer, policy: zonda.tools.HttpEndpointPolicy) needs { frames.FramesFfi, media_import.MediaImportFfi, zonda.https_client.HttpsFfi, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, library_publish.Refusal, zonda.picture.PictureError } {
+    put_library_item(root, "photo", "Green", [("green.png", lib_test_png(20u8, 200u8, 40u8, 320u32, 180u32)?)])?
+    put_library_item(root, "clip", "Street", [("street.mp4", std.sys.Fs.read("tests/fixtures/p5_av_sample.mp4")?), ("preview.mp4", std.sys.Fs.read("tests/fixtures/media_quads.mp4")?)])?
+    put_library_item(root, "sound", "Rain", [("rain.mp3", std.sys.Fs.read("tests/fixtures/media_cover.mp3")?)])?
+    put_library_item(root, "sticker", "Star", [("star.png", clear_png()?)])?
+    let content = library_publish.check_content(std.path.join(root, "content"))?
+    assert content.problems == []
+    let store = library_publish.Store { url: "${srv.base_url}/library", key: library_publish.AccessKey { id: "id", secret: "secret" }, policy }
+    let _ = library_publish.publish(store, content, store.published()?)?
+}
+
+test "an exported video has the Library's photo, clip, sound and sticker in it" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        export.NoopExportControl(), export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_mp4_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        publish_each_kind(root, srv, policy)?
+        let base: Option<str> = .Some(srv.base_url.clone())
+        let facts = lib_facts(root)
+
+        // A small reel of three seconds.
+        let second = zonda.time.TICKS_PER_SECOND
+        let reel = make_test_timed_project(root, "reel", false)?
+        let empty = zonda.doc.load_project_dir(reel)?
+        let .Some(comp) = empty.compositions.lookup("comp-reel") else { assert false; return }
+        if comp.body is .Timed { timeline } {
+            let small = timeline.clone()
+            small.width = 320u32
+            small.height = 180u32
+            small.duration = zonda.time.Ticks.new(second * 3)
+            empty.compositions.insert("comp-reel", zonda.doc.Composition { id: "comp-reel", name: "Reel", body: .Timed { timeline: small } })
+        }
+        let _ = zonda.doc.save_project_dir(reel, empty)?
+
+        // The photo for a second, then the clip, then only the sound. The sticker lies over the first two.
+        let desk = Desk { project: reel.clone(), session: .None }
+        for (kind, at, still) in [("photo", 0i64, 1i64), ("clip", 1, 1), ("sound", 2, 1), ("sticker", 0, 2)] {
+            let body = "{\"project_dir\":${quoted(reel)},\"item_id\":\"one-$kind\",\"placement\":{\"composition_id\":\"comp-reel\",\"playhead_ticks\":${second * at},\"still_ticks\":${second * still}}}"
+            let (added, _) = run_library_add(mut desk, std.bytes.of_str(body).view_of(), facts, policy, base)?
+            assert added.status == 200u16
+        }
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let outcome = export.run_timed_mp4_export(mut gpu, export.TimedMp4ExportRequest {
+            project_dir: reel.clone(), project: zonda.doc.load_project_dir(reel)?, deliverable_id: .None,
+            composition_id: "comp-reel", output_width: 320u32, output_height: 180u32, rel_out: "reel.mp4",
+        })?
+        assert outcome is .Completed(_)
+        let film = std.path.join(reel, "exports/reel.mp4")
+
+        let seen: Vec<render.RgbaImageBuffer> = []
+        for half in [1i64, 3, 5] {
+            let frame = frames.decode_frame_at(film, zonda.time.Ticks.new(second * half / 2))?
+            seen.push(render.RgbaImageBuffer.new(frame.width, frame.height, frame.to_rgba8()?)?)
+        }
+        let (green, red, black) = ((20u8, 200u8, 40u8), (255u8, 0u8, 0u8), (0u8, 0u8, 0u8))
+        // The sticker's middle covers the photo and the clip, and its clear border shows what is below.
+        assert is_near(pixel(seen[0], 160, 90), red) && is_near(pixel(seen[1], 160, 90), red)
+        assert is_near(pixel(seen[0], 160, 64), green) && is_near(pixel(seen[0], 20, 90), green)
+        let street = pixel(seen[1], 160, 64)
+        assert !is_near(street, green) && !is_near(street, red) && !is_near(street, black)
+        assert is_near(pixel(seen[2], 160, 90), black)
+
+        // Nothing is heard with the photo. The clip has a sound of its own, and after it comes the Library's.
+        let heard = mix.decode_audio_pcm_48k_stereo(film)?
+        let peaks: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+        for i in 0..heard.samples.len() {
+            let n = i / 96_000
+            // Codecs blur the edges between them.
+            if n < 3 && i % 96_000 > 9_600 && i % 96_000 < 86_400 { peaks[n] = std.num.max(peaks[n], std.f32.abs(heard.samples[i])) }
+        }
+        assert peaks[0] < 0.005f32 && peaks[1] > 0.01f32 && peaks[2] > 0.01f32
+    }
+}
+
+test "an exported page has the Library's photo and sticker in it, and undo takes the sticker off" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi, export.NoopExportControl(),
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_png_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        publish_each_kind(root, srv, policy)?
+        let base: Option<str> = .Some(srv.base_url.clone())
+        let page = make_test_project_with_page(root)?
+        let desk = Desk { project: page.clone(), session: .None }
+        for kind in ["photo", "sticker"] {
+            let body = "{\"project_dir\":${quoted(page)},\"item_id\":\"one-$kind\",\"placement\":{\"composition_id\":\"comp-1\",\"page_id\":\"page-1\",\"at_x\":540.0,\"at_y\":540.0}}"
+            let (added, _) = run_library_add(mut desk, std.bytes.of_str(body).view_of(), lib_facts(root), policy, base)?
+            assert added.status == 200u16
+        }
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let (green, red) = ((20u8, 200u8, 40u8), (255u8, 0u8, 0u8))
+        for (name, has_sticker) in [("with", true), ("without", false)] {
+            let _ = export.run_static_export(mut gpu, export.StaticExportRequest {
+                project_dir: page.clone(), project: zonda.doc.load_project_dir(page)?, deliverable_id: .Some("d-1"), format: .Png, base_rel_out: .Some("$name.png"),
+            })?
+            let (img, _) = zonda.picture.decode_raster_image_bytes(std.sys.Fs.read(std.path.join(page, "exports/$name.png"))?)?
+            let shown = render.RgbaImageBuffer.new(img.width, img.height, img.pixels.clone())?
+            assert (shown.width, shown.height) == (1080u32, 1080u32)
+            assert is_near(pixel(shown, 540, 540), if has_sticker { red } else { green })
+            assert is_near(pixel(shown, 540, 514), green)
+            if has_sticker { let _ = desk.apply(.Undo)? }
+        }
+        assert zonda.doc.load_project_dir(page)?.media.len() == 1
+    }
+}

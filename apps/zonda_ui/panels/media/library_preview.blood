@@ -1,0 +1,64 @@
+/// What plays while a clip or a sound of the Library is pointed at. The daemon fetches a small file for it, or has it
+/// already. One is fetched at a time, and only for as long as somebody points at it.
+namespace zonda_ui.panels.media
+
+pub const TAG_LIBRARY_PREVIEW_PREFIX: str = "media-library-preview-"
+
+/// The file that is being fetched, and for which item.
+@derive(Eq, Show)
+pub struct LibraryPreviewCall { pub item_id: str, pub tag: str }
+
+/// The item whose file the open preview waits for.
+priv fn State.preview_wanted(s: State) -> Option<str> {
+    if s.hover.active is .Some(a) && a.waits { a.library_item_id.clone() } else { .None }
+}
+
+/// Asks for the file of the item that is pointed at now, and hangs up on any other.
+pub fn State.mind_library_preview(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let wanted = s.preview_wanted()
+    if s.library.preview is .Some(call) {
+        if wanted == .Some(call.item_id.clone()) { return }
+        out.ask(.CancelCall { tag: call.tag.clone() })
+        s.library.preview = .None
+    }
+    let .Some(item_id) = wanted else { return }
+    if !desk.is_connected() { s.end_preview_wait(.Err("media-library-err-connection")); return }
+    s.library.previews_asked += 1
+    let tag = "$TAG_LIBRARY_PREVIEW_PREFIX${s.library.previews_asked}"
+    s.library.preview = .Some(LibraryPreviewCall { item_id: item_id.clone(), tag: tag.clone() })
+    out.call(tag, "/v1/library/preview", .Some(library_item_body(item_id)))
+}
+
+/// The daemon has the file, or says why not. An answer that nobody waits for any more changes nothing.
+fn State.hear_library_preview(mut s: State, tag: str, result: Result<str, str>) {
+    if !(s.library.preview is .Some(call) && call.tag == tag) { return }
+    s.library.preview = .None
+    match result {
+        .Ok(body) => match (try decode_library_file_reply(body)) {
+            .Ok(reply) if reply.path != "" => s.end_preview_wait(.Ok(reply.path.clone()))
+            _ => s.end_preview_wait(.Err("media-library-err-unavailable"))
+        }
+        .Err(reason) => s.end_preview_wait(.Err(library_error_key(reason)))
+    }
+}
+
+/// Plays the file at this path, or shows why there is none. A sound is heard at once, since there is nothing else to it.
+/// What the project plays then pauses (`Shell.tend_player`).
+priv fn State.end_preview_wait(mut s: State, file: Result<str, str>) {
+    let .Some(a) = std.mem.replace(mut s.hover.active, .None) else { return }
+    if a.waits {
+        a.waits = false
+        match file {
+            .Ok(path) => {
+                a.local_path = .Some(path.clone())
+                if a.kind == .Audio {
+                    a.muted = false
+                    a.pending_mute_sync = true
+                    s.hover.just_unmuted = true
+                }
+            }
+            .Err(key) => { a.failed = true; a.fault = .Some(key.clone()) }
+        }
+    }
+    s.hover.active = .Some(move a)
+}

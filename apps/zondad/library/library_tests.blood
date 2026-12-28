@@ -19,7 +19,7 @@ fn run_library_add(
     media_import.MediaImportFfi, text.TextFfi, zonda.https_client.HttpsFfi,
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { EditError } {
-    let prepared = match prepare_library_add(body, facts, policy, base_override) {
+    let prepared = match prepare_library_add(body, facts, policy, || false, base_override) {
         .Ok(p) => p,
         .Err(reply) => return (reply, .None),
     }
@@ -43,7 +43,7 @@ priv fn sha256_hex_bytes(bytes: [u8]) -> str {
 }
 
 priv fn library_mock_server_py() -> str {
-    r#"import http.server, json, os, socketserver, sys
+    r#"import http.server, json, os, socketserver, sys, time
 
 root = sys.argv[1]
 log_path = sys.argv[2]
@@ -104,6 +104,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except BrokenPipeError:
                 pass
             return
+        if mode == "slow_index" and self.path == "/index.json":
+            time.sleep(10)
+        if mode == "slow" and self.path != "/index.json":
+            time.sleep(10)
         name = self.path.lstrip("/")
         if "/" in name or ".." in name or not name:
             # What a bucket says about a file it doesn't have.
@@ -248,14 +252,14 @@ test "library unconfigured host returns configured=false and strict policy block
         let strict = zonda.tools.HttpEndpointPolicy.strict()
 
         // LIBRARY_HOST is empty -> hidden / unconfigured.
-        let r = handle_library_index(facts, strict)
+        let r = handle_library_index(facts, strict, || false)
         assert r.status == 200u16
         assert r.body.contains("\"configured\":false")
 
         // Strict policy rejects private / loopback / metadata addresses even if called directly.
-        assert fetch_library_index("http://127.0.0.1:9999", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
-        assert fetch_library_index("https://169.254.169.254", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
-        assert fetch_library_index("https://10.0.0.1", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+        assert fetch_library_index("http://127.0.0.1:9999", strict, || false) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+        assert fetch_library_index("https://169.254.169.254", strict, || false) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+        assert fetch_library_index("https://10.0.0.1", strict, || false) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
     }
 }
 
@@ -284,41 +288,41 @@ test "library index daily cache, privacy audit, bounded thumbnail cache, atomic 
         std.sys.Fs.write(std.path.join(srv.serve_dir, sha_p2), photo2)?
         std.sys.Fs.write(std.path.join(srv.serve_dir, sha_t2), thumb2)?
 
-        let index_json = "{\"schema_version\":1,\"items\":[{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\",\"beach\"],\"es\":[\"atardecer\",\"playa\"]},\"file\":{\"sha256\":\"${sha_p1}\",\"size_bytes\":${photo1.len()},\"width\":64,\"height\":48},\"thumbnail\":{\"sha256\":\"${sha_t1}\",\"size_bytes\":${thumb1.len()},\"width\":16,\"height\":12},\"author\":\"María López\",\"source_page\":\"https://example.org/p1\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-20\"},{\"id\":\"ocean-wave\",\"kind\":\"photo\",\"title\":\"Ocean Wave\",\"keywords\":{\"en\":[\"ocean\",\"wave\"],\"es\":[\"océano\",\"ola\"]},\"file\":{\"sha256\":\"${sha_p2}\",\"size_bytes\":${photo2.len()},\"width\":64,\"height\":48},\"thumbnail\":{\"sha256\":\"${sha_t2}\",\"size_bytes\":${thumb2.len()},\"width\":16,\"height\":12},\"author\":\"Carlos Ruiz\",\"source_page\":\"https://example.org/p2\",\"licence\":\"Public Domain\",\"licence_page\":\"https://example.org/pd\",\"date_checked\":\"2026-12-21\"},{\"id\":\"future-sound\",\"kind\":\"sound\",\"title\":\"Rain\"}]}"
+        let index_json = "{\"schema_version\":1,\"items\":[{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\",\"beach\"],\"es\":[\"atardecer\",\"playa\"]},\"file\":{\"sha256\":\"${sha_p1}\",\"size_bytes\":${photo1.len()},\"width\":64,\"height\":48},\"thumbnail\":{\"sha256\":\"${sha_t1}\",\"size_bytes\":${thumb1.len()},\"width\":16,\"height\":12},\"author\":\"María López\",\"source_page\":\"https://example.org/p1\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-20\"},{\"id\":\"ocean-wave\",\"kind\":\"photo\",\"title\":\"Ocean Wave\",\"keywords\":{\"en\":[\"ocean\",\"wave\"],\"es\":[\"océano\",\"ola\"]},\"file\":{\"sha256\":\"${sha_p2}\",\"size_bytes\":${photo2.len()},\"width\":64,\"height\":48},\"thumbnail\":{\"sha256\":\"${sha_t2}\",\"size_bytes\":${thumb2.len()},\"width\":16,\"height\":12},\"author\":\"Carlos Ruiz\",\"source_page\":\"https://example.org/p2\",\"licence\":\"Public Domain\",\"licence_page\":\"https://example.org/pd\",\"date_checked\":\"2026-12-21\"},{\"id\":\"future-thing\",\"kind\":\"hologram\",\"title\":\"Rain\"}]}"
         std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), index_json)?
 
         let facts = lib_facts(root)
         let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
         let base: Option<str> = .Some(srv.base_url.clone())
 
-        // 1. First index fetch downloads index.json and skips unknown kind "sound".
-        let r1 = handle_library_index(facts, policy, base)
+        // 1. First index fetch downloads index.json and skips unknown kind "hologram".
+        let r1 = handle_library_index(facts, policy, || false, base)
         assert r1.status == 200u16
         assert r1.body.contains("\"configured\":true")
         assert r1.body.contains("\"sunset-beach\"")
         assert r1.body.contains("\"ocean-wave\"")
-        assert !r1.body.contains("\"future-sound\"")
+        assert !r1.body.contains("\"future-thing\"")
         assert count_log_lines(srv.log_path) == 1u64
 
         // 2. Second index fetch within 24 hours uses disk cache: ZERO extra HTTP requests!
-        let r2 = handle_library_index(facts, policy, base)
+        let r2 = handle_library_index(facts, policy, || false, base)
         assert r2.status == 200u16 && r2.body.contains("\"sunset-beach\"")
         assert count_log_lines(srv.log_path) == 1u64
 
         // 3. Thumbnail fetch stores in user cache folder; second call hits cache with ZERO requests!
         let t1_req = "{\"item_id\":\"sunset-beach\"}"
-        let tr1 = handle_library_thumbnail(std.bytes.of_str(t1_req).view_of(), facts, policy, thumb1.len() + thumb2.len() + 64u64, base)
+        let tr1 = handle_library_thumbnail(std.bytes.of_str(t1_req).view_of(), facts, policy, || false, thumb1.len() + thumb2.len() + 64u64, base)
         assert tr1.status == 200u16 && tr1.body.contains("\"cached\":false") && tr1.body.contains("user_cache")
         let reqs_after_t1 = count_log_lines(srv.log_path)
         assert reqs_after_t1 == 2u64
-        let tr1_again = handle_library_thumbnail(std.bytes.of_str(t1_req).view_of(), facts, policy, thumb1.len() + thumb2.len() + 64u64, base)
+        let tr1_again = handle_library_thumbnail(std.bytes.of_str(t1_req).view_of(), facts, policy, || false, thumb1.len() + thumb2.len() + 64u64, base)
         assert tr1_again.status == 200u16 && tr1_again.body.contains("\"cached\":true")
         assert count_log_lines(srv.log_path) == reqs_after_t1
 
         // 4. Bounded thumbnail cache eviction: cap smaller than both thumbnails -> older thumb1 is evicted while keep_name (thumb2) stays!
         let t2_req = "{\"item_id\":\"ocean-wave\"}"
         let tight_cap = std.num.max(thumb1.len(), thumb2.len())
-        let tr2 = handle_library_thumbnail(std.bytes.of_str(t2_req).view_of(), facts, policy, tight_cap, base)
+        let tr2 = handle_library_thumbnail(std.bytes.of_str(t2_req).view_of(), facts, policy, || false, tight_cap, base)
         assert tr2.status == 200u16
         let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
         let thumbs_dir = std.path.join(cache_dir, "thumbs")
@@ -412,7 +416,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         let base: Option<str> = .Some(srv.base_url.clone())
 
         // Seed the good index first.
-        let seed = handle_library_index(facts, policy, base)
+        let seed = handle_library_index(facts, policy, || false, base)
         assert seed.status == 200u16 && seed.body.contains("\"p-adv\"")
         let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
 
@@ -441,7 +445,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         // D. Malformed index (force stale meta) -> keeps last good cached list AND reports error!
         let _ = save_index_meta(cache_dir, 0i64)
         std.sys.write_text(srv.mode_path, "malformed_index")?
-        let r_bad_idx = handle_library_index(facts, policy, base)
+        let r_bad_idx = handle_library_index(facts, policy, || false, base)
         assert r_bad_idx.status == 200u16
         assert r_bad_idx.body.contains("\"p-adv\"")
         assert r_bad_idx.body.contains("\"malformed_index\"")
@@ -449,7 +453,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         // E. Huge index (> 4 MiB) -> keeps last good cached list AND reports oversized!
         let _ = save_index_meta(cache_dir, 0i64)
         std.sys.write_text(srv.mode_path, "huge_index")?
-        let r_huge_idx = handle_library_index(facts, policy, base)
+        let r_huge_idx = handle_library_index(facts, policy, || false, base)
         assert r_huge_idx.status == 200u16
         assert r_huge_idx.body.contains("\"p-adv\"")
         assert r_huge_idx.body.contains("\"oversized\"")
@@ -457,7 +461,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         // F. Redirect on index -> keeps last good cached list AND reports redirect_blocked!
         let _ = save_index_meta(cache_dir, 0i64)
         std.sys.write_text(srv.mode_path, "redirect")?
-        let r_redir_idx = handle_library_index(facts, policy, base)
+        let r_redir_idx = handle_library_index(facts, policy, || false, base)
         assert r_redir_idx.status == 200u16
         assert r_redir_idx.body.contains("\"p-adv\"")
         assert r_redir_idx.body.contains("\"redirect_blocked\"")
@@ -476,13 +480,13 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
 
         // H. Offline (mode="cut") index + already-cached thumbnail still work cleanly!
         let t_req = "{\"item_id\":\"p-adv\"}"
-        let tr_seed = handle_library_thumbnail(std.bytes.of_str(t_req).view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
+        let tr_seed = handle_library_thumbnail(std.bytes.of_str(t_req).view_of(), facts, policy, || false, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
         assert tr_seed.status == 200u16
         let _ = save_index_meta(cache_dir, 0i64)
         std.sys.write_text(srv.mode_path, "cut")?
-        let r_off_idx = handle_library_index(facts, policy, base)
+        let r_off_idx = handle_library_index(facts, policy, || false, base)
         assert r_off_idx.status == 200u16 && r_off_idx.body.contains("\"offline\":true") && r_off_idx.body.contains("\"p-adv\"") && r_off_idx.body.contains(sha_p)
-        let r_off_thumb = handle_library_thumbnail(std.bytes.of_str(t_req).view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
+        let r_off_thumb = handle_library_thumbnail(std.bytes.of_str(t_req).view_of(), facts, policy, || false, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
         assert r_off_thumb.status == 200u16 && r_off_thumb.body.contains("\"cached\":true")
 
         // I. Dimension mismatch between index metadata and decoded image is rejected.
@@ -490,7 +494,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         let bad_dim_idx = "{\"schema_version\":1,\"items\":[{\"id\":\"p-dim\",\"kind\":\"photo\",\"title\":\"Dim\",\"keywords\":{\"en\":[\"d\"]},\"file\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":999,\"height\":999},\"thumbnail\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":32,\"height\":32},\"author\":\"A\",\"source_page\":\"https://example.org/a\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}]}"
         std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), bad_dim_idx)?
         let _ = save_index_meta(cache_dir, 0i64)
-        let _ = handle_library_index(facts, policy, base)
+        let _ = handle_library_index(facts, policy, || false, base)
         let dim_body = "{\"project_dir\":${quoted(proj)},\"item_id\":\"p-dim\"}"
         let (r_dim, _) = run_library_add(mut desk, std.bytes.of_str(dim_body).view_of(), facts, policy, base)?
         assert r_dim.status == 422u16
@@ -571,7 +575,7 @@ test "library timed-reel click lands on Video track, video-lane drop shifts sync
         let facts = lib_facts(root)
         let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
         let base: Option<str> = .Some(srv.base_url.clone())
-        let _ = handle_library_index(facts, policy, base)
+        let _ = handle_library_index(facts, policy, || false, base)
 
         // 1. Plain click on an empty timed reel (`playhead_ticks`, NO `time_ticks`) lands on a `.Video` track!
         let empty_proj = make_test_timed_project(root, "proj_empty_reel", false)?
@@ -617,8 +621,8 @@ test "library timed-reel click lands on Video track, video-lane drop shifts sync
         // 3. Per-request unique temp staging: two simultaneous `prepare_library_add` calls get distinct temp paths.
         let p3 = make_test_timed_project(root, "proj_conc_a", false)?
         let p4 = make_test_timed_project(root, "proj_conc_b", false)?
-        let prep_a = prepare_library_add(std.bytes.of_str("{\"project_dir\":${quoted(p3)},\"item_id\":\"sky-photo\"}").view_of(), facts, policy, base)
-        let prep_b = prepare_library_add(std.bytes.of_str("{\"project_dir\":${quoted(p4)},\"item_id\":\"sky-photo\"}").view_of(), facts, policy, base)
+        let prep_a = prepare_library_add(std.bytes.of_str("{\"project_dir\":${quoted(p3)},\"item_id\":\"sky-photo\"}").view_of(), facts, policy, || false, base)
+        let prep_b = prepare_library_add(std.bytes.of_str("{\"project_dir\":${quoted(p4)},\"item_id\":\"sky-photo\"}").view_of(), facts, policy, || false, base)
         let .Ok(pa) = move prep_a else { assert false; return }
         let .Ok(pb) = move prep_b else { assert false; return }
         assert pa.staged_path is .Some(sa) && pb.staged_path is .Some(sb) && sa != sb
@@ -631,7 +635,7 @@ test "library timed-reel click lands on Video track, video-lane drop shifts sync
         // 4. Clearing app cache preserves index.json while wiping thumbs/tmp, and deleting index.json externally auto-refreshes on demand.
         let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
         let _ = remove_media_file_quiet(std.path.join(cache_dir, "index.json"))
-        let tr_re = handle_library_thumbnail(std.bytes.of_str("{\"item_id\":\"sky-photo\"}").view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
+        let tr_re = handle_library_thumbnail(std.bytes.of_str("{\"item_id\":\"sky-photo\"}").view_of(), facts, policy, || false, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
         assert tr_re.status == 200u16
 
         // 5. Pre-existing colliding asset filename (`assets/sky-photo.png` with different bytes) disambiguates cleanly instead of failing with 500!
@@ -662,6 +666,7 @@ test "library timed-reel click lands on Video track, video-lane drop shifts sync
             std.bytes.of_str("{\"project_dir\":${quoted(std.path.join(root, "no-such-project"))},\"item_id\":\"sky-photo\"}").view_of(),
             cold_facts,
             policy,
+            || false,
             base,
         )
         assert bad_dir_res is .Err(_)
@@ -670,6 +675,7 @@ test "library timed-reel click lands on Video track, video-lane drop shifts sync
             std.bytes.of_str("{\"project_dir\":${quoted(empty_proj)},\"item_id\":\"sky-photo\",\"placement\":{\"composition_id\":\"no-such-comp\"}}").view_of(),
             cold_facts,
             policy,
+            || false,
             base,
         )
         assert bad_place_res is .Err(rep) && rep.status == 400u16

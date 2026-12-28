@@ -1,13 +1,24 @@
 /// User-scoped Library cache: last good `index.json`, daily refresh timestamp, and bounded
-/// thumbnail cache under `<app_cache>/library/`. All directory/file operations reject symlinks,
+/// thumbnail and preview caches under `<app_cache>/library/`. All directory/file operations reject symlinks,
 /// verify canonical containment, and write atomically.
 namespace zondad
 
 const LIBRARY_CACHE_DIR: str = "library"
 const LIBRARY_INDEX_FILE: str = "index.json"
 const LIBRARY_META_FILE: str = "index_meta.json"
-const LIBRARY_THUMBS_DIR: str = "thumbs"
 const LIBRARY_TMP_DIR: str = "tmp"
+
+/// The folders of files that can be fetched again. Each has a limit of its own, so that a clip pushes out no pictures.
+@derive(Copy, Eq, Show)
+pub enum LibraryShelf {
+    Thumbs
+    /// What plays while an item is pointed at.
+    Previews
+}
+
+priv fn LibraryShelf.dir(shelf: LibraryShelf) -> str { match shelf { .Thumbs => "thumbs", .Previews => "previews" } }
+
+priv fn LibraryShelf.ending(shelf: LibraryShelf) -> str { match shelf { .Thumbs => ".img", .Previews => ".media" } }
 
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
@@ -33,7 +44,7 @@ pub fn resolve_library_cache_dir(facts: Facts) -> Result<str, LibraryError> need
     .Ok(lib_dir)
 }
 
-/// Ensures a subdirectory (`thumbs` or `tmp`) exists inside `cache_dir` with `0700` permissions
+/// Ensures a subdirectory (a shelf or `tmp`) exists inside `cache_dir` with `0700` permissions
 /// and no symlinks, returning its canonical path.
 pub fn ensure_library_subdir(cache_dir: str, name: str) -> Result<str, LibraryError> needs { std.sys.Fs } {
     let sub = try { private_folder(std.path.join(cache_dir, name))? } catch { e => return .Err(.CacheIo { detail: e.message }) }
@@ -137,10 +148,11 @@ pub fn write_unique_temp_private(
 }
 
 /// Loads the cached Library index from disk, refreshing it on demand from the host if missing
-/// (for example after an external cache wipe).
+/// (for example after an external cache wipe). It ends early once `stopped` says so.
 pub fn load_or_refresh_index(
     cache_dir: str,
     policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
     base_override: Option<str> = .None,
 ) -> Result<Option<zonda.doc.LibraryIndex>, LibraryError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     if load_cached_index(cache_dir) is .Some(cached) {
@@ -151,7 +163,7 @@ pub fn load_or_refresh_index(
         .None => library_base_url(policy)?,
     }
     let .Some(base_url) = base_opt else { return .Ok(.None) }
-    let fresh = fetch_library_index(base_url, policy)?
+    let fresh = fetch_library_index(base_url, policy, stopped)?
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
     let _ = save_cached_index(cache_dir, fresh, now_s)
     .Ok(.Some(fresh))
@@ -206,19 +218,19 @@ pub fn save_index_meta(cache_dir: str, now_unix_s: i64) -> Result<(), LibraryErr
     .Ok(())
 }
 
-/// Returns the canonical cached thumbnail file path if it exists, is not a symlink, matches
+/// Returns the canonical path of the cached file if it exists, is not a symlink, matches
 /// `expected.size_bytes`, and passes SHA-256 verification.
-pub fn lookup_cached_thumb_path(cache_dir: str, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
+pub fn lookup_library_file(cache_dir: str, shelf: LibraryShelf, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
     if !zonda.doc.is_valid_lower_sha256(expected.sha256) { return .None }
-    let thumbs_dir = std.path.join(cache_dir, LIBRARY_THUMBS_DIR)
-    let real_thumbs = std.sys.Fs.resolve(thumbs_dir) ?? return .None
-    if !path_within_root(real_thumbs, cache_dir) { return .None }
-    let file_name = "${expected.sha256}.img"
-    let candidate = std.path.join(real_thumbs, file_name)
+    let shelf_dir = std.path.join(cache_dir, shelf.dir())
+    let real_shelf = std.sys.Fs.resolve(shelf_dir) ?? return .None
+    if !path_within_root(real_shelf, cache_dir) { return .None }
+    let file_name = "${expected.sha256}${shelf.ending()}"
+    let candidate = std.path.join(real_shelf, file_name)
     let meta = std.sys.Fs.lstat(candidate) ?? return .None
     if !(meta.kind is .File) || meta.len != expected.size_bytes { return .None }
     let real = std.sys.Fs.resolve(candidate) ?? return .None
-    if !path_within_root(real, real_thumbs) { return .None }
+    if !path_within_root(real, real_shelf) { return .None }
     let bytes = std.sys.Fs.read(real) ?? return .None
     if bytes.len() != expected.size_bytes { return .None }
     if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != expected.sha256 { return .None }
@@ -230,15 +242,16 @@ pub fn lookup_cached_thumb_path(cache_dir: str, expected: zonda.doc.LibraryMedia
 /// thumbnails immediately without re-hashing 1,000 files on every index read).
 pub fn collect_cached_thumb_paths(cache_dir: str, idx: zonda.doc.LibraryIndex) -> Map<str, str> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
-    let thumbs_dir = std.path.join(cache_dir, LIBRARY_THUMBS_DIR)
+    let thumbs_dir = std.path.join(cache_dir, LibraryShelf.Thumbs.dir())
     let real_thumbs = std.sys.Fs.resolve(thumbs_dir) ?? return out
     if !path_within_root(real_thumbs, cache_dir) { return out }
     for item in idx.items {
-        let sha = item.thumbnail.sha256
+        let .Some(thumbnail) = item.thumbnail else { continue }
+        let sha = thumbnail.sha256
         if !zonda.doc.is_valid_lower_sha256(sha) || out.contains(sha) { continue }
-        let candidate = std.path.join(real_thumbs, "${sha}.img")
+        let candidate = std.path.join(real_thumbs, "${sha}${LibraryShelf.Thumbs.ending()}")
         let meta = std.sys.Fs.lstat(candidate) ?? continue
-        if !(meta.kind is .File) || meta.len != item.thumbnail.size_bytes { continue }
+        if !(meta.kind is .File) || meta.len != thumbnail.size_bytes { continue }
         let real = std.sys.Fs.resolve(candidate) ?? continue
         if path_within_root(real, real_thumbs) {
             out.insert(sha.clone(), real)
@@ -247,10 +260,11 @@ pub fn collect_cached_thumb_paths(cache_dir: str, idx: zonda.doc.LibraryIndex) -
     out
 }
 
-/// Atomically stores verified thumbnail bytes under `<cache_dir>/thumbs/<sha256>.img` and enforces
-/// the total cache byte limit by evicting the oldest thumbnails first.
-pub fn store_cached_thumb(
+/// Atomically stores verified bytes on a shelf, named by their SHA-256, and enforces its byte limit by evicting the
+/// oldest files first.
+pub fn store_library_file(
     cache_dir: str,
+    shelf: LibraryShelf,
     sha256: str,
     bytes: [u8],
     max_total_bytes: u64,
@@ -258,32 +272,33 @@ pub fn store_cached_thumb(
     if !zonda.doc.is_valid_lower_sha256(sha256) {
         return .Err(.HashMismatch)
     }
-    let thumbs_dir = ensure_library_subdir(cache_dir, LIBRARY_THUMBS_DIR)?
-    let file_name = "${sha256}.img"
-    let saved = write_atomic_private(thumbs_dir, file_name, bytes)?
-    evict_thumb_cache_to_limit(thumbs_dir, max_total_bytes, file_name)
+    let shelf_dir = ensure_library_subdir(cache_dir, shelf.dir())?
+    let file_name = "${sha256}${shelf.ending()}"
+    let saved = write_atomic_private(shelf_dir, file_name, bytes)?
+    evict_shelf_to_limit(shelf_dir, shelf, max_total_bytes, file_name)
     .Ok(saved)
 }
 
-priv struct ThumbEntry {
+priv struct ShelfEntry {
     name: str,
     len: u64,
     modified_ns: i64,
 }
 
-/// Enforces `max_total_bytes` on `thumbs_dir` by removing the oldest regular `.img` files first
-/// (never removing `keep_name`, never following symlinks, never leaving `thumbs_dir`).
-pub fn evict_thumb_cache_to_limit(thumbs_dir: str, max_total_bytes: u64, keep_name: str) needs { std.sys.Fs } {
-    let listed = std.sys.Fs.list(thumbs_dir) ?? return
-    let entries: Vec<ThumbEntry> = []
+/// Enforces `max_total_bytes` on `shelf_dir` by removing the oldest regular files of the shelf first
+/// (never removing `keep_name`, never following symlinks, never leaving `shelf_dir`).
+pub fn evict_shelf_to_limit(shelf_dir: str, shelf: LibraryShelf, max_total_bytes: u64, keep_name: str) needs { std.sys.Fs } {
+    let listed = std.sys.Fs.list(shelf_dir) ?? return
+    let entries: Vec<ShelfEntry> = []
     let total: u64 = 0
     for e in listed {
-        if !e.name.ends_with(".img") { continue }
-        let p = std.path.join(thumbs_dir, e.name)
+        // A name with a dot in front is a file that another worker still writes.
+        if e.name.starts_with(".") || !e.name.ends_with(shelf.ending()) { continue }
+        let p = std.path.join(shelf_dir, e.name)
         let st = std.sys.Fs.lstat(p) ?? continue
         if !(st.kind is .File) { continue }
         total = total.saturating_add(st.len)
-        entries.push(ThumbEntry {
+        entries.push(ShelfEntry {
             name: e.name.clone(),
             len: st.len,
             modified_ns: st.modified.ns,
@@ -300,11 +315,11 @@ pub fn evict_thumb_cache_to_limit(thumbs_dir: str, max_total_bytes: u64, keep_na
     for entry in entries {
         if total <= max_total_bytes { break }
         if entry.name == keep_name { continue }
-        let p = std.path.join(thumbs_dir, entry.name)
+        let p = std.path.join(shelf_dir, entry.name)
         let st = std.sys.Fs.lstat(p) ?? continue
         if !(st.kind is .File) { continue }
         let real = std.sys.Fs.resolve(p) ?? continue
-        if !path_within_root(real, thumbs_dir) { continue }
+        if !path_within_root(real, shelf_dir) { continue }
         if remove_media_file_quiet(real) {
             total = if total > entry.len { total - entry.len } else { 0 }
         }

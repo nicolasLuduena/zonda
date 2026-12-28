@@ -10,7 +10,23 @@ tools/library publish ../zonda-library
 
 ## Add an item
 
-Make a folder with any name in the top folder of `zonda-library`. Put in it one photo (JPEG, PNG or WebP, at most 25 MiB, saved upright) and an `item.json`:
+Make a folder with any name in the top folder of `zonda-library`. Put in it one file and an `item.json`. `kind` says what the file is:
+
+| `kind` | File | At most | Preview |
+|---|---|---|---|
+| `photo` | JPEG, PNG or WebP, saved upright | 25 MiB | |
+| `clip` | MP4 | 50 MiB | always |
+| `sound` (music too) | MP3, M4A, WAV, OGG or FLAC | 25 MiB | only when the sound is over 4 MiB |
+| `sticker` | PNG or WebP with a clear background | 25 MiB | |
+
+A preview is a second file, named `preview` with its own ending, in the same folder. It plays while somebody points at the item, so nobody downloads the whole file to look or listen. It is at most 4 MiB. You make it yourself, for example with:
+
+```sh
+ffmpeg -i street.mp4 -vf scale=-2:360 -crf 30 -c:a aac -b:a 64k preview.mp4
+ffmpeg -i long-song.wav -c:a libmp3lame -b:a 96k preview.mp3
+```
+
+The `item.json`:
 
 ```json
 {
@@ -31,13 +47,13 @@ Make a folder with any name in the top folder of `zonda-library`. Put in it one 
 - `id` is the item's name for good. Projects remember it, so don't change it or use it again for something else.
 - `licence` is `CC0-1.0` or `Public domain`. Nothing else is accepted, since nobody has to credit an item in their video.
 - `date_checked` is the day somebody read the licence on `licence_page`.
-- The size, hash and thumbnail are worked out for you.
+- The size, hash, length and thumbnail are worked out for you. The thumbnail of a clip is its first frame.
 
 Files in the top folder, and names that start with a dot, are ignored. Every other folder there has to be an item. Links are refused.
 
 ## Approve it
 
-The person who approves an item looks at the photo, its source and its licence, and then fills in `approved_by` and `approved_on`. An item without them is refused.
+The person who approves an item looks at or listens to the file, checks its source and its licence, and then fills in `approved_by` and `approved_on`. An item without them is refused.
 
 `check` says everything that is wrong, one line for each problem, and exits with 1. It needs neither the network nor a key, so it can run on every pull request of `zonda-library`.
 
@@ -55,7 +71,7 @@ Set these in the environment. The key is a Cloudflare R2 API token that may read
 
 - Files are stored under their SHA-256 and never overwritten. The list, `index.json`, goes last. If something fails on the way, the app still sees the old list: run `publish` again and it carries on.
 - When someone else published in the meantime, it stops instead of undoing their work. Run it again.
-- The app looks for a new list at most once a day, so new photos can take a day to appear.
+- The app looks for a new list at most once a day, so new items can take a day to appear.
 
 ## Remove an item
 

@@ -10,10 +10,10 @@ priv const TAG_FIND_FOLDER: str = "media-find-folder"
 priv const TAG_FIND_ONE: str = "media-find-one"
 priv const TAG_ADD: str = "media-add"
 /// So far the pointer moves before a press is a drag.
-priv const DRAG_FROM: f32 = 5.0
+const DRAG_FROM: f32 = 5.0
 priv const TAG_LIST_TOOLS: str = "media-list-media-tools"
 
-priv enum InFlightKind {
+enum InFlightKind {
     Import { project_dir: str }
     Relink { project_dir: str, candidate_path: str, is_single_file_retry: bool }
     Consolidate { project_dir: str }
@@ -69,7 +69,7 @@ pub struct State {
     list_state: u64 = 0
     /// Debounced hover preview state (at most one active preview at a time, muted by default).
     pub hover: HoverState = HoverState {}
-    /// Local search query filtering both "Yours" and "Library" photos.
+    /// Local search query filtering both "Yours" and "Library".
     pub search_query: str = ""
     search_typing: bool = false
     /// Precomputed search-filtered indices into `listed` and `library.entries`.
@@ -98,8 +98,8 @@ pub enum MediaAct { Picture, Video, SetUpVideo, TypePath, TypeFolder, CopyLinked
 pub enum PathFor { Import, Relink }
 
 /// A file that is being dragged. `spot` is where letting go would put it, if anywhere.
-/// When `library_item` is `.Some`, the drag originates from a Library photo tile.
-pub struct MediaDrag { id: str, x: f32, y: f32, spot: Option<Spot>, library_item: Option<zonda.doc.LibraryPhotoItem> = .None }
+/// When `library_item` is `.Some`, the drag originates from a Library tile.
+pub struct MediaDrag { id: str, x: f32, y: f32, spot: Option<Spot>, library_item: Option<zonda.doc.LibraryItem> = .None }
 
 /// Messages produced by Smart Media sidebar controls.
 pub enum Msg {
@@ -228,7 +228,7 @@ priv fn dismiss_turn_compare_if_active(desk: zonda_ui.Desk, mut out: zonda_ui.Ou
 }
 
 /// Mirrors `ShellState::dispatch_media_bridge_command`.
-priv fn dispatch_media_command(
+fn dispatch_media_command(
     mut s: State,
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
@@ -393,7 +393,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             out.ask(.PickFiles { tag: TAG_FIND_ONE, title: desk.say("media-find-one-title"), extensions: [], many: false })
         }
         .Add(id) => add(mut s, id, Spot {}, desk, mut out)
-        .AddLibrary(id) => add_library_photo(mut s, id, Spot {}, desk, mut out)
+        .AddLibrary(id) => add_library_item(mut s, id, Spot {}, desk, mut out)
         .DragTile { id, ev } => drag_tile(mut s, id, ev, desk, mut out)
         .DragLibraryTile { id, ev } => drag_library_tile(mut s, id, ev, desk, mut out)
         .CancelDrag => { s.drag = .None; s.given_up = true }
@@ -614,7 +614,7 @@ fn spot_at(desk: zonda_ui.Desk, id: str, x: f32, y: f32) -> Option<Spot> {
     spot_at_kind(desk, is_image, x, y)
 }
 
-priv fn spot_at_kind(desk: zonda_ui.Desk, is_image: bool, x: f32, y: f32) -> Option<Spot> {
+fn spot_at_kind(desk: zonda_ui.Desk, is_image: bool, x: f32, y: f32) -> Option<Spot> {
     // While a part of a picture is being marked, the canvas is for that alone.
     if desk.over_canvas != .Some(.Mask) && desk.places.canvas is .Some(r) && r.contains(x, y) && desk.places.lies is .Some(lies) {
         let .Some(at) = lies.slot_local_to_canvas([x - r.x, y - r.y]) else { return .None }
@@ -652,52 +652,6 @@ fn video_lane(desk: zonda_ui.Desk, comp_id: str, x: f32, y: f32) -> Option<(ui.R
     let .Timed { timeline } = comp.body else { return .None }
     let .Some((at, track)) = zonda_ui.panels.timeline.video_lane_at(timeline, first, y) else { return .None }
     if track is .Some(id) { .Some((at, .Track(id.clone()))) } else { .Some((at, .Empty)) }
-}
-
-priv fn add_library_photo(mut s: State, item_id: str, spot: Spot, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.model.busy || s.requests_in_flight > 0 { return }
-    let .Some(m) = desk.mirror else { return }
-    let .Some(entry) = s.find_library_entry(item_id) else { return }
-    let body = build_library_add_body(desk, m.project_dir, entry.item, spot)
-    s.library.adding_item_id = .Some(item_id.clone())
-    s.library.about = .None
-    dispatch_media_command(
-        mut s
-        desk
-        mut out
-        "media-library-add"
-        "/v1/library/add"
-        body
-        .LibraryAdd { project_dir: m.project_dir.clone(), item_id: item_id.clone(), title: entry.item.title.clone() }
-    )
-}
-
-/// Dragging a Library photo tile onto the canvas or timeline adds and places it in one undoable step.
-priv fn drag_library_tile(mut s: State, id: str, ev: ui.DragEvent, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    match ev.kind {
-        .Start => { s.drag = .None; s.given_up = false; let _ = s.dismiss_hover() }
-        .Cancel => s.drag = .None
-        .Move => {
-            if s.given_up { return }
-            if s.drag is .None {
-                if std.f32.abs(ev.x - ev.start_x) < DRAG_FROM && std.f32.abs(ev.y - ev.start_y) < DRAG_FROM { return }
-            }
-            let .Some(entry) = s.find_library_entry(id) else { return }
-            s.drag = .Some(MediaDrag {
-                id: id.clone()
-                x: ev.x
-                y: ev.y
-                spot: spot_at_kind(desk, true, ev.x, ev.y)
-                library_item: .Some(entry.item)
-            })
-        }
-        .End => {
-            let ended = std.mem.take(mut s.drag)
-            if s.given_up { return }
-            let .Some(d) = ended else { if ev.rect.contains(ev.x, ev.y) { add_library_photo(mut s, id, Spot {}, desk, mut out) }; return }
-            if d.spot is .Some(there) { add_library_photo(mut s, id, there, desk, mut out) }
-        }
-    }
 }
 
 /// A field that went away can't say any more that it lost the keyboard.
@@ -779,6 +733,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.library.thumbs_in_flight = 0
             s.library.adding_item_id = .None
             s.library.about = .None
+            s.library.preview = .None
         }
         .EventsMissed | .PluginsChanged => {
             if desk.is_connected() && desk.mirror is .Some(_) {
@@ -826,6 +781,7 @@ priv fn on_refused(mut s: State, tag: str) {
         let _ = s.library.thumb_requested.remove(failed_id)
         return
     }
+    if tag.starts_with(TAG_LIBRARY_PREVIEW_PREFIX) { s.hear_library_preview(tag, .Err("")); return }
     let .Some(kind) = s.in_flight.remove(tag) else { return }
     s.to_import.clear()
     s.import_errors.clear()
@@ -889,12 +845,14 @@ priv fn on_answer(
         return
     }
 
+    if tag.starts_with(TAG_LIBRARY_PREVIEW_PREFIX) { s.hear_library_preview(tag, result); return }
+
     if tag.starts_with(TAG_LIBRARY_THUMB_PREFIX) {
         s.library.thumbs_in_flight = s.library.thumbs_in_flight.saturating_sub(1)
         let req_id = "${tag[TAG_LIBRARY_THUMB_PREFIX.len()..tag.len()]}"
         let ok = false
         if result is .Ok(body) {
-            if (try decode_library_thumbnail_reply(body)) is .Ok(reply) {
+            if (try decode_library_file_reply(body)) is .Ok(reply) {
                 s.library.thumb_paths.insert(reply.sha256.clone(), reply.path.clone())
                 s.list_state += 1
                 ok = true
