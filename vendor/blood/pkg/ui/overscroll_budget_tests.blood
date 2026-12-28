@@ -81,23 +81,68 @@ priv fn exercise_overscroll_math_zero_alloc() {
     assert !pulled.is_busy()
     assert receding.is_active()
     assert receding.is_busy()
-    for bad_distance in [std.f32.NAN, 0.0, -0.1] {
+    for bad_distance in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.0, -0.1] {
         let zero_pull = EdgeStretch { distance: bad_distance, ..pulled }
         let zero_recede = EdgeStretch { distance: bad_distance, ..receding }
         assert !zero_pull.is_active()
         assert !zero_recede.is_active()
         assert !zero_recede.is_busy()
     }
+    // Zero-distance outward launch requires exact 0.0 distance and finite positive velocity.
+    let launch = EdgeStretch { distance: 0.0, velocity: 500.0, ..receding }
+    assert launch.is_active()
+    assert launch.is_busy()
+    assert launch.step(base_ns + 16_000_000).distance > 0.0
+    for bad_distance in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -0.01] {
+        let bad = EdgeStretch { distance: bad_distance, velocity: 500.0, ..receding }
+        assert !bad.is_active()
+        assert !bad.is_busy()
+        assert bad.step(base_ns) == idle
+        assert bad.step(base_ns + 16_000_000) == idle
+        let bad_pull = EdgeStretch { distance: bad_distance, ..pulled }
+        assert_edge_state(bad_pull.absorb(1000.0, 200.0, base_ns), .Recede, 0.0)
+        assert bad_pull.absorb(-1000.0, 200.0, base_ns) == idle
+        let (reset_pull, reset_used) = bad_pull.pull_distance(0.0, 200.0, base_ns)
+        assert reset_pull == idle
+        assert reset_used == 0.0
+        let (fresh_pull, fresh_used) = bad_pull.pull_distance(0.25, 200.0, base_ns)
+        assert_edge_state(fresh_pull, .Pull, 0.25)
+        assert fresh_used == 0.25
+        let masked = StretchPair { top: bad_pull, bottom: pulled }
+        assert masked.intensity_at(base_ns) == -damp_stretch(0.25)
+    }
+    assert idle_nonzero.absorb(-1000.0, 200.0, base_ns) == idle
+    let (from_idle, from_idle_used) = idle_nonzero.pull_distance(0.25, 200.0, base_ns)
+    assert_edge_state(from_idle, .Pull, 0.25)
+    assert from_idle_used == 0.25
+    assert StretchPair { top: idle_nonzero, bottom: pulled }.intensity_at(base_ns)
+        == -damp_stretch(0.25)
+    let over_pull = EdgeStretch { distance: 2.0, ..pulled }
+    assert_edge_state(over_pull.absorb(1000.0, 200.0, base_ns), .Recede, 1.0)
+    assert_edge_state(over_pull.release(base_ns + 10), .Recede, 1.0)
+    let (over_relax, over_relax_used) = over_pull.pull_distance(-0.25, 200.0, base_ns)
+    assert_edge_state(over_relax, .Pull, 0.75)
+    assert over_relax_used == -0.25
+    assert StretchPair { top: over_pull, bottom: pulled }.intensity_at(base_ns)
+        == damp_stretch(0.75)
+    for bad_vel in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        for dist in [0.0f32, 0.5] {
+            let bad = EdgeStretch { distance: dist, velocity: bad_vel, ..receding }
+            assert !bad.is_active()
+            assert !bad.is_busy()
+            assert bad.step(base_ns) == idle
+        }
+    }
 
     // EdgeStretch.step: non-receding phases return unchanged.
     assert idle_nonzero.step(base_ns + 16_000_000) == idle_nonzero
     assert pulled.step(base_ns + 16_000_000) == pulled
 
-    // Invalid height_px or non-positive/NaN distance resets to idle.
+    // Invalid height_px or non-positive/non-finite distance resets to idle.
     for bad_height in [std.f32.NAN, std.f32.INFINITY, 0.0, -10.0] {
         assert EdgeStretch { height_px: bad_height, ..receding }.step(base_ns + 16_000_000) == idle
     }
-    for bad_distance in [std.f32.NAN, 0.0, -0.2] {
+    for bad_distance in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.0, -0.2] {
         assert EdgeStretch { distance: bad_distance, ..receding }.step(base_ns + 16_000_000)
             == idle
     }
@@ -164,6 +209,8 @@ priv fn exercise_overscroll_math_zero_alloc() {
         last_ns: base_ns,
     }
     assert velocity_overflow.step(base_ns + STRETCH_MIN_DT_NS) == idle
+    let disp_overflow = EdgeStretch { height_px: 3.0e38, ..velocity_overflow }
+    assert disp_overflow.step(base_ns + STRETCH_MIN_DT_NS) == idle
 
     let overshoot = EdgeStretch {
         phase: .Recede,
@@ -290,7 +337,7 @@ priv fn exercise_overscroll_math_zero_alloc() {
     // EdgeStretch.release: non-Pull unchanged, invalid distance/height resets, valid starts Recede.
     assert idle_nonzero.release(base_ns + 10) == idle_nonzero
     assert stepped.release(base_ns + 10) == stepped
-    for bad in [std.f32.NAN, 0.0, -0.5] {
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.0, -0.5] {
         assert EdgeStretch { distance: bad, ..pulled }.release(base_ns + 10) == idle
         assert EdgeStretch { height_px: bad, ..pulled }.release(base_ns + 10) == idle
     }
@@ -360,63 +407,63 @@ priv fn exercise_ephemera_stretch_zero_alloc(
     }
 
     // stretch_set on zero-capacity Ephemera: miss-empty, miss-inactive, and n == 0 refusal.
-    assert !stretch_set(mut zero_cap, ids.first, empty_pair, t0)
+    assert !stretch_set_axis(mut zero_cap, ids.first, empty_pair, false, t0)
     assert zero_cap.scroll_clock == 0
-    assert !stretch_set(mut zero_cap, ids.first, inactive_nondefault, t0)
+    assert !stretch_set_axis(mut zero_cap, ids.first, inactive_nondefault, false, t0)
     assert zero_cap.scroll_clock == 0
-    assert !stretch_set(mut zero_cap, ids.first, top_half, t0)
+    assert !stretch_set_axis(mut zero_cap, ids.first, top_half, false, t0)
     assert zero_cap.scroll.is_empty()
     assert zero_cap.scroll_clock == 1
 
     // stretch_set eviction at scroll_cap == 2: oldest active, then idle preferred over active.
-    assert stretch_set(mut bounded, ids.first, top_half, t0)
-    assert stretch_set(mut bounded, ids.second, bottom_half, t0)
+    assert stretch_set_axis(mut bounded, ids.first, top_half, false, t0)
+    assert stretch_set_axis(mut bounded, ids.second, bottom_half, false, t0)
     assert bounded.scroll.len() == 2
-    assert stretch_set(mut bounded, ids.third, top_half, t0)
+    assert stretch_set_axis(mut bounded, ids.third, top_half, false, t0)
     assert bounded.scroll.len() == 2
     assert scroll_slot(bounded, ids.first) == 2
     assert bounded.stretch_active(ids.second)
     assert bounded.stretch_active(ids.third)
     let third_slot = scroll_slot(bounded, ids.third)
     bounded.scroll[third_slot].y = Sprung.rest(25.0)
-    assert stretch_set(mut bounded, ids.third, empty_pair, t0)
+    assert stretch_set_axis(mut bounded, ids.third, empty_pair, false, t0)
     assert bounded.scroll.len() == 2
-    assert stretch_set(mut bounded, ids.fourth, top_half, t0)
+    assert stretch_set_axis(mut bounded, ids.fourth, top_half, false, t0)
     assert bounded.scroll.len() == 2
     assert scroll_slot(bounded, ids.third) == 2
     assert bounded.stretch_active(ids.second)
     assert bounded.stretch_active(ids.fourth)
 
     // stretch_set insert (with clock wrap), no-op hit, update, keep when busy/scrolled, and drops.
-    assert stretch_pair_of(ephemera, ids.missing) == empty_pair
+    assert stretch_pair_axis(ephemera, ids.missing, false) == empty_pair
     assert ephemera.stretch_at(ids.missing, t0) == 0.0
     assert !ephemera.stretch_active(ids.missing)
 
     ephemera.scroll_clock = std.u64.MAX
-    assert stretch_set(mut ephemera, ids.first, top_half, t0)
+    assert stretch_set_axis(mut ephemera, ids.first, top_half, false, t0)
     assert ephemera.scroll_clock == 0
     assert ephemera.scroll[0].touched == 0
-    assert stretch_pair_of(ephemera, ids.first) == top_half
-    assert !stretch_set(mut ephemera, ids.first, top_half, t0)
+    assert stretch_pair_axis(ephemera, ids.first, false) == top_half
+    assert !stretch_set_axis(mut ephemera, ids.first, top_half, false, t0)
     assert ephemera.scroll_clock == 0
 
-    assert stretch_set(mut ephemera, ids.first, bottom_half, t0)
+    assert stretch_set_axis(mut ephemera, ids.first, bottom_half, false, t0)
     assert ephemera.scroll_clock == 1
     assert ephemera.scroll[0].touched == 1
-    assert stretch_pair_of(ephemera, ids.first) == bottom_half
+    assert stretch_pair_axis(ephemera, ids.first, false) == bottom_half
 
     // Swap-remove non-last slot (i + 1 < n), then drop trailing slot (i + 1 == n).
-    assert stretch_set(mut ephemera, ids.second, top_half, t0)
-    assert stretch_set(mut ephemera, ids.first, empty_pair, t0)
+    assert stretch_set_axis(mut ephemera, ids.second, top_half, false, t0)
+    assert stretch_set_axis(mut ephemera, ids.first, empty_pair, false, t0)
     assert ephemera.scroll.len() == 1
     assert ephemera.scroll[0].id == ids.second
-    assert stretch_set(mut ephemera, ids.second, empty_pair, t0)
+    assert stretch_set_axis(mut ephemera, ids.second, empty_pair, false, t0)
     assert ephemera.scroll.is_empty()
 
     // Clearing stretch keeps a slot whose scroll spring is busy (even at target 0) or non-zero.
-    assert stretch_set(mut ephemera, ids.first, top_half, t0)
+    assert stretch_set_axis(mut ephemera, ids.first, top_half, false, t0)
     ephemera.scroll[0].y = make_busy_zero_scroll(t0 + 1_000)
-    assert stretch_set(mut ephemera, ids.first, empty_pair, t0)
+    assert stretch_set_axis(mut ephemera, ids.first, empty_pair, false, t0)
     assert ephemera.scroll.len() == 1
     assert !ephemera.stretch_active(ids.first)
     assert ephemera.stretch_at(ids.first, t0) == 0.0
@@ -435,48 +482,48 @@ priv fn exercise_ephemera_stretch_zero_alloc(
     assert ephemera.stretch_pull(ids.first, -50.0, 100.0, t0)
     assert ephemera.stretch_active(ids.first)
     assert ephemera.stretch_at(ids.first, t0) == damp_stretch(0.5)
-    assert stretch_pair_of(ephemera, ids.first).top.height_px == 200.0
+    assert stretch_pair_axis(ephemera, ids.first, false).top.height_px == 200.0
     assert ephemera.stretch_pull(ids.second, 50.0, 100.0, t0)
     assert ephemera.stretch_at(ids.second, t0) == -damp_stretch(0.5)
 
     // stretch_release: miss, active Pull -> Recede, and already-Recede no-op.
     assert !ephemera.stretch_release(ids.missing, t0)
     assert ephemera.stretch_release(ids.first, t0)
-    assert stretch_pair_of(ephemera, ids.first).top.phase is .Recede
+    assert stretch_pair_axis(ephemera, ids.first, false).top.phase is .Recede
     assert !ephemera.stretch_release(ids.first, t0 + 1)
     assert ephemera.stretch_release(ids.second, t0)
-    assert stretch_pair_of(ephemera, ids.second).bottom.phase is .Recede
+    assert stretch_pair_axis(ephemera, ids.second, false).bottom.phase is .Recede
 
     // stretch_catch: invalid height (while active), miss, top-only, bottom-only, both, no-op,
     // and catching an already-settled receding edge drops its slot.
     for bad_height in [std.f32.NAN, std.f32.INFINITY, 0.0, -10.0] {
         assert !ephemera.stretch_catch(ids.first, bad_height, t0)
     }
-    assert stretch_pair_of(ephemera, ids.first).top.phase is .Recede
+    assert stretch_pair_axis(ephemera, ids.first, false).top.phase is .Recede
     assert !ephemera.stretch_catch(ids.missing, 100.0, t0)
     assert ephemera.stretch_catch(ids.first, 100.0, t0)
-    assert stretch_pair_of(ephemera, ids.first).top == EdgeStretch {
+    assert stretch_pair_axis(ephemera, ids.first, false).top == EdgeStretch {
         phase: .Pull,
         distance: 0.5,
         velocity: 0.0,
         height_px: 200.0,
         last_ns: t0,
     }
-    assert stretch_pair_of(ephemera, ids.first).bottom == EdgeStretch {}
+    assert stretch_pair_axis(ephemera, ids.first, false).bottom == EdgeStretch {}
     assert !ephemera.stretch_catch(ids.first, 100.0, t0)
 
     assert ephemera.stretch_catch(ids.second, 100.0, t0)
-    assert stretch_pair_of(ephemera, ids.second).bottom.phase is .Pull
-    assert stretch_pair_of(ephemera, ids.second).top == EdgeStretch {}
+    assert stretch_pair_axis(ephemera, ids.second, false).bottom.phase is .Pull
+    assert stretch_pair_axis(ephemera, ids.second, false).top == EdgeStretch {}
 
     let both_receding = StretchPair {
         top: EdgeStretch { phase: .Recede, distance: 0.5, height_px: 200.0, last_ns: t0 },
         bottom: EdgeStretch { phase: .Recede, distance: 0.25, height_px: 200.0, last_ns: t0 },
     }
-    assert stretch_set(mut ephemera, ids.third, both_receding, t0)
+    assert stretch_set_axis(mut ephemera, ids.third, both_receding, false, t0)
     assert ephemera.stretch_catch(ids.third, 100.0, t0)
-    assert stretch_pair_of(ephemera, ids.third).top.phase is .Pull
-    assert stretch_pair_of(ephemera, ids.third).bottom.phase is .Pull
+    assert stretch_pair_axis(ephemera, ids.third, false).top.phase is .Pull
+    assert stretch_pair_axis(ephemera, ids.third, false).bottom.phase is .Pull
     assert ephemera.stretch_release(ids.third, t0)
     assert ephemera.stretch_catch(ids.third, 100.0, t0 + 11_000_000_000)
     assert !ephemera.stretch_active(ids.third)
@@ -502,47 +549,47 @@ priv fn exercise_ephemera_stretch_zero_alloc(
     // stretch_relax top edge: hold=false on Pull, hold=false on Recede, default hold=true on
     // Recede, full relax (raw_d <= 1), fling partial (4x -> Recede), and fling full (raw_d > 1).
     assert_relax_changed(ephemera.stretch_relax(ids.first, 12.5, 100.0, false, t0, false), 12.5)
-    assert_edge_state(stretch_pair_of(ephemera, ids.first).top, .Pull, 0.375)
+    assert_edge_state(stretch_pair_axis(ephemera, ids.first, false).top, .Pull, 0.375)
     assert ephemera.stretch_release(ids.first, t0)
     assert_relax_changed(ephemera.stretch_relax(ids.first, 12.5, 100.0, false, t0, false), 12.5)
-    assert_edge_state(stretch_pair_of(ephemera, ids.first).top, .Recede, 0.25)
+    assert_edge_state(stretch_pair_axis(ephemera, ids.first, false).top, .Recede, 0.25)
     assert_relax_changed(ephemera.stretch_relax(ids.first, 12.5, 100.0, false, t0), 12.5)
-    assert_edge_state(stretch_pair_of(ephemera, ids.first).top, .Pull, 0.125)
+    assert_edge_state(stretch_pair_axis(ephemera, ids.first, false).top, .Pull, 0.125)
     assert_relax_changed(ephemera.stretch_relax(ids.first, 50.0, 100.0, false, t0), 12.5)
     assert !ephemera.stretch_active(ids.first)
 
     assert ephemera.stretch_pull(ids.first, -50.0, 100.0, t0)
     assert_relax_changed(ephemera.stretch_relax(ids.first, 6.25, 100.0, true, t0), 6.25)
-    assert_edge_state(stretch_pair_of(ephemera, ids.first).top, .Recede, 0.25)
+    assert_edge_state(stretch_pair_axis(ephemera, ids.first, false).top, .Recede, 0.25)
     assert_relax_changed(ephemera.stretch_relax(ids.first, 50.0, 100.0, true, t0), 6.25)
     assert !ephemera.stretch_active(ids.first)
 
     // stretch_relax bottom edge: matching Pull/Recede/hold/fling/clamp branches.
     assert_relax_changed(ephemera.stretch_relax(ids.second, -12.5, 100.0, false, t0, false), -12.5)
-    assert_edge_state(stretch_pair_of(ephemera, ids.second).bottom, .Pull, 0.375)
+    assert_edge_state(stretch_pair_axis(ephemera, ids.second, false).bottom, .Pull, 0.375)
     assert ephemera.stretch_release(ids.second, t0)
     assert_relax_changed(ephemera.stretch_relax(ids.second, -12.5, 100.0, false, t0, false), -12.5)
-    assert_edge_state(stretch_pair_of(ephemera, ids.second).bottom, .Recede, 0.25)
+    assert_edge_state(stretch_pair_axis(ephemera, ids.second, false).bottom, .Recede, 0.25)
     assert_relax_changed(ephemera.stretch_relax(ids.second, -12.5, 100.0, false, t0), -12.5)
-    assert_edge_state(stretch_pair_of(ephemera, ids.second).bottom, .Pull, 0.125)
+    assert_edge_state(stretch_pair_axis(ephemera, ids.second, false).bottom, .Pull, 0.125)
     assert_relax_changed(ephemera.stretch_relax(ids.second, -50.0, 100.0, false, t0), -12.5)
     assert !ephemera.stretch_active(ids.second)
 
     assert ephemera.stretch_pull(ids.second, 50.0, 100.0, t0)
     assert_relax_changed(ephemera.stretch_relax(ids.second, -6.25, 100.0, true, t0), -6.25)
-    assert_edge_state(stretch_pair_of(ephemera, ids.second).bottom, .Recede, 0.25)
+    assert_edge_state(stretch_pair_axis(ephemera, ids.second, false).bottom, .Recede, 0.25)
     assert_relax_changed(ephemera.stretch_relax(ids.second, -50.0, 100.0, true, t0), -6.25)
     assert ephemera.scroll.is_empty()
 
     // stretch_finish: miss, drop at rest y == 0, and retain when y.seg.target != 0.
     assert !ephemera.stretch_finish(ids.missing, t0)
-    assert stretch_set(mut ephemera, ids.first, top_half, t0)
+    assert stretch_set_axis(mut ephemera, ids.first, top_half, false, t0)
     assert ephemera.stretch_finish(ids.first, t0)
     assert ephemera.scroll.is_empty()
     ephemera.scroll.push(ScrollAt { id: ids.first, y: Sprung.rest(30.0), stretch: top_half })
     assert ephemera.stretch_finish(ids.first, t0)
     assert ephemera.scroll.len() == 1
-    assert stretch_pair_of(ephemera, ids.first) == empty_pair
+    assert stretch_pair_axis(ephemera, ids.first, false) == empty_pair
     ephemera.scroll.clear()
 
     // stretch_release_all: empty, mixed (idle, Recede, Pull), and already-released no-op.
@@ -653,4 +700,84 @@ test "Ephemera stretch helpers and slot management perform zero heap allocations
     exercise_ephemera_stretch_zero_alloc(mut zero_cap, mut bounded, mut ephemera, ids)
     assert bounded.scroll.cap() == bounded_capacity
     assert ephemera.scroll.cap() == ephemera_capacity
+}
+
+priv fn budget_stretch_draw(_s: u64, mut v: ui.View<u64>) {
+    let st = v.style(ui.Style { overscroll: .Stretch })
+    v.scroll("list", ui.Box { style: st, w: .Fixed(100.0), h: .Fixed(100.0) }) { mut v =>
+        v.col("body", ui.Box { w: .Fixed(100.0), h: .Fixed(300.0) }) { mut _v => }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_fling_absorb_zero_alloc(mut w: ui.Scene<u64>, mut e: Ephemera, id: ui.Id) {
+    let t0 = 10_000_000u64
+    let idle = EdgeStretch {}
+    assert stretch_fling_distance_px(0.0, 1000.0) == 0.0
+    assert stretch_fling_distance_px(2.0, 200.0) > 0.0
+    let mid = stretch_fling_distance_px(2.0, 1500.0)
+    assert mid > 200.0 && mid < 400.0
+
+    // Zero-distance outward absorb launch: active, busy, advances, and catches back to idle.
+    let launch = idle.absorb(1000.0, 200.0, t0)
+    assert launch.distance == 0.0 && launch.is_active() && launch.is_busy()
+    assert launch.step(t0 + 16_000_000u64).distance > 0.0
+    assert launch.pull_distance(0.0, 200.0, t0) == (idle, 0.0)
+
+    // Negative zero normalizes to +0.0, and distance > 1.0 clamps in step and absorb_to_relax.
+    let neg_zero = EdgeStretch {
+        phase: .Recede, distance: -0.0, velocity: 100.0, height_px: 200.0, last_ns: t0,
+    }
+    assert active_distance(neg_zero).to_bits() == 0u32
+    assert neg_zero.absorb(100.0, 200.0, t0).distance.to_bits() == 0u32
+    let over = EdgeStretch {
+        phase: .Recede, distance: 2.0, velocity: -100.0, height_px: 2.0, last_ns: t0,
+    }
+    let over_step = over.step(t0 + STRETCH_MIN_DT_NS)
+    assert over_step.phase is .Recede && (over_step.distance - 0.9).abs() < 0.001
+
+    // Underflowing disp / h with inward velocity settles to .Idle instead of a dead .Recede.
+    let tiny = EdgeStretch {
+        phase: .Recede, distance: 2.0e-38, velocity: -201.0, height_px: 3.0e38, last_ns: 0u64,
+    }
+    let (saw_recede, saw_idle) = (false, false)
+    for dt in 98_617_000u64..98_617_800u64 {
+        let out = tiny.step(dt)
+        if out.phase is .Recede { assert out.is_active(); saw_recede = true }
+        else { assert out == idle; saw_idle = true }
+    }
+    assert saw_recede && saw_idle
+
+    // Id.none() is rejected across stretch reads and writes without consuming a scroll slot.
+    let none = ui.Id.none()
+    assert !e.stretch_pull(none, -20.0, 100.0, t0)
+    assert !e.stretch_x_pull(none, -20.0, 100.0, t0)
+    assert !e.stretch_absorb(none, -2000.0, 100.0, t0)
+    assert !e.stretch_x_absorb(none, -2000.0, 100.0, t0)
+    assert !e.stretch_active(none)
+    assert e.scroll.len() == 0u64
+
+    // Ephemera and Scene fling absorption stay allocation-free and clamp distance > 1.0.
+    e.pixel_scale = 2.0
+    assert e.stretch_absorb(id, -3000.0, 100.0, t0)
+    assert e.stretch_absorb_to_relax(id, 200.0, 100.0, t0 + 16_000_000u64)
+    let over_pull = EdgeStretch { phase: .Pull, distance: 2.0, height_px: 200.0, last_ns: t0 }
+    assert stretch_set_axis(mut e, id, StretchPair { top: over_pull }, false, t0)
+    assert !e.stretch_absorb_to_relax(id, 1500.0, 100.0, t0)
+    assert !w.absorb_fling(20.0, 20.0, 3500.0, false)
+    assert w.absorb_fling(20.0, 20.0, -3500.0, false)
+    w.now_ns = t0 + 16_000_000u64
+    assert w.absorb_fling(20.0, 20.0, 200.0, true)
+}
+
+test "Fling absorption and edge-stretch guards perform zero heap allocations" {
+    let w = ui.Scene.open<u64>(16, 200.0, 200.0)
+    let sh = ui.FakeShell {}
+    w.set_pixel_scale(2.0)
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, budget_stretch_draw)
+    w.now_ns = 10_000_000u64
+    let e = Ephemera.new()
+    let cap = e.scroll.cap()
+    exercise_fling_absorb_zero_alloc(mut w, mut e, ui.key("overscroll-absorb"))
+    assert e.scroll.cap() == cap
 }

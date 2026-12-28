@@ -2171,7 +2171,7 @@ test "hover-only Paint falls back after standalone Scene.reset_motion on a settl
     let (bx, by) = center_of(w.slab.shown, b_ix)
 
     // Install a settled pinned X offset on A and commit it.
-    let zero_pose = ui.motion.Pose { x: 0.0, v: 0.0 }
+    let zero_pose = motion.Pose { x: 0.0, v: 0.0 }
     w.motion.animate(a_id, ui.Prop.X, zero_pose, 24.0, 0u64, .Inherit)
     r.motion.animate(a_id, ui.Prop.X, zero_pose, 24.0, 0u64, .Inherit)
     w.input_with(mut app, ui.Input.Move { x: bx, y: by }, hover_tail_app_draw, hover_tail_app_on)
@@ -2398,7 +2398,7 @@ priv fn sink_app_on(mut s: SinkApp, move msg: SinkMsg, move cmds: ui.Cmds<SinkMs
             cmds.send(.Mark(1u64))
             cmds.focus(a)
             cmds.focus(b)
-            cmds.animate(a, ui.Prop.Alpha, 0.4, ui.motion.SNAP)
+            cmds.animate(a, ui.Prop.Alpha, 0.4, motion.SNAP)
             cmds.fullscreen()
             cmds.send(.Mark(2u64))
         }
@@ -3181,4 +3181,124 @@ test "Backspace on an unbound text node after invalidate refreshes and steps the
     let k = w.step_with(app, mut sh, ui.OutlineText {}, focus_app_draw)
     assert k is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
     assert !w.staged && w.eph.caret == Option<ui.engine.Caret>.Some { value: ui.engine.Caret { field: fld, at: 1u32 } }
+}
+
+priv enum EditRefreshMsg { Edit(ui.FieldChange), Cut }
+
+priv struct EditRefreshApp {
+    priv field: ui.TextField = ui.TextField {}
+    priv show: bool = true
+}
+
+priv fn edit_refresh_draw(s: EditRefreshApp, mut v: ui.View<EditRefreshMsg>) {
+    v.col("root", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 160.0 } }, { mut v =>
+        v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Cut)
+        if s.show {
+            v.text_field("q", "Query", s.field, ui.FieldSpec {}, { move c => .Edit(move c) })
+        }
+    })
+}
+
+priv fn edit_refresh_on(
+    mut s: EditRefreshApp, move msg: EditRefreshMsg, move cmds: ui.Cmds<EditRefreshMsg>,
+) -> ui.Cmds<EditRefreshMsg> {
+    if move msg is .Edit(change) { let _ = s.field.apply_change(change) }
+    cmds
+}
+
+test "text commits and field edits after mid-batch invalidate refresh the draft and apply" {
+    let app = EditRefreshApp {}
+    let w = ui.Scene.open<EditRefreshMsg>(64u64, 240.0, 160.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, edit_refresh_draw)
+    let fld = ui.key("root").child("q")
+    w.input_with(mut app, .Focus { id: fld }, edit_refresh_draw, edit_refresh_on)
+
+    w.input_with(mut app, .Commit { text: "abc" }, edit_refresh_draw, edit_refresh_on)
+    assert app.field.value == "abc"
+    w.invalidate()
+    assert !w.needs_routes_step()
+    w.input_with(mut app, .Commit { text: "de" }, edit_refresh_draw, edit_refresh_on)
+    assert app.field.value == "abcde"
+
+    w.invalidate()
+    w.input_with(mut app, .Key { key: .Backspace }, edit_refresh_draw, edit_refresh_on)
+    assert app.field.value == "abcd"
+    w.invalidate()
+    w.input_with(mut app, .Key { key: .Char { ch: 'f' } }, edit_refresh_draw, edit_refresh_on)
+    assert app.field.value == "abcdf"
+
+    app.field.set("hi")
+    w.invalidate()
+    w.input_with(mut app, .Commit { text: "!" }, edit_refresh_draw, edit_refresh_on)
+    assert app.field.value == "hi!"
+
+    // Non-field shortcut chords skip the refresh draw; preedit refreshes once.
+    w.invalidate()
+    let cmd_k = ui.Input.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }
+    assert run_input_count(mut w, app, cmd_k, edit_refresh_draw) == 0u64
+    assert !w.staged
+    let pre = ui.Input.Preedit { text: "x", cursor_start: 1u32, cursor_end: 1u32 }
+    assert run_input_count(mut w, app, pre, edit_refresh_draw) == 1u64
+    assert w.staged
+    assert w.eph.preedit is .Some
+
+    // Aborting a commit refresh draw clears the stashed input and preserves the pending rebuild.
+    w.invalidate()
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, .Commit { text: "lost" }, 0u64)
+    assert pump is .Draw
+    assert drv.is_refresh_draw()
+    drv.abort(mut w)
+    assert w.input_stashed is .None
+    assert w.pending is .Rebuild { cause: .Msg }
+    assert app.field.value == "hi!"
+
+    // Unmounting the field before invalidate drops the commit and clears focus and caret.
+    app.show = false
+    w.invalidate()
+    assert run_input_count(mut w, app, .Commit { text: "z" }, edit_refresh_draw) == 1u64
+    assert w.eph.caret is .None
+    assert w.eph.focus.is_none()
+    assert app.field.value == "hi!"
+}
+
+test "host clipboard sync waits for post-invalidate draft refresh before cutting" {
+    provide { ui.WindowHost } {
+        let host = ui.engine.make_step_test_host_window(42u64)
+        defer { let _ = host.core.detach_host() }
+        let app = EditRefreshApp {}
+        app.field.set("plum")
+        let w = ui.Scene.open<EditRefreshMsg>(64u64, 240.0, 160.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, edit_refresh_draw)
+        let fld = ui.key("root").child("q")
+        w.input_with(mut app, .Focus { id: fld }, edit_refresh_draw, edit_refresh_on)
+        app.field.select_all()
+        w.invalidate()
+        assert !w.needs_routes_step()
+        let ev = ui.engine.HostEvent {
+            kind: ui.engine.EV_KEY, mods: 1u32, a: 'x', b: 0, t_ns: 10u64,
+        }
+        let (rd, p1) = ui.engine.RouteDriver.begin_dispatch(host, ev, mut w)
+        assert p1 is .Draw
+        assert rd.input.is_refresh_draw()
+        assert w.host_clip is .Deferred
+        edit_refresh_draw(app, mut w.draft)
+        let (rd2, p2) = ui.engine.RouteDriver.after_route_draw(move rd, host, mut w)
+        assert p2 is .Done
+        assert rd2.alive()
+        assert w.staged
+        assert w.host_clip is .Local
+        assert w.clipboard == ""
+        assert app.field.value == "plum"
+    }
+}
+
+namespace ui.engine
+
+priv fn make_step_test_host_window(handle: u64) -> ui.Window {
+    let shell = ui.Window.headless(.Dark)
+    shell.core.handle = handle
+    shell.core.gpu.plan.device_gen = handle
+    shell
 }

@@ -132,11 +132,11 @@ priv fn lift_projection(mut p: Pager, mut q: Query, probe: ExprId, mut child: Qu
     }
     if node.qualifier is .Some(qs) && !node.in_main {
         let qn: str = span_str(child.lits.view_of(), qs)
-        let is_trig_hit: bool = if env.outer is .Some(o) && o.require_qualifier && name_eq(o.name, qn) && outer_has_name(o, name) {
+        let is_trig_hit: bool = if env.outer is .Some(o) && o.require_qualifier && outer_qual_matches(o, qn) && outer_has_name(o, name) {
             true
         } else {
             for o in env.outer_extra {
-                if o.require_qualifier && name_eq(o.name, qn) && outer_has_name(o, name) { break true }
+                if o.require_qualifier && outer_qual_matches(o, qn) && outer_has_name(o, name) { break true }
             } else { false }
         }
         if is_trig_hit {
@@ -319,18 +319,24 @@ priv fn push_row_test(mut q: Query, probe: ExprId, probe_first: u32, width: u32,
     push_node(mut q, ExprKind.SetTest(SetTest { probe, id, kind }))
 }
 
+/// `push_subquery` is the sole producer of `q.subqueries` and allocates each
+/// `probe` and `target` from `q.exprs` during parsing (before execution-time
+/// guard truncation), so both `probe.raw` and `target.raw` are strictly increasing.
 priv fn find_sub_by_probe(q: Query, probe: ExprId) -> Option<u64> {
-    for i in 0..q.subqueries.len() {
-        if q.subqueries[i].probe == probe { return .Some(i) }
+    if q.subqueries.is_empty() { return .None }
+    match try q.subqueries.view_of().binary_search_by({ s => s.probe.raw.cmp(probe.raw) }) {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
     }
-    .None
 }
 
+/// Binary-searches `q.subqueries` by strictly increasing `target.raw` (see `find_sub_by_probe`).
 priv fn find_sub_by_target(q: Query, target: ExprId) -> Option<u64> {
-    for i in 0..q.subqueries.len() {
-        if q.subqueries[i].target == target { return .Some(i) }
+    if q.subqueries.is_empty() { return .None }
+    match try q.subqueries.view_of().binary_search_by({ s => s.target.raw.cmp(target.raw) }) {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
     }
-    .None
 }
 
 priv fn sub_is_row(q: Query, probe: ExprId) -> bool {
@@ -382,7 +388,7 @@ priv fn expr_col_is_virtual(q: Query, kind: ExprKind, cols: [ColSpec]) -> Option
 }
 
 @derive(Copy, Eq)
-priv enum ExprWalk { MayFail, MayFailParam, GuardMayFail, UsesRow, ParamOrSub, ParamOrSubRow, HasSub, HasSubRaw, SafePrefix, ColRef }
+priv enum ExprWalk { MayFail, MayFailParam, GuardMayFail, UsesRow, ParamOrSub, ParamOrSubRow, SafePrefix, ColRef }
 
 priv fn expr_walk_step(q: Query, e: ExprId, mode: ExprWalk, depth: u32, cols: [ColSpec], was_operand: [bool]) -> bool {
     match mode {
@@ -392,15 +398,13 @@ priv fn expr_walk_step(q: Query, e: ExprId, mode: ExprWalk, depth: u32, cols: [C
         .UsesRow => expr_uses_row(q, e, depth, was_operand),
         .ParamOrSub => expr_has_param_or_sub_mode(q, e, false, depth),
         .ParamOrSubRow => expr_has_param_or_sub_mode(q, e, true, depth),
-        .HasSub => expr_has_sub(q, e, depth),
-        .HasSubRaw => is_sub_bearing(expr_eval_class(q, e, false, false, depth)),
         .SafePrefix => !expr_eval_safe_prefix(q, e, depth),
         .ColRef => expr_has_col_ref(q, e, depth),
     }
 }
 
 priv fn expr_any_std_child(q: Query, kind: ExprKind, mode: ExprWalk, depth: u32, cols: [ColSpec], was_operand: [bool]) -> bool {
-    let check_bounds: bool = mode is .GuardMayFail | .ParamOrSub | .ParamOrSubRow | .HasSub | .HasSubRaw | .SafePrefix
+    let check_bounds: bool = mode is .GuardMayFail | .ParamOrSub | .ParamOrSubRow | .SafePrefix
     let (first, count): (u32, u32) = match kind {
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => return expr_walk_step(q, x, mode, depth, cols, was_operand),
         .IsNull(x) => return expr_walk_step(q, x.operand, mode, depth, cols, was_operand),
@@ -892,4 +896,242 @@ priv fn eval_row_pair_in(negated: bool, w: u64, lk: [Val], la: [Affinity], rk: [
         if hit is .Null { unknown = true }
     }
     if unknown { Val.Null } else { truth_int(negated) }
+}
+
+/// True when `kind` itself sets SQLite's `EP_HasFunc` (excluding children).
+priv fn expr_kind_is_fn(kind: ExprKind) -> bool {
+    match kind {
+        .Agg(_) | .Win(_) | .Like(_) => true,
+        .Call(c) => !(c.func is .Cast | .SearchedCase | .SimpleCase | .BitNot),
+        .Bin(x) => x.op == OP_ARROW || x.op == OP_ARROW2,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum EpCache { Off, On }
+
+/// Cached `EP_HasFunc` height in `0..=MAX_EXPR_DEPTH`. `Exact(h)` holds iff
+/// `expr_has_ep_func(q, e, d) == (d + h >= MAX_EXPR_DEPTH)` for all `d`
+/// (`MAX_EXPR_DEPTH` means always true). `AtLeast(lb)` records a short-circuit
+/// lower bound `h >= lb` when a visit hit `d + lb >= MAX_EXPR_DEPTH`.
+@derive(Copy, Eq)
+priv enum EpMemo { Exact(u32), AtLeast(u32) }
+
+/// Memo key for `ep_height_in` and `EvalMemo`. `RowArgs(probe, base, n)`
+/// deduplicates `RowListBetween`/`RowSubBetween` clones from `clone_cond_alias`
+/// that get distinct `ExprId`s while sharing one `q.args[base..base + n]` slice.
+@derive(Copy, Eq, Ord)
+priv enum EvalKey { Expr(u32), RowArgs(u32, u32, u32) }
+
+@derive(Copy, Eq, Ord)
+priv struct EvalCapKey { priv key: EvalKey, priv depth: u32 }
+
+priv fn row_args_key(q: Query, x: SetTest, fallback: ExprId) -> EvalKey {
+    if set_test_children(q, x) is .Some((base, n, _)) && base <= 0xffff_ffffu64 && n <= 0xffff_ffffu64 {
+        return .RowArgs(x.probe.raw, base.to_u32(), n.to_u32())
+    }
+    .Expr(fallback.raw)
+}
+
+priv fn ep_fold_slice(q: Query, xs: [ExprId], depth: u32, mut best: u32, cache: EpCache, mut memo: std.BTreeMap<EvalKey, EpMemo>) -> Option<EpMemo> {
+    for c in xs {
+        let (v, exact) = match ep_height_in(q, c, depth + 1, cache, mut memo) {
+            .Exact(h) => (h, true),
+            .AtLeast(lb) => (lb, false),
+        }
+        let nh: u32 = if v >= MAX_EXPR_DEPTH { MAX_EXPR_DEPTH } else { v + 1 }
+        if nh >= MAX_EXPR_DEPTH { return .Some(.Exact(MAX_EXPR_DEPTH)) }
+        if !exact || nh >= MAX_EXPR_DEPTH - depth { return .Some(.AtLeast(nh)) }
+        if nh > best { best = nh }
+    }
+    .None
+}
+
+priv fn ep_fold_args(q: Query, base: u64, n: u64, depth: u32, mut best: u32, cache: EpCache, mut memo: std.BTreeMap<EvalKey, EpMemo>) -> Option<EpMemo> {
+    if !expr_args_in_bounds(q.args.len(), base, n) { return .Some(.Exact(MAX_EXPR_DEPTH)) }
+    ep_fold_slice(q, q.args.view_of()[base..(base + n)], depth, mut best, cache, mut memo)
+}
+
+priv fn ep_height_in(q: Query, e: ExprId, depth: u32, cache: EpCache, mut memo: std.BTreeMap<EvalKey, EpMemo>) -> EpMemo {
+    if depth >= MAX_EXPR_DEPTH { return .AtLeast(0) }
+    if e.raw.to_u64() >= q.exprs.len() { return .Exact(MAX_EXPR_DEPTH) }
+    let node: ExprNode = q.exprs[e.raw]
+    if node.collate is .Some { return .Exact(0) }
+    let key: EvalKey = if cache is .On && node.kind is .SetTest(x) && (x.kind is .RowListBetween(_) | .RowSubBetween(_)) {
+        row_args_key(q, x, e)
+    } else { .Expr(e.raw) }
+    if cache is .On && !memo.is_empty() && memo.get_cloned(key) is .Some(m) {
+        if m is .Exact(_) || (m is .AtLeast(lb) && lb >= MAX_EXPR_DEPTH - depth) { return m }
+    }
+    let best: u32 = 0
+    let early: Option<EpMemo> = if !(node.kind is .SetTest(_)) && find_sub_by_target(q, e) is .Some(si) {
+        let sub = q.subqueries[si]
+        if sub.row_count >= 2 && sub.row_pair == 0 {
+            ep_fold_args(q, sub.row_first.to_u64(), sub_arg_count(sub), depth, mut best, cache, mut memo)
+        } else if sub.kind is .Membership(pe, _) {
+            ep_fold_slice(q, [pe], depth, mut best, cache, mut memo)
+        } else { return .Exact(0) }
+    } else if expr_kind_is_fn(node.kind) {
+        return .Exact(MAX_EXPR_DEPTH)
+    } else {
+        match node.kind {
+            .Neg(x) | .Not(x) | .Positive(x) => ep_fold_slice(q, [x], depth, mut best, cache, mut memo),
+            .IsNull(x) => ep_fold_slice(q, [x.operand], depth, mut best, cache, mut memo),
+            .And(a, b) | .Or(a, b) => ep_fold_slice(q, [a, b], depth, mut best, cache, mut memo),
+            .Bin(x) => ep_fold_slice(q, [x.lhs, x.rhs], depth, mut best, cache, mut memo),
+            .Between(x) => ep_fold_slice(q, [x.operand, x.lo, x.hi], depth, mut best, cache, mut memo),
+            .Call(c) => ep_fold_args(q, c.first.to_u64(), c.count.to_u64(), depth, mut best, cache, mut memo),
+            .InList(x) => {
+                let r = ep_fold_slice(q, [x.operand], depth, mut best, cache, mut memo)
+                if r is .Some { r } else { ep_fold_args(q, x.first.to_u64(), x.count.to_u64(), depth, mut best, cache, mut memo) }
+            }
+            .SetTest(x) => match set_test_children(q, x) {
+                .None => if x.id == std.u32.MAX { ep_fold_slice(q, [x.probe], depth, mut best, cache, mut memo) } else { return .Exact(MAX_EXPR_DEPTH) },
+                .Some((base, n, visit_probe)) => {
+                    let r: Option<EpMemo> = if visit_probe { ep_fold_slice(q, [x.probe], depth, mut best, cache, mut memo) } else { .None }
+                    let lim: u64 = if x.kind is .RowListIn { q.sets[x.id].width.to_u64() } else { n }
+                    if r is .Some { r } else { ep_fold_args(q, base, lim, depth, mut best, cache, mut memo) }
+                }
+            },
+            _ => return .Exact(0),
+        }
+    }
+    let res: EpMemo = match early { .Some(r) => r, .None => .Exact(best) }
+    if cache is .On { memo.insert(key, res) }
+    res
+}
+
+priv fn ep_has_func_in(q: Query, e: ExprId, depth: u32, cache: EpCache, mut memo: std.BTreeMap<EvalKey, EpMemo>) -> bool {
+    let h: u32 = match ep_height_in(q, e, depth, cache, mut memo) { .Exact(v) | .AtLeast(v) => v }
+    depth >= MAX_EXPR_DEPTH || h >= MAX_EXPR_DEPTH - depth
+}
+
+priv fn empty_in_has_ep_func_in(q: Query, e: ExprId, cache: EpCache, mut memo: std.BTreeMap<EvalKey, EpMemo>) -> bool {
+    if e.raw.to_u64() >= q.exprs.len() { return true }
+    match q.exprs[e.raw].kind {
+        .InList(x) => ep_has_func_in(q, x.operand, 0, cache, mut memo),
+        .SetTest(x) => {
+            let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
+                return if x.id == std.u32.MAX { ep_has_func_in(q, x.probe, 0, cache, mut memo) } else { true }
+            }
+            if visit_probe && ep_has_func_in(q, x.probe, 0, cache, mut memo) { return true }
+            for k in 0..n {
+                if ep_has_func_in(q, q.args[base + k], 0, cache, mut memo) { return true }
+            }
+            false
+        }
+        _ => ep_has_func_in(q, e, 0, cache, mut memo),
+    }
+}
+
+@derive(Copy, Eq)
+priv struct AliasMemo { priv cls: ExprEvalClass, priv rel_depth: u32 }
+
+/// Per-traversal lazy memo for `expr_eval_class`. Allocates nothing unless a
+/// compound node under `.Alias` is entered or `EP_HasFunc` is queried more than
+/// once. Scoped to one `coll_drops_sub` value; do not reuse across differing values.
+priv struct EvalMemo {
+    priv ep: std.BTreeMap<EvalKey, EpMemo>,
+    priv alias: std.BTreeMap<EvalKey, AliasMemo>,
+    priv alias_cap: std.BTreeMap<EvalCapKey, ExprEvalClass>,
+    priv ep_calls: u32 = 0,
+    priv alias_depth: u32 = 0,
+    priv max_depth: u32 = 0,
+    priv hit_cap: bool = false,
+}
+
+priv fn eval_memo_new() -> EvalMemo {
+    EvalMemo {
+        ep: std.BTreeMap.new<EvalKey, EpMemo>(),
+        alias: std.BTreeMap.new<EvalKey, AliasMemo>(),
+        alias_cap: std.BTreeMap.new<EvalCapKey, ExprEvalClass>(),
+    }
+}
+
+priv fn expr_kind_is_eval_leaf(kind: ExprKind) -> bool {
+    kind is .Lit(_) | .Extension(_) | .Col(_) | .Rowid | .Star | .CmpCol(_) | .Truth(_) | .Agg(_) | .Win(_) | .Name(_)
+}
+
+priv fn eval_ep_cache(mut memo: EvalMemo) -> EpCache {
+    let c: EpCache = if memo.ep_calls > 0 { .On } else { .Off }
+    memo.ep_calls = memo.ep_calls.saturating_add(1)
+    c
+}
+
+priv fn eval_slice_has_sub(q: Query, xs: [ExprId], coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> bool {
+    for c in xs {
+        if is_sub_bearing(expr_eval_class_in(q, c, false, coll_drops_sub, depth, mut memo)) { return true }
+    }
+    false
+}
+
+priv fn eval_args_has_sub(q: Query, base: u64, n: u64, coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> bool {
+    !expr_args_in_bounds(q.args.len(), base, n) ||
+        eval_slice_has_sub(q, q.args.view_of()[base..(base + n)], coll_drops_sub, depth, mut memo)
+}
+
+priv fn eval_std_child_has_sub(q: Query, kind: ExprKind, coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> bool {
+    match kind {
+        .Positive(x) | .Neg(x) | .Not(x) => eval_slice_has_sub(q, [x], coll_drops_sub, depth, mut memo),
+        .IsNull(x) => eval_slice_has_sub(q, [x.operand], coll_drops_sub, depth, mut memo),
+        .Bin(x) => eval_slice_has_sub(q, [x.lhs, x.rhs], coll_drops_sub, depth, mut memo),
+        .Between(x) => eval_slice_has_sub(q, [x.operand, x.lo, x.hi], coll_drops_sub, depth, mut memo),
+        .Like(x) => eval_slice_has_sub(q, [x.operand, x.pattern], coll_drops_sub, depth, mut memo) ||
+            (x.escape is .Some(es) && eval_slice_has_sub(q, [es], coll_drops_sub, depth, mut memo)),
+        .InList(x) => !expr_args_in_bounds(q.args.len(), x.first.to_u64(), x.count.to_u64()) ||
+            eval_slice_has_sub(q, [x.operand], coll_drops_sub, depth, mut memo) ||
+            eval_args_has_sub(q, x.first.to_u64(), x.count.to_u64(), coll_drops_sub, depth, mut memo),
+        .Call(c) => eval_args_has_sub(q, c.first.to_u64(), c.count.to_u64(), coll_drops_sub, depth, mut memo),
+        _ => false,
+    }
+}
+
+priv fn eval_set_test_class(q: Query, e: ExprId, x: SetTest, has_coll: bool, allow_root_coll: bool, coll_drops_sub: bool, next: u32, mut memo: EvalMemo) -> ExprEvalClass {
+    if x.kind is .RowListIn(neg, 0) {
+        return empty_in_class_in(q, e, neg, has_coll, allow_root_coll, coll_drops_sub, next, mut memo)
+    }
+    if !is_pure_row_list_kind(x.kind) { return if has_coll && coll_drops_sub { .Pure } else { .HasSub } }
+    let .Some((base, n, visit_probe)) = set_test_children(q, x) else { return .HasSub }
+    if has_coll && coll_drops_sub { return .Pure }
+    let has_s: bool = (visit_probe && eval_slice_has_sub(q, [x.probe], coll_drops_sub, next, mut memo)) ||
+        eval_args_has_sub(q, base, n, coll_drops_sub, next, mut memo)
+    if has_s { .HasSub } else { .Pure }
+}
+
+priv fn eval_alias(q: Query, x: ExprId, coll_drops_sub: bool, next: u32, mut memo: EvalMemo) -> ExprEvalClass {
+    memo.alias_depth += 1
+    let cls = expr_eval_class_in(q, x, false, coll_drops_sub, next, mut memo)
+    memo.alias_depth -= 1
+    cls
+}
+
+/// Memoize a compound, non-`allow_root_coll` node reached beneath `.Alias`,
+/// including shared subtrees under distinct `clone_cond_alias` wrapper spines.
+priv fn eval_cached(q: Query, e: ExprId, node: ExprNode, coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> ExprEvalClass {
+    let key: EvalKey = if !(node.collate is .Some && coll_drops_sub) && node.kind is .SetTest(x) && (x.kind is .RowListBetween(_)) {
+        row_args_key(q, x, e)
+    } else { .Expr(e.raw) }
+    if memo.alias.get_cloned(key) is .Some(m) && m.rel_depth < MAX_EXPR_DEPTH - depth {
+        let end_d = depth + m.rel_depth
+        if end_d > memo.max_depth { memo.max_depth = end_d }
+        return m.cls
+    }
+    let ckey = EvalCapKey { key, depth }
+    if memo.alias_cap.get_cloned(ckey) is .Some(cls) {
+        memo.hit_cap = true
+        return cls
+    }
+    let prev_max = memo.max_depth
+    let prev_cap = memo.hit_cap
+    memo.max_depth = depth
+    memo.hit_cap = false
+    let cls = expr_eval_class_body(q, e, node, false, coll_drops_sub, depth, mut memo)
+    let sub_cap = memo.hit_cap
+    let sub_max = memo.max_depth
+    if sub_cap { memo.alias_cap.insert(ckey, cls) }
+    else { memo.alias.insert(key, AliasMemo { cls, rel_depth: sub_max - depth }) }
+    memo.max_depth = if prev_max > sub_max { prev_max } else { sub_max }
+    memo.hit_cap = prev_cap || sub_cap
+    cls
 }

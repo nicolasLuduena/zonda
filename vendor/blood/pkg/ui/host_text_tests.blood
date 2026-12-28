@@ -1409,11 +1409,26 @@ priv fn exercise_run_geometry_zero_alloc(mut runs: Vec<TextRun>, mut empty_runs:
     let zero_clip = [0.0f32, 0.0, 0.0, 0.0]
     assert is_drawable_screen_size(1.5, 1.5)
     assert !is_drawable_screen_size(2.0, 1.0)
-    assert has_drawable_screen_size(new_sample_run(ui.Rect.new(0.0, 0.0, 1.5, 1.5), 0, zero_clip))
-    assert !has_drawable_screen_size(new_sample_run(ui.Rect.new(0.0, 0.0, 1.0, 2.0), 0, zero_clip))
-    assert !has_drawable_screen_size(
+    for bad in NON_FINITE_OR_NON_POSITIVE {
+        assert !is_drawable_screen_size(bad, 2.0)
+        assert !is_drawable_screen_size(2.0, bad)
+    }
+    assert has_drawable_screen_rect(new_sample_run(ui.Rect.new(0.0, 0.0, 1.5, 1.5), 0, zero_clip))
+    assert !has_drawable_screen_rect(new_sample_run(ui.Rect.new(0.0, 0.0, 1.0, 2.0), 0, zero_clip))
+    assert !has_drawable_screen_rect(
         new_sample_run(ui.Rect.new(0.0, 0.0, 2.0, std.f32.NAN), 0, zero_clip),
     )
+    assert !has_drawable_screen_rect(
+        new_sample_run(ui.Rect.new(0.0, 0.0, std.f32.INFINITY, 2.0), 0, zero_clip),
+    )
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        assert !has_drawable_screen_rect(
+            new_sample_run(ui.Rect.new(bad, 0.0, 2.0, 2.0), 0, zero_clip),
+        )
+        assert !has_drawable_screen_rect(
+            new_sample_run(ui.Rect.new(0.0, bad, 2.0, 2.0), 0, zero_clip),
+        )
+    }
 
     assert span_hits_clip(3.0, 2.0, 4.0, 14.0)
     assert !span_hits_clip(50.0, 40.0, 0.0, 50.0)
@@ -1923,6 +1938,99 @@ test "expand_frame_runs_with skips screen rects at most 1.0 and clips in screen 
         assert out.len() == 1
         assert out[0].byte_off == 5
         assert out[0].byte_len == 1
+        // Untrimmed single-line height 18 * 1e38 overflows f32 to +Inf and must be skipped.
+        let overflow_untrimmed = text_run(
+            ui.Rect.new(0.0, 0.0, 40.0, 2.0e38),
+            ui.Rect.new(slot_zero, untrimmed_pitch_10, 1.0, 1.0e38),
+            0, 2, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded | RUN_TRIM_CAP, 0, 0, 0, 255,
+        )
+        assert expand_frame_runs_with(
+            host, [overflow_untrimmed, visible_run], b"abcdef", touch_clip_50, 400.0, 1, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 5
+        assert out[0].byte_len == 1
+        // Chunk 0's rescaled width overflows f32 to +Inf; skip it and keep finite chunk 1.
+        let overflow_lead = text_run(
+            ui.Rect.new(-1.0e38, 0.0, std.f32.MAX, 20.0),
+            ui.Rect.new(slot_zero, 0.0, 1.0e37, 1.0),
+            0, 4, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded, 0, 0, 0, 255,
+        )
+        assert expand_frame_runs_with(
+            host, [overflow_lead], b"abcd", touch_clip_50, 12.0, 8, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 1
+        assert out[0].byte_len == 1
+        assert has_drawable_screen_rect(out[0])
+        // Non-finite origins (input NaN or untrimmed ry0 * zoom_y overflow) must not take a slot.
+        let nan_origin = text_run(
+            ui.Rect.new(std.f32.NAN, 0.0, 40.0, 20.0),
+            ui.Rect.new(slot_zero, 0.0, 1.0, 1.0),
+            0, 1, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded, 0, 0, 0, 255,
+        )
+        let overflow_y = text_run(
+            ui.Rect.new(0.0, 3.4e38, 40.0, 3.0e38),
+            ui.Rect.new(slot_zero, untrimmed_pitch_10, 1.0, 1.0e37),
+            0, 2, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded | RUN_TRIM_CAP, 0, 0, 0, 255,
+        )
+        assert expand_frame_runs_with(
+            host, [nan_origin, overflow_y, visible_run], b"abcdef", touch_clip_50, 400.0, 1, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 5
+        // Ellipsized runs skip invalid or clipped-out clips before copying into frame_bytes.
+        let ell_vis = text_run(
+            ui.Rect.new(0.0, 0.0, 45.0, 20.0),
+            ui.Rect.new(slot_zero, 0.0, 1.0, 1.0),
+            0, 6, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded, 0, 0, 0, 255,
+        )
+        assert expand_frame_runs_with(
+            host, [ell_vis], b"abcdef", touch_clip_50, 400.0, 8, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 6
+        assert out[0].byte_len == 4
+        assert frame_bytes.len() == 10
+        let slot_oob = std.f32.from_bits(1u32)
+        let ell_skip = [
+            text_run(
+                ui.Rect.new(50.0, 0.0, 45.0, 20.0), ui.Rect.new(slot_zero, 0.0, 1.0, 1.0),
+                0, 6, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded, 0, 0, 0, 255,
+            ),
+            text_run(
+                ui.Rect.new(0.0, 50.0, 45.0, 20.0), ui.Rect.new(slot_zero, 0.0, 1.0, 1.0),
+                0, 6, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded, 0, 0, 0, 255,
+            ),
+            text_run(
+                ui.Rect.new(0.0, 0.0, 45.0, 20.0), ui.Rect.new(slot_oob, 0.0, 1.0, 1.0),
+                0, 6, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded, 0, 0, 0, 255,
+            ),
+        ]
+        for skipped in ell_skip {
+            assert expand_frame_runs_with(
+                host, [skipped, visible_run], b"abcdef", touch_clip_50, 400.0, 1, true,
+                mut out, mut frame_bytes,
+            )
+            assert out.len() == 1
+            assert out[0].byte_off == 5
+            assert frame_bytes.is_empty()
+        }
+        let ell_rescale_y = text_run(
+            ui.Rect.new(0.0, 0.1, 45.0, 12.3),
+            ui.Rect.new(slot_zero, 0.0, 1.0, 0.75),
+            0, 6, BODY_SIZE_PT, ui.FACE_REGULAR, indexed_banded | RUN_TRIM_CAP, 0, 0, 0, 255,
+        )
+        assert expand_frame_runs_with(
+            host, [ell_rescale_y, rescale_vis_y], b"abcdef", rescale_clip_y, 25.0, 1, true,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 5
+        assert frame_bytes.is_empty()
         for align in [indexed_banded, indexed_banded | 2] {
             let narrow_tail = text_run(
                 ui.Rect.new(0.0, 0.0, 10.75, 20.0),
@@ -1939,6 +2047,86 @@ test "expand_frame_runs_with skips screen rects at most 1.0 and clips in screen 
             assert out[1].byte_off == 5
             assert out[1].byte_len == 1
         }
+    }
+}
+
+test "expand_frame_runs_with preserves and retargets locale markers and fits dots-only ellipsis" {
+    let host = HostText { handle: PROBE_HANDLE_VALID, fallback_adv: PROBE_FALLBACK_ADVANCE }
+    let flags = RUN_CLIP_INDEX | RUN_BANDED
+    let no_clip = ui.Rect.new(std.f32.from_bits(NO_CLIP), 0.0, 1.0, 1.0)
+    // "abcdef" (0..6), "ab cd" (6..11), "xy" (11..13), "ja" (13..15), "fr" (15..17)
+    let buf = b"abcdefab cdxyjafr"
+    let m_pre = locale_marker_run(0, 6, 13, 2)
+    let r_ell = text_run(
+        ui.Rect.new(0.0, 0.0, 45.0, 20.0), no_clip,
+        0, 6, BODY_SIZE_PT, ui.FACE_REGULAR, flags, 0, 0, 0, 255,
+    )
+    let m_wrap = locale_marker_run(6, 5, 13, 2)
+    let r_wrap = text_run(
+        ui.Rect.new(0.0, 0.0, 25.0, 40.0), no_clip,
+        6, 5, BODY_SIZE_PT, ui.FACE_REGULAR, flags, 0, 0, 0, 255,
+    )
+    let m_post = locale_marker_run(11, 2, 15, 2)
+    let r_post = text_run(
+        ui.Rect.new(0.0, 0.0, 80.0, 20.0), no_clip,
+        11, 2, BODY_SIZE_PT, ui.FACE_REGULAR, flags, 0, 0, 0, 255,
+    )
+    let out: Vec<TextRun> = []
+    let frame_bytes: Vec<u8> = []
+    provide { HostTextProbe.Scripted } {
+        // No expansion keeps the fast path untouched when only a marker and fitting run exist.
+        assert !expand_frame_runs_with(
+            host, [m_post, r_post], buf, [], 400.0, 8, true, mut out, mut frame_bytes,
+        )
+        // Prefix, wrapped, ellipsized (retargeted in place), and post-expansion markers survive.
+        let input = [m_pre, r_ell, m_wrap, r_wrap, m_post, r_post]
+        assert expand_frame_runs_with(
+            host, input, buf, [], 400.0, 16, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 7
+        assert frame_bytes.len() == 21
+        assert locale_marker_span(out[0], frame_bytes.len()) == .Some((17u64, 4u64, 13u32, 2u32))
+        assert out[1].byte_off == 17
+        assert out[1].byte_len == 4
+        assert locale_marker_span(out[2], frame_bytes.len()) == .Some((6u64, 5u64, 13u32, 2u32))
+        assert out[3].byte_off == 6
+        assert out[4].byte_off == 9
+        assert locale_marker_span(out[5], frame_bytes.len()) == .Some((11u64, 2u64, 15u32, 2u32))
+        assert out[6].byte_off == 11
+
+        // In-place retarget fits inside max_runs == 2, and max_runs == 1 never overflows.
+        assert expand_frame_runs_with(
+            host, [m_pre, r_ell], buf, [], 400.0, 2, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 2
+        assert locale_marker_span(out[0], frame_bytes.len()) == .Some((17u64, 4u64, 13u32, 2u32))
+        assert expand_frame_runs_with(
+            host, [m_pre, r_ell], buf, [], 400.0, 1, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+
+        // Chunked ellipsis (a + dots = 40 > max_run_dp 30) still retargets one covering marker.
+        assert expand_frame_runs_with(
+            host, [m_pre, r_ell], buf, [], 30.0, 4, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 3
+        assert locale_marker_span(out[0], frame_bytes.len()) == .Some((17u64, 4u64, 13u32, 2u32))
+        assert out[1].byte_off == 17
+        assert out[2].byte_off == 18
+
+        // Dots-only ellipsis (adv 10 > room 5, dot_w 30 <= max_run_dp 35 < adv + dot_w 40)
+        // stays a single unchunked run, keeping right alignment and the full 35 pt rect width.
+        let r_dots = text_run(
+            ui.Rect.new(0.0, 0.0, 35.0, 20.0), no_clip,
+            0, 4, BODY_SIZE_PT, ui.FACE_REGULAR, flags | 2u8, 0, 0, 0, 255,
+        )
+        assert expand_frame_runs_with(
+            host, [r_dots], b"abcd", [], 35.0, 4, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_len == 3
+        assert out[0].align == (flags | 2u8)
+        assert std.simd.f32x4.to_array(out[0].rect)[2] == 35.0
     }
 }
 

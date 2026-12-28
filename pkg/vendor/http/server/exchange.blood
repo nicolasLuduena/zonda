@@ -66,12 +66,34 @@ pub struct RequestMeta {
     pub route_id: u32 = NO_ROUTE,
     pub match_status: u16 = 0u16,
     pub body_plan: BodyPlan = BodyPlan.Buffer {},
-    pub trace: Option<TraceContext> = Option<TraceContext>.None,
+    pub trace: Option<std.log.SpanContext> = .None,
     pub cancelled: bool = false,
 }
 
-/// Builds a [[RequestMeta]] from a routed [[Request]], parsing the first `traceparent` header with
-/// [[TraceContext.parse]] and snapshotting `std.tasks.scope_cancelled()`.
+priv fn single_traceparent(req: Request) -> Option<std.log.SpanContext> {
+    let rx: [u8] = req.rx.view_of()
+    let lines: std.bytes.Span = req.head.headers
+    let start: u64 = lines.off.to_u64()
+    let len: u64 = lines.len.to_u64()
+    if start + len > rx.len() { return .None }
+    // Slice to 0..len so every header_in offset stays within u32 even if rx exceeds 4 GiB.
+    let headers: [u8] = rx[start..start + len]
+    let val = http.header_in(headers, std.bytes.Span { off: 0, len: lines.len }, "traceparent") ?? return .None
+    let v_off: u64 = val.off.to_u64()
+    let v_end: u64 = v_off + val.len.to_u64()
+    if v_end > len { return .None }
+    let next: u64 = http.line_end_of(headers, v_end, len) + 2
+    if next < len {
+        let rest = std.bytes.Span { off: next.to_u32(), len: (len - next).to_u32() }
+        if (try http.header_in(headers, rest, "traceparent")) is .Ok { return .None }
+    }
+    std.log.SpanContext.parse_traceparent(headers[v_off..v_end])
+}
+
+/// Builds a [[RequestMeta]] from a routed [[Request]], parsing a single `traceparent` header with
+/// [[std.log.SpanContext.parse_traceparent]] (setting `trace` to `.None` when absent, malformed,
+/// or duplicated per W3C Trace Context §3.2 and RFC 9110 §5.3) and snapshotting
+/// `std.tasks.scope_cancelled()`.
 pub fn RequestMeta.from_request(
     req: Request,
     conn_id: ConnId,
@@ -79,10 +101,6 @@ pub fn RequestMeta.from_request(
     start_ns: u64,
     body_plan: BodyPlan,
 ) -> RequestMeta {
-    let trace: Option<TraceContext> = match req.header("traceparent") {
-        .Some(raw) => TraceContext.parse(raw),
-        .None => Option<TraceContext>.None,
-    }
     RequestMeta {
         request_id,
         start_ns,
@@ -90,7 +108,7 @@ pub fn RequestMeta.from_request(
         route_id: req.route_id,
         match_status: req.match_status,
         body_plan,
-        trace,
+        trace: single_traceparent(req),
         cancelled: std.tasks.scope_cancelled(),
     }
 }
@@ -360,7 +378,8 @@ priv fn exchange_head_closes(headers: ClientHeaders) -> bool {
 }
 
 /// Runs [[Exchange.on_send]] over the head of `res` and serializes the whole reply into `tx`, saying
-/// `Connection: close` when `close` is set or the hook asked for it. An interim status writes nothing
+/// `Connection: close` when `conn` is `.Close` or the hook asked for it (or `Connection: keep-alive`
+/// when `conn` is `.KeepAlive`). An interim status writes nothing
 /// unless `allow_interim`. Under `head_only`, preserves the declared `Content-Length` of
 /// [[Body.SizedEmpty]]; when `!head_only` for a final status with a representation, a non-zero
 /// `Body.SizedEmpty` fails closed with `500 Internal Server Error` and `Content-Length: 0` before
@@ -372,7 +391,7 @@ priv fn exchange_write_reply(
     meta: RequestMeta,
     move res: Response,
     date: [u8],
-    close: bool,
+    conn: ConnHeader,
     head_only: bool,
     allow_interim: bool,
     mut tx: std.bytes.Bytes,
@@ -387,13 +406,19 @@ priv fn exchange_write_reply(
     if !interim || allow_interim {
         let send_body: bool = !head_only
         let has_repr: bool = has_representation(status)
-        let closes: bool = !interim && (close || exchange_head_closes(headers))
+        let wire_conn: ConnHeader = if interim {
+            .Omit
+        } else if conn is .Close || exchange_head_closes(headers) {
+            .Close
+        } else {
+            conn
+        }
         let mismatch: bool = send_body && has_repr && (match body {
             Body.SizedEmpty(n) => n > 0u64,
             _ => false,
         })
         if mismatch {
-            write_internal_error_empty(mut tx, date, closes)
+            write_internal_error_empty(mut tx, date, wire_conn)
         } else {
             let default_ct = needs_default_content_type(status, body)
             let declared_len: u64 = body.len()
@@ -406,7 +431,7 @@ priv fn exchange_write_reply(
             if !saw_ct && default_ct {
                 tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
             }
-            finish_known_response_len(mut tx, status, closes, raw_body, declared_len, send_body)
+            finish_known_response_len(mut tx, status, wire_conn, raw_body, declared_len, send_body)
         }
     }
     client_headers_zeroize(mut headers)
@@ -651,7 +676,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                 Option.Some(false)
             },
             ExchangeHeadVerdict.Reply(answer) => {
-                exchange_write_reply(meta, move answer, date, true, head_only, false, mut tx)
+                exchange_write_reply(meta, move answer, date, .Close, head_only, false, mut tx)
                 Exchange.on_close(meta, StreamCloseReason.Closed)
                 Option.None
             },
@@ -725,7 +750,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                     req.pattern = move bp
                     req.rx = move brx
                     let resp: Response = Overloaded.to_response(overloaded)
-                    exchange_write_reply(meta, move resp, date, close, head_only, true, mut tx)
+                    exchange_write_reply(meta, move resp, date, conn_header_for(close, minor), head_only, true, mut tx)
                     Exchange.on_close(meta, StreamCloseReason.Overflow)
                     return StreamAction.Respond
                 },
@@ -733,7 +758,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
         }
         match Exchange.handle(meta, mut req, completed) {
             Outcome.Reply(answer) => {
-                exchange_write_reply(meta, move answer, date, close, head_only, true, mut tx)
+                exchange_write_reply(meta, move answer, date, conn_header_for(close, minor), head_only, true, mut tx)
                 Exchange.on_close(meta, StreamCloseReason.Closed)
                 StreamAction.Respond
             },
@@ -754,7 +779,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                     // DetachedConn carries a raw fd without TLS session keys; fail closed until
                     // Exchange.on_upgrade transfers a linear Duplex.
                     client_headers_zeroize(mut head.headers)
-                    exchange_write_reply(meta, Response.status(501u16), date, true, head_only, true, mut tx)
+                    exchange_write_reply(meta, Response.status(501u16), date, .Close, head_only, true, mut tx)
                     Exchange.on_close(meta, StreamCloseReason.Closed)
                     return StreamAction.Respond
                 }
@@ -857,12 +882,12 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                         })
                         return StreamAction.StartSse { config: exchange_pull_stream_config() }
                     }
-                    exchange_write_reply(meta, Response.status(503u16), date, close, head_only, true, mut tx)
+                    exchange_write_reply(meta, Response.status(503u16), date, conn_header_for(close, minor), head_only, true, mut tx)
                     Exchange.on_close(meta, StreamCloseReason.Overflow)
                     return StreamAction.Respond
                 }
                 client_request_zeroize(mut upstream)
-                exchange_write_reply(meta, Response.status(501u16), date, true, head_only, true, mut tx)
+                exchange_write_reply(meta, Response.status(501u16), date, .Close, head_only, true, mut tx)
                 Exchange.on_close(meta, StreamCloseReason.Closed)
                 StreamAction.Respond
             },
@@ -982,7 +1007,8 @@ priv enum StreamEnd { Open, Close }
 /// which trap on a mismatched adapter reply):
 /// - `IsAlive`, `IsPaused`, `UpdateConfig`, `Close` -> [[StreamReply.Flag]]
 /// - `Queued` -> [[StreamReply.Queued]]
-/// - `PushPull`, `PushHead`, `FinishWorkerKeepalive` -> [[StreamReply.Push]]
+/// - `PushPull` -> [[StreamReply.Push]] or [[StreamReply.PushAsync]] (unstalled async `SEND`)
+/// - `PushHead`, `FinishWorkerKeepalive` -> [[StreamReply.Push]]
 @derive(Copy)
 priv enum StreamOp {
     IsAlive(ConnId)
@@ -1000,13 +1026,15 @@ priv enum StreamReply {
     Flag(bool)
     Queued(Option<u64>)
     Push(SsePush)
+    /// Unstalled async `SEND` in flight (or staged behind it); `queued` is total unsent bytes.
+    PushAsync { queued: u64 }
 }
 
 /// Unwraps [[StreamReply.Flag]]; traps if a [[StreamOp]] adapter returned a mismatched variant.
 priv fn expect_stream_flag(reply: StreamReply) -> bool {
     match reply {
         .Flag(v) => v
-        .Queued(_) | .Push(_) => {
+        .Queued(_) | .Push(_) | .PushAsync { .. } => {
             assert false
             false
         }
@@ -1017,17 +1045,19 @@ priv fn expect_stream_flag(reply: StreamReply) -> bool {
 priv fn expect_stream_queued(reply: StreamReply) -> Option<u64> {
     match reply {
         .Queued(v) => v
-        .Flag(_) | .Push(_) => {
+        .Flag(_) | .Push(_) | .PushAsync { .. } => {
             assert false
             .None
         }
     }
 }
 
-/// Unwraps [[StreamReply.Push]]; traps if a [[StreamOp]] adapter returned a mismatched variant.
+/// Unwraps [[StreamReply.Push]] (treating [[StreamReply.PushAsync]] as [[SsePush.Queued]]); traps
+/// if a [[StreamOp]] adapter returned a mismatched variant.
 priv fn expect_stream_push(reply: StreamReply) -> SsePush {
     match reply {
         .Push(v) => v
+        .PushAsync { .. } => .Queued
         .Flag(_) | .Queued(_) => {
             assert false
             .Closed
@@ -1105,6 +1135,7 @@ priv fn pump_exchange_pulls_with(
         }
         let stopped: bool = false
         let removed: bool = false
+        let async_pending: bool = false
         let empty_pulls: u64 = act.empty_pulls
         for _step in 0u64..EXCHANGE_PULL_TURN_STEPS {
             chunk.clear()
@@ -1113,16 +1144,31 @@ priv fn pump_exchange_pulls_with(
                     if chunk.len() > 0u64 {
                         empty_pulls = 0u64
                         exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, false)
-                        match expect_stream_push(host(.PushPull { id: act.id, finish: .Open }, frame.view_of())) {
-                            .Sent => queued = 0u64
-                            .Queued => {
-                                queued = expect_stream_queued(host(.Queued(act.id), b"")) ?? EXCHANGE_PULL_MAX_QUEUE_BYTES
+                        match host(.PushPull { id: act.id, finish: .Open }, frame.view_of()) {
+                            .Push(.Sent) => {
+                                queued = 0u64
+                                async_pending = false
+                            }
+                            .PushAsync { queued: q } => {
+                                queued = q
+                                async_pending = true
+                                if queued >= EXCHANGE_PULL_HIGH_WATER {
+                                    stopped = true
+                                    break
+                                }
+                            }
+                            .Push(.Queued) => {
                                 stopped = true
                                 break
                             }
-                            .Overflow | .Stale | .Closed => {
+                            .Push(.Overflow) | .Push(.Stale) | .Push(.Closed) => {
                                 exchange_remove_pull(session, raw_id)
                                 removed = true
+                                stopped = true
+                                break
+                            }
+                            .Flag(_) | .Queued(_) => {
+                                assert false
                                 stopped = true
                                 break
                             }
@@ -1177,7 +1223,7 @@ priv fn pump_exchange_pulls_with(
                 }
             })
         }
-        if !stopped && queued < EXCHANGE_PULL_HIGH_WATER && expect_stream_flag(host(.IsAlive(act.id), b"")) {
+        if !stopped && !async_pending && queued < EXCHANGE_PULL_HIGH_WATER && expect_stream_flag(host(.IsAlive(act.id), b"")) {
             has_more = true
         }
     }
@@ -1222,12 +1268,12 @@ priv fn exchange_push_worker_reply(
 ) needs { Exchange, SseHub } {
     let can_keep = keep is .Allow && drain_state is .Serving && expect_stream_flag(host(.IsPaused(act.id), b""))
     buf.clear()
-    exchange_write_reply(act.meta, move res, now.date, !can_keep, act.head_only, false, mut buf)
+    exchange_write_reply(act.meta, move res, now.date, conn_header_for(!can_keep, act.minor), act.head_only, false, mut buf)
     if buf.len() == 0u64 {
         let _ = expect_stream_flag(host(.Close { id: act.id, reason: .IoError }, b""))
         return
     }
-    let keep_now = can_keep && !answer_closes(buf, 0u64, act.head_only) && !answer_is_101(buf, 0u64)
+    let keep_now = can_keep && !answer_closes(buf, 0u64, act.head_only, act.minor) && !answer_is_101(buf, 0u64)
     if !keep_now {
         let _ = expect_stream_push(host(.PushPull { id: act.id, finish: .Close }, buf.view_of()))
         return
@@ -1673,7 +1719,7 @@ priv fn pump_exchange_pipes_core<T: Transport>(
                 exchange_remove_pipe(session, conn.raw())
                 if !r.is_stream_alive(conn) { continue }
                 buf.clear()
-                exchange_write_reply(meta, Response.status(status), now.date, true, head_only, false, mut buf)
+                exchange_write_reply(meta, Response.status(status), now.date, .Close, head_only, false, mut buf)
                 if buf.len() == 0u64 {
                     let _ = close_stream_reason_core(mut r, mut t, conn, StreamCloseReason.IoError)
                 } else {

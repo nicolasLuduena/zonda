@@ -283,6 +283,10 @@ priv fn collect_index_node_chains(p: Pager, t: Ticket, id: PageId, n: Node, mut 
 /// reachable node and overflow page in `p.work` to reject cycles, duplicate
 /// edges, bounds errors, and excessive depth before any page is mutated.
 priv fn validate_index_clear(mut p: Pager, spec: TreeSpec, mut claims: Claims, max_pages: u64, ov_cap: u64) needs { std.sys.Fs } fails { Error } {
+    let trunk = header(p).freelist_trunk
+    if trunk != 0 {
+        claim_index_clear_page(mut p.work, mut claims, max_pages, sp_ref(p, trunk)?)?
+    }
     claim_index_clear_page(mut p.work, mut claims, max_pages, spec.root)?
     let frames: Vec<IndexClearFrame> = []
     let chains: Vec<(PageId, u64)> = []
@@ -395,6 +399,8 @@ priv fn clear_index_cells(mut p: Pager, spec: TreeSpec) needs { std.sys.Fs } fai
     require_edit(p)?
     if node_table_tree(spec.kind) || spec.root.raw < 2 { fail Error.Corrupt }
     let _ = sp_ref(p, spec.root.raw)?
+    let trunk = header(p).freelist_trunk
+    if trunk != 0 && sp_ref(p, trunk)? == spec.root { fail Error.Corrupt }
     let root_node = tr_node(mut p, spec, .Current, spec.root)?
     if root_node.kind is .IndexLeaf && root_node.count == 0 { return }
     let pages = page_count(p)
@@ -445,10 +451,10 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
             if !on { clear_debt(mut s.rules.log)? }
             s.rules.defer_all = on
         }
-        .TrustedSchema => pragma_output(op, [.Int(if s.trusted_schema { 1 } else { 0 })], labels, mut out)?,
+        .TrustedSchema => pragma_output(op, [.Int(if s.pager.trusted_schema { 1 } else { 0 })], labels, mut out)?,
         .SetTrustedSchema(on) => {
             tick_semantics(mut s)?
-            s.trusted_schema = on
+            s.pager.trusted_schema = on
         }
         .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList => {
             foreign_report(mut s, op, labels, mut out)?
@@ -702,8 +708,12 @@ priv fn ss_text(s: str) -> OwnedVal {
     .Text(v)
 }
 
-/// Append one sqlite_schema row after the current largest rowid.
-priv fn ss_schema_row(mut p: Pager, cat: Catalog, kind: str, name: str, table: str, root: PageId, sql: str, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+/// Append one sqlite_schema row after the current largest rowid and return its
+/// rowid and buffered-record byte charge.
+priv fn ss_schema_row(
+    mut p: Pager, cat: Catalog, kind: str, name: str, table: str, root: PageId, sql: str,
+    mut work: StatementWork, mut tmp: TreeWork,
+) -> SchemaRowPos needs { std.sys.Fs } fails { Error } {
     let spec = cat.trees[0]
     let c = open_cursor(p, spec, .Current, .Desc)
     let last: i64 = match first(mut p, spec, mut c)? {
@@ -711,10 +721,13 @@ priv fn ss_schema_row(mut p: Pager, cat: Catalog, kind: str, name: str, table: s
         .None => 0
     }
     if last == std.i64.MAX { fail Error.ResourceLimit }
+    let rowid = last + 1
     let text: OwnedVal = if sql.len == 0 { .Null } else { ss_text(sql) }
     let vals: Vec<OwnedVal> = [ss_text(kind), ss_text(name), ss_text(table), .Int(root.raw.to_i64()), text]
-    put_record(vals.view_of(), last + 1, [], mut work.val_buf.bytes)?
-    change_cell(mut p, spec, .Add(.Rowid(last + 1), work.val_buf.bytes.view_of()), mut tmp)?
+    put_record(vals.view_of(), rowid, [], mut work.val_buf.bytes)?
+    let bytes = work.val_buf.bytes.len() + 128
+    change_cell(mut p, spec, .Add(.Rowid(rowid), work.val_buf.bytes.view_of()), mut tmp)?
+    SchemaRowPos { rowid, bytes }
 }
 
 /// Remove every sqlite_schema row naming one of names (by name, field 1).
@@ -1021,7 +1034,7 @@ priv fn eval_col_default(t: Table, rules: Rules, defaults: [OwnedVal], col: u64,
 /// and names, never a later lookup by unqualified text before a write.
 priv enum SchemaEdit {
     NoChange,
-    CreateTable(WriteDef),
+    CreateTable { def: WriteDef, untrusted_check: bool },
     CreateIndex(DbIndex),
     CreateFts(FtsTable),
     Delta(SchemaDelta),

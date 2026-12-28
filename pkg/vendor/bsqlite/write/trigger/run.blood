@@ -6,7 +6,7 @@ priv const TRIG_DIRECT_CELL_LIMIT: u64 = 65_536
 /// A suspended trigger command owns detached rows (INSERT) or detached
 /// primary keys (UPDATE, DELETE), or whole OLD images for a view. Child
 /// edits can spill but must release that suffix before this command advances.
-priv struct TriggerCursor { priv rows: Spool, priv floor: u64, priv retained: u64 }
+priv struct TriggerCursor { priv rows: Spool, priv floor: u64, priv retained: u64, priv sql: SqlState }
 priv enum TriggerStepFlow { Complete, Submit(EventFrame, Option<ConflictPolicy>), Raise(RaiseAction) }
 
 @inline
@@ -389,7 +389,7 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
     }
     let retained = spool_retained(rows)
     charge(mut budget.bytes, retained)?
-    TriggerCursor { rows, floor, retained }
+    TriggerCursor { rows, floor, retained, sql: live_sql(p) }
 }
 
 priv fn table_has_expr_default(t: Table, rules: Rules) -> bool {
@@ -470,12 +470,20 @@ priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, step: Trigg
             let id = if key is .Rowid(n) { n } else { 0i64 }
             let defaults = trigger_table_defaults(t, p.sql.now_ns)?
             mu_decode(primary, t, defaults.view_of(), id, mut e.decode)?
-        } else if dest is .Virtual(_) { virtual_image(e.row.view_of())? }
+        } else if dest is .Virtual(vid) {
+            let img = virtual_image(e.row.view_of())?
+            if step.verb == .Delete { img } else {
+                let .Some(full) = virtual_load_row(mut p, cat, vid, img.id, mut e.decode)? else { continue }
+                full
+            }
+        }
         else { view_image(t, e.row.view_of())? }
         let change: RowChange = if step.verb == .Delete { .Delete(move old) } else {
             let q = step.arena.clone()
             specialize_write(mut q, t, values)?
-            let next = assign_terms(t, q, step.targets.view_of(), old, true, mut e.result, live_sql(p))?
+            // Virtual-table UPDATE reads the command-start last_insert_rowid() on every row.
+            let (rowid_mode, sql) = if dest is .Virtual { (RowidMode.StrictInt, cursor.sql) } else { (RowidMode.Table, live_sql(p)) }
+            let next = assign_terms(t, q, step.targets.view_of(), old, true, rowid_mode, mut e.result, sql)?
             if dest is .View { record_budget(next.vals.view_of(), 0, [])? }
             .Update(move old, move next)
         }

@@ -851,6 +851,36 @@ priv fn WsClient.poison(mut c: WsClient) {
     c.tx_at = 0u32
 }
 
+priv fn ws_check_upgrade_head(
+    head_buf: [u8],
+    span: http.ReplyHeadSpan,
+    expected_accept: [u8],
+    offered_protocol: Option<str>,
+) -> Option<str> fails { WsError } {
+    if span.minor != 1u8 {
+        fail WsError.BadUpgrade { status: span.status, why: "expected HTTP/1.1" }
+    }
+    if span.status != 101u16 {
+        fail WsError.BadUpgrade { status: span.status, why: "expected HTTP 101 Switching Protocols" }
+    }
+    ws_validate_upgrade_headers(head_buf, span.head_start, span.head_end, expected_accept, offered_protocol)?
+}
+
+@cold
+priv fn ws_parse_upgrade_folded(
+    head_slice: [u8],
+    first_at: u64,
+    expected_accept: [u8],
+    offered_protocol: Option<str>,
+) -> Option<str> fails { WsError } {
+    let tmp = std.bytes.Bytes.new()
+    defer tmp.zeroize()
+    let (span, _) = unfold_reply_head_span(head_slice, true, first_at, mut tmp) catch {
+        http.BadReply { .. } => fail WsError.BadUpgrade { status: 0u16, why: "malformed HTTP upgrade response" },
+    }
+    ws_check_upgrade_head(tmp.view_of(), span, expected_accept, offered_protocol)?
+}
+
 priv fn WsClient.step_handshake_slice(
     mut c: WsClient,
     avail: [u8],
@@ -877,35 +907,15 @@ priv fn WsClient.step_handshake_slice(
         return (WsStep.NeedMore, 0u64)
     }
     let head_slice: [u8] = avail[0u64..head_bytes]
-    let span_res: Result<http.ReplyHeadSpan, WsError> = try {
-        Result<http.ReplyHeadSpan, WsError>.Ok(http.parse_reply_head_span(head_slice, true)?)
-    } catch {
-        http.BadReply { .. } => Result<http.ReplyHeadSpan, WsError>.Err(
-            WsError.BadUpgrade { status: 0u16, why: "malformed HTTP upgrade response" },
-        ),
-    }
-    let span: http.ReplyHeadSpan = match span_res {
-        .Ok(v) => v,
-        .Err(err) => {
-            c.abort_closed()
-            fail err
-        },
-    }
-    if span.minor != 1u8 {
-        c.abort_closed()
-        fail WsError.BadUpgrade { status: span.status, why: "expected HTTP/1.1" }
-    }
-    if span.status != 101u16 {
-        c.abort_closed()
-        fail WsError.BadUpgrade { status: span.status, why: "expected HTTP 101 Switching Protocols" }
-    }
     let expected_accept: [u8; 28] = c.cold[0].expected_accept
     let negotiated_res: Result<Option<str>, WsError> = try {
-        Result<Option<str>, WsError>.Ok(
-            ws_validate_upgrade_headers(head_slice, span.head_start, span.head_end, expected_accept, c.cold[0].offered_protocol)?,
-        )
+        let proto = match (try http.parse_reply_head_span(head_slice, true)) {
+            .Ok(span) => ws_check_upgrade_head(head_slice, span, expected_accept, c.cold[0].offered_protocol)?,
+            .Err(http.BadReply { at }) => ws_parse_upgrade_folded(head_slice, at, expected_accept, c.cold[0].offered_protocol)?,
+        }
+        .Ok(proto)
     } catch {
-        err => Result<Option<str>, WsError>.Err(err),
+        err => .Err(err),
     }
     let negotiated: Option<str> = match negotiated_res {
         .Ok(v) => v,
@@ -920,7 +930,8 @@ priv fn WsClient.step_handshake_slice(
     c.phase = WS_PHASE_OPEN
     c.maybe_drop_cold()
     events.push(WsEvent.Opened { protocol: negotiated })
-    (WsStep.Continue, span.body_start)
+    // Advance by the original wire length so obs-fold shortening never re-reads header bytes as a frame.
+    (WsStep.Continue, head_bytes)
 }
 
 priv fn WsClient.step_frame_slice(

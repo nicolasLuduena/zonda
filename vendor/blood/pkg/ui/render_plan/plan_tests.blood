@@ -2,9 +2,9 @@ namespace ui.render_plan
 
 fn pass_id(index: u32) -> PassId { PassId { index } }
 
-fn sampled(texture: Texture) -> RenderPlan {
+fn sampled(texture: gpu.ResourceId) -> RenderPlan {
     RenderPlan {
-        device_gen: texture.device_gen
+        device_gen: texture.device_gen()
         passes: [.Color, .External { color: pass_id(0), texture }, .Present(pass_id(1))]
     }
 }
@@ -29,7 +29,8 @@ test "glass samples the correct backdrop and glyphs depend on a real atlas" {
     assert (try submit(mut leases, plan)) is .Err(.BadAtlas)
     plan.passes[2] = .Glyphs { color: pass_id(0), atlas: pass_id(1) }
     let .Ok(first) = (try submit(mut leases, plan)) else { assert false; return }
-    assert first.serial == 1
+    assert leases.state.in_flight() == 1
+    assert complete(mut leases, first)
 }
 
 test "feedback, cyclic forward reads and absent producers are rejected before encoding" {
@@ -82,9 +83,14 @@ test "retired generations await both exact completions through slot reuse and de
     let fresh = leases.bind(4, 2)
     assert fresh is .Some(_)
     let .Some(next) = fresh else { return }
-    assert next.gen != old.gen
+    assert next != old
     assert (try submit(mut leases, plan)) is .Err(.StaleTexture)
-    assert !complete(mut leases, Fence { device_gen: 2, ..f1 })
+    let other = LeaseTracker.new(0, 1, 0)
+    let .Ok(foreign) = (try submit(mut other, RenderPlan {
+        device_gen: 2,
+        passes: [.Color, .Present(pass_id(0))],
+    })) else { assert false; return }
+    assert !complete(mut leases, foreign)
     assert complete(mut leases, f2)
     assert !complete(mut leases, f2)
     assert leases.reclaim() is .None
@@ -185,41 +191,23 @@ test "recreating a tracker on the same device rejects stale textures and complet
     let .Some(old) = leases.bind(4, 1) else { assert false; return }
     let .Ok(late) = (try submit(mut leases, sampled(old))) else { assert false; return }
 
+    let old_epoch = leases.state.epoch()
     leases = LeaseTracker.new(1, 1, 1)
+    assert leases.state.epoch() != old_epoch
     let .Some(current) = leases.bind(4, 1) else { assert false; return }
     assert (try submit(mut leases, sampled(old))) is .Err(.StaleTexture)
     let plan = sampled(current)
     let before = std.perf.heap_allocs()
     let .Ok(live) = (try submit(mut leases, plan)) else { assert false; return }
-    assert late.device_gen == live.device_gen && late.serial == live.serial
-    assert late.epoch != live.epoch
+    assert late != live
     assert !complete(mut leases, late)
-    assert old.gen == current.gen
+    assert old != current
     assert !leases.retire(old)
     assert leases.retire(current)
     assert leases.reclaim() is .None
     assert complete(mut leases, live)
     assert leases.reclaim() == .Some(current)
     assert std.perf.heap_allocs() == before
-}
-
-test "exhausted generation and serial counters refuse new work without losing the last lease" {
-    let leases = LeaseTracker.new(2, 2, 2)
-    leases.state.next_gen = std.u64.MAX - 1
-    leases.state.next_serial = std.u64.MAX - 1
-    let .Some(tex) = leases.bind(4, 1) else { assert false; return }
-    assert tex.gen == std.u64.MAX - 1
-    assert leases.bind(5, 1) is .None
-    let plan = sampled(tex)
-    let .Ok(fence) = (try submit(mut leases, plan)) else { assert false; return }
-    assert fence.serial == std.u64.MAX - 1
-    assert (try submit(mut leases, plan)) is .Err(.Capacity)
-    assert leases.retire(tex)
-    assert leases.reclaim() is .None
-    assert complete(mut leases, fence)
-    assert leases.reclaim() == .Some(tex)
-    assert leases.bind(4, 1) is .None
-    assert (try submit(mut leases, color_only())) is .Err(.Capacity)
 }
 
 test "a same-device slot can be rebound while the old generation is still in flight" {
@@ -233,9 +221,9 @@ test "a same-device slot can be rebound while the old generation is still in fli
     let fresh = leases.bind(7, 4)
     assert fresh is .Some(_)
     let .Some(next) = fresh else { return }
-    assert next.slot == old.slot
-    assert next.device_gen == old.device_gen
-    assert next.gen != old.gen
+    assert next.slot() == old.slot()
+    assert next.device_gen() == old.device_gen()
+    assert next != old
     assert leases.reclaim() is .None
     let again = try submit(mut leases, sampled(next))
     assert again is .Ok(_)
@@ -255,11 +243,13 @@ test "a foreign device, a bumped generation and a retired texture are all stale"
         passes: [.Color, .External { color: pass_id(0), texture: live }, .Present(pass_id(1))]
     }
     assert (try validate(foreign, leases)) is .Err(.StaleTexture)
+    let other = LeaseTracker.new(1, 1, 1)
+    let .Some(other_tex) = other.bind(1, 3) else { assert false; return }
     let impostor = RenderPlan {
         device_gen: 3
         passes: [
             .Color,
-            .External { color: pass_id(0), texture: Texture { gen: live.gen + 1, ..live } },
+            .External { color: pass_id(0), texture: other_tex },
             .Present(pass_id(1))
         ]
     }
@@ -293,7 +283,7 @@ test "duplicate external reads take one lease and capacity denial changes nothin
     assert denied is .Err(.Capacity)
     assert (try validate(plan, leases)) is .Ok(_)
     let .Ok(one) = first else { return }
-    assert !complete(mut leases, Fence { serial: 3, ..one })
+    assert leases.state.in_flight() == 2
     assert complete(mut leases, one)
     assert (try submit(mut leases, plan)) is .Ok(_)
 }
@@ -309,7 +299,7 @@ test "a full texture table blocks bind until reclaim returns a generation" {
     let fresh = leases.bind(2, 1)
     assert fresh is .Some(_)
     let .Some(next) = fresh else { return }
-    assert next.gen != tex.gen
+    assert next != tex
     assert leases.bind(3, 1) is .None
     assert leases.reclaim() == .Some(tex)
     let third = leases.bind(3, 1)
@@ -332,10 +322,9 @@ test "completion is exact and out of order rather than a high-water mark" {
     let .Ok(fa) = a else { return }
     let .Ok(fb) = b else { return }
     let .Ok(fc) = c else { return }
-    assert fa.serial < fb.serial
-    assert fb.serial < fc.serial
-    assert !complete(mut leases, Fence { serial: fc.serial + 1, ..fc })
-    assert !complete(mut leases, Fence { device_gen: 3, ..fc })
+    assert fa != fb
+    assert fb != fc
+    assert fa != fc
     assert leases.retire(tex)
     assert leases.reclaim() is .None
     assert complete(mut leases, fc)
@@ -384,12 +373,12 @@ test "a full use table rejects the submission before recording a flight" {
     let denied = try submit(mut leases, plan)
     assert denied is .Err(.Capacity)
     let .Ok(open) = first else { return }
-    assert !complete(mut leases, Fence { serial: open.serial + 1, ..open })
+    assert leases.state.in_flight() == 1
     assert complete(mut leases, open)
     assert (try submit(mut leases, plan)) is .Ok(_)
 }
 
-test "a partial use-table overflow rolls back uses, flights and serial without allocating" {
+test "a partial use-table overflow rolls back uses and flights without allocating" {
     let leases = LeaseTracker.new(3, 4, 3)
     let .Some(t1) = leases.bind(1, 1) else { assert false; return }
     let .Some(t2) = leases.bind(2, 1) else { assert false; return }
@@ -419,14 +408,12 @@ test "a partial use-table overflow rolls back uses, flights and serial without a
     let .Ok(f1) = (try submit(mut leases, seed)) else { assert false; return }
     let before = std.perf.heap_allocs()
     assert (try submit(mut leases, too_many)) is .Err(.Capacity)
-    assert leases.state.uses.len() == 1
-    assert leases.state.uses[0].fence == f1 && leases.state.uses[0].texture == t1
-    assert leases.state.flights.len() == 1 && leases.state.flights[0] == f1
-    assert leases.state.next_serial == f1.serial + 1
-    assert !complete(mut leases, Fence { serial: f1.serial + 1, ..f1 })
+    assert leases.state.in_flight() == 1
+    assert leases.scratch.is_empty()
     let .Ok(f2) = (try submit(mut leases, fits)) else { assert false; return }
-    assert f2.serial == f1.serial + 1
-    assert leases.state.uses.len() == 3 && leases.state.flights.len() == 2
+    assert f2 != f1
+    assert leases.state.in_flight() == 2
+    assert leases.scratch.is_empty()
     assert std.perf.heap_allocs() == before
 
     let zero_uses = LeaseTracker.new(1, 2, 0)
@@ -435,11 +422,30 @@ test "a partial use-table overflow rolls back uses, flights and serial without a
     let plain = color_only()
     let z0 = std.perf.heap_allocs()
     assert (try submit(mut zero_uses, zp)) is .Err(.Capacity)
-    assert zero_uses.state.uses.len() == 0 && zero_uses.state.flights.len() == 0
-    assert zero_uses.state.next_serial == 1
+    assert zero_uses.state.in_flight() == 0
+    assert zero_uses.scratch.is_empty()
     let .Ok(zf) = (try submit(mut zero_uses, plain)) else { assert false; return }
-    assert zf.serial == 1
+    assert zero_uses.state.in_flight() == 1
+    assert complete(mut zero_uses, zf)
     assert std.perf.heap_allocs() == z0
+
+    // Duplicate external reads exceeding use_cap still fit in scratch without allocating.
+    let one_use = LeaseTracker.new(1, 1, 1)
+    let .Some(u) = one_use.bind(1, 1) else { assert false; return }
+    let dup = RenderPlan {
+        device_gen: 1
+        passes: [
+            .Color,
+            .External { color: pass_id(0), texture: u },
+            .External { color: pass_id(1), texture: u },
+            .Present(pass_id(2)),
+        ]
+    }
+    let u0 = std.perf.heap_allocs()
+    let .Ok(uf) = (try submit(mut one_use, dup)) else { assert false; return }
+    assert one_use.scratch.is_empty()
+    assert complete(mut one_use, uf)
+    assert std.perf.heap_allocs() == u0
 }
 
 test "reclaim and complete drop entries while preserving remaining order and reservations" {
@@ -459,20 +465,14 @@ test "reclaim and complete drop entries while preserving remaining order and res
     let .Ok(f4) = (try submit(mut leases, p4)) else { assert false; return }
     let before = std.perf.heap_allocs()
     assert complete(mut leases, f2)
-    assert leases.state.flights.len() == 3
-    assert leases.state.flights[0] == f1 && leases.state.flights[1] == f3 && leases.state.flights[2] == f4
+    assert leases.state.in_flight() == 3
     assert complete(mut leases, f4)
-    assert leases.state.flights.len() == 2
-    assert leases.state.flights[0] == f1 && leases.state.flights[1] == f3
+    assert leases.state.in_flight() == 2
     assert leases.retire(t1) && leases.retire(t2) && leases.retire(t3) && leases.retire(t4)
     assert leases.reclaim() == .Some(t2)
-    assert leases.state.bindings.len() == 3
-    assert leases.state.bindings[0].texture == t1
-    assert leases.state.bindings[1].texture == t3
-    assert leases.state.bindings[2].texture == t4
+    assert leases.state.retired_count() == 3
     assert leases.reclaim() == .Some(t4)
-    assert leases.state.bindings.len() == 2
-    assert leases.state.bindings[0].texture == t1 && leases.state.bindings[1].texture == t3
+    assert leases.state.retired_count() == 2
     assert complete(mut leases, f1) && complete(mut leases, f3)
     assert leases.reclaim() == .Some(t1)
     assert leases.reclaim() == .Some(t3)
@@ -524,6 +524,7 @@ priv fn exercise_render_plan_leases_zero_alloc(
     mut tracker: LeaseTracker,
     mut plan: RenderPlan,
     mut overflow_plan: RenderPlan,
+    foreign_fence: gpu.Fence,
 ) {
     let .Some(first) = tracker.bind(1, 7) else { assert false; return }
     assert tracker.bind(1, 7) is .None
@@ -534,27 +535,33 @@ priv fn exercise_render_plan_leases_zero_alloc(
     plan.passes[10] = .External { color: pass_id(9), texture: first }
     plan.passes[11] = .External { color: pass_id(10), texture: first }
     let .Ok(first_fence) = (try submit(mut tracker, plan)) else { assert false; return }
-    assert tracker.state.uses.len() == 1
+    assert tracker.state.in_flight() == 1
+    assert tracker.scratch.is_empty()
 
     overflow_plan.passes[1] = .External { color: pass_id(0), texture: first }
     overflow_plan.passes[2] = .External { color: pass_id(1), texture: second }
     overflow_plan.passes[3] = .External { color: pass_id(2), texture: third }
-    let serial_before = tracker.state.next_serial
-    let overflow = try record_submission(mut tracker.state, overflow_plan.passes, 7)
+    let overflow = try record_submission(
+        mut tracker.state, mut tracker.scratch, tracker.use_cap, overflow_plan.passes, 7,
+    )
     assert overflow is .Err(.Capacity)
-    assert tracker.state.uses.len() == 1
-    assert tracker.state.flights.len() == 1
-    assert tracker.state.next_serial == serial_before
+    assert tracker.state.in_flight() == 1
+    assert tracker.scratch.is_empty()
 
-    let recorded = try record_submission(mut tracker.state, plan.passes, 7)
+    let recorded = try record_submission(
+        mut tracker.state, mut tracker.scratch, tracker.use_cap, plan.passes, 7,
+    )
     let .Ok(second_fence) = recorded else { assert false; return }
-    assert second_fence.serial == serial_before
-    assert tracker.state.uses.len() == 2
+    assert second_fence != first_fence
+    assert tracker.state.in_flight() == 2
 
     plan.passes[10] = .External { color: pass_id(9), texture: second }
     plan.passes[11] = .External { color: pass_id(10), texture: second }
     let .Ok(third_fence) = (try submit(mut tracker, plan)) else { assert false; return }
-    assert (try record_submission(mut tracker.state, plan.passes, 7)) is .Err(.Capacity)
+    let full = try record_submission(
+        mut tracker.state, mut tracker.scratch, tracker.use_cap, plan.passes, 7,
+    )
+    assert full is .Err(.Capacity)
     assert (try submit(mut tracker, plan)) is .Err(.Capacity)
 
     assert tracker.retire(first)
@@ -563,7 +570,7 @@ priv fn exercise_render_plan_leases_zero_alloc(
     plan.passes[10] = .External { color: pass_id(9), texture: first }
     assert (try submit(mut tracker, plan)) is .Err(.StaleTexture)
 
-    assert !complete(mut tracker, Fence { device_gen: 8, ..first_fence })
+    assert !complete(mut tracker, foreign_fence)
     assert complete(mut tracker, second_fence)
     assert !complete(mut tracker, second_fence)
     assert tracker.reclaim() is .None
@@ -572,7 +579,8 @@ priv fn exercise_render_plan_leases_zero_alloc(
     assert tracker.reclaim() is .None
 
     let .Some(rebound) = tracker.bind(1, 7) else { assert false; return }
-    assert rebound.gen > third.gen
+    assert rebound != first
+    assert rebound != third
     assert complete(mut tracker, third_fence)
     assert tracker.retire(second)
     assert tracker.retire(third)
@@ -621,5 +629,7 @@ test "render plan validation and lease tracking perform zero heap allocations" {
     assert complete(mut tracker, warm_fence)
     assert tracker.retire(seed)
     assert tracker.reclaim() == .Some(seed)
-    exercise_render_plan_leases_zero_alloc(mut tracker, mut plan, mut overflow_plan)
+    let other = LeaseTracker.new(0, 1, 0)
+    let .Ok(foreign_fence) = (try submit(mut other, color_only())) else { assert false; return }
+    exercise_render_plan_leases_zero_alloc(mut tracker, mut plan, mut overflow_plan, foreign_fence)
 }

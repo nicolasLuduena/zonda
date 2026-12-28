@@ -179,6 +179,8 @@ priv struct Files {
     priv wal: Option<FileRef>,
     priv journal: Option<FileRef>,
     priv shm: Option<FileRef>,
+    // The main descriptor was opened read-write and can drain via sync on all targets.
+    priv main_rw: bool = false,
     // The index descriptor can write marks; this lease created the index name.
     priv shm_rw: bool = false,
     priv made_shm: bool = false,
@@ -285,6 +287,9 @@ pub struct Pager {
     priv real_now_ns: Option<i64> = .None,
     /// True when the active explicit transaction started as IMMEDIATE or EXCLUSIVE.
     priv tx_eager: bool = false,
+    /// Connection-local `PRAGMA trusted_schema` flag (SQLite default `true`).
+    /// Enforced for non-INNOCUOUS `bm25()` in views, triggers, and `CHECK` constraints.
+    priv trusted_schema: bool = true,
     /// SipHash key inherited from the owning `Session` (or all-zero for bare pagers).
     priv hash_key: std.crypto.SipKey,
     /// Optional primary ABI status override recorded right before failing (e.g. READONLY = -8).
@@ -429,15 +434,41 @@ priv enum ClaimedFile {
     Populated(FileRef),
 }
 
-/// Claim a missing main or sidecar name with O_EXCL, then reopen the same
-/// inode for reading and writing. The caller drains the name. CreateNew is
-/// write-only. The reopened descriptor must be the empty file we created; both
-/// descriptors and the name must show a single link for a sidecar. Once
-/// published, the name is never unlinked on failure because a peer may hold it.
+/// Default POSIX permission bits (masked by umask) for a newly created main
+/// database file, and for sidecars on virtual filesystems reporting `Stat.mode == 0`.
+priv const DEFAULT_FILE_MODE: u32 = 0o644
+/// Owner read/write bits kept on created sidecars so a read-only database
+/// (such as 0o444 or 0o400) does not break the read-write reopen in `finish_claimed_file`.
+priv const OWNER_RW_MODE: u32 = 0o600
+/// POSIX `rwxrwxrwx` mask; strips file-type and setuid/setgid/sticky bits.
+priv const FILE_PERM_MASK: u32 = 0o777
+
+/// Derive sidecar creation permission bits from the main database's raw
+/// `Stat.mode` word. Returns `DEFAULT_FILE_MODE` (0o644) when `raw_mode == 0`
+/// (virtual/in-memory layers without POSIX mode bits; real POSIX regular files
+/// always set `S_IFREG`, so even a 0o000 file is non-zero and yields 0o600).
+priv fn sidecar_mode_of(raw_mode: u16) -> u32 {
+    if raw_mode == 0 { return DEFAULT_FILE_MODE }
+    (raw_mode.to_u32() & FILE_PERM_MASK) | OWNER_RW_MODE
+}
+
+/// Creation permission bits for a new `-journal`, `-wal`, or `-shm` sidecar,
+/// read from the already-open main database descriptor (never by path).
+priv fn sidecar_mode(main: Option<FileRef>) -> u32 needs { std.sys.Fs } fails { Error } {
+    let .Some(f) = main else { fail Error.Io }
+    sidecar_mode_of(slot_stat(f)?.mode)
+}
+
+/// Claim a missing main or sidecar name with O_EXCL and explicit creation
+/// `mode` (masked by umask), then reopen the same inode for reading and writing.
+/// The caller drains the name. CreateNew is write-only. The reopened descriptor
+/// must be the empty file we created; both descriptors and the name must show a
+/// single link for a sidecar. Once published, the name is never unlinked on
+/// failure because a peer may hold it.
 priv fn create_exclusive_file(
-    path: str, links: LinkPolicy,
+    path: str, links: LinkPolicy, mode: u32,
 ) -> FileRef needs { std.sys.Fs } fails { Error } {
-    let claim = try { std.sys.Fs.open(path, .CreateNew)? } catch {
+    let claim = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)? } catch {
         e => { if e.kind is .Exists { fail Error.Busy }; fail io_to_err(e) }
     }
     match finish_claimed_file(path, move claim, links)? {
@@ -525,8 +556,9 @@ priv fn close_files(move f: Files) needs { std.sys.Fs } {
     close_slot(mut f.main)
 }
 
-priv fn slot_len(slot: Option<FileRef>) -> u64 needs { std.sys.Fs } fails { Error } {
-    let .Some(f) = slot else { return 0 }
+/// Read metadata for an open `FileRef` by descriptor and confirm it still names
+/// the same regular inode.
+priv fn slot_stat(f: FileRef) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
     if f.raw < 0 { fail Error.Io }
     let st = match fd_io(f.raw, |fd: std.os.Fd| -> Result<std.sys.Stat, std.sys.IoError> {
         try std.sys.Fs.stat_fd(fd)
@@ -535,7 +567,12 @@ priv fn slot_len(slot: Option<FileRef>) -> u64 needs { std.sys.Fs } fails { Erro
         .Err(e) => fail io_to_err(e)
     }
     if !(st.kind is .File) || st.file_id() != .Some(f.id) { fail Error.Io }
-    st.len
+    st
+}
+
+priv fn slot_len(slot: Option<FileRef>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Some(f) = slot else { return 0 }
+    slot_stat(f)?.len
 }
 
 priv fn check_name(path: str, f: FileRef, links: LinkPolicy) needs { std.sys.Fs } fails { Error } {
@@ -928,6 +965,110 @@ priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>) needs { std.
     check_extent(mut p)?
 }
 
+@derive(Copy, Eq)
+priv enum UnlinkPolicy { Required, BestEffort }
+
+priv fn unlink_denied(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Denied | .NotPermitted => true,
+        .Other { code } => code == std.os.EROFS,
+        _ => false,
+    }
+}
+
+/// Verify `main` and a pinned sidecar still resolve to their open descriptors,
+/// then unlink the sidecar name. Returns true when removed; the caller closes
+/// the slot immediately and drains the parent directory.
+priv fn remove_stale_sidecar(
+    main_path: str, main: FileRef, name: str, slot: Option<FileRef>, policy: UnlinkPolicy,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(file) = slot else { return false }
+    check_name(main_path, main, .AllowAliases)?
+    check_name(name, file, .Single)?
+    match (try std.sys.Fs.remove(name)) {
+        .Ok(_) => true,
+        .Err(err) => {
+            if err.kind is .NotFound { fail .Busy }
+            if policy is .BestEffort && unlink_denied(err) { return false }
+            fail io_to_err(err)
+        }
+    }
+}
+
+/// Discard stale non-empty sidecars beside a zero-length main file, keeping
+/// zero-byte sidecars as SQLite 3.55.0 does on open and read. `main` is drained
+/// before any unlink so an unsynced truncate from an interrupted genesis
+/// rollback cannot revert across power loss. Readers and writers remove a
+/// non-empty `-wal`; only writers remove a non-empty `-journal`, keeping it
+/// pinned when the directory refuses unlink.
+///
+/// Lock contract (stricter than SQLite 3.55.0, which removes both sidecars
+/// under a peer's `SHARED` lock and defers `-journal` only on `RESERVED`): on
+/// non-Windows a `.Shared` main lock is upgraded to `.Exclusive` before
+/// unlinking so active `.Watch` peers keep valid pinned names; a shared peer
+/// causes `-wal` to fail `Error.Busy` and `-journal` to stay deferred, and a
+/// read-only `main` handle fails `Error.Io` (including on Windows, where
+/// syncing a read-only handle cannot drain `main`). An unlocked `.None` main
+/// fails `Error.Busy`. Windows cannot upgrade a shared range in place, so
+/// readers with a writable handle unlink `-wal` under `.Shared` while writers
+/// already open exclusively.
+priv fn discard_stale_sidecars(mut p: Pager, wal_bytes: u64) needs { std.sys.Fs } fails { Error } {
+    let drop_wal = wal_bytes != 0
+    let drop_journal = writer_access(p.lease.access) && slot_len(p.files.journal)? != 0
+    if !drop_wal && !drop_journal { return }
+    let .Some(main) = p.files.main else { fail .Busy }
+    let upgraded = false
+    match p.main_lock {
+        .None => fail .Busy,
+        .Exclusive => (),
+        .Shared => if !(std.os.target() is .Windows) {
+            match guard_try_upgrade_main_exclusive(main.raw)? {
+                .Upgraded => {
+                    p.main_lock = .Exclusive
+                    upgraded = true
+                }
+                .Busy => {
+                    if drop_wal { fail .Busy }
+                    return
+                }
+                .Lost => {
+                    p.phase = .Poisoned
+                    p.lock_exclusive_mode = false
+                    p.main_lock = .None
+                    p.read_lock_held = false
+                    let _ = guard_unlock_main(main.raw)
+                    fail .Io
+                }
+            }
+        },
+    }
+    let outcome: Result<(), Error> = try {
+        if !p.files.main_rw { fail Error.Io }
+        if slot_len(p.files.main)? != 0 { fail Error.Busy }
+        uj_sync_ref(main)?
+        let removed = false
+        if drop_wal && remove_stale_sidecar(p.files.path, main, p.files.wal_name, p.files.wal, .Required)? {
+            close_slot(mut p.files.wal)
+            removed = true
+        }
+        if drop_journal && remove_stale_sidecar(p.files.path, main, p.files.journal_name, p.files.journal, .BestEffort)? {
+            close_slot(mut p.files.journal)
+            removed = true
+        }
+        if removed { sync_parent(p.files.path)? }
+    }
+    if upgraded {
+        if !guard_restore_or_poison(mut p, main) {
+            p.main_lock = .None
+            p.read_lock_held = false
+            if outcome is .Err(err) { fail err }
+            fail .Io
+        }
+        p.main_lock = .Shared
+    }
+    if outcome is .Err(err) { fail err }
+}
+
 /// The main lock and any WAL mark precede both length samples. A virtual
 /// root is selected only by absence or a genuine zero-length main.
 priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
@@ -949,6 +1090,10 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
             pin = .Some(live)
         }
     }
+    if bytes == 0 {
+        discard_stale_sidecars(mut p, wal_bytes)?
+        return
+    }
     if scan_hot(mut p)? is .Some(r) {
         if wal_bytes != 0 || pin is .Some { fail Error.Busy }
         if r.original == 0 { return }
@@ -961,10 +1106,6 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         p.snap.head = old
         p.snap.head.extent = .Stored(r.original)
         p.pool = pool_for(geometry(r.size, old.header.reserved)?, p.cache_size, p.lease.access)?
-        return
-    }
-    if bytes == 0 {
-        if wal_bytes != 0 { fail Error.Corrupt }
         return
     }
     let .Some(main) = p.files.main else { fail Error.Io }

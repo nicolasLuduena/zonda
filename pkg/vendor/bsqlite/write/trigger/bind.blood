@@ -7,7 +7,7 @@ priv struct TriggerStep {
     priv mentioned: Vec<str>, priv arena: Query, priv reads: Vec<RegisterRead>, priv fragments: Vec<ReadFragment>,
     priv action: Option<RaiseSpec>, priv width: u64,
 }
-priv struct TriggerUnit { priv line: ObjectRef, priv condition: Option<BoundTerms>, priv steps: Vec<TriggerStep> }
+priv struct TriggerUnit { priv line: ObjectRef, priv condition: Option<BoundTerms>, priv steps: Vec<TriggerStep>, priv uses_untrusted: bool }
 priv struct TriggerCache {
     priv units: Vec<TriggerUnit> = [],
     priv views: Vec<ViewSource> = [],
@@ -43,7 +43,7 @@ priv fn raise_source_cols(mut p: Pager, schema: Schema, q: Query, verb: RowVerb)
         let probe = q.clone()
         let cols: Vec<ColSpec> = []
         let ids: Vec<u64> = []
-        prepare_sources(mut p, mut probe, schema, mut env, 0, false, mut cols, mut ids)?
+        prepare_sources(mut p, mut probe, schema, mut env, 0, false, .Absent, mut cols, mut ids)?
         return cols
     }
     []
@@ -404,12 +404,12 @@ priv fn trigger_outer_scope(owner: Table, side: u8, row: Option<WriteRow>, used_
         .None => (Vec.filled(owner.cols.len(), OwnedVal.Null), 0i64),
     }
     .Some(OuterScope {
-        name: label, cols: move cols, vals: move vals, rowid, without_rowid: owner.without_rowid,
+        name: .Some(label), cols: move cols, vals: move vals, rowid, without_rowid: owner.without_rowid,
         rowid_alias: owner.rowid_alias, require_qualifier: true,
     })
 }
 
-priv fn trigger_validate_one(mut p: Pager, cat: Catalog, owner: Table, side: u8, sub: Subquery) needs { std.sys.Fs } fails { Error } {
+priv fn trigger_validate_one(mut p: Pager, cat: Catalog, owner: Table, side: u8, sub: Subquery) -> bool needs { std.sys.Fs } fails { Error } {
     let outer = trigger_outer_scope(owner, side, .None, [])?
     let child = parse_deferred_child(sub)?
     child.outer = outer.clone()
@@ -422,6 +422,7 @@ priv fn trigger_validate_one(mut p: Pager, cat: Catalog, owner: Table, side: u8,
     let sink = Output.memory()
     let _ = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
     if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+    env.saw_untrusted || query_has_untrusted(child)
 }
 
 priv fn trigger_sub_matches_target(mut p: Pager, cat: Catalog, owner: Table, side: u8, target: Table, sub: Subquery) -> bool needs { std.sys.Fs } fails { Error } {
@@ -447,25 +448,29 @@ priv fn trigger_sub_matches_target(mut p: Pager, cat: Catalog, owner: Table, sid
     }
 }
 
-priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, subs: [Subquery]) needs { std.sys.Fs } fails { Error } {
+priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, subs: [Subquery]) -> bool needs { std.sys.Fs } fails { Error } {
+    let untrusted = false
     for sub in subs {
         if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
         let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
-        trigger_validate_one(mut p, cat, owner, side, sub)?
+        if trigger_validate_one(mut p, cat, owner, side, sub)? { untrusted = true }
     }
+    untrusted
 }
 
-priv fn trigger_validate_target_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, target: Table, subs: [Subquery]) needs { std.sys.Fs } fails { Error } {
+priv fn trigger_validate_target_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, target: Table, subs: [Subquery]) -> bool needs { std.sys.Fs } fails { Error } {
+    let untrusted = false
     for sub in subs {
         if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
         let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
         match (try trigger_validate_one(mut p, cat, owner, side, sub)) {
-            .Ok(_) => (),
+            .Ok(saw) => if saw { untrusted = true },
             // Report target-correlated DELETE subqueries as Unsupported rather than NotFound.
             .Err(Error.NotFound) => if trigger_sub_matches_target(mut p, cat, owner, side, target, sub)? { fail Error.Unsupported } else { fail Error.NotFound },
             .Err(e) => fail e,
         }
     }
+    untrusted
 }
 
 /// Preserve the unbound template when a firing must supply subquery
@@ -473,7 +478,7 @@ priv fn trigger_validate_target_subqueries(mut p: Pager, cat: Catalog, owner: Ta
 priv fn bind_trigger_terms(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, mut q: Query) needs { std.sys.Fs } fails { Error } {
     let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
     if q.subqueries.len() == 0 { bind_query(mut q, tab)?; return }
-    trigger_validate_subqueries(mut p, cat, owner, verb, q.subqueries.view_of())?
+    if trigger_validate_subqueries(mut p, cat, owner, verb, q.subqueries.view_of())? { q.has_untrusted = true }
     let chk = q.clone()
     bind_query(mut chk, tab)?
 }
@@ -530,14 +535,14 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
     let width = 0u64
     if verb == .Insert || verb == .Update || verb == .Delete {
         let dest = resolve_target(cat, syntax.table)?
-        if dest is .Virtual && verb != .Insert && verb != .Delete { fail Error.Unsupported }
+        if dest is .Virtual(vid) && verb == .Update { fts_require_updatable(cat, vid)? }
         let t = target_meta(cat, cache.views.view_of(), dest)?
         let vis = if dest is .Virtual(vid) { cat.schema.fts[fts_slot(cat, vid)?].cols.len() } else { t.cols.len() }
         targets = trigger_fields(t, syntax.fields.view_of(), verb, vis)?
         target = .Some(dest)
         if verb != .Insert {
             if q.subqueries.len() != 0 {
-                trigger_validate_target_subqueries(mut p, cat, owner, rule.verb, t, q.subqueries.view_of())?
+                if trigger_validate_target_subqueries(mut p, cat, owner, rule.verb, t, q.subqueries.view_of())? { q.has_untrusted = true }
                 let chk = q.clone()
                 bind_write_resolved(mut chk, t, .None)?
             } else {
@@ -581,7 +586,14 @@ priv fn bind_trigger(mut p: Pager, cat: Catalog, rule: TriggerRule, mut cache: T
     }
     idx_map.insert(ukey, uidx)
     cache.unit_idx = .Some(move idx_map)
-    cache.units.push(TriggerUnit { line: rule.line, condition, steps })
+    let uses_untrusted = condition is .Some(c) && query_has_untrusted(c.arena)
+    for step in steps {
+        if query_has_untrusted(step.arena) { uses_untrusted = true }
+        for frag in step.fragments {
+            if query_has_untrusted(frag.query) { uses_untrusted = true }
+        }
+    }
+    cache.units.push(TriggerUnit { line: rule.line, condition, steps, uses_untrusted })
 }
 
 priv fn trigger_unit(cache: TriggerCache, id: ObjectRef) -> view TriggerUnit from { cache } fails { Error } {
@@ -756,14 +768,25 @@ priv fn visit_programs(mut p: Pager, cat: Catalog, mut state: RuleState,
                 if fires_for(rule, target, visit.verb, visit.mentioned.view_of()) {
                     matched = true
                     expand_trigger(mut p, cat, rule, visit.mode, mut state, mut visits, mut sets)?
+                    if !p.trusted_schema && trigger_unit(state.cache, rule.line)?.uses_untrusted { fail .Sql { at: 0 } }
                 }
             }
         }
         if visit.target is .View {
             if !matched { fail Error.Sql { at: 0 } }
+            if !p.trusted_schema {
+                for vs in state.cache.views {
+                    if vs.line == target {
+                        for frag in vs.fragments { reject_untrusted_query(frag.query)? }
+                    }
+                }
+            }
             continue
         }
         if visit.target is .Virtual { continue }
+        if !p.trusted_schema && visit.target is .Table(ti) && !(visit.verb is .Delete) {
+            reject_untrusted_checks(cat.tables[ti.raw].checks.view_of())?
+        }
         if state.foreign_keys { visit_actions(cat, objects, visit, mut visits, mut sets)? }
         if visit.mode == .Some(.Replace) && visit.target is .Table(t) &&
             may_replace(cat, t, visit.verb, visit.assigned.view_of()) {
@@ -775,7 +798,7 @@ priv fn visit_programs(mut p: Pager, cat: Catalog, mut state: RuleState,
 
 priv fn prepare_triggers(mut p: Pager, cat: Catalog, mut state: RuleState, prog: Program) needs { std.sys.Fs } fails { Error } {
     let .Some(objects) = cat.objects else { return }
-    if objects.triggers.len() == 0 {
+    if objects.triggers.len() == 0 && p.trusted_schema {
         let view_write = match prog.body {
             .Select => false,
             .Insert(i) => i.target is .View,

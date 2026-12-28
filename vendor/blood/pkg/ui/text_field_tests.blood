@@ -536,6 +536,114 @@ test "field_single_line, field_splice, TextField.set, Document.apply, and Odomet
     assert odo.label == "18446744073709551615"
 }
 
+@budget(max_heap_allocs: 0)
+priv fn commit_tail_zero_alloc(mut field: ui.TextField, text: str, ns: u64) -> ui.FieldAction {
+    field.commit(text, ns)
+}
+
+test "grouped tail appends into spare TextField capacity allocate nothing" {
+    let seed = std.text.repeat("0123456789abcdef", 256u64)
+    assert seed.len() == 4096u64
+    let field = ui.TextField {}
+    field.set(seed)
+    std.text.reserve(mut field.value, 1024u64)
+    // Open the typing group first so undo_stack records the pre-group snapshot once.
+    assert field.commit("x", 100u64) is .Changed
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+    let copies_before = std.perf.buffer_copies()
+    for i in 0u64..64u64 {
+        let action = commit_tail_zero_alloc(mut field, "a", 200u64 + i * 10u64)
+        assert action is .Changed
+    }
+    assert std.perf.heap_allocs() == allocs_before
+    assert std.perf.heap_bytes() == bytes_before
+    assert std.perf.buffer_copies() == copies_before
+    assert field.value.len() == 4161u64
+    assert field.selection.anchor == 4161u64
+    assert field.selection.caret == 4161u64
+    assert field.value[4096u64..4100u64] == "xaaa"
+    assert field.key(field_key_event('z', 1)) is .Changed
+    assert field.value == seed
+}
+
+test "repeated single-byte tail appends grow TextField geometrically and handle edge edits" {
+    let field = ui.TextField {}
+    assert field.commit("a", 1u64) is .Changed
+    let allocs_before = std.perf.heap_allocs()
+    for i in 1u64..4096u64 {
+        assert field.commit("a", 1u64 + i) is .Changed
+    }
+    let allocs = std.perf.heap_allocs() - allocs_before
+    assert allocs <= 16u64
+    assert field.value.len() == 4096u64
+    assert field.selection.caret == 4096u64
+
+    // Static literal longer than the 23-byte inline limit promotes cleanly on tail append.
+    let literal = "0123456789abcdef0123456789abcdef"
+    let literal_len = literal.len()
+    let promoted = ui.TextField {
+        value: literal,
+        selection: ui.FieldSelection { anchor: literal_len, caret: literal_len },
+    }
+    assert promoted.commit("!", 10u64) is .Changed
+    assert promoted.value == "0123456789abcdef0123456789abcdef!"
+    assert promoted.selection.caret == 33u64
+
+    // Combining marks, CRLF normalization, leading and middle insertion, tail replace, full clear.
+    let mixed = ui.TextField {}
+    mixed.set("cafe")
+    assert mixed.commit("\u{0301}", 10u64) is .Changed
+    assert mixed.value == "cafe\u{0301}"
+    assert mixed.selection.caret == 6u64
+    assert mixed.paste("\r\nok") is .Changed
+    assert mixed.value == "cafe\u{0301} ok"
+    mixed.select(0u64, 0u64)
+    assert mixed.commit(">", 20u64) is .Changed
+    assert mixed.value == ">cafe\u{0301} ok"
+    mixed.select(7u64, 7u64)
+    assert mixed.commit(",", 25u64) is .Changed
+    assert mixed.value == ">cafe\u{0301}, ok"
+    mixed.select(9u64, 11u64)
+    assert mixed.commit("!", 30u64) is .Changed
+    assert mixed.value == ">cafe\u{0301}, !"
+    mixed.select(0u64, mixed.value.len())
+    assert mixed.cut() is .Changed
+    assert mixed.value == ""
+    assert mixed.selection.caret == 0u64
+}
+
+test "FieldLine.shape clears failed host offsets and falls back to deterministic stops" {
+    provide { ui.WindowHost } {
+        let field = ui.TextField {}
+        field.set("abc")
+        // An unmapped non-zero handle returns 0 from field_offsets and 0.0 from measure_text, so
+        // bidi_offsets writes placeholder zeros into line.x before returning 0.
+        field.layout(std.u64.MAX, ui.FieldFont { size: 20.0 }, 100.0)
+        assert field.line.x.len() == 4u64
+        assert field.line.width == 33.0
+        assert field.line.ordered
+        assert field.byte_x(0) == .Some(0.0)
+        assert field.byte_x(2) == .Some(22.0)
+        assert field.byte_x(3) == .Some(33.0)
+
+        // Pre-warm a 512-byte line, then re-shape: line.x is reused with no temporary Vec<f32>.
+        let long_text = std.text.repeat("a", 512u64)
+        let warm = ui.TextField {}
+        warm.set(long_text)
+        warm.layout(std.u64.MAX, ui.FieldFont { size: 12.0 }, 400.0)
+        let width_12 = warm.line.width
+        let allocs_before = std.perf.heap_allocs()
+        warm.layout(std.u64.MAX, ui.FieldFont { size: 14.0 }, 400.0)
+        let allocs = std.perf.heap_allocs() - allocs_before
+        // Only std.bytes.of_str charges heap_allocs (Arena and borrowed slices do not); a fresh
+        // Vec<f32> growing to 513 entries adds 9 allocations (10 total), and with_capacity adds 1.
+        assert allocs == 1u64
+        assert warm.line.x.len() == 513u64
+        assert warm.line.width > width_12
+    }
+}
+
 test "tracking changes grapheme stops, selection width and hit testing on a cached line" {
     provide { ui.WindowHost } {
         let f = ui.TextField {}
@@ -546,5 +654,37 @@ test "tracking changes grapheme stops, selection width and hit testing on a cach
         assert f.line.width == 30.0
         assert f.byte_x(2) == .Some(20.0)
         assert f.hit(15.5) == 2
+    }
+}
+
+test "pointer_event ignores right and middle button presses and releases" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("hello")
+        let r = ui.Rect.new(10.0, 12.0, 112.0, 17.0)
+        f.layout(0, ui.FieldFont {}, r.w)
+        f.select(2, 2)
+        let right_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 1u32 << ui.engine.BUTTON_SHIFT, t_ns: 10 }
+        assert !f.pointer_event(r, right_down)
+        assert f.selection.caret == 2 && f.selection.empty() && !f.pointer.down && f.pointer.clicks == 0u32
+        let middle_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 2u32 << ui.engine.BUTTON_SHIFT, t_ns: 20 }
+        assert !f.pointer_event(r, middle_down)
+        assert f.selection.caret == 2 && f.selection.empty() && !f.pointer.down && f.pointer.clicks == 0u32
+
+        let left_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 0u32, t_ns: 30 }
+        assert f.pointer_event(r, left_down)
+        assert f.pointer.down
+        f.drag(0)
+        assert f.selected() != ""
+
+        let right_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 1u32 << ui.engine.BUTTON_SHIFT, t_ns: 40 }
+        assert !f.pointer_event(r, right_up)
+        assert f.pointer.down
+        let middle_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 2u32 << ui.engine.BUTTON_SHIFT, t_ns: 50 }
+        assert !f.pointer_event(r, middle_up)
+        assert f.pointer.down
+        let left_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 0u32, t_ns: 60 }
+        assert f.pointer_event(r, left_up)
+        assert !f.pointer.down
     }
 }

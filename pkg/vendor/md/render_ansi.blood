@@ -7,7 +7,7 @@ priv const MIN_NEST_WIDTH: u64 = 20u64
 @inline
 priv fn ans_nest_width(width: u64, step: u64) -> u64 {
     if width <= MIN_NEST_WIDTH { width }
-    else if width - step < MIN_NEST_WIDTH { MIN_NEST_WIDTH }
+    else if step >= width - MIN_NEST_WIDTH { MIN_NEST_WIDTH }
     else { width - step }
 }
 
@@ -203,6 +203,22 @@ priv fn ans_advance(s: str, at: u64, low: u8) -> std.text.Cluster requires at < 
     s.cluster_at(at)
 }
 
+/// Flushes `bs[seg..i]` before a stripped control or end of slice, replacing a trailing incomplete
+/// UTF-8 lead prefix (`0xC2`, `0xD8`, `0xE2`, or `0xE2 0x80`/`0xE2 0x81`) with U+FFFD so adjacent
+/// bytes cannot join into a control sequence.
+priv fn ans_flush_clean_seg(mut o: Out, bs: [u8], seg: u64, i: u64) {
+    let b1: u8 = bs[i - 1u64]
+    if b1 == 0xC2u8 || b1 == 0xD8u8 || b1 == 0xE2u8 {
+        if i - seg > 1u64 { out_bytes(mut o, bs[seg..i - 1u64]) }
+        out_bytes(mut o, b"\xef\xbf\xbd")
+    } else if i - seg >= 2u64 && bs[i - 2u64] == 0xE2u8 && (b1 == 0x80u8 || b1 == 0x81u8) {
+        if i - seg > 2u64 { out_bytes(mut o, bs[seg..i - 2u64]) }
+        out_bytes(mut o, b"\xef\xbf\xbd")
+    } else {
+        out_bytes(mut o, bs[seg..i])
+    }
+}
+
 /// Appends `bs` with terminal control sequences stripped: C0 (below space, except tab), DEL, UTF-8
 /// 8-bit C1 U+0080..U+009F (`0xC2 0x80..0x9F`, including C1 CSI and OSC), Unicode line and
 /// paragraph separators (`U+2028..U+2029`, matching `pkg/terminal`), and Unicode bidi
@@ -221,14 +237,14 @@ priv fn ans_push_clean(mut o: Out, bs: [u8]) {
         if b == 27u8 || b == 0xC2u8 {
             let end = ans_esc_end(bs, i)
             if end > i {
-                if i > seg { out_bytes(mut o, bs[seg..i]) }
+                if i > seg { ans_flush_clean_seg(mut o, bs, seg, i) }
                 i = end
                 seg = i
                 continue
             }
         }
         if b == 0xD8u8 && i + 1u64 < n && bs[i + 1u64] == 0x9Cu8 {
-            if i > seg { out_bytes(mut o, bs[seg..i]) }
+            if i > seg { ans_flush_clean_seg(mut o, bs, seg, i) }
             i = i + 2u64
             seg = i
             continue
@@ -240,19 +256,19 @@ priv fn ans_push_clean(mut o: Out, bs: [u8]) {
             let is_bidi: bool = (b1 == 0x80u8 && (b2 == 0x8Eu8 || b2 == 0x8Fu8 || (b2 >= 0xAAu8 && b2 <= 0xAEu8)))
                 || (b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8)
             if is_line_sep || is_bidi {
-                if i > seg { out_bytes(mut o, bs[seg..i]) }
+                if i > seg { ans_flush_clean_seg(mut o, bs, seg, i) }
                 i = i + 3u64
                 seg = i
                 continue
             }
         }
         if (b < ' ' && b != '\t') || b == 127u8 {
-            if i > seg { out_bytes(mut o, bs[seg..i]) }
+            if i > seg { ans_flush_clean_seg(mut o, bs, seg, i) }
             seg = i + 1u64
         }
         i = i + 1u64
     }
-    if seg < n { out_bytes(mut o, bs[seg..n]) }
+    if seg < n { ans_flush_clean_seg(mut o, bs, seg, n) }
 }
 
 priv fn ans_clean_str(bs: [u8]) -> str {
@@ -1022,28 +1038,35 @@ priv fn ans_code(mut o: Out, text: [u8], mut ctx: AnsCtx) {
     if !prefix { o.raw("\x1b[22m"); ctx.at_first = false }
 }
 
-priv fn ans_item(mut ctx: AnsCtx, number: Option<u64>, task: TaskState) {
+/// Appends one list-item marker to `ctx.lead`, matches its visible column width in spaces on
+/// `ctx.cont`, and returns that marker width in columns.
+priv fn ans_item(mut ctx: AnsCtx, number: Option<u64>, task: TaskState) -> u64 {
     if !ctx.at_first {
         ctx.lead.clear()
         ctx.lead.push_bytes(ctx.cont.view_of())
     }
-    if number is .Some(n) {
+    let marker_width: u64 = if number is .Some(n) {
         ctx.lead.push_str("\x1b[2m")
+        let digits_start = ctx.lead.len()
         ctx.lead.push_u64(n)
+        let digits = ctx.lead.len() - digits_start
         ctx.lead.push_str(".\x1b[22m ")
+        digits + 2
     } else {
         ctx.lead.push_str("\x1b[2m• \x1b[22m")
+        2
     }
     match task {
-        .Checked => ctx.lead.push_str("[x] "),
-        .Unchecked => ctx.lead.push_str("[ ] "),
+        .Checked => { ctx.lead.push_str("[x] "); marker_width += 4 }
+        .Unchecked => { ctx.lead.push_str("[ ] "); marker_width += 4 }
         .None => (),
     }
-    ctx.cont.push_str("  ")
+    ctx.cont.resize(ctx.cont.len() + marker_width, ' ')
     ctx.lead_qdim = false
     ctx.cont_qdim = false
     ctx.at_first = true
     ctx.in_list = true
+    marker_width
 }
 
 priv fn ans_leaf(mut o: Out, event: Block, s: [u8], heads: [TableColumn], width: u64, mut ctx: AnsCtx, mut sc: Inlines) {
@@ -1116,8 +1139,8 @@ priv fn ans_blocks(mut o: Out, events: [Block], s: [u8], heads: [TableColumn], c
                 if stack.len() > PREFIX_LIMIT { continue }
                 if event is .Item { kind, task, .. } {
                     let number: Option<u64> = match kind { .Bullet => .None, .Ordered { start } => .Some(start) }
-                    ans_item(mut ctx, number, task)
-                    width = ans_nest_width(width, 2)
+                    let step = ans_item(mut ctx, number, task)
+                    width = ans_nest_width(width, step)
                 } else {
                     if ctx.at_first { ans_push_qbar(mut ctx.lead, mut ctx.lead_qdim) }
                     ans_push_qbar(mut ctx.cont, mut ctx.cont_qdim)

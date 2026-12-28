@@ -303,28 +303,84 @@ priv fn fts_apply_delete(
         }
         .Normal => {
             let .Some(cs) = sh.content else { fail Error.Corrupt }
-            let .Some(vals) = fts_get_content_row(mut p, cs, id, ncols, mut tmp.decode)? else {
+            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+            let .Some(avg) = fts_delete_normal(mut p, ft, sh, cs, id, mut terms, mut tmp)? else {
                 return false
             }
-            let lens: Vec<u64> = Vec.with_capacity(ncols)
-            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-            let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
-            let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-            if avg.n_row < 1 { fail Error.Corrupt }
-            let ci: u64 = 0
-            while ci < ncols {
-                if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
-                avg.sums[ci] -= lens[ci]
-                ci += 1
-            }
-            avg.n_row -= 1
-            fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
-            fts_del_rowid(mut p, cs, id, mut tmp)?
             fts_write_avg(mut p, sh, avg, mut tmp)?
             fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
         }
         _ => fail Error.Sql { at: 0 },
     }
+    fts_advance_facts(cat, sh, before_rev, p.mutation, mut facts)
+    true
+}
+
+/// Remove one `.Normal` FTS5 row from `docsize` and `content`, recording its
+/// delete postings in `terms` and returning the decremented `FtsAvg`, or `.None`
+/// when `id` is absent.
+priv fn fts_delete_normal(
+    mut p: Pager, ft: FtsTable, sh: FtsShadows, cs: TreeSpec, id: i64,
+    mut terms: FtsTerms, mut tmp: TreeWork,
+) -> Option<FtsAvg> needs { std.sys.Fs } fails { Error } {
+    let ncols = ft.cols.len()
+    let .Some(vals) = fts_get_content_row(mut p, cs, id, ncols, mut tmp.decode)? else {
+        return .None
+    }
+    let lens: Vec<u64> = Vec.with_capacity(ncols)
+    let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
+    let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+    if avg.n_row < 1 { fail Error.Corrupt }
+    for ci in 0..ncols {
+        if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
+        avg.sums[ci] -= lens[ci]
+    }
+    avg.n_row -= 1
+    fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+    fts_del_rowid(mut p, cs, id, mut tmp)?
+    .Some(move avg)
+}
+
+/// Reject `UPDATE` on non-content-bearing FTS5 tables (`content='...'`,
+/// `content=''`, and `contentless_delete=1`).
+priv fn fts_require_updatable(cat: Catalog, id: ObjectRef) fails { Error } {
+    if !(cat.schema.fts[fts_slot(cat, id)?].content is .Normal) { fail Error.Unsupported }
+}
+
+/// Apply one `UPDATE` to a content-bearing (`.Normal`) FTS5 virtual table by
+/// deleting `old_id` and inserting `row` (ignoring writes to the hidden command
+/// and `rank` columns, matching SQLite 3.55.0). Returns `true` if `old_id` existed.
+priv fn fts_apply_update(
+    mut p: Pager,
+    cat: Catalog,
+    ft: FtsTable,
+    old_id: i64,
+    row: WriteRow,
+    mut facts: Evidence,
+    mut tmp: TreeWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !(ft.content is .Normal) { fail Error.Unsupported }
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let .Some(cs) = sh.content else { fail Error.Corrupt }
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    if row.id != old_id {
+        if !fts_rowid_exists(mut p, cs, old_id, mut tmp.decode)? { return false }
+        if fts_rowid_exists(mut p, sh.docsize, row.id, mut tmp.decode)? ||
+            fts_rowid_exists(mut p, cs, row.id, mut tmp.decode)? {
+            fail Error.Constraint
+        }
+    }
+    let before_rev = p.mutation
+    let del_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+    let .Some(avg) = fts_delete_normal(mut p, ft, sh, cs, old_id, mut del_terms, mut tmp)? else {
+        return false
+    }
+    let ins_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key) }
+    let _ = fts_insert_row(mut p, ft, sh, row, false, mut avg, mut ins_terms, mut tmp)?
+    fts_write_avg(mut p, sh, avg, mut tmp)?
+    // Append deletes before inserts so same-rowid retained tokens stay live.
+    fts_append_terms(mut p, sh, cfg, del_terms, mut tmp)?
+    fts_append_terms(mut p, sh, cfg, ins_terms, mut tmp)?
     fts_advance_facts(cat, sh, before_rev, p.mutation, mut facts)
     true
 }
@@ -339,14 +395,15 @@ priv fn fts_is_q_bare(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == 26u8 || c >= 0x80u8
 }
 
+@derive(Copy)
+priv enum FtsGroupState { Start, EmptyOnly, HasTerm }
+
 /// Parse an FTS5 `MATCH` query (quoted/bare space- or `AND`-separated terms with
 /// optional trailing `*` prefix marker). Empty/malformed queries fail `Sql`;
 /// `OR`/`NOT`/`NEAR` and unsupported syntax fail `Unsupported`.
 priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> (Vec<FtsPhrase>, bool) fails { Error } {
     let phrases: Vec<FtsPhrase> = []
-    let saw_any = false
-    let pending_and = false
-    let prev_empty = false
+    let group: FtsGroupState = .Start
     let force_empty = false
     let i: u64 = 0
     while i < raw.len {
@@ -391,13 +448,10 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
                 charge(mut retained, 32)?
                 if retained > MAX_RETAINED { fail Error.ResourceLimit }
                 phrases.push(FtsPhrase { tokens: move toks, prefix })
-                prev_empty = false
-            } else {
-                if pending_and { force_empty = true }
-                prev_empty = true
+                group = .HasTerm
+            } else if group is .Start {
+                group = .EmptyOnly
             }
-            saw_any = true
-            pending_and = false
         } else if c == '*' {
             fail Error.Sql { at: 0 }
         } else if c == '(' || c == ')' || c == '{' || c == '}' || c == '^' || c == ':' || c == '+' || c == '-' {
@@ -414,9 +468,9 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
             }
             let ws = std.text.from_utf8_slice(word) ?? ""
             if ws == "AND" {
-                if prefix || !saw_any || pending_and { fail Error.Sql { at: 0 } }
-                if prev_empty { force_empty = true }
-                pending_and = true
+                if prefix || group is .Start { fail .Sql { at: 0 } }
+                if group is .EmptyOnly { force_empty = true }
+                group = .Start
                 continue
             }
             if ws == "OR" || ws == "NOT" {
@@ -430,19 +484,16 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
                 charge(mut retained, 32)?
                 if retained > MAX_RETAINED { fail Error.ResourceLimit }
                 phrases.push(FtsPhrase { tokens: move toks, prefix })
-                prev_empty = false
-            } else {
-                if pending_and { force_empty = true }
-                prev_empty = true
+                group = .HasTerm
+            } else if group is .Start {
+                group = .EmptyOnly
             }
-            saw_any = true
-            pending_and = false
         } else {
             fail Error.Sql { at: 0 }
         }
     }
-    if !saw_any || pending_and { fail Error.Sql { at: 0 } }
-    (phrases, force_empty || phrases.len() == 0)
+    if group is .Start { fail .Sql { at: 0 } }
+    (phrases, force_empty || group is .EmptyOnly)
 }
 
 priv fn fts_cmp_hit(a: FtsTokenHit, b: FtsTokenHit) -> std.Ordering { a.rowid.cmp(b.rowid) }
@@ -513,29 +564,18 @@ priv fn fts_lookup_token(
     merged
 }
 
-priv fn fts_has_pos(sorted: [u64], target: u64) -> bool {
-    let lo: u64 = 0
-    let hi: u64 = sorted.len
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if sorted[mid] < target { lo = mid + 1 }
-        else if sorted[mid] > target { hi = mid }
-        else { return true }
-    }
-    false
-}
-
-priv fn fts_eval_phrase(
+priv fn fts_eval_phrase_hits(
     mut p: Pager,
     sh: FtsShadows,
     segs: [FtsSeg],
     phrase: FtsPhrase,
     col_filter: Option<u32>,
+    mode: FtsPhraseMode,
     mut d: Decode,
-) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+) -> Vec<FtsTokenHit> needs { std.sys.Fs } fails { Error } {
     let m = phrase.tokens.len()
     if m == 0 { return [] }
-    let want_pos = m > 1
+    let want_pos = m > 1 || mode is .Positions
     let cur = fts_lookup_token(mut p, sh, segs, phrase.tokens[0].view_of(), m == 1 && phrase.prefix, col_filter, want_pos, mut d)?
     let ti: u64 = 1
     while ti < m && cur.len() > 0 {
@@ -556,7 +596,7 @@ priv fn fts_eval_phrase(
                     let ps = sp & 0xffff_ffffu64
                     if ps < 0xffff_ffffu64 {
                         let want = (col << 32u64) | (ps + 1u64)
-                        if fts_has_pos(npos, want) {
+                        if (try npos.binary_search_by({ x => x.cmp(want) })) is .Ok {
                             charge(mut keep_ret, 8)?
                             keep.push(want)
                         }
@@ -572,9 +612,7 @@ priv fn fts_eval_phrase(
         cur = move joined
         ti += 1
     }
-    let out: Vec<i64> = Vec.with_capacity(cur.len())
-    for h in cur { out.push(h.rowid) }
-    out
+    cur
 }
 
 priv fn fts_intersect_ids(a: [i64], b: [i64]) -> Vec<i64> {
@@ -589,6 +627,237 @@ priv fn fts_intersect_ids(a: [i64], b: [i64]) -> Vec<i64> {
     out
 }
 
+@derive(Copy)
+priv enum CursorStep { Next, SkipTerm }
+
+/// Check `other_bytes + hold + tomb_ret <= MAX_RETAINED` and return `(base, budget)`
+/// where `base = other_bytes + hold` and `budget = base + tomb_ret`.
+priv fn cursor_step_budget(other_bytes: u64, hold: u64, tomb_ret: u64) -> (u64, u64) fails { Error } {
+    let base = 0u64
+    charge(mut base, other_bytes)?
+    charge(mut base, hold)?
+    let budget = base
+    charge(mut budget, tomb_ret)?
+    (base, budget)
+}
+
+/// Advance or skip one cursor while keeping `cursor_bytes` and `tomb_ret` exact
+/// without rescanning sibling cursors.
+priv fn step_bounded_cursor(
+    mut p: Pager,
+    sh: FtsShadows,
+    mut sc: FtsSegCursor,
+    bound: TermBound,
+    pos_mode: PoslistMode,
+    step: CursorStep,
+    hold: u64,
+    mut cursor_bytes: u64,
+    mut tomb_ret: u64,
+    mut d: Decode,
+) needs { std.sys.Fs } fails { Error } {
+    let other = cursor_bytes - fts_sc_bytes(sc)
+    let (base, budget) = cursor_step_budget(other, hold, tomb_ret)?
+    match step {
+        .Next => fts_sc_next(mut p, sh, mut sc, bound, pos_mode, mut budget, mut d)?,
+        .SkipTerm => skip_segment_term(mut p, sh, mut sc, bound, pos_mode, mut budget, mut d)?,
+    }
+    let next_tomb = budget - base
+    let next_self = fts_sc_bytes(sc)
+    let used = budget
+    charge(mut used, next_self)?
+    tomb_ret = next_tomb
+    cursor_bytes = other + next_self
+}
+
+/// Merge `pending` into the sorted, distinct `best` vector, keeping at most
+/// the `cap` smallest rowids. `live_bytes` counts all currently retained
+/// memory, including `best` and `pending` before deduplication.
+priv fn merge_pending_ids(mut best: Vec<i64>, mut pending: Vec<i64>, cap: u64, live_bytes: u64) fails { Error } {
+    if pending.len() == 0 { return }
+    let drop_buf = pending.len() > 8_192
+    pending.sort_unstable()
+    pending.dedup()
+    if best.len() == 0 {
+        if pending.len() > cap { pending.truncate(cap) }
+        if !drop_buf || pending.len() > pending.cap() / 2 {
+            best = std.mem.replace(mut pending, [])
+            return
+        }
+    }
+    let limit = if best.len() >= cap || pending.len() >= cap - best.len() {
+        cap
+    } else {
+        best.len() + pending.len()
+    }
+    if limit > MAX_RETAINED / 8u64 { fail Error.ResourceLimit }
+    let used = 0u64
+    charge(mut used, live_bytes)?
+    charge(mut used, limit * 8u64)?
+    let merged: Vec<i64> = Vec.with_capacity(limit)
+    let i = 0u64
+    let j = 0u64
+    while merged.len() < cap && (i < best.len() || j < pending.len()) {
+        let next = if i < best.len() && (j >= pending.len() || best[i] <= pending[j]) {
+            let v = best[i]
+            i += 1
+            v
+        } else {
+            let v = pending[j]
+            j += 1
+            v
+        }
+        if merged.len() == 0 || merged[merged.len() - 1] != next {
+            merged.push(next)
+        }
+    }
+    best = move merged
+    if drop_buf { pending = [] } else { pending.clear() }
+}
+
+/// Stream the smallest `cap` live matching rowids for a single exact or prefix
+/// token across `segs` (ordered newest first), stopping once no remaining
+/// posting can beat the current `cap`-th rowid.
+priv fn lookup_token_bounded(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    bound: TermBound,
+    col_filter: Option<u32>,
+    preds: [FtsRowidPred],
+    cap: u64,
+    base_retained: u64,
+    mut d: Decode,
+) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    if cap == 0 { return [] }
+    let (lo, hi) = if preds.len() > 0 {
+        let .Some(bounds) = fts_preds_bounds(preds) else { return [] }
+        bounds
+    } else {
+        (std.i64.MIN, std.i64.MAX)
+    }
+    let _ = cursor_step_budget(0, base_retained, 0)?
+    let pos_mode = if col_filter is .Some { PoslistMode.Keep } else { PoslistMode.Skip }
+    let tomb_ret = 0u64
+    // Live cursor buffers plus Vec<FtsSegCursor> backing-capacity growth.
+    let cursor_bytes = 0u64
+    let cursor_elem = std.mem.size_of<FtsSegCursor>()
+    let cursors: Vec<FtsSegCursor> = []
+    let si = 0u64
+    while si < segs.len() {
+        let (base, budget) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        let sc = fts_sc_open(mut p, sh, segs[si], si.to_u32(), bound, pos_mode, mut budget, mut d)?
+        tomb_ret = budget - base
+        if !sc.done {
+            let sc_bytes = fts_sc_bytes(sc)
+            let cap0 = cursors.cap()
+            let .Some(grow) = vec_grow_delta_bytes(cursors.len(), cap0, 1, cursor_elem) else {
+                fail Error.ResourceLimit
+            }
+            let used = budget
+            charge(mut used, sc_bytes)?
+            charge(mut used, grow)?
+            cursors.push(move sc)
+            cursor_bytes += sc_bytes + vec_cap_delta(cap0, cursors.cap(), cursor_elem)
+        }
+        si += 1
+    }
+    let best: Vec<i64> = []
+    let pending: Vec<i64> = []
+    let unused_pos: Vec<u64> = []
+    loop {
+        let pick: Option<u64> = .None
+        let ci = 0u64
+        while ci < cursors.len() {
+            if !cursors[ci].done {
+                match pick {
+                    .None => pick = .Some(ci),
+                    .Some(bi) => if fts_sc_better(cursors[ci], cursors[bi]) { pick = .Some(ci) },
+                }
+            }
+            ci += 1
+        }
+        let .Some(bi) = pick else { break }
+        let win_rowid = cursors[bi].rowid
+        let ids_bytes = (best.len() + pending.len()) * 8u64
+        let past_cap = best.len() == cap && win_rowid >= best[cap - 1]
+        if past_cap || win_rowid > hi {
+            if bound is .Exact { break }
+            let skip_term = cursors[bi].cur_term.clone()
+            let hold = 0u64
+            charge(mut hold, base_retained)?
+            charge(mut hold, ids_bytes)?
+            charge(mut hold, skip_term.len())?
+            let oi = 0u64
+            while oi < cursors.len() {
+                if !cursors[oi].done &&
+                    (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), skip_term.view_of()) is .Equal) {
+                    step_bounded_cursor(
+                        mut p, sh, mut cursors[oi], bound, pos_mode, .SkipTerm,
+                        hold, mut cursor_bytes, mut tomb_ret, mut d,
+                    )?
+                }
+                oi += 1
+            }
+            continue
+        }
+        let live = cursors[bi].has_pos && win_rowid >= lo
+        if live && (col_filter is .Some) {
+            let pos_ret = 0u64
+            live = fts_decode_poslist(cursors[bi].poslist.view_of(), col_filter, false, mut pos_ret, mut unused_pos)?
+        }
+        if live && preds.len() > 0 {
+            live = fts_rowid_matches_preds(win_rowid, preds)
+        }
+        if live {
+            let (_, used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+            charge(mut used, ids_bytes)?
+            charge(mut used, 8u64)?
+            if bound is .Exact {
+                best.push(win_rowid)
+                if best.len() == cap { break }
+            } else {
+                pending.push(win_rowid)
+                if pending.len() >= cap {
+                    merge_pending_ids(mut best, mut pending, cap, used)?
+                }
+            }
+        }
+        let win_term = cursors[bi].cur_term.clone()
+        let hold = 0u64
+        charge(mut hold, base_retained)?
+        charge(mut hold, (best.len() + pending.len()) * 8u64)?
+        charge(mut hold, win_term.len())?
+        step_bounded_cursor(
+            mut p, sh, mut cursors[bi], bound, pos_mode, .Next,
+            hold, mut cursor_bytes, mut tomb_ret, mut d,
+        )?
+        let oi = 0u64
+        while oi < cursors.len() {
+            if oi != bi && !cursors[oi].done && cursors[oi].rowid == win_rowid &&
+                (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), win_term.view_of()) is .Equal) {
+                step_bounded_cursor(
+                    mut p, sh, mut cursors[oi], bound, pos_mode, .Next,
+                    hold, mut cursor_bytes, mut tomb_ret, mut d,
+                )?
+            }
+            oi += 1
+        }
+    }
+    if pending.len() > 0 {
+        let (_, end_used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        charge(mut end_used, (best.len() + pending.len()) * 8u64)?
+        merge_pending_ids(mut best, mut pending, cap, end_used)?
+    }
+    best
+}
+
+priv fn fts_empty_match() -> FtsMatchResult {
+    FtsMatchResult { ids: [], bm25: .None, bm25_retained: 0 }
+}
+
+/// Evaluate all `MATCH` constraints in one pass. In `.Positions` mode, the
+/// bounded `asc_cap` shortcut is skipped so every phrase records its full,
+/// untruncated `n_hit` document frequency before any `LIMIT` or rowid slice.
 priv fn fts_eval_constraints(
     mut p: Pager,
     s: Schema,
@@ -596,18 +865,21 @@ priv fn fts_eval_constraints(
     constraints: [FtsConstraint],
     queries: [Vec<u8>],
     base_retained: u64,
-) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    preds: [FtsRowidPred],
+    asc_cap: Option<u64>,
+    mode: FtsPhraseMode,
+) -> FtsMatchResult needs { std.sys.Fs } fails { Error } {
     let sh = fts_open_shadows_read(p, s, ft)?
     let d = decode_new()
     let _ = fts_read_config(mut p, sh, mut d)?
     // Parse every distinct query once under one shared retention budget so syntax/unsupported
     // errors still surface on empty indexes without multiplying memory across repeated MATCH terms.
     let retained: u64 = base_retained
-    let parsed_map: Vec<Option<u64>> = Vec.filled(queries.len, .None)
+    let parsed_map: Vec<Option<u64>> = Vec.filled(queries.len(), .None)
     let parsed_pool: Vec<(Vec<FtsPhrase>, bool)> = []
     let empty_all = false
     for con in constraints {
-        if con.query_idx >= queries.len { fail Error.Corrupt }
+        if con.query_idx >= queries.len() { fail .Corrupt }
         let slot: u64 = match parsed_map[con.query_idx] {
             .Some(idx) => idx,
             .None => {
@@ -620,9 +892,9 @@ priv fn fts_eval_constraints(
         }
         if parsed_pool[slot].1 { empty_all = true }
     }
-    if empty_all { return [] }
+    if empty_all { return fts_empty_match() }
     let st = fts_read_struct(mut p, sh, mut d)?
-    if (ft.content is .ContentlessDelete) && !st.is_v2 { fail Error.Corrupt }
+    if (ft.content is .ContentlessDelete) && !st.is_v2 { fail .Corrupt }
     let segs: Vec<FtsSeg> = []
     for lvl in st.levels {
         let k = lvl.segs.len()
@@ -634,20 +906,65 @@ priv fn fts_eval_constraints(
             }
         }
     }
-    if segs.len() == 0 { return [] }
-    let acc: Option<Vec<i64>> = .None
-    for con in constraints {
-        let .Some(slot) = parsed_map[con.query_idx] else { fail Error.Corrupt }
-        for phrase in parsed_pool[slot].0 {
-            let ids = fts_eval_phrase(mut p, sh, segs.view_of(), phrase, con.col_filter, mut d)?
-            acc = match move acc {
-                .None => .Some(move ids),
-                .Some(prev) => .Some(fts_intersect_ids(prev.view_of(), ids.view_of())),
-            }
-            if acc is .Some(v) && v.len() == 0 { return [] }
+    if segs.len() == 0 { return fts_empty_match() }
+    if mode is .Rowids && asc_cap is .Some(cap) && constraints.len() == 1 {
+        let con = constraints[0]
+        let .Some(slot) = parsed_map[con.query_idx] else { fail .Corrupt }
+        if parsed_pool[slot].0.len() == 1 && parsed_pool[slot].0[0].tokens.len() == 1 {
+            let phrase = parsed_pool[slot].0[0]
+            let key = phrase.tokens[0].view_of()
+            let bound = if phrase.prefix { TermBound.Prefix(key) } else { TermBound.Exact(key) }
+            let ids = lookup_token_bounded(
+                mut p, sh, segs.view_of(), bound,
+                con.col_filter, preds, cap, retained, mut d,
+            )?
+            return FtsMatchResult { ids: move ids, bm25: .None, bm25_retained: 0 }
         }
     }
-    acc ?? []
+    let ncols = ft.cols.len()
+    let acc: Option<Vec<i64>> = .None
+    let acc_bytes: u64 = 0
+    let scored: Vec<Bm25Phrase> = []
+    let bm25_retained: u64 = 0
+    for con in constraints {
+        let .Some(slot) = parsed_map[con.query_idx] else { fail .Corrupt }
+        for phrase in parsed_pool[slot].0 {
+            let hits = fts_eval_phrase_hits(mut p, sh, segs.view_of(), phrase, con.col_filter, mode, mut d)?
+            if hits.len() == 0 { return fts_empty_match() }
+            if mode is .Positions {
+                let step_live = retained
+                charge(mut step_live, checked_mul_retained(hits.len(), 8)?)?
+                if acc is .Some(prev) {
+                    charge(mut step_live, checked_mul_retained(std.num.min(prev.len(), hits.len()), 8)?)?
+                }
+            }
+            let ids: Vec<i64> = Vec.with_capacity(hits.len())
+            for h in hits { ids.push(h.rowid) }
+            let next_ids = match move acc {
+                .None => move ids,
+                .Some(prev) => fts_intersect_ids(prev.view_of(), ids.view_of()),
+            }
+            if next_ids.len() == 0 { return fts_empty_match() }
+            if mode is .Positions {
+                let next_bytes = checked_mul_retained(next_ids.len(), 8)?
+                retained -= acc_bytes
+                charge(mut retained, next_bytes)?
+                acc_bytes = next_bytes
+                let before_bm = retained
+                charge(mut retained, 64)?
+                let packed = compact_phrase_hits(hits.view_of(), next_ids.view_of(), ncols, con.repeats, mut retained)?
+                bm25_retained += retained - before_bm
+                scored.push(move packed)
+            }
+            acc = .Some(move next_ids)
+        }
+    }
+    let bm25: Option<Bm25Index> = if mode is .Positions {
+        .Some(Bm25Index { phrases: move scored })
+    } else {
+        .None
+    }
+    FtsMatchResult { ids: acc ?? [], bm25: move bm25, bm25_retained }
 }
 
 // ---- Query planning & source materialization ----------------------------------
@@ -704,10 +1021,29 @@ priv fn fts_query_has_match(q: Query) -> bool {
     false
 }
 
+@derive(Copy, Eq)
+priv enum FtsPhraseMode {
+    Rowids,
+    Positions,
+}
+
+@derive(Copy, Eq)
+priv enum FtsTargetScope {
+    Any,
+    MainOnly,
+}
+
+priv struct FtsMatchResult {
+    priv ids: Vec<i64>,
+    priv bm25: Option<Bm25Index>,
+    priv bm25_retained: u64,
+}
+
 priv struct FtsSrcCols {
     names: Vec<str>,
     has_rowid: bool,
     is_fts: bool,
+    priv is_main: bool,
 }
 
 priv fn fts_is_magic_rowid(name: str) -> bool {
@@ -721,34 +1057,107 @@ priv fn fts_visible_col_names(mut p: Pager, s: Schema, mut env: Scope, src: Sour
             for c in schema_columns() {
                 if c.visibility is .Visible { names.push(c.name.clone()) }
             }
-            return .Some(FtsSrcCols { names: move names, has_rowid: true, is_fts: false })
+            return .Some(FtsSrcCols { names: move names, has_rowid: true, is_fts: false, is_main: true })
         }
         if s.table_index(src.name) is .Some(ti) {
             let names: Vec<str> = []
             for c in s.tables[ti].cols {
                 if c.visibility is .Visible { names.push(c.name.clone()) }
             }
-            return .Some(FtsSrcCols { names: move names, has_rowid: !s.tables[ti].without_rowid, is_fts: false })
+            return .Some(FtsSrcCols { names: move names, has_rowid: !s.tables[ti].without_rowid, is_fts: false, is_main: true })
         }
         if s.fts_index(src.name) is .Some(fi) {
             let names: Vec<str> = [s.fts[fi].name.clone()]
             for cname in s.fts[fi].cols { names.push(cname.clone()) }
-            return .Some(FtsSrcCols { names: move names, has_rowid: true, is_fts: true })
+            return .Some(FtsSrcCols { names: move names, has_rowid: true, is_fts: true, is_main: true })
         }
     }
-    if describe_source_cols(mut p, s, mut env, src, depth) is .Some((cols, _)) {
+    if describe_source_cols(mut p, s, mut env, src, depth) is .Some((cols, is_main)) {
         let names: Vec<str> = []
         let has_rowid: bool = false
         for c in cols {
             if c.visibility is .Rowid {
                 has_rowid = true
-            } else {
+            } else if !(c.visibility is .Internal) {
                 names.push(c.name.clone())
             }
         }
-        return .Some(FtsSrcCols { names: move names, has_rowid, is_fts: false })
+        return .Some(FtsSrcCols { names: move names, has_rowid, is_fts: false, is_main })
     }
     .None
+}
+
+/// Resolve an FTS5 target name (hidden table-name column or declared column)
+/// across `q.sources[0..vis_end]`, skipping right-hand `USING` columns for
+/// unqualified lookups (matching `lower_using`) and failing with
+/// `Error.Ambiguous` when more than one visible source exposes `name`.
+/// Returns `(plan_index, column_index)` when the unique match is an FTS5
+/// source, or `.None` otherwise.
+priv fn fts_resolve_target(
+    q: Query,
+    s: Schema,
+    fts_srcs: [(u64, u64)],
+    src_cols: [Option<FtsSrcCols>],
+    vis_end: u64,
+    name: str,
+    qual: Option<str>,
+    scope: FtsTargetScope,
+) -> Option<(u64, Option<u32>)> fails { Error } {
+    let hit_si: Option<u64> = .None
+    let hit_pi: Option<u64> = .None
+    let hit_col: Option<u32> = .None
+    let limit = std.num.min(vis_end, q.sources.len())
+    for si in 0..limit {
+        let src = q.sources[si]
+        if qual is .Some(qs) && !qualifier_matches(src, qs) { continue }
+        if qual is .None {
+            let merged = for uc in src.using_cols {
+                if name_eq(uc, name) { break true }
+            } else { false }
+            if merged { continue }
+        }
+        let fts_pi: Option<u64> = .None
+        for pi in 0..fts_srcs.len() {
+            if fts_srcs[pi].0 == si { fts_pi = .Some(pi); break }
+        }
+        if fts_pi is .Some(pi) {
+            let ft = s.fts[fts_srcs[pi].1]
+            let matched = false
+            let col_opt: Option<u32> = .None
+            if name_eq(name, ft.name) {
+                matched = true
+            } else {
+                for ci in 0..ft.cols.len() {
+                    if name_eq(name, ft.cols[ci]) {
+                        matched = true
+                        col_opt = .Some(ci.to_u32())
+                        break
+                    }
+                }
+            }
+            if matched {
+                if hit_si is .Some { fail .Ambiguous }
+                hit_si = .Some(si)
+                hit_pi = .Some(pi)
+                hit_col = col_opt
+            }
+        } else if si < src_cols.len() && src_cols[si] is .Some(sc) {
+            if scope is .MainOnly && !sc.is_main { continue }
+            let found = for cname in sc.names {
+                if name_eq(name, cname) { break true }
+            } else { false }
+            if found {
+                if hit_si is .Some { fail .Ambiguous }
+                hit_si = .Some(si)
+                hit_pi = .None
+                hit_col = .None
+            }
+        }
+    }
+    match hit_pi {
+        .Some(pi) => .Some((pi, hit_col)),
+        .None => .None,
+    }
 }
 
 priv fn fts_inner_has_col(q: Query, src_cols: [Option<FtsSrcCols>], name: str, qual: Option<StrSpan>, allow_rowid: bool) -> bool {
@@ -1013,57 +1422,8 @@ priv fn fts_collect_and_matches(
                 .Some(osi) => osi + 1,
                 .None => q.sources.len(),
             }
-            let hit_si: Option<u64> = .None
-            let hit_pi: Option<u64> = .None
-            let hit_col: Option<u32> = .None
-            let si: u64 = 0
-            while si < vis_end && si < q.sources.len() {
-                if qual is .Some(qs) && !qualifier_matches(q.sources[si], qs) { si += 1; continue }
-                let fts_pi: Option<u64> = .None
-                let pi: u64 = 0
-                while pi < fts_srcs.len {
-                    if fts_srcs[pi].0 == si { fts_pi = .Some(pi); break }
-                    pi += 1
-                }
-                if fts_pi is .Some(pi) {
-                    let ft = s.fts[fts_srcs[pi].1]
-                    let matched = false
-                    let col_opt: Option<u32> = .None
-                    if name_eq(name, ft.name) {
-                        matched = true
-                    } else {
-                        let ci: u64 = 0
-                        while ci < ft.cols.len() {
-                            if name_eq(name, ft.cols[ci]) {
-                                matched = true
-                                col_opt = .Some(ci.to_u32())
-                                break
-                            }
-                            ci += 1
-                        }
-                    }
-                    if matched {
-                        if hit_si is .Some { fail Error.Ambiguous }
-                        hit_si = .Some(si)
-                        hit_pi = .Some(pi)
-                        hit_col = col_opt
-                    }
-                } else if si < src_cols.len {
-                    if src_cols[si] is .Some(sc) {
-                        let found = for cname in sc.names {
-                            if name_eq(name, cname) { break true }
-                        } else { false }
-                        if found {
-                            if hit_si is .Some { fail Error.Ambiguous }
-                            hit_si = .Some(si)
-                            hit_pi = .None
-                            hit_col = .None
-                        }
-                    }
-                }
-                si += 1
-            }
-            let .Some(chosen) = hit_pi else { return }
+            let target_scope: FtsTargetScope = if lnode.in_main { .MainOnly } else { .Any }
+            let .Some((chosen, hit_col)) = fts_resolve_target(q, s, fts_srcs, src_cols, vis_end, name, qual, target_scope)? else { return }
             let chosen_si = fts_srcs[chosen].0
             if owner_src is .Some(want_si) && chosen_si != want_si { return }
             let used_outer = false
@@ -1075,16 +1435,23 @@ priv fn fts_collect_and_matches(
                 if fts_expr_has_bad_rhs(q, src_cols, rhs, 0, mut used_outer, mut min_non_trig, mut min_outer_depth, mut orefs, mut otrack)? { fail Error.Unsupported }
             } else {
                 let qidx = fts_eval_rhs(q, src_cols, rhs, mut used_outer, mut min_non_trig, mut min_outer_depth, mut orefs, mut otrack, mut queries, mut lit_cache, mut retained, limit, mut used_nondet)?
-                let dup = for existing in plans[chosen].constraints {
+                let dup_idx: Option<u64> = .None
+                for ci in 0..plans[chosen].constraints.len() {
+                    let existing = plans[chosen].constraints[ci]
                     let same_col = match (existing.col_filter, hit_col) {
                         (.None, .None) => true,
                         (.Some(a), .Some(b)) => a == b,
                         _ => false,
                     }
-                    if same_col && existing.query_idx == qidx { break true }
-                } else { false }
-                if !dup {
-                    plans[chosen].constraints.push(FtsConstraint { col_filter: hit_col, query_idx: qidx })
+                    if same_col && existing.query_idx == qidx { dup_idx = .Some(ci); break }
+                }
+                match dup_idx {
+                    .Some(ci) => {
+                        let prev = plans[chosen].constraints[ci].repeats
+                        if prev == std.u64.MAX { fail .ResourceLimit }
+                        plans[chosen].constraints[ci].repeats = prev + 1
+                    }
+                    .None => plans[chosen].constraints.push(FtsConstraint { col_filter: hit_col, query_idx: qidx }),
                 }
             }
             if used_outer {

@@ -38,7 +38,7 @@ priv fn dflt_is_dynamic(d: Dflt) -> bool {
 }
 
 @derive(Copy, Eq)
-priv enum Visibility { Visible, Merged, Rowid, Hidden, MergedHidden }
+priv enum Visibility { Visible, Merged, Rowid, Hidden, MergedHidden, Internal }
 
 /// One column definition parsed out of `CREATE TABLE`.
 pub struct ColSpec {
@@ -98,6 +98,53 @@ priv fn find_close_paren(b: [u8], open: u64) -> u64 {
     b.len
 }
 
+/// Result of scanning a parenthesized comma-separated list in one lexer pass.
+priv enum ParenScan {
+    /// Matching `)` found at `close` with at most `max_items` top-level item spans.
+    Items { close: u64, items: Vec<(u64, u64)> },
+    /// Matching `)` found at `close`, exceeding `max_items` top-level items (spans discarded).
+    TooMany { close: u64 },
+    /// End of input reached before the matching `)`.
+    Unclosed,
+}
+
+/// Scans a parenthesized list starting at `open` (`'('`) in one lexer pass, retaining at most
+/// `max_items` spans so malformed or unclosed comma-dense SQL cannot amplify span allocations.
+/// Once `max_items` is exceeded, retained spans are dropped and scanning continues to find `)`.
+priv fn split_paren_items(b: [u8], open: u64, max_items: u64) -> ParenScan {
+    let items: Vec<(u64, u64)> = []
+    let overflow = max_items == 0
+    let depth: u64 = 1
+    let at: u64 = open + 1
+    let start: u64 = at
+    while at < b.len() {
+        let t: Token = lex_at(b, at)
+        if t.kind == TK_PUNCT && t.len == 1 {
+            let c = b[t.off]
+            if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth -= 1
+                if depth == 0 {
+                    if overflow { return .TooMany(t.off) }
+                    items.push((start, t.off))
+                    return .Items { close: t.off, items }
+                }
+            } else if c == ',' && depth == 1 && !overflow {
+                if items.len() + 1 < max_items {
+                    items.push((start, t.off))
+                    start = tok_after(t)
+                } else {
+                    items = []
+                    overflow = true
+                }
+            }
+        }
+        at = tok_after(t)
+    }
+    .Unclosed
+}
+
 /// A comma in a string, identifier, comment or nested expression never splits a slot.
 priv fn split_items(b: [u8], from: u64, to: u64) -> Vec<(u64, u64)> {
     let segs: Vec<(u64, u64)> = []
@@ -131,26 +178,40 @@ priv fn parse_create_table(sql: str) -> Vec<ColSpec> {
 /// Keep the *physical* terms, including a repeated column with another
 /// collation. A single slot number per declared column loses this information.
 priv fn table_columns(sql: str, mut primary: Vec<IndexKey>) -> Vec<ColSpec> {
+    table_columns_with_options(sql, mut primary).0
+}
+
+/// Parses a `CREATE TABLE` column list and its trailing options while scanning the outer
+/// parenthesized body once for `)` and top-level commas.
+priv fn table_columns_with_options(
+    sql: str,
+    mut primary: Vec<IndexKey>,
+) -> (Vec<ColSpec>, TableOptions) {
+    let empty_opts = TableOptions { without_rowid: false, strict: false }
     let cols: Vec<ColSpec> = []
     let b: [u8] = sql
-    let open: u64 = match find_open_paren(b, 0) {
-        .Some(v) => v
-        .None => return cols
+    let .Some(open) = find_open_paren(b, 0) else { return (cols, empty_opts) }
+    let (close, segs) = match split_paren_items(b, open, 32_767) {
+        .Items { close, items } => (close, items),
+        .TooMany(close) => return ([], table_options_after(b, close + 1)),
+        .Unclosed => return ([], empty_opts),
     }
-    let close: u64 = find_close_paren(b, open)
-    if close == b.len { return [] }
-    let segs: Vec<(u64, u64)> = split_items(b, open + 1, close)
-    if segs.len() > 32_767 { return [] }
+    let opts = table_options_after(b, close + 1)
     let stored: i64 = 0
+    let has_constraint = false
     let si: u64 = 0
     while si < segs.len() {
         let start: Token = lex_at(b, segs[si].0)
-        if ddl_table_constraint_start(b, start) { si += 1; continue }
+        if ddl_table_constraint_start(b, start) {
+            has_constraint = true
+            si += 1
+            continue
+        }
         let desc = false
         match parse_column_def(b, segs[si].0, segs[si].1, mut desc) {
             .Some(c0) => {
                 if c0.pk {
-                    if primary.len() != 0 || c0.generated { return [] }
+                    if primary.len() != 0 || c0.generated { return ([], opts) }
                     primary.push(IndexKey { column: cols.len().to_u32(), coll: c0.coll, desc })
                 }
                 let c: ColSpec = c0
@@ -162,39 +223,41 @@ priv fn table_columns(sql: str, mut primary: Vec<IndexKey>) -> Vec<ColSpec> {
                 }
                 cols.push(c)
             }
-            .None => return []
+            .None => return ([], opts)
         }
         si += 1
     }
     // A table-level key can reorder the physical record. WITHOUT ROWID
     // stores the declared primary key first, followed by the other stored
     // columns in declaration order. A virtual column occupies no field.
-    let keyed: bool = table_option(b, "WITHOUT")
-    for seg in segs {
-        let .Some(names) = table_pk(b, seg.0, seg.1) else { continue }
-        if primary.len() > 0 || names.len() == 0 { return [] }
-        for part in names {
-            let name = span_text(b, part.field)
-            let found = for i in 0..cols.len() {
-                if !name_eq(cols[i].name, name) { continue }
-                if cols[i].generated { return [] }
-                let integer = names.len() == 1 && decl_eq_integer(cols[i].decl)
-                // The single INTEGER alias is converted back to a clustered
-                // index using the column collation, not the PK override.
-                let coll = if integer { cols[i].coll } else { part.coll ?? cols[i].coll }
-                if keyed && coll is .Unknown { return [] }
-                let key = IndexKey { column: i.to_u32(), coll, desc: part.desc }
-                if key_slot(primary, key) is .None { primary.push(key) }
-                cols[i].pk = true
-                cols[i].integer_pk = integer
-                if part.autoincrement { cols[i].autoincrement = true }
-                break true
-            } else { false }
-            if !found { return [] }
+    let keyed = opts.without_rowid
+    if has_constraint {
+        for seg in segs {
+            let .Some(names) = table_pk(b, seg.0, seg.1) else { continue }
+            if primary.len() > 0 || names.len() == 0 { return ([], opts) }
+            for part in names {
+                let name = span_text(b, part.field)
+                let found = for i in 0..cols.len() {
+                    if !name_eq(cols[i].name, name) { continue }
+                    if cols[i].generated { return ([], opts) }
+                    let integer = names.len() == 1 && decl_eq_integer(cols[i].decl)
+                    // The single INTEGER alias is converted back to a clustered
+                    // index using the column collation, not the PK override.
+                    let coll = if integer { cols[i].coll } else { part.coll ?? cols[i].coll }
+                    if keyed && coll is .Unknown { return ([], opts) }
+                    let key = IndexKey { column: i.to_u32(), coll, desc: part.desc }
+                    if key_slot(primary, key) is .None { primary.push(key) }
+                    cols[i].pk = true
+                    cols[i].integer_pk = integer
+                    if part.autoincrement { cols[i].autoincrement = true }
+                    break true
+                } else { false }
+                if !found { return ([], opts) }
+            }
         }
     }
     if keyed {
-        if primary.len() == 0 { return [] }
+        if primary.len() == 0 { return ([], opts) }
         let slot: i64 = 0
         for key in primary {
             cols[key.column].integer_pk = false
@@ -208,7 +271,7 @@ priv fn table_columns(sql: str, mut primary: Vec<IndexKey>) -> Vec<ColSpec> {
             }
         }
     }
-    cols
+    (cols, opts)
 }
 
 @derive(Copy)
@@ -260,10 +323,19 @@ priv fn table_pk(b: [u8], from: u64, to: u64) -> Option<Vec<KeyName>> {
     if !tok_is(b, key, "KEY") { return .Some([]) }
     let open = lex_at(b, tok_after(key))
     if !tok_punct(b, open, '(') { return .Some([]) }
-    let close = find_close_paren(b, open.off)
-    if close >= to { return .Some([]) }
+    let items = match split_paren_items(b, open.off, 32_767) {
+        .Items { close, items } => {
+            if close >= to { return .Some([]) }
+            items
+        }
+        .TooMany(close) => {
+            if close >= to { return .Some([]) }
+            split_items(b, open.off + 1, close)
+        }
+        .Unclosed => return .Some([]),
+    }
     let names: Vec<KeyName> = []
-    for item in split_items(b, open.off + 1, close) {
+    for item in items {
         let .Ok(part) = (try plain_key(b, item, true)) else { return .Some([]) }
         names.push(part)
     }
@@ -375,34 +447,37 @@ priv fn parse_column_def(b: [u8], from: u64, to: u64, mut desc: bool) -> Option<
 /// Single negation rule for direct and parenthesized `DEFAULT` constants.
 /// Returns `.Unsupported` for unnegated hex `2^63` (returned directly for a
 /// bare `DEFAULT -0x8000000000000000`; only an enclosing `DEFAULT (...)` falls
-/// through to `.Expr` and `expr_int_min_lit` for `.Sql`), folds unnegated
-/// decimal `2^63` to `std.i64.MIN`, and promotes an already-negated
-/// `std.i64.MIN` to `REAL`.
-priv fn negate_default(value: Dflt, int_min: Option<IntMinLit>) -> Dflt {
-    match int_min {
+/// through to `.Expr` and `expr_neg_lit` for `.Sql`), folds unnegated decimal
+/// `2^63` to `std.i64.MIN` and unnegated positive-zero float literals to
+/// `-0.0`, promotes an already-negated `std.i64.MIN` to `REAL`, and uses
+/// `0.0 - f` otherwise so repeated negation of zero yields `+0.0`.
+priv fn negate_default(value: Dflt, neg_lit: Option<NegLit>) -> Dflt {
+    match neg_lit {
         .Some(.Hex) => return .Unsupported,
         .Some(.Dec) => return .Int(std.i64.MIN),
+        .Some(.PosZero) => return .Real(-0.0),
         .None => (),
     }
     match value {
         .Int(n) => if n == std.i64.MIN { .Real(9223372036854775808.0) } else { .Int(0 - n) },
-        .Real(f) => .Real(-f),
+        .Real(f) => .Real(0.0 - f),
         .Null => .Null,
         _ => .Unsupported,
     }
 }
 
-priv fn default_token(b: [u8], t: Token, sign: u8, depth: u64) -> (Dflt, Option<IntMinLit>) {
+priv fn default_token(b: [u8], t: Token, sign: u8, depth: u64) -> (Dflt, Option<NegLit>) {
     if t.kind == TK_STR { return (if sign == '-' { .Unsupported } else { .Text(span_text(b, t)) }, .None) }
     if t.kind == TK_QUOTED { return (if depth == 0 && sign == 0 { .Text(span_text(b, t)) } else { .Unsupported }, .None) }
     if t.kind == TK_NUM {
-        let .Some((v, int_min)) = literal_number_int_min(b, t) else { return (.Unsupported, .None) }
+        let .Some((v, neg_lit)) = literal_number_neg_lit(b, t) else { return (.Unsupported, .None) }
         let unsigned: Dflt = match v {
             .Int(i) => .Int(i),
             .Real(f) => .Real(f),
             _ => return (.Unsupported, .None),
         }
-        return if sign == '-' { (negate_default(unsigned, int_min), .None) } else { (unsigned, int_min) }
+        if sign == '-' { return (negate_default(unsigned, neg_lit), .None) }
+        return (unsigned, neg_lit)
     }
     if t.kind == TK_IDENT {
         if tok_is(b, t, "NULL") { return (.Null, .None) }
@@ -416,12 +491,12 @@ priv fn default_token(b: [u8], t: Token, sign: u8, depth: u64) -> (Dflt, Option<
     (.Unsupported, .None)
 }
 
-/// Parsed `DEFAULT` value with its end offset and `Option<IntMinLit>` when a
-/// non-negated literal has magnitude `2^63`, consumed by `negate_default`.
+/// Parsed `DEFAULT` value with its end offset and `Option<NegLit>` for an
+/// unnegated literal needing special unary-minus folding in `negate_default`.
 priv struct ParsedDefault {
     priv value: Dflt,
     priv next: u64,
-    priv int_min: Option<IntMinLit> = .None,
+    priv neg_lit: Option<NegLit> = .None,
 }
 
 priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefault {
@@ -448,9 +523,14 @@ priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefa
         let single_const: bool = !(inner.value is .Unsupported | .Expr(_)) && (after.kind == TK_END || tok_after(after) > close)
         if single_const {
             if sign == '-' {
-                return ParsedDefault { value: negate_default(inner.value, inner.int_min), next: close + 1 }
+                let value = negate_default(inner.value, inner.neg_lit)
+                return ParsedDefault { value, next: close + 1 }
             }
-            return ParsedDefault { value: move inner.value, next: close + 1, int_min: inner.int_min }
+            return ParsedDefault {
+                value: move inner.value,
+                next: close + 1,
+                neg_lit: inner.neg_lit,
+            }
         }
         if depth == 0 {
             let expr: str = raw_text(b, Token { kind: TK_IDENT, off: lit_tok.off + 1, len: close - lit_tok.off - 1 }).trim()
@@ -459,7 +539,7 @@ priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefa
         }
         return ParsedDefault { value: .Unsupported, next: close + 1 }
     }
-    let (value, int_min) = default_token(b, lit_tok, sign, depth)
+    let (value, neg_lit) = default_token(b, lit_tok, sign, depth)
     // An unparenthesized bare default is a string, not a column
     // reference; SQL clock keywords already resolved in `default_token`.
     if value is .Unsupported && depth == 0 && sign == 0 && lit_tok.kind == TK_IDENT &&
@@ -467,7 +547,7 @@ priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefa
         (!ddl_word_in(b, lit_tok, DDL_TYPE_WORDS) || tok_is(b, lit_tok, "INDEXED")) {
         return ParsedDefault { value: .Text(raw_text(b, lit_tok)), next }
     }
-    ParsedDefault { value, next, int_min }
+    ParsedDefault { value, next, neg_lit }
 }
 
 /// Parses the value after DEFAULT: NULL, a signed INTEGER or REAL, a string, an
@@ -577,54 +657,97 @@ priv fn ensure_table_def(sql: str, count: u64, ti: u64, mut defs: Vec<CachedDef>
         for _ in 0..count { defs.push(.Unparsed) }
     }
     if defs[ti] is .Unparsed {
-        defs[ti] = if (try write_table_with_key_mode(sql, hash_key, .DeferUnsupported)) is .Ok(def) { .Ready(move def) } else { .Failed }
+        defs[ti] = if (try read_table_with_key(sql, hash_key)) is .Ok(def) {
+            .Ready(move def)
+        } else {
+            .Failed
+        }
     }
 }
 
-priv fn index_layout(s: Schema, ix: DbIndex, format: u32, mut defs: Vec<CachedDef>) -> IndexLayout {
+/// Computes an index's physical key layout together with its partial-index `WHERE` predicate text,
+/// scanning an explicit rowid-table `CREATE INDEX` column list once for `)` and commas.
+priv fn index_layout(
+    s: Schema,
+    ix: DbIndex,
+    format: u32,
+    mut defs: Vec<CachedDef>,
+) -> (IndexLayout, str) {
     let skip: IndexLayout = IndexLayout { arity: 0, keys: [] }
-    let .Some(ti) = s.table_index(ix.table) else { return skip }
+    let .Some(ti) = s.table_index(ix.table) else { return (skip, index_predicate_text(ix.sql)) }
     let t: Table = s.tables[ti]
-    if ix.sql.len == 0 {
+    if ix.sql.len() == 0 {
         ensure_table_def(t.sql, s.tables.len(), ti, mut defs, s.hash_key)
-        let .Ready(def) = defs[ti] else { return skip }
+        let .Ready(def) = defs[ti] else { return (skip, "") }
         for auto in def.autos {
             if name_eq(auto.name, ix.name) {
                 let layout = primary_layout(def, auto)
                 normalize_desc(mut layout.keys, format)
-                return layout
+                return (layout, "")
             }
         }
-        return skip
+        return (skip, "")
     }
     if t.without_rowid {
+        let pred = index_predicate_text(ix.sql)
         // Only bind explicit indexes with a proved locator suffix. In
         // particular, never treat a partial index as a full scan.
-        let .Some(pk) = t.cluster else { return skip }
-        if !pk.ordered { return skip }
-        let .Ok(explicit) = (try write_index(ix.sql, t)) else { return skip }
-        if !name_eq(ix.name, explicit.name) { return skip }
-        for k in explicit.layout.keys { if k.coll is .Unknown { return skip } }
+        let .Some(pk) = t.cluster else { return (skip, pred) }
+        if !pk.ordered { return (skip, pred) }
+        let .Ok(explicit) = (try write_index(ix.sql, t)) else { return (skip, pred) }
+        if !name_eq(ix.name, explicit.name) { return (skip, pred) }
+        for k in explicit.layout.keys { if k.coll is .Unknown { return (skip, pred) } }
         let keys = clustered_keys(pk.terms.view_of(), explicit)
         normalize_desc(mut keys, format)
-        return IndexLayout { arity: keys.len(), keys }
+        return (IndexLayout { arity: keys.len(), keys }, pred)
     }
     let b: [u8] = ix.sql
-    let .Some(open) = find_open_paren(b, 0) else { return skip }
-    let close: u64 = find_close_paren(b, open)
-    if close == b.len { return skip }
+    let .Some(open) = find_open_paren(b, 0) else { return (skip, "") }
+    let (close, items) = match split_paren_items(b, open, 32_767) {
+        .Items { close, items } => (close, items),
+        .TooMany(close) => {
+            let after = lex_at(b, close + 1)
+            let pred = if tok_is(b, after, "WHERE") {
+                index_predicate_after_where(b, after)
+            } else {
+                ""
+            }
+            return (skip, pred)
+        }
+        .Unclosed => return (skip, ""),
+    }
     let after: Token = lex_at(b, close + 1)
-    if after.kind != TK_END && !tok_is(b, after, "WHERE") { return skip }
-    let items: Vec<(u64, u64)> = split_items(b, open + 1, close)
-    if items.len() > 32_767 { return skip }
+    let is_where = tok_is(b, after, "WHERE")
+    let pred = if is_where { index_predicate_after_where(b, after) } else { "" }
+    if after.kind != TK_END && !is_where { return (skip, pred) }
     let keys: Vec<IndexKey> = []
     for item in items {
         let .Some(key) = index_key(t, b, item, format >= 4) else {
-            return IndexLayout { arity: items.len(), keys: [] }
+            return (IndexLayout { arity: items.len(), keys: [] }, pred)
         }
         keys.push(key)
     }
-    IndexLayout { arity: items.len(), keys }
+    (IndexLayout { arity: items.len(), keys }, pred)
+}
+
+/// Trailing `CREATE TABLE` options scanned once past the closing `)`.
+@derive(Copy)
+priv struct TableOptions {
+    priv without_rowid: bool,
+    priv strict: bool,
+}
+
+/// Scans trailing `CREATE TABLE` options starting at `from` (just past the closing `)`).
+priv fn table_options_after(sql: [u8], from: u64) -> TableOptions {
+    let opts = TableOptions { without_rowid: false, strict: false }
+    let at: u64 = from
+    while at < sql.len() {
+        let t: Token = lex_at(sql, at)
+        if tok_is(sql, t, "WITHOUT") { opts.without_rowid = true }
+        else if tok_is(sql, t, "STRICT") { opts.strict = true }
+        at = tok_after(t)
+    }
+    opts
 }
 
 priv fn table_option(sql: [u8], name: str) -> bool {
@@ -745,9 +868,12 @@ priv fn parse_create_view(sql: str, fallback: str) -> Option<CommonTable> {
     let columns: Vec<str> = []
     if d.punct('(') {
         let open: Token = d.take()
-        let close: u64 = find_close_paren(b, open.off)
-        if close == b.len { return .None }
-        for item in split_items(b, open.off + 1, close) {
+        let (close, items) = match split_paren_items(b, open.off, 32_767) {
+            .Items { close, items } => (close, items),
+            .TooMany(close) => (close, split_items(b, open.off + 1, close)),
+            .Unclosed => return .None,
+        }
+        for item in items {
             let col: Token = lex_at(b, item.0)
             if (!is_ident_token(col) && col.kind != TK_STR) || lex_at(b, tok_after(col)).off < item.1 { return .None }
             columns.push(span_text(b, col))
@@ -816,10 +942,12 @@ priv fn decode_owned(payload: [u8], need: u64, mut row: Vec<OwnedVal>) fails { E
 /// cycle fails `Corrupt` instead of recursing without end.
 priv fn collect_rows(mut p: Pager, pgno: u32, mut rows: Vec<Vec<OwnedVal>>) needs { std.sys.Fs } fails { Error } {
     let ids: Vec<i64> = []
-    collect_physical(mut p, pgno, false, mut ids, mut rows)?
+    let _ = collect_physical(mut p, pgno, false, mut ids, mut rows)?
 }
 
-priv fn collect_physical(mut p: Pager, pgno: u32, with_ids: bool, mut ids: Vec<i64>, mut rows: Vec<Vec<OwnedVal>>) needs { std.sys.Fs } fails { Error } {
+priv fn collect_physical(
+    mut p: Pager, pgno: u32, with_ids: bool, mut ids: Vec<i64>, mut rows: Vec<Vec<OwnedVal>>,
+) -> u64 needs { std.sys.Fs } fails { Error } {
     let c: TableCursor = TableCursor.open(p, pgno, false)
     let pagebuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(page_size(p))
     let rowbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(page_size(p))
@@ -841,6 +969,7 @@ priv fn collect_physical(mut p: Pager, pgno: u32, with_ids: bool, mut ids: Vec<i
             rows.push(row)
         }
     }
+    size
 }
 
 priv fn text_field(row: [OwnedVal], i: u64) -> str fails { Error } {
@@ -893,9 +1022,9 @@ priv fn load_schema_with(mut p: Pager, mut defs: Vec<CachedDef>, hash_key: std.c
         if (sql.len > 0 || name_eq(kind, "index")) && !is_virtual {
             if name_eq(kind, "table") {
                 let primary: Vec<IndexKey> = []
-                let cols = table_columns(sql, mut primary)
-                let without_rowid: bool = table_option(sql, "WITHOUT")
-                if table_option(sql, "STRICT") {
+                let (cols, opts) = table_columns_with_options(sql, mut primary)
+                let without_rowid = opts.without_rowid
+                if opts.strict {
                     for col in mut cols { if name_eq(col.decl, "ANY") { col.affinity = .Blob } }
                 }
                 let alias: Option<u32> = .None
@@ -914,7 +1043,7 @@ priv fn load_schema_with(mut p: Pager, mut defs: Vec<CachedDef>, hash_key: std.c
                 let cluster: Option<ClusterKey> = .None
                 if without_rowid && cols.len() != 0 {
                     let fmt: u32 = header(p).schema_format
-                    if (try write_table_with_key_mode(sql, hash_key, .DeferUnsupported)) is .Ok(def) {
+                    if (try read_table_with_key(sql, hash_key)) is .Ok(def) {
                         let terms: Vec<IndexKey> = def.primary.clone()
                         normalize_desc(mut terms, fmt)
                         cluster = .Some(ClusterKey { terms: move terms, number: def.primary_index, ordered: true })
@@ -934,8 +1063,10 @@ priv fn load_schema_with(mut p: Pager, mut defs: Vec<CachedDef>, hash_key: std.c
                 s.tables.push(move table)
             } else if name_eq(kind, "index") {
                 let unique: bool = sql.len == 0 || starts_create_unique(sql)
-                let pred = index_predicate_text(sql)
-                s.indexes.push(DbIndex { name, table: tbl, root, unique, layout: IndexLayout { arity: 0, keys: [] }, sql, predicate: pred })
+                s.indexes.push(DbIndex {
+                    name, table: tbl, root, unique,
+                    layout: IndexLayout { arity: 0, keys: [] }, sql, predicate: "",
+                })
             } else if name_eq(kind, "view") {
                 if !(rows[i][3] is .Int(0)) { fail Error.Corrupt }
                 if parse_create_view(sql, name) is .Some(v) {
@@ -946,8 +1077,9 @@ priv fn load_schema_with(mut p: Pager, mut defs: Vec<CachedDef>, hash_key: std.c
         i += 1
     }
     for j in 0..s.indexes.len() {
-        let layout: IndexLayout = index_layout(s, s.indexes[j], header(p).schema_format, mut defs)
+        let (layout, pred) = index_layout(s, s.indexes[j], header(p).schema_format, mut defs)
         s.indexes[j].layout = move layout
+        s.indexes[j].predicate = move pred
     }
     s
 }
@@ -960,16 +1092,21 @@ priv fn create_has(b: [u8], word: str) -> bool {
 priv fn starts_create_virtual(b: [u8]) -> bool { create_has(b, "VIRTUAL") }
 priv fn starts_create_unique(sql: str) -> bool { create_has(sql, "UNIQUE") }
 
+/// Slices the trimmed predicate text following a `WHERE` token in a `CREATE INDEX` statement.
+priv fn index_predicate_after_where(b: [u8], where_tok: Token) -> str {
+    let start: u64 = tok_after(where_tok)
+    let end: u64 = if b.len() > 0 && b[b.len() - 1] == ';' { b.len() - 1 } else { b.len() }
+    if start > end { return "" }
+    raw_text(b, Token { kind: TK_IDENT, off: start, len: end - start }).trim()
+}
+
 /// The WHERE predicate text of a partial index SQL statement, or empty.
 priv fn index_predicate_text(sql: str) -> str {
     let b: [u8] = sql
     let .Some(open) = find_open_paren(b, 0) else { return "" }
     let close: u64 = find_close_paren(b, open)
-    if close >= b.len { return "" }
+    if close >= b.len() { return "" }
     let at: Token = lex_at(b, close + 1)
     if !tok_is(b, at, "WHERE") { return "" }
-    let start: u64 = tok_after(at)
-    let end: u64 = if b.len > 0 && b[b.len - 1] == ';' { b.len - 1 } else { b.len }
-    if start > end { return "" }
-    raw_text(b, Token { kind: TK_IDENT, off: start, len: end - start }).trim()
+    index_predicate_after_where(b, at)
 }

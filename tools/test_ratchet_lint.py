@@ -173,10 +173,48 @@ class RatchetDiffUnitTests(unittest.TestCase):
         self.assertEqual(resolved, 1)
         self.assertEqual(regs[0].severity, "warning")
 
+    def test_spanless_to_spanned_same_def_preserves_credit(self) -> None:
+        # Blood 0.0.25 added spans to findings that were spanless in 0.0.23.
+        base = [_finding("unused_needs", "advice", "", "zonda.acp.AcpSession.launch", 0, 0, "unused clock")]
+        head = [
+            _finding(
+                "unused_needs",
+                "advice",
+                "pkg/acp/client.blood",
+                "zonda.acp.AcpSession.launch",
+                209,
+                1,
+                "unused clock",
+            )
+        ]
+        added, resolved, regs = rl.diff_findings(base, head)
+        self.assertEqual(added, 0)
+        self.assertEqual(resolved, 0)
+        self.assertEqual(regs, [])
+
+        # Different def_name must NOT inherit spanless credit.
+        head_other = [
+            _finding(
+                "unused_needs",
+                "advice",
+                "pkg/acp/client.blood",
+                "zonda.acp.AcpSession.other",
+                250,
+                1,
+                "unused clock",
+            )
+        ]
+        added2, resolved2, regs2 = rl.diff_findings(base, head_other)
+        self.assertEqual(added2, 1)
+        self.assertEqual(resolved2, 1)
+        self.assertEqual(regs2[0].def_name, "zonda.acp.AcpSession.other")
+
     def test_parse_lint_json_and_refusals(self) -> None:
         payload = json.dumps(
             {
+                "schema_version": 1,
                 "count": 2,
+                "errors": 0,
                 "warnings": 1,
                 "advice": 1,
                 "findings": [
@@ -194,7 +232,6 @@ class RatchetDiffUnitTests(unittest.TestCase):
                         "message": "unused clock",
                     },
                 ],
-                "diagnostics": [],
             }
         )
         warns, findings = rl.parse_lint_json(payload, file_prefix="pkg/")
@@ -202,6 +239,31 @@ class RatchetDiffUnitTests(unittest.TestCase):
         self.assertEqual(len(findings), 2)
         self.assertEqual(findings[0].file, "pkg/acp/client_tests.blood")
         self.assertEqual(findings[1].file, "")
+
+        # Blood 0.0.25 schema_version=1 with error severity and errors counter.
+        err_payload = json.dumps(
+            {
+                "schema_version": 1,
+                "count": 1,
+                "errors": 1,
+                "warnings": 0,
+                "advice": 0,
+                "findings": [
+                    {
+                        "rule": "bad_rule",
+                        "severity": "error",
+                        "def_name": "zonda.acp.bad",
+                        "message": "hard error",
+                    }
+                ],
+            }
+        )
+        fail_cnt, err_findings = rl.parse_lint_json(err_payload)
+        self.assertEqual(fail_cnt, 1)
+        self.assertEqual(err_findings[0].severity, "error")
+
+        with self.assertRaises(rl.RatchetError):
+            rl.parse_lint_json(json.dumps({"schema_version": 99, "count": 0, "findings": []}))
 
         with self.assertRaises(rl.RatchetError):
             rl.parse_lint_json(json.dumps({"ok": False, "error": "not_found", "message": "apps/missing"}))

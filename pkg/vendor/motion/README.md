@@ -19,8 +19,8 @@ let moving = motion.advance(mut v, s, 1.0 / 60.0, 0.5)
 let u = motion.snap_window(t_ns, start_ns, dur_ns)
 ```
 
-`motion.blood`, `spring.blood` and `motion_tokens.blood` keep `pkg/ui/motion`'s exact types,
-fields and token values so `ui` can re-export them without changing callers. `spring.blood` is the
+`motion.blood`, `spring.blood` and `motion_tokens.blood` are the shared spring types, fields and
+token values used directly by `pkg/ui` and other callers. `spring.blood` is the
 closed form for every damping regime; a `Pose` is a pure function of elapsed seconds, and a
 retarget starts a new segment from the exact current position and velocity. `ease.blood` mirrors
 the standalone `ease.blood` kernel with a local `clamp01` and `ramp` so it has no dependency on

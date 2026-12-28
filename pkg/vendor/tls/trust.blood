@@ -73,12 +73,43 @@ pub fn TrustStore.skipped(t: TrustStore) -> u64 { t.skipped }
 @inline
 pub fn TrustStore.fingerprint(t: TrustStore) -> [u8; 32] { t.fp }
 
+/// Variant tag bytes separating raw-DER fallback keys from `TBSCertificate` keys in `TrustStore.denied`.
+priv const TRUST_DENY_TAG_RAW: u8 = 0
+priv const TRUST_DENY_TAG_TBS: u8 = 1
+
+/// Computes the deny-set key for `der`: `SHA-256(1 || tbs)` when `der` passes the strict DER
+/// `Certificate` outer-envelope TLV framing check (so rewriting the outer signature, such as ECDSA
+/// `(r, n - s)`, matches the same entry; inner field contents are not decoded), or
+/// `SHA-256(0 || der)` when that outer framing check fails so those inputs still block the exact
+/// same bytes without colliding with a `TBSCertificate` key.
+priv fn trust_denied_key(der: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    match x509_tbs_span(der) {
+        .Some(tbs) => {
+            let tag: [u8; 1] = [TRUST_DENY_TAG_TBS]
+            h.update(tag)
+            h.update(span_bytes(der, tbs))
+        }
+        .None => {
+            let tag: [u8; 1] = [TRUST_DENY_TAG_RAW]
+            h.update(tag)
+            h.update(der)
+        }
+    }
+    h.finish()
+}
+
 /// Marks the certificate `der` as distrusted by the OS: `verify_server_chain` refuses it as the
-/// leaf, as an intermediate, and as an anchor, even one added with `insert_der`. The deny set is
-/// keyed by SHA-256 of the exact DER bytes and nothing is parsed, so DER that is malformed or that
-/// `Cert.parse` refuses still blocks the same bytes. Adding the same bytes twice changes nothing.
+/// leaf, as an intermediate, and as an anchor, even one added with `insert_der`. When `der` has
+/// strict DER `Certificate` outer-envelope TLV framing (`SEQUENCE { SEQUENCE, SEQUENCE, BIT STRING }`
+/// with no trailing bytes), the deny set is keyed by a tagged SHA-256 of the first `SEQUENCE`
+/// (`TBSCertificate`) without decoding inner contents, so alternate outer signatures (such as ECDSA
+/// `(r, n - s)`), certificates `Cert.parse` refuses, and envelopes with malformed inner fields (such
+/// as an empty `BIT STRING`) all share that key. Input failing the outer framing check falls back to
+/// a distinctly tagged SHA-256 of the exact bytes. Adding the same certificate (or bytes) twice
+/// changes nothing.
 pub fn TrustStore.insert_denied_der(mut t: TrustStore, der: [u8]) {
-    let key: [u8; 32] = std.crypto.sha256(der)
+    let key: [u8; 32] = trust_denied_key(der)
     let (found, pos) = trust_denied_pos(t.denied, key)
     if found { return }
     let i: u64 = t.denied.len()
@@ -91,10 +122,12 @@ pub fn TrustStore.insert_denied_der(mut t: TrustStore, der: [u8]) {
     t.fp = trust_fold_denied(t.digest, t.denied)
 }
 
-/// Whether the OS distrusts the certificate `der` (`insert_denied_der`), byte for byte.
+/// Whether the OS distrusts the certificate `der` (`insert_denied_der`), matching by
+/// `TBSCertificate` when the strict DER `Certificate` outer-envelope TLV framing holds (without
+/// decoding inner contents) and by exact bytes when that outer framing check fails.
 pub fn TrustStore.is_denied(t: TrustStore, der: [u8]) -> bool {
     if t.denied.is_empty() { return false }
-    let (found, _) = trust_denied_pos(t.denied, std.crypto.sha256(der))
+    let (found, _) = trust_denied_pos(t.denied, trust_denied_key(der))
     found
 }
 
@@ -235,7 +268,7 @@ priv fn trust_try_anchor(dv: [u8], ca_only: bool) -> Option<Cert> {
 priv fn trust_load_denied(mut store: TrustStore, denied: Vec<Vec<u8>>) requires store.denied.is_empty() {
     if denied.is_empty() { return }
     let keys: Vec<[u8; 32]> = Vec.with_capacity(denied.len())
-    for der in denied { keys.push(std.crypto.sha256(der.view_of())) }
+    for der in denied { keys.push(trust_denied_key(der.view_of())) }
     std.Vec.sort_by<[u8; 32]>(mut keys, |a: [u8; 32], b: [u8; 32]| -> std.Ordering {
         std.bytes.cmp(a[0..32], b[0..32])
     })

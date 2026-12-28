@@ -4,7 +4,10 @@ Nothing in `vendor/` is Zonda's own code.
 
 ## `blood/`: the parts of Blood we build from source
 
-`pkg/ui`, `pkg/abi` and `pkg/verify` (used only by ui's tests) from
+`pkg/ui`, `pkg/abi`, `pkg/verify` (used only by ui's tests), `pkg/gpu`, `pkg/color` and `pkg/motion`
+(the last two kept here so `vendor/blood/workspace.blood` can test `pkg/ui` standalone, while root
+`workspace.blood` omits `vendor/blood/pkg/{color,motion}` and resolves `color`/`motion` from
+`pkg/vendor/**`) from
 [anomalyco/blood](https://github.com/anomalyco/blood), at the commit in `blood.commit`, plus our
 changes to its Linux window host. MIT, © Anomaly: `blood/LICENSE`, `blood/THIRD-PARTY-NOTICES.md`.
 
@@ -65,7 +68,7 @@ Those don't cover what we added to the host, so run ours too, from `blood/`:
     tools/blood test input_check
     tools/blood test dialog_check
 
-Six ui tests of 1,582 fail, with or without our changes:
+Six ui tests of 1,556 fail, with or without our changes:
 
 | Test file | Why |
 |---|---|
@@ -118,7 +121,7 @@ and `vendor/blood.commit` while keeping `.blood/` and `pkg/ui/linux/third_party/
 ## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image, SQLite, walk, watch, color, lua, audio, motion and noise packages
 
 `http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image`, `bsqlite`, `walk`, `watch`, `color`, `lua`, `audio`, `motion` and `noise` come from
-[anomalyco/blood](https://github.com/anomalyco/blood) at tag `v0.0.23` (commit `f3fc22c`). They do not
+[anomalyco/blood](https://github.com/anomalyco/blood) at tag `v0.0.25` (commit `427981f`). They do not
 sit in `vendor/blood/` because they must be members of the pure workspace in `pkg/`, and Blood refuses
 workspace members outside its folder. The manifests `pkg/workspace.blood` and `workspace.blood` list
 them; `../tools/vendor-libs fetch` installs them and `../tools/vendor-libs diff` prints every difference
@@ -130,7 +133,7 @@ Only `apps/zondad` may use `watch` (`apps/zondad/live`): `pkg/doc` and the other
 the disk by themselves.
 
 **One pin:** the toolchain (`../tools/blood`, `../tools/fetch-toolchain`), `vendor/blood/` and `pkg/vendor/`
-(`TAG` and `COMMIT` in `../tools/vendor-libs`) are all at `v0.0.23`, and move together.
+(`TAG` and `COMMIT` in `../tools/vendor-libs`) are all at `v0.0.25`, and move together.
 
 Left out: upstream's `*_tests.blood` files; the manifest fields that need them (`test_deps`,
 `test_caps`, `batches`, `unloaded`); and the `http/h3`, `http/refusals`, `http/tls`, `image/cabi`,

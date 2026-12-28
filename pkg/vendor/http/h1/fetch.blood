@@ -24,16 +24,14 @@ priv const FETCH_WAIT_SLICE_NS: u64 = 2_147_483_647_000_000_000;
 priv const FETCH_MAX_INTERIM: u8 = 8;
 
 /// Everything one fetch can fail with: the URL and its policy (`BadUrl`, `Insecure`,
-/// `Downgrade`, `BadRedirect`, `TooManyRedirects`), the address (`NoAddress`, `BadAddress`,
+/// `BadRedirect`), the address (`NoAddress`, `BadAddress`,
 /// `UnsupportedAddress`, `PrivateAddress`), the transport (`Timeout`, `Cancelled`, `Network`, `Tls`, `Short`)
 /// and the reply (`Reply`, `TooLarge`). A status of 400 or above is not a failure: what a server
 /// answered is the caller's to judge.
 pub enum http.FetchError {
     BadUrl { url: str },
     Insecure { url: str },
-    Downgrade { url: str },
     BadRedirect { why: str },
-    TooManyRedirects { max: u8 },
     NoAddress { host: str },
     BadAddress { addr: str },
     UnsupportedAddress { addr: str },
@@ -52,9 +50,7 @@ impl std.Show for http.FetchError {
         match x {
             http.FetchError.BadUrl { url } => { s.push("bad url "); s.push(url) },
             http.FetchError.Insecure { url } => { s.push("http is not allowed: "); s.push(url) },
-            http.FetchError.Downgrade { url } => { s.push("https redirect to http: "); s.push(url) },
             http.FetchError.BadRedirect { why } => { s.push("bad redirect: "); s.push(why) },
-            http.FetchError.TooManyRedirects { max } => { s.push("more than "); s.push_u64(max.to_u64()); s.push(" redirects") },
             http.FetchError.NoAddress { host } => { s.push("no address for "); s.push(host) },
             http.FetchError.BadAddress { addr } => { s.push("not an address: "); s.push(addr) },
             http.FetchError.UnsupportedAddress { addr } => { s.push("address family not dialed: "); s.push(addr) },
@@ -399,7 +395,7 @@ pub fn http.Reader.reply(r: http.Reader) -> http.Reply fails { http.FetchError }
     if head.status == 205 && body.len() > 0 { fail FetchError.Reply { err: BadReply { at: head.body_start } } }
     let trailers = try { reply_trailers(r.plain.view_of(), r.consumed(), r.decoder.trailer_len)? }
         catch { err => fail FetchError.Reply { err } }
-    http.Reply { status: head.status, headers: head.headers, body, trailers }
+    http.Reply { status: head.status, headers: head.headers.clone(), body, trailers }
 }
 
 /// Number of plaintext bytes in the completed frame. A sequential session
@@ -583,10 +579,55 @@ priv fn http.fetch_redirect(move text: str, normalize: bool) -> http.Url fails {
 
 priv const FETCH_LOC_ALLOWED: std.bytes.ByteSet = std.bytes.ByteSet.from_bitmap([0xfffffffe00000000u64, 0x7fffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64])
 
-/// The URL a redirect names, read against the URL that sent it (RFC 9110 §10.2.2): absolute URL,
-/// `//host`, rooted path, bare query, relative path, or fragment. Rejects empty values, any
-/// whitespace or control byte (including CR/LF anywhere, even inside a fragment), backslashes in
-/// the authority, userinfo, and any scheme other than `http` or `https`.
+/// Bytes percent-encoded in a redirect `Location` path or query (never the authority): raw
+/// non-ASCII (`0x80..=0xff`, rejecting C1 controls `U+0080..=U+009F` before encoding) and
+/// unencoded `"`, `<`, `>`, `^`, `{`, `|`, `}`. ASCII controls, whitespace, `\`, backtick,
+/// path brackets, and malformed `%` escapes stay untouched for `parse_url` to reject.
+priv const FETCH_LOC_ENCODE: std.bytes.ByteSet = std.bytes.ByteSet.from_bitmap([
+    0x5000_0004_0000_0000,
+    0x3800_0000_4000_0000,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+])
+
+/// Appends `tail` to `out`, rejecting UTF-8 C1 controls (`U+0080..=U+009F`) to match
+/// `std.url.parse_view` and percent-encoding runs in [[FETCH_LOC_ENCODE]] via `std.enc`.
+priv fn push_location_tail(mut out: str, tail: str) fails { http.FetchError } {
+    let bs: [u8] = tail
+    let pos = 0
+    while FETCH_LOC_ENCODE.find_first(bs, pos) is .Some(hit) {
+        if hit > pos { out.push(tail[pos..hit]) }
+        let run_end = FETCH_LOC_ENCODE.find_first_not(bs, hit + 1) ?? bs.len()
+        for i in hit..run_end {
+            if bs[i] == 0xc2 && i + 1 < run_end && bs[i + 1] >= 0x80 && bs[i + 1] <= 0x9f {
+                fail .BadRedirect { why: "control byte or whitespace in Location" }
+            }
+        }
+        std.enc.push_percent_bytes(mut out, bs[hit..run_end], .Component)
+        pos = run_end
+    }
+    if pos < bs.len() { out.push(tail[pos..bs.len()]) }
+}
+
+/// Concatenates `a`, `b`, and `tail` into one buffer, percent-encoding [[FETCH_LOC_ENCODE]]
+/// bytes in `tail` via [[push_location_tail]].
+priv fn join_location_tail(a: str, b: str, tail: str) -> str fails { http.FetchError } {
+    let out = std.text.with_capacity(a.len() + b.len() + tail.len())
+    out.push(a)
+    out.push(b)
+    push_location_tail(mut out, tail)?
+    out
+}
+
+/// The URL a redirect names, read against the URL that sent it (RFC 9110 section 10.2.2):
+/// absolute URL, `//host`, rooted path, bare query, relative path, or fragment. Rejects empty
+/// values, ASCII whitespace or control bytes (including CR/LF anywhere, even inside a fragment),
+/// UTF-8 C1 controls (`U+0080..=U+009F`) before `#`, backslashes in the authority, userinfo, and
+/// any scheme other than `http` or `https`. Percent-encodes remaining raw non-ASCII bytes and
+/// unencoded `"`, `<`, `>`, `^`, `{`, `|`, `}` in the path or query (never the authority) before
+/// parsing; `\`, backtick, path brackets, and malformed `%` escapes stay rejected.
+/// Encodes `loc` as valid UTF-8 bytes, so callers passing lossily decoded `Reply.headers` will
+/// encode replacement `U+FFFD` as `%EF%BF%BD`; validate raw `Location` bytes as UTF-8 first.
 pub fn http.resolve_location(base: http.Url, loc: str) -> http.Url fails { http.FetchError } {
     if loc.len == 0 { fail http.FetchError.BadRedirect { why: "an empty Location" } }
     let lb: [u8] = loc
@@ -623,15 +664,23 @@ pub fn http.resolve_location(base: http.Url, loc: str) -> http.Url fails { http.
     let rest: str = loc[0..frag]
     if frag == 0u64 { return fetch_redirect(http.url_text(base), false)? }
     if frag >= 2u64 && lb[0u64] == 47u8 && lb[1u64] == 47u8 {
-        let combined: str = std.text.with_capacity(frag + 6u64)
-        combined.push(if base.scheme is http.Scheme.Https { "https:" } else { "http:" })
-        combined.push(rest)
-        return fetch_redirect(combined, true)?
+        let auth_end = std.bytes.find_byte2(lb, 2, frag, '/', '?')
+        let prefix = if base.scheme is .Https { "https:" } else { "http:" }
+        let combined = join_location_tail(prefix, loc[0..auth_end], loc[auth_end..frag])?
+        return fetch_redirect(move combined, true)?
     }
     if colon < slash && colon < query {
         let scheme: str = loc[0..colon]
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             fail http.FetchError.BadRedirect { why: "a redirect must stay http or https" }
+        }
+        if colon + 2 < frag && lb[colon + 1] == '/' && lb[colon + 2] == '/' {
+            let auth_end = std.bytes.find_byte2(lb, colon + 3, frag, '/', '?')
+            let tail = loc[auth_end..frag]
+            if FETCH_LOC_ENCODE.contains_any(tail) {
+                let combined = join_location_tail(loc[0..auth_end], "", tail)?
+                return fetch_redirect(move combined, true)?
+            }
         }
         return fetch_redirect(rest.clone(), true)?
     }
@@ -652,15 +701,15 @@ pub fn http.resolve_location(base: http.Url, loc: str) -> http.Url fails { http.
             }
             return http.Url { scheme: base.scheme, host: base.host.clone(), port: base_port, target }
         }
-        let origin: str = http.origin(base)
-        return fetch_redirect("$origin$rest", true)?
+        let origin = http.origin(base)
+        return fetch_redirect(join_location_tail(origin, "", rest)?, true)?
     }
     let bt: [u8] = base.target
     let bq: u64 = scan_byte_inner(bt, 0u64, bt.len, 63u8)
     let origin: str = http.origin(base)
     let raw_path: str = base.target[0..bq]
     let path: str = if bq == 0u64 { "/" } else if bt[0u64] != 47u8 { "/$raw_path" } else { raw_path }
-    if lb[0u64] == 63u8 { return fetch_redirect("$origin$path$rest", false)? }
+    if lb[0] == '?' { return fetch_redirect(join_location_tail(origin, path, rest)?, false)? }
     let last_slash: u64 = path.len
     let k: u64 = path.len
     while k > 0u64 {
@@ -668,7 +717,7 @@ pub fn http.resolve_location(base: http.Url, loc: str) -> http.Url fails { http.
         if path.byte(k) == 47u8 { last_slash = k; break }
     }
     let dir: str = if last_slash < path.len { path[0..last_slash + 1u64] } else { "/" }
-    fetch_redirect("$origin$dir$rest", true)?
+    fetch_redirect(join_location_tail(origin, dir, rest)?, true)?
 }
 
 /// Fails `FetchError.Cancelled` when the calling thread's active native task scope (or an
@@ -758,6 +807,7 @@ priv fn await_continue(mut io: SocketIO, mut reader: Reader, deadline: u64) -> b
 priv struct FetchTimedError {
     priv err: FetchError,
     priv phase: TimeoutPhase,
+    priv stage: FetchWireStage = .PostConnect,
 }
 
 priv struct FetchPhaseBudget {
@@ -1249,7 +1299,7 @@ priv fn fetch_attempt_timed(
     let dial_ns: u64 = fetch_deadline_ns(now0, connect_dl)
     let dial_phase: TimeoutPhase = fetch_deadline_phase(connect_dl, TimeoutPhase.Connect)
     let io = try { socket_dial(addrs, u, client, "http/1.1", dial_ns)? } catch {
-        err => fail FetchTimedError { err, phase: dial_phase },
+        err => fail FetchTimedError { err, phase: dial_phase, stage: .PreWire },
     }
     let reply = try {
         fetch_check_cancel_timed()?
@@ -1271,10 +1321,16 @@ priv fn fetch_attempt_timed(
     }
     socket_close_before(move io, close_ns)
     if std.tasks.scope_cancelled() {
-        pool_reply_zeroize(mut reply)
+        reply_zeroize(mut reply)
         fail FetchTimedError { err: FetchError.Cancelled {}, phase: TimeoutPhase.Total }
     }
     reply
+}
+
+priv fn reply_zeroize(mut r: Reply) {
+    std.text.zeroize(mut r.headers)
+    std.crypto.Wipe.wipe_in_place(mut r.body)
+    std.text.zeroize(mut r.trailers)
 }
 
 /// One single-hop HTTP/1.1 exchange enforcing `allow_http`, host validity, request framing, and

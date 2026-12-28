@@ -457,7 +457,7 @@ test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, c
         assert wl.contains("fstat(fd, &st)")
         assert c.contains("snap_pt_for_buffer_scale(")
         assert ax.contains("dbus_connection_set_exit_on_disconnect(conn, FALSE);")
-        assert h.contains("%0x6fff4c04")
+        assert h.contains("section(\".blood.deplibs\")") && !h.contains("__asm__")
         for opt in [
             "optional=wayland-client", "optional=xkbcommon", "optional=xcb", "optional=xcb-randr",
             "optional=wgpu_native", "optional=harfbuzz", "optional=fontconfig", "optional=freetype", "optional=dbus-1",
@@ -1607,6 +1607,206 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
         assert built.status is std.sys.Exit.Code { code: 0 }
         let ran = run([bpath])?
         assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Wayland clipboard transfer keeps polling past 50 ms slices and bounds stalls" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let wl = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
+        assert wl.contains("if (!wl_clip_flush_receive(s, fds[0])) return 0uLL;")
+        assert wl.contains("uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len);")
+        if std.os.target_os() != 0u8 { return }
+        let clo = wl.find("#define WL_CLIP_MAX") ?? 0
+        let chi = wl.find("#define WL_CLIP_PEND_TTL_NS") ?? 0
+        let lo = wl.find("static inline uint64_t wl_clip_add_ns(") ?? 0
+        let hi = wl.find("static void wl_clip_ds_target(") ?? 0
+        assert clo > 0
+        assert chi > clo
+        assert lo > chi
+        assert hi > lo
+        let src = r##"#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+"##
+        src.push(wl[clo..chi])
+        src.push(r##"
+enum : uint64_t { T0 = 1000000000uLL, MS = 1000000uLL };
+struct wl_display { int fd; };
+typedef struct { struct wl_display *wl_dpy; } LinuxShell;
+typedef struct {
+    int fd; bool writer, close_wake; const uint8_t *wbuf; uint8_t *rbuf;
+    size_t len, pos, step; uint64_t next, gap;
+} Peer;
+typedef struct { int ea, err, skip; short rev; bool ok; int die, calls; uint64_t ms; } FCase;
+typedef struct {
+    uint64_t now, io_ns; size_t io_cap; int eintr, dpy_fd, skip_left, calls, died;
+    short ev; LinuxShell *sh; FCase fc; Peer p;
+} State;
+static struct wl_display g_dpy = { -2 };
+static State g = { .now = T0, .dpy_fd = -1, .p.fd = -1 };
+static size_t g_last_pos; static short g_last_rev; static int g_epipe;
+static uint64_t mono_ns(void) { return g.now; }
+static uint64_t now_ms(void) { return (g.now - T0) / MS; }
+static size_t maxz(size_t a, size_t b) { return a > b ? a : b; }
+static void close_peer(void) { if (g.p.fd >= 0) { close(g.p.fd); g.p.fd = -1; } }
+static void reset(void) { close_peer(); g = (State){ .now = T0, .dpy_fd = -1, .p.fd = -1 }; }
+static void set_nb(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0); if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+static int wl_display_get_fd(struct wl_display *d) { return d == &g_dpy ? d->fd : -3; }
+static void shell_die(LinuxShell *s) { g.died += s == g.sh ? 1 : 100; }
+static int wl_display_flush(struct wl_display *d) {
+    g.calls++; if (d != &g_dpy) { errno = EINVAL; return -1; }
+    if (g.fc.ea > 0) { g.fc.ea--; g.skip_left = g.fc.skip; errno = EAGAIN; return -1; }
+    return g.fc.err ? (errno = g.fc.err, -1) : 1;
+}
+static void step_peer(void) {
+    if (g.p.fd < 0 || g.p.close_wake) { close_peer(); return; }
+    uint8_t tmp[16384]; size_t done = 0, lim = g.p.step ? g.p.step : SIZE_MAX;
+    if ((g.p.writer || g.p.rbuf) && g.p.len - g.p.pos < lim) lim = g.p.len - g.p.pos;
+    while (done < lim) {
+        size_t w = lim - done;
+        if (!g.p.writer && !g.p.rbuf && w > sizeof(tmp)) w = sizeof(tmp);
+        ssize_t r = g.p.writer ? write(g.p.fd, g.p.wbuf + g.p.pos, w)
+            : read(g.p.fd, g.p.rbuf ? g.p.rbuf + g.p.pos : tmp, w);
+        if (r > 0) { g.p.pos += (size_t)r; done += (size_t)r; continue; }
+        if (r == 0) { close_peer(); return; }
+        if (errno != EINTR) break;
+    }
+    if (g.p.writer && g.p.pos == g.p.len) close_peer();
+    else g.p.next = g.now + g.p.gap;
+}
+static size_t io_n(size_t n) { return g.io_cap && n > g.io_cap ? g.io_cap : n; }
+static ssize_t io_r(ssize_t r) {
+    if (r > 0) g.now += g.io_ns; else g_epipe += r < 0 && errno == EPIPE; return r;
+}
+static ssize_t test_read(int fd, void *b, size_t n) { return io_r(read(fd, b, io_n(n))); }
+static ssize_t test_write(int fd, const void *b, size_t n) { return io_r(write(fd, b, io_n(n))); }
+static int test_poll(struct pollfd *f, nfds_t n, int ms) {
+    if (g.eintr > 0) { g.eintr--; errno = EINTR; return -1; }
+    if (g.dpy_fd != -1 && n == 1 && f[0].fd == g.dpy_fd) {
+        g.ev = f[0].events;
+        if (!g.skip_left && g.fc.rev) { f[0].revents = g.fc.rev; return 1; }
+        if (ms > 0) { if (g.skip_left) g.skip_left--; g.now += (uint64_t)ms * MS; }
+        return 0;
+    }
+    int r = poll(f, n, 0);
+    if (!r && g.p.fd >= 0 && g.now >= g.p.next) { step_peer(); r = poll(f, n, 0); }
+    if (!r && ms > 0) {
+        g.now += (uint64_t)ms * MS;
+        if (g.p.fd >= 0 && g.now >= g.p.next) step_peer();
+    }
+    if (r > 0 && n == 1) g_last_rev = f[0].revents;
+    return r;
+}
+#define poll test_poll
+#define read test_read
+#define write test_write
+"##)
+        src.push(wl[lo..hi])
+        src.push(r##"
+#undef poll
+#undef read
+#undef write
+static size_t pipe_cap(void) {
+    int p[2]; uint8_t z[4096] = { 0 }; size_t cap = 0; ssize_t w;
+    if (pipe(p) != 0) return 0;
+    set_nb(p[1]);
+    while (cap < 16u << 20 && ((w = write(p[1], z, sizeof(z))) > 0 || errno == EINTR))
+        if (w > 0) cap += (size_t)w;
+    close(p[0]); close(p[1]); return cap;
+}
+static bool run_w(const uint8_t *s, size_t n, uint64_t d, uint64_t gap, size_t step,
+                  bool full, bool cw, uint64_t lo, uint64_t hi) {
+    int p[2]; uint8_t *dst = full ? malloc(n + 1) : NULL; g_last_rev = 0; g_epipe = 0;
+    if ((full && !dst) || pipe(p) != 0) { free(dst); return false; }
+    set_nb(p[0]); g.p = (Peer){ p[0], false, cw, NULL, dst, n + 1, 0, step, T0 + d * MS, gap * MS };
+    wl_clip_write_fd(p[1], s, n);
+    uint64_t ms = now_ms(); close(p[1]); g.p.step = 0; step_peer(); g_last_pos = g.p.pos; reset();
+    bool eq = !dst || (g_last_pos == n && memcmp(s, dst, n) == 0);
+    free(dst); return ms >= lo && ms <= hi && (full ? eq : g_last_pos < n);
+}
+static bool run_r(const void *s, size_t n, uint64_t gap, size_t chunk,
+                  bool want, uint64_t lo, uint64_t hi) {
+    int p[2]; if (pipe(p) != 0) return false;
+    set_nb(p[0]); set_nb(p[1]); g_last_rev = 0;
+    g.p = (Peer){ p[1], true, false, s, NULL, n, 0, chunk, T0 + gap * MS, gap * MS };
+    if (gap == 0) step_peer();
+    size_t rlen = 0; uint8_t *out = wl_clip_read_fd(p[0], &rlen);
+    uint64_t ms = now_ms(); close(p[0]); g_last_pos = g.p.pos; reset();
+    bool ok = want ? out && rlen == n && (!n || memcmp(out, s, n) == 0) : !out && !rlen;
+    free(out); return ms >= lo && ms <= hi && ok;
+}
+static bool run_f(FCase c) {
+    int p[2]; if (pipe(p) != 0) return false;
+    close(p[1]); g.dpy_fd = g_dpy.fd; g.fc = c; LinuxShell sh = { &g_dpy }; g.sh = &sh;
+    bool ok = wl_clip_flush_receive(&sh, p[0]); uint64_t ms = now_ms();
+    errno = 0; bool is_open = fcntl(p[0], F_GETFD) != -1; int fe = errno;
+    if (is_open) close(p[0]);
+    int died = g.died, calls = g.calls; short ev = g.ev; reset();
+    return ok == c.ok && died == c.die && calls == c.calls && ms == c.ms
+        && ev == (c.ea ? POLLOUT : 0) && (c.ok ? is_open : !is_open && fe == EBADF);
+}
+int main(void) {
+    long ps = sysconf(_SC_PAGESIZE); size_t pg = ps > 0 ? (size_t)ps : 4096, pc = pipe_cap();
+    if (pc < pg || pc >= 16u << 20) return 1;
+    size_t n = maxz(pc * 2, 1000000), bn = maxz(WL_CLIP_MAX + 1, n);
+    bn = maxz(bn, maxz(pc * 6, pc + pg * 32));
+    uint8_t *buf = malloc(bn); if (!buf) return 2;
+    for (size_t i = 0; i < bn; i++) buf[i] = (uint8_t)(i * 31 + 7);
+    if (!run_w(buf, n, 100, 0, 0, true, false, 100, 100)) return 3;
+    if (!run_w(buf, n, 300, 0, 0, true, false, 300, 300)) return 4;
+    if (!run_w(buf, pc * 6, 150, 150, pc, true, false, 500, 1999)) return 5;
+    if (!run_w(buf, n, 5000, 0, 0, false, false, 500, 1999)) return 6;
+    if (!run_w(buf, pc + pg * 32, 150, 150, pg, false, false, 2000, 2499)) return 7;
+    g.io_cap = 1024; g.io_ns = 1000 * MS;
+    if (!run_w(buf, pc, 0, 0, 0, false, false, 2000, 2000) || g_last_pos != 2048) return 8;
+    int ep[2]; sigset_t sp, cur; sigemptyset(&sp); sigaddset(&sp, SIGPIPE);
+    if (signal(SIGPIPE, SIG_DFL) == SIG_ERR || pthread_sigmask(SIG_UNBLOCK, &sp, NULL)) return 9;
+    if (pipe(ep) != 0) return 10;
+    close(ep[0]); g_epipe = 0; wl_clip_write_fd(ep[1], buf, 4096); close(ep[1]); reset();
+    if (g_epipe != 1 || !run_w(buf, pc * 2, 50, 0, 0, false, true, 50, 50)) return 11;
+    if (!(g_last_rev & POLLERR) || g_last_pos || g_epipe) return 12;
+    if (signal(SIGPIPE, SIG_IGN) != SIG_DFL || pthread_sigmask(SIG_SETMASK, NULL, &cur)) return 13;
+    if (sigismember(&cur, SIGPIPE)) return 31;
+    g.eintr = 1;
+    if (!run_r("busy-ok", 7, 50, 7, true, 50, 99)) return 14;
+    if (!run_r("hup-data", 8, 0, 0, true, 0, 0) || !(g_last_rev & POLLHUP)) return 15;
+    if (!run_r("abcdef", 6, 50, 2, true, 100, 499)) return 16;
+    if (!run_r(buf, 20, 50, 1, false, 500, 599)) return 17;
+    g.io_cap = 2; g.io_ns = 200 * MS;
+    if (!run_r("abcdefgh", 8, 0, 0, false, 500, 700)) return 18;
+    if (!run_r(NULL, 0, 5000, 0, false, 100, 499)) return 19;
+    if (!run_r(buf, WL_CLIP_MAX, 0, 0, true, 0, 0)) return 20;
+    if (!run_r(buf, WL_CLIP_MAX + 1, 0, 0, false, 0, 0) || g_last_pos != WL_CLIP_MAX + 1) return 21;
+    const FCase fc[] = {
+        { 0, 0, 0, 0, true, 0, 1, 0 }, { 1, 0, 1, POLLOUT, true, 0, 2, 50 },
+        { 5, 0, 0, 0, false, 0, 1, 100 }, { 5, 0, 1, POLLOUT, false, 0, 2, 100 },
+        { 1, 0, 0, POLLHUP, false, 1, 1, 0 }, { 1, 0, 0, POLLERR, false, 1, 1, 0 },
+        { 1, 0, 0, POLLNVAL, false, 1, 1, 0 }, { 0, EPIPE, 0, 0, false, 1, 1, 0 },
+    };
+    for (size_t i = 0; i < sizeof(fc) / sizeof(*fc); i++) if (!run_f(fc[i])) return 22 + (int)i;
+    free(buf); return 0;
+}
+"##)
+        let td = std.r#test.TempDir.with_prefix("ui_wl_clip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath = td.join("wl_clip.c")?
+        let bpath = td.join(bin_name("wl_clip"))?
+        std.sys.write_text(cpath, src)?
+        let built = run([
+            cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            cpath, "-o", bpath.clone(),
+        ])?
+        assert_built(built)
+        let ran = run([bpath])?
+        assert ran.status is .Code(0)
     }
 }
 
@@ -5208,6 +5408,19 @@ int main(void) {
     assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
     ptr_l.leave(&s, s.wl_ptr, 6, s.wl_surf);
     assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
+    // Releasing one of two held buttons keeps the drag, until the last one goes.
+    hover(&s);
+    expect_move(&s, MOD_SHIFT, 7, 8);
+    ptr_l.button(&s, s.wl_ptr, 7, 0, 0x110u, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
+    ptr_l.button(&s, s.wl_ptr, 8, 0, 0x111u, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
+    ptr_l.button(&s, s.wl_ptr, 9, 0, 0x111u, WL_POINTER_BUTTON_STATE_RELEASED);
+    HostEvent up;
+    assert(drain_inbox(&s, &up, 1uLL) == 1uLL && up.kind == EV_UP);
+    assert(s.ptr_buttons == (1u << UI_BUTTON_LEFT));
+    pointer_left(&s);
+    assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
 
     // Hiding the window need not wait for the compositor's leave.
     hover(&s);
@@ -5306,6 +5519,93 @@ int main(void) {
 "##
         let .Some(ran) = run_gpu_probe(probe)? else { return }
         assert ran.status is .Code(0)
+    }
+}
+
+test "opening a Linux window with no Vulkan adapter returns NULL before creating a surface" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
+#include <webgpu/webgpu.h>
+#include <webgpu/wgpu.h>
+
+static int created, released, enumerated, surface_calls;
+static size_t fake_adapter_count;
+
+static WGPUInstance count_create(const WGPUInstanceDescriptor *desc) {
+    created++;
+    return wgpuCreateInstance(desc);
+}
+static void count_release(WGPUInstance instance) {
+    released++;
+    wgpuInstanceRelease(instance);
+}
+static size_t fake_enumerate_adapters(
+    WGPUInstance instance,
+    const WGPUInstanceEnumerateAdapterOptions *options,
+    WGPUAdapter *adapters
+) {
+    assert(instance != NULL);
+    assert(options != NULL);
+    assert(options->nextInChain == NULL);
+    assert(options->backends == WGPUInstanceBackend_Vulkan);
+    assert(adapters == NULL);
+    enumerated++;
+    return fake_adapter_count;
+}
+static WGPUSurface fake_create_surface(WGPUInstance instance, const WGPUSurfaceDescriptor *desc) {
+    (void)instance;
+    (void)desc;
+    surface_calls++;
+    return NULL;
+}
+
+#define wgpuCreateInstance count_create
+#define wgpuInstanceRelease count_release
+#define wgpuInstanceEnumerateAdapters fake_enumerate_adapters
+#define wgpuInstanceCreateSurface fake_create_surface
+#include "pkg/ui/linux/wgpu_linux.c"
+
+int main(void) {
+    UiSurface xcb = {
+        .kind = UI_SURFACE_XCB,
+        .display = (void *)(uintptr_t)1u,
+        .xcb_window = 1u,
+    };
+    UiSurface wl = {
+        .kind = UI_SURFACE_WAYLAND,
+        .display = (void *)(uintptr_t)1u,
+        .wl_surface = (void *)(uintptr_t)1u,
+    };
+
+    fake_adapter_count = 0u;
+    assert(ui_gpu_create(&xcb, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 1);
+    assert(surface_calls == 0);
+    assert(created == 1);
+    assert(released == 1);
+
+    assert(ui_gpu_create(&wl, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 2);
+    assert(surface_calls == 0);
+    assert(created == 2);
+    assert(released == 2);
+
+    // When a Vulkan adapter exists, surface creation still runs and NULL still releases cleanly.
+    fake_adapter_count = 1u;
+    assert(ui_gpu_create(&xcb, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 3);
+    assert(surface_calls == 1);
+    assert(created == 3);
+    assert(released == 3);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+        assert ran.stderr.contains("no Vulkan graphics adapter")
     }
 }
 
@@ -7953,5 +8253,200 @@ int main(void) {
 "##
         let .Some(ran) = run_gpu_probe(probe)? else { return }
         assert ran.status is .Code(0)
+    }
+}
+
+test "Linux pointer button codes map Wayland/X11 buttons onto UI_BUTTON_* bits and push_point carries them with modifiers" {
+    assert ui.engine.BUTTON_SHIFT == 16u32 && ui.engine.BUTTON_MASK == 0x00030000u32
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let abi: str = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")?
+        let sh_h: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.h")?
+        let c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
+        let wl: str = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
+        let x11: str = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
+        for row in [
+            "#define UI_BUTTON_LEFT    0u",
+            "#define UI_BUTTON_RIGHT   1u",
+            "#define UI_BUTTON_MIDDLE  2u",
+            "#define UI_BUTTON_SHIFT   16u",
+            "#define UI_BUTTON_MASK    0x00030000u",
+        ] { assert abi.contains(row) }
+        assert sh_h.contains("UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt);")
+        for row in [
+            "UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {",
+            "_Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT)) == 0u",
+        ] { assert c.contains(row) }
+        for row in [
+            "static inline bool wayland_button_code(uint32_t button, uint32_t *out)",
+            "push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);",
+        ] { assert wl.contains(row) }
+        for row in [
+            "static inline bool x11_button_code(uint8_t detail, uint32_t *out)",
+            "x11_button_code(bp->detail, &btn)",
+            "push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),",
+            "type == XCB_BUTTON_PRESS && (bp->detail >= 4 && bp->detail <= 7)",
+        ] { assert x11.contains(row) }
+
+        let w_ix = wl.find("static inline bool wayland_button_code(") ?? 0
+        let w_end = wl.find("static void ptr_button(") ?? 0
+        assert w_ix > 0 && w_end > w_ix
+        let wl_helper: str = wl[w_ix..w_end].clone()
+        let x_ix = x11.find("static inline bool x11_button_code(") ?? 0
+        let x_end = x11.find("UI_LINUX_INTERNAL void pump_x11(") ?? 0
+        assert x_ix > 0 && x_end > x_ix
+        let x11_helper: str = x11[x_ix..x_end].clone()
+
+        let td = std.r#test.TempDir.with_prefix("ui_linux_buttons")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("button_codes.c")?
+        let bpath: str = td.join(bin_name("button_codes"))?
+
+        let c_src: str = r##"#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "pkg/ui/ui_host_abi.h"
+
+_Static_assert(UI_BUTTON_LEFT == 0u, "UI_BUTTON_LEFT");
+_Static_assert(UI_BUTTON_RIGHT == 1u, "UI_BUTTON_RIGHT");
+_Static_assert(UI_BUTTON_MIDDLE == 2u, "UI_BUTTON_MIDDLE");
+_Static_assert(UI_BUTTON_SHIFT == 16u, "UI_BUTTON_SHIFT");
+_Static_assert(UI_BUTTON_MASK == 0x00030000u, "UI_BUTTON_MASK");
+_Static_assert((UI_BUTTON_LEFT << UI_BUTTON_SHIFT) == 0u, "left bits");
+_Static_assert((UI_BUTTON_RIGHT << UI_BUTTON_SHIFT) == 0x00010000u, "right bits");
+_Static_assert((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) == 0x00020000u, "middle bits");
+_Static_assert(((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) & ~UI_BUTTON_MASK) == 0u, "range");
+
+"##
+        c_src.push(wl_helper)
+        c_src.push("\n")
+        c_src.push(x11_helper)
+        c_src.push(r##"
+int main(void) {
+    uint32_t out = 99u;
+    if (!wayland_button_code(0x110u, &out) || out != UI_BUTTON_LEFT) return 1;
+    if (!wayland_button_code(0x111u, &out) || out != UI_BUTTON_RIGHT) return 2;
+    if (!wayland_button_code(0x112u, &out) || out != UI_BUTTON_MIDDLE) return 3;
+    if (wayland_button_code(0x113u, &out)) return 4;
+    if (wayland_button_code(0x100u, &out)) return 5;
+    for (uint8_t d = 0u; d <= 5u; d++) {
+        bool ok = x11_button_code(d, &out);
+        if (d == 1u) { if (!ok || out != UI_BUTTON_LEFT) return 10 + (int)d; }
+        else if (d == 2u) { if (!ok || out != UI_BUTTON_MIDDLE) return 10 + (int)d; }
+        else if (d == 3u) { if (!ok || out != UI_BUTTON_RIGHT) return 10 + (int)d; }
+        else if (ok) return 10 + (int)d;
+    }
+    return 0;
+}
+"##)
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", cpath, "-o", bpath.clone()]
+        let built = run(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+test "Linux wgpu renderer grows image instance buffer past 1024 and handles cap and OOM" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <webgpu/webgpu.h>
+#include "pkg/ui/mac/ui_types.h"
+
+static int fail_calloc, fail_stor, fail_bg, fail_stage, stor_creates, counting;
+static void *hook_calloc(size_t n, size_t sz) {
+    if (fail_calloc && sz == sizeof(ImageInst) && n > 4096u) { fail_calloc = 0; return NULL; }
+    return calloc(n, sz);
+}
+static WGPUBuffer hook_create_buf(WGPUDevice d, const WGPUBufferDescriptor *desc) {
+    if (counting && desc && (desc->usage & WGPUBufferUsage_Storage)) {
+        if (fail_stor) { fail_stor = 0; return NULL; }
+        stor_creates++;
+    }
+    if (counting && desc && (desc->usage & WGPUBufferUsage_MapWrite) && fail_stage) {
+        fail_stage = 0;
+        return NULL;
+    }
+    return wgpuDeviceCreateBuffer(d, desc);
+}
+#define calloc hook_calloc
+static WGPUBindGroup hook_create_bg(WGPUDevice d, const WGPUBindGroupDescriptor *desc) {
+    if (counting && fail_bg) { fail_bg = 0; return NULL; }
+    return wgpuDeviceCreateBindGroup(d, desc);
+}
+#define wgpuDeviceCreateBuffer hook_create_buf
+#define wgpuDeviceCreateBindGroup hook_create_bg
+#include "pkg/ui/linux/wgpu_linux.c"
+#undef calloc
+#undef wgpuDeviceCreateBuffer
+#undef wgpuDeviceCreateBindGroup
+
+enum { W = 64u, H = 80u, MAX_N = 5000u };
+static ImageInst insts[MAX_N];
+static uint8_t px[W * H * 4u];
+
+static uint32_t draw_and_count(UiGpu *g, const ImageInst *arr, uint32_t n) {
+    uint64_t us = ui_gpu_render_scene(
+        g, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, arr, n, NULL, 0, 0.0f
+    );
+    assert(us > 0uLL);
+    assert(ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px));
+    uint32_t drawn = 0u;
+    for (uint32_t i = 0u; i < W * H; i++) {
+        uint8_t *p = &px[i * 4u];
+        if (p[2] > 200u && p[1] < 30u && p[0] < 30u) drawn++;
+    }
+    return drawn;
+}
+
+int main(void) {
+    UiGpu *g = ui_gpu_create(NULL, W, H, 1.0f);
+    assert(g && g->image_cap == 1024u);
+    uint8_t red[4] = { 255u, 0u, 0u, 255u };
+    uint32_t id = ui_gpu_upload_image(g, 0u, red, 4u, 1u, 1u);
+    assert(id != 0u);
+    for (uint32_t i = 0u; i < MAX_N; i++) {
+        insts[i].rect = (blood_f32x4){ (float)(i % W), (float)(i / W), 1.0f, 1.0f };
+        insts[i].uv = (blood_f32x4){ 0.0f, 0.0f, 1.0f, 1.0f };
+        insts[i].tint = (blood_f16x4){ (_Float16)1, (_Float16)1, (_Float16)1, (_Float16)1 };
+        insts[i].image = id;
+        insts[i].flags = (i >= 1500u && i < 2500u) ? UI_FLAG_OVERLAY : 0u;
+    }
+    counting = 1;
+    assert(draw_and_count(g, insts, 1025u) == 1025u && g->image_cap == 2048u);
+    assert(draw_and_count(g, insts, 2500u) == 2500u && g->image_cap == 4096u);
+    assert(stor_creates == 2);
+    assert(draw_and_count(g, insts, 2500u) == 2500u && stor_creates == 2);
+    assert(draw_and_count(g, insts, 500u) == 500u && stor_creates == 2);
+    assert(draw_and_count(g, NULL, UINT32_MAX) == 0u && g->image_cap == 4096u);
+    fail_calloc = 1;
+    assert(draw_and_count(g, insts, MAX_N) == 4096u && g->image_cap == 4096u);
+    assert(g->short_reported && !is_device_lost(g));
+    fail_stor = 1;
+    assert(draw_and_count(g, insts, MAX_N) == 4096u && g->image_cap == 4096u);
+    assert(!is_device_lost(g));
+    fail_bg = 1;
+    assert(draw_and_count(g, insts, MAX_N) == 4096u && g->image_cap == 4096u);
+    assert(!is_device_lost(g));
+    fail_stage = 1;
+    assert(draw_and_count(g, insts, 2500u) == 0u && g->upload_reported && !is_device_lost(g));
+    uint64_t saved_max = g->max_storage;
+    g->max_storage = 4500uLL * sizeof(ImageInst);
+    assert(draw_and_count(g, insts, MAX_N) == 4500u && g->image_cap == 4500u);
+    g->max_storage = saved_max;
+    assert(draw_and_count(g, insts, MAX_N) == MAX_N && g->image_cap == 9000u);
+    counting = 0;
+    ui_gpu_destroy(g);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+        assert ran.stderr.contains("ui wgpu: a frame is too large")
+        assert ran.stderr.contains("ui wgpu: no memory to upload a frame's images")
     }
 }

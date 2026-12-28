@@ -670,3 +670,172 @@ test "emit_paint_texts_at performs zero heap allocations" {
     frame.ensure_for(decl, shown)
     exercise_emit_paint_texts_zero_alloc(decl, mut shown, node_zero_end, tabular_style, mut frame)
 }
+
+priv fn push_scale_row(
+    mut d: Decl, mut s: Shown, parent: u32, kind: Kind, r: ui.Rect, sx: f32, sy: f32, st: ui.Style,
+) {
+    let id = ui.key("row")
+    d.id.push(id)
+    d.parent.push(parent)
+    d.msg.push(.None)
+    d.text_at.push(0)
+    d.text_len.push(PAINT_TEXT_PROBE_SAMPLE.len().to_u32())
+    d.font.push(ui.Font.sized(14.0, ui.FACE_MONO))
+    s.id.push(id)
+    s.kind.push(kind)
+    s.presented.push(r)
+    s.scales.push(sx)
+    s.scales_y.push(sy)
+    s.clip.push(ui.Rect.new(0.0, 0.0, 400.0, 400.0))
+    s.clip_radii.push([0.0, 0.0, 0.0, 0.0])
+    s.alpha.push(1.0)
+    s.state.push(0)
+    s.style.push(st)
+}
+
+@derive(Copy, Eq)
+priv enum ScaleOrigin { Presented, Resting }
+
+priv fn encode_one_row(
+    kind: Kind, at: ui.Rect, pad: ui.Insets, zoom: f32, field_dx: Option<f32>,
+    origin: ScaleOrigin,
+) -> TextRun {
+    let d = Decl.new(1)
+    let s = Shown.new(1)
+    s.snap_scaled_text_origin = origin is .Resting
+    std.buf.push_str(mut d.bytes.items, PAINT_TEXT_PROBE_SAMPLE)
+    let st = ui.Style { pad, anchor_x: 0.5, anchor_y: 0.5 }
+    push_scale_row(mut d, mut s, ui.NO_NODE, kind, at, zoom, zoom, st)
+    if field_dx is .Some(dx) {
+        s.field_slides.push(TextSlide { node: 0, dx, dy: 0.0, fade_y: 0.0 })
+    }
+    let fb = FrameBuffers.new()
+    fb.ensure_for(d, s)
+    encode_gpu(d, s, .Dark, mut fb)
+    fb.runs[0]
+}
+
+test "uniformly scaled text keeps an unscaled resting origin across padding and field bands" {
+    let pad = ui.Insets { left: 16.0, top: 6.0, right: 8.0, bottom: 4.0 }
+    let cases = [
+        (Kind.Text, pad, Option.None<f32>, 16.0f32, 6.0f32),
+        (Kind.Button, pad, Option.None<f32>, 16.0f32, 6.0f32),
+        (Kind.Button, ui.Insets.unset(), Option.None<f32>, BUTTON_PAD_X, BUTTON_PAD_Y),
+        (Kind.Button, pad, .Some(-10.0f32), 16.0f32, 27.0f32),
+    ]
+    for (kind, p, fdx, rx, ry) in cases {
+        for z in [0.5f32, 0.9999f32, 1.0f32] {
+            let at = ui.Rect.new(50.0 * (1.0 - z), 40.0 * (1.0 - z), 100.0 * z, 80.0 * z)
+            let sp = ui.Insets {
+                left: p.left * z, top: p.top * z, right: p.right * z, bottom: p.bottom * z,
+                specified: p.specified,
+            }
+            let run = encode_one_row(kind, at, sp, z, fdx, .Resting)
+            let rc = std.simd.f32x4.to_array(run.rect)
+            let sh = std.simd.f32x2.to_array(run.shift)
+            let dx = if fdx is .Some(d) { d * z } else { 0.0 }
+            let want_x = at.x + (if p.specified { rx * z } else { rx }) + dx
+            let want_y = at.y + (if p.specified { ry * z } else { ry })
+            assert std.f32.abs(rc[0] - rx) < 1.0e-4
+            assert std.f32.abs(rc[1] - ry) < 1.0e-4
+            assert std.f32.abs(rc[0] + sh[0] - want_x) < 1.0e-4
+            assert std.f32.abs(rc[1] + sh[1] - want_y) < 1.0e-4
+            assert run.loose == 0.0
+        }
+    }
+    // Overflowing unscaled width or padding falls back to loose instead of clamping to zero.
+    let tiny = encode_one_row(
+        .Text, ui.Rect.new(0.0, 0.0, 100.0, 80.0), pad, 1.0e-38, .None, .Resting,
+    )
+    assert tiny.loose == 1.0
+    let huge_pad = ui.Insets { left: 2.0e38, top: 0.0, right: 0.0, bottom: 0.0 }
+    let ovf = encode_one_row(
+        .Button, ui.Rect.new(0.0, 0.0, 100.0, 80.0), huge_pad, 0.5, .None, .Resting,
+    )
+    assert ovf.loose == 1.0
+}
+
+test "uniformly scaled text keeps its presented origin and slide-only shift by default" {
+    assert !Shown.new(1).snap_scaled_text_origin
+    let near_at = ui.Rect.new(99.9, -0.01, 200.2, 20.02)
+    let near = encode_one_row(.Text, near_at, ui.Insets.zero(), 1.001, .None, .Presented)
+    let near_rc = std.simd.f32x4.to_array(near.rect)
+    assert near_rc[0] == near_at.x
+    assert near_rc[1] == near_at.y
+    assert std.simd.f32x2.to_array(near.shift) == [0.0, 0.0]
+    assert near.loose == 1.0
+
+    let slid_at = ui.Rect.new(90.0, 0.0, 220.0, 30.0)
+    let slid = encode_one_row(.Button, slid_at, ui.Insets.zero(), 1.1, .Some(-50.0), .Presented)
+    let slid_sh = std.simd.f32x2.to_array(slid.shift)
+    assert std.simd.f32x4.to_array(slid.rect)[0] == slid_at.x
+    assert std.f32.abs(slid_sh[0] - -55.0) < 1.0e-4
+    assert slid_sh[1] == 0.0
+    assert slid.loose == 1.0
+}
+
+test "unscaled_origin walks past cancelling scales and rejects invalid parents" {
+    let d = Decl.new(3)
+    let s = Shown.new(3)
+    let a0 = ui.Style { anchor_x: 0.0, anchor_y: 0.0 }
+    let a5 = ui.Style { anchor_x: 0.5, anchor_y: 0.5 }
+    let g = ui.Rect.new(0.0, 0.0, 200.0, 200.0)
+    push_scale_row(mut d, mut s, ui.NO_NODE, .Stack, g, 2.0, 2.0, a0)
+    push_scale_row(mut d, mut s, 0, .Stack, ui.Rect.new(120.8, 40.4, 40.0, 40.0), 1.0, 1.0, a5)
+    push_scale_row(mut d, mut s, 1, .Text, ui.Rect.new(120.8, 40.4, 20.0, 20.0), 0.5, 0.5, a0)
+    let .Some((ux, uy)) = unscaled_origin(d, s, 2) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(ux - 50.4) < 1.0e-4
+    assert std.f32.abs(uy - 10.2) < 1.0e-4
+    s.scales_y[1] = 2.0
+    assert unscaled_origin(d, s, 2) is .None
+    s.scales_y[1] = 1.0
+    d.parent[2] = 99
+    assert unscaled_origin(d, s, 2) is .None
+}
+
+priv fn uniform_paint_draw(_s: ui.paint_text_tests.EmptyApp, mut v: ui.View<u64>) {
+    let st = v.style(ui.Style { scale: 0.5, anchor_x: 0.5, anchor_y: 0.5 })
+    v.stack("g", ui.Box { style: st, w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 100.0 } }, { mut v =>
+        let _ = v.paint_text("a", ui.PaintText {
+            at: ui.Rect.new(4.0, 2.0, 40.0, 20.0), color: ui.paint_text_tests.white(),
+            font: ui.paint_text_tests.mono14(), pin_x: .End, pin_y: .Center,
+            shift_x: 6.0, shift_y: -4.0,
+        })
+    })
+}
+
+test "uniformly scaled group snaps an unscaled paint_text mark only when opted in" {
+    let w = ui.Scene.open<u64>(16, 200.0, 100.0)
+    let def = ui.paint_text_tests.step_encode(mut w, uniform_paint_draw)
+    assert def.runs.len() == 1
+    assert std.simd.f32x4.to_array(def.runs[0].rect) == [132.0, 46.0, 20.0, 10.0]
+    assert std.simd.f32x2.to_array(def.runs[0].shift) == [3.0, -2.0]
+    assert def.runs[0].loose == 1.0
+
+    w.slab.shown.snap_scaled_text_origin = true
+    let fb = FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.runs.len() == 1
+    assert std.simd.f32x4.to_array(fb.runs[0].rect) == [164.0, 42.0, 20.0, 10.0]
+    assert std.simd.f32x2.to_array(fb.runs[0].shift) == [-29.0, 2.0]
+    assert fb.runs[0].loose == 0.0
+
+    // Overflowing unscaled mark origin falls back to loose with a finite presented rect.
+    w.slab.shown.presented[0] = ui.Rect.new(0.0, 0.0, 2.0, 2.0)
+    w.slab.shown.style[0].anchor_x = 0.0
+    w.slab.shown.style[0].anchor_y = 0.0
+    w.slab.shown.scales[0] = 1.0e-38
+    w.slab.shown.scales_y[0] = 1.0e-38
+    w.slab.v.decl.paint_texts[0].x = 2.0e38
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, 0) is .Some
+    encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.runs.len() == 1
+    let ovf_rc = std.simd.f32x4.to_array(fb.runs[0].rect)
+    assert std.f32.is_finite(ovf_rc[0])
+    assert std.f32.is_finite(ovf_rc[1])
+    assert fb.runs[0].loose == 1.0
+}

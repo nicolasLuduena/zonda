@@ -184,6 +184,7 @@ priv struct UrSlot {
     priv tx_ud: u64 = 0u64
     priv tx_aborted: bool = false
     priv tx_dirty: bool = false
+    priv tx_stalled: bool = false
     priv rearm_queued: bool = false
     priv drain_queued: bool = false
     priv poll_ready: bool = false
@@ -318,6 +319,7 @@ priv struct UringState {
     priv wake_armed: bool = false
     priv wake_ud: u64 = 0u64
     priv pending_work: bool = false
+    priv enter_ok: bool = false
 }
 
 /// Whether a queued `http.uring.TAG_TIMEOUT` cancel target still matches the armed timeout.
@@ -705,7 +707,6 @@ priv fn retire_uring_slot(mut st: UringState, idx: u64) -> i32 {
     st.slots[idx] = ur_slot_empty(st.cfg, ng, ncg)
     st.free.push(idx.to_u32())
     if st.open > 0u64 { st.open -= 1u64 }
-    st.accept_paused_until = .None
     fd
 }
 
@@ -716,6 +717,7 @@ priv fn ur_maybe_finish_close(ring: std.sys.Uring, mut st: UringState, idx: u64)
     http.uring.shutdown_rdwr(ring, st.slots[idx].fd)
     let fd = retire_uring_slot(mut st, idx)
     ur_close_fd(fd)
+    st.accept_paused_until = .None
 }
 
 /// Begins hard teardown on `slots[idx]`: records `reason` once if it is an open stream, cancels
@@ -1127,6 +1129,7 @@ priv fn ur_on_send_cqe(
     }
     if http.uring.is_transient_cqe(cqe.res) {
         st.slots[idx].tx_head_uncounted = 0u64
+        st.slots[idx].tx_stalled = true
         st.slots[idx].conn.tx = move tx_buf
         if st.slots[idx].kind is .Stream(s) {
             if uring_slot_pending(st.slots[idx]) > s.max_queue_bytes {
@@ -1157,6 +1160,7 @@ priv fn ur_on_send_cqe(
     let drained: bool = record_write(mut st.slots[idx].conn, n, st.cfg, cur.ms)
     if !drained {
         st.slots[idx].tx_head_uncounted = 0u64
+        st.slots[idx].tx_stalled = true
         if st.slots[idx].kind is .Stream {
             uring_on_stream_send_partial(mut ring, mut st, idx, cur.ms)
         } else {
@@ -1165,6 +1169,7 @@ priv fn ur_on_send_cqe(
         return
     }
     st.slots[idx].tx_head_uncounted = std.u64.saturating_sub(st.slots[idx].tx_head_uncounted, n)
+    st.slots[idx].tx_stalled = false
     ur_recycle_tx_if_drained(mut st.tx_pool, mut st.slots[idx].conn.tx)
     release_drained(mut st.slots[idx].conn)
     match st.slots[idx].kind {
@@ -1417,8 +1422,10 @@ priv fn ur_shutdown_drain(mut ring: std.sys.Uring, mut st: UringState) needs { s
 }
 
 /// Linux `io_uring` server loop for `router` and the provided [[App]] on caller-owned `listener`,
-/// invoked by default from [[serve]], [[serve_with]], and [[serve_on]] when `Net` and `Poll` are
-/// both host-backed. Never closes `listener`. Returns [[UringRunOutcome.Unavailable]] with zero
+/// running the same `io_uring` loop used by default by [[serve]], [[serve_with]], and [[serve_on]]
+/// when `Net` and `Poll` are both host-backed. Unlike [[serve]] and [[serve_with]] (which close
+/// their owned listener on graceful drain), this entry point borrows and never closes `listener`.
+/// Returns [[UringRunOutcome.Unavailable]] with zero
 /// side effects when `io_uring` cannot be opened or entered (callers can fall back to the `Poll`
 /// [[Reactor]]), or [[UringRunOutcome.Stopped]] after `on_tick` returns [[TickAction.Stop]] and
 /// draining ends, or without a drain when the task scope around it is cancelled.
@@ -1613,6 +1620,9 @@ priv fn wait_uring_turn(
         st.fatal_err = .Some(std.sys.io_of(-rc, "io_uring enter"))
         return .None
     }
+    if rc >= 0 && ring.sq_pending_count() == 0u32 && !want_accept && !want_wake {
+        st.enter_ok = true
+    }
     .Some(date_cache.now())
 }
 
@@ -1620,6 +1630,7 @@ priv fn wait_uring_turn(
 /// `TAG_STOP` before callers scan shared queues) and runs timer/drain expiry. Yields with
 /// `st.cqe_more = true` whenever `st.detached` is non-empty so callers deliver upgrades before a
 /// later `ACCEPT` can reuse the detached slot and overwrite slot-keyed `ExchangeState.upgrades`.
+/// Returns the number of CQEs reaped.
 priv fn reap_uring_turn(
     mut ring: std.sys.Uring,
     mut st: UringState,
@@ -1628,7 +1639,7 @@ priv fn reap_uring_turn(
     router: Router,
     cur: Now,
     wake: OffloadWake,
-) needs { ServiceDispatchOps, std.sys.Net } {
+) -> u32 needs { ServiceDispatchOps, std.sys.Net } {
     st.cqe_more = false
     let cqe_count: u32 = 0u32
     loop {
@@ -1677,8 +1688,9 @@ priv fn reap_uring_turn(
         }
     }
     ring.commit_cq()
-    if !st.running { return }
+    if !st.running { return cqe_count }
     ur_expire_timers_and_drain(mut ring, mut st, cur)
+    cqe_count
 }
 
 /// Cancels and drains all in-flight SQEs once the reactor has served (or holds open slots), closes
@@ -1772,7 +1784,7 @@ priv fn serve_router_uring_core(
                 let .Some(cur) = wait_uring_turn(mut ring, mut st, lraw, router, mut date_cache, eff_tick, next_tick_ms, no_wake) else {
                     break
                 }
-                reap_uring_turn(mut ring, mut st, mut owned, lraw, router, cur, no_wake)
+                let _ = reap_uring_turn(mut ring, mut st, mut owned, lraw, router, cur, no_wake)
                 if !st.running { break }
                 if !(st.phase is .Draining) {
                     if tick_due(eff_tick, cur.ms, next_tick_ms) is .Some(ms) {

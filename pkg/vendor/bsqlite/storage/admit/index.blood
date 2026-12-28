@@ -11,19 +11,24 @@ priv struct AutoLoc {
 
 priv const AUTO_DUP: AutoLoc = AutoLoc { ti: std.u64.MAX, ji: std.u64.MAX }
 
-/// ASCII-uppercase folding matching `name_eq` (`upper` per byte). Returns a clone without building
-/// a fresh buffer when `s` already has no ASCII lowercase letters.
+/// ASCII-uppercase folding matching `name_eq` (`upper` per byte).
 priv fn admit_fold_name(s: str) -> str {
     let has_lower: bool = for i: u64 in 0u64..s.len {
         let b: u8 = s.byte(i)
         if b >= 97u8 && b <= 122u8 { break true }
     } else { false }
-    if !has_lower { return s.clone() }
-    let buf: Vec<u8> = Vec.with_capacity<u8>(s.len)
-    for i: u64 in 0u64..s.len {
-        buf.push(std.text.ascii_upper(s.byte(i)))
+    if has_lower {
+        let buf: Vec<u8> = Vec.with_capacity<u8>(s.len())
+        for i in 0..s.len() {
+            buf.push(std.text.ascii_upper(s.byte(i)))
+        }
+        if (try std.bytes.to_str(buf.view_of())) is .Ok(folded) { return folded }
     }
-    std.bytes.to_str(buf.view_of()) ?? s.clone()
+    // Copy into a fresh owned string instead of `s.clone()` so callers inserting
+    // the folded key into a local `SecureMap` keep their `str` inputs transient.
+    let out = std.text.with_capacity(s.len())
+    out.push(s)
+    out
 }
 
 priv fn admit_class_key(table: TableId, column: ColumnId) -> u64 {
@@ -48,22 +53,24 @@ priv fn admit_find_table(schema: Schema, idx: std.SecureMap<str, u64>, name: str
     }
 }
 
-priv fn admit_build_class_index(base: [Classes], hash_key: std.crypto.SipKey) -> std.SecureMap<u64, u64> {
-    if base.len < ADMIT_INDEX_MIN { return std.SecureMap.with_key<u64, u64>(hash_key) }
-    let idx: std.SecureMap<u64, u64> = std.SecureMap.with_key_and_capacity<u64, u64>(hash_key, base.len)
-    for i: u64 in 0u64..base.len {
-        let k = admit_class_key(base[i].table, base[i].column)
+priv fn admit_build_class_index(
+    base_len: u64, hash_key: std.crypto.SipKey, key_at: u64 -> u64,
+) -> std.SecureMap<u64, u64> {
+    if base_len < ADMIT_INDEX_MIN { return std.SecureMap.with_key<u64, u64>(hash_key) }
+    let idx = std.SecureMap.with_key_and_capacity<u64, u64>(hash_key, base_len)
+    for i in 0..base_len {
+        let k = key_at(i)
         if !idx.contains(k) { idx.insert(k, i) }
     }
     idx
 }
 
-priv fn admit_find_class(base: [Classes], idx: std.SecureMap<u64, u64>, table: TableId, column: ColumnId) -> Option<u64> {
-    if !idx.is_empty() {
-        return idx.get_cloned(admit_class_key(table, column))
-    }
-    for i: u64 in 0u64..base.len {
-        if base[i].table == table && base[i].column == column { return .Some(i) }
+priv fn admit_find_class(
+    base_len: u64, idx: std.SecureMap<u64, u64>, want: u64, key_at: u64 -> u64,
+) -> Option<u64> {
+    if !idx.is_empty() { return idx.get_cloned(want) }
+    for i in 0..base_len {
+        if key_at(i) == want { return .Some(i) }
     }
     .None
 }
@@ -151,16 +158,43 @@ priv fn admit_group_indexes_by_table_with_key(
     (head, next)
 }
 
+/// Build the compiled `TreeSpec` and physical `IndexLayout` for one secondary
+/// index on `table` (passing the clustered PK terms for `WITHOUT ROWID`).
+priv fn writer_index_spec(
+    p: Pager, table: Table, primary: [IndexKey], ix: DbIndex, ii: u64, id: TreeId,
+) -> (TreeSpec, IndexLayout) fails { Error } {
+    let unique = if ix.unique {
+        UniquePrefix.Terms(ix.layout.keys.len().to_u32())
+    } else {
+        UniquePrefix.None
+    }
+    let keys = if table.without_rowid {
+        clustered_keys(primary, ix)
+    } else {
+        ix.layout.keys.clone()
+    }
+    let layout = IndexLayout { arity: keys.len(), keys }
+    let pred: Option<Query> = if ix.predicate.len() > 0 {
+        .Some(bind_partial_expr(table, ix.predicate)?)
+    } else {
+        .None
+    }
+    let root = catalog_root(p, ix.root)?
+    let spec = secondary_spec(
+        table, layout.keys, unique, IndexId { raw: ii.to_u32() }, id, root, pred,
+    )
+    (spec, layout)
+}
+
 priv fn writer_attach_index(
     p: Pager, def: WriteDef, mut indexes: Vec<DbIndex>, ii: u64,
     mut trees: Vec<TreeSpec>, mut secondaries: Vec<TreeId>,
 ) fails { Error } {
-    let ix = indexes[ii]
-    let unique = if ix.unique { UniquePrefix.Terms(ix.layout.keys.len().to_u32()) } else { UniquePrefix.None }
     let id = TreeId { raw: trees.len().to_u32() }
-    let layout = primary_layout(def, ix)
-    let pred: Option<Query> = if ix.predicate.len > 0 { .Some(bind_partial_expr(def.table, ix.predicate)?) } else { .None }
-    trees.push(secondary_spec(def.table, layout.keys, unique, IndexId { raw: ii.to_u32() }, id, catalog_root(p, ix.root)?, pred))
+    let (spec, layout) = writer_index_spec(
+        p, def.table, def.primary.view_of(), indexes[ii], ii, id,
+    )?
+    trees.push(move spec)
     indexes[ii].layout = move layout
     secondaries.push(id)
 }

@@ -86,7 +86,18 @@ priv fn combine_rows(mut left: Relation, move right: Relation, op: SetOp, merge_
             left.set_coll[k] = .Some(c)
         }
         if k < left.col_kind.len() && k < right.col_kind.len() {
-            let (aff, kind) = merge_col_affinity(left.cols[k].affinity, left.col_kind[k], right.cols[k].affinity, right.col_kind[k])
+            // SQLite wraps a non-first multi-row VALUES arm as a derived subquery,
+            // so an untyped column loses its literal category while a typed one
+            // keeps its merged affinity.
+            let right_aff = right.cols[k].affinity
+            let right_kind: ColAffKind = if !(right.values_shape is .None) && right_aff is .None {
+                .Blob
+            } else {
+                right.col_kind[k]
+            }
+            let (aff, kind) = merge_col_affinity(
+                left.cols[k].affinity, left.col_kind[k], right_aff, right_kind,
+            )
             left.cols[k].affinity = aff
             left.col_kind[k] = kind
         }
@@ -116,6 +127,11 @@ priv fn combine_rows(mut left: Relation, move right: Relation, op: SetOp, merge_
         }
     }
     charge(mut left.retained, right.retained)?
+    // A wrapped non-first multi-row VALUES arm applies its own REAL affinity
+    // before combining rows, even when the enclosing compound is not REAL.
+    if !(right.values_shape is .None) {
+        apply_relation_real_affinity(mut right)
+    }
     let set_coll: [Option<Collation>] = left.set_coll.view_of()
     if op is .UnionAll | .Union {
         let boundary: u64 = left.rows.len()
@@ -322,7 +338,26 @@ priv fn compound_order_keys(q: Query) -> Vec<CompoundOrderKey> {
     keys
 }
 
-priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Scope, depth: u64, exists_only: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn run_compound_arm(
+    mut p: Pager, mut q: Query, mut child: Query, schema: Schema, mut env: Scope,
+    depth: u64, exists_only: bool, mut rows: Relation,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let sink = Output.memory()
+    let mode = Run { destination: .Typed, depth, exists_only }
+    if q.outer is .None {
+        return run_query(mut p, mut child, schema, mut env, mode, mut rows, mut sink)?
+    }
+    let qo = std.mem.replace(mut q.outer, .None)
+    let qoe = std.mem.replace(mut q.outer_extra, [])
+    let saved_o = std.mem.replace(mut env.outer, move qo)
+    let saved_oe = std.mem.replace(mut env.outer_extra, move qoe)
+    let arm_res = try { run_query(mut p, mut child, schema, mut env, mode, mut rows, mut sink)? }
+    q.outer = std.mem.replace(mut env.outer, move saved_o)
+    q.outer_extra = std.mem.replace(mut env.outer_extra, move saved_oe)
+    match arm_res { .Ok(ao) => ao, .Err(ae) => fail ae }
+}
+
+priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Scope, depth: u64, exists_only: bool, pushed: PushedRef) -> u64 needs { std.sys.Fs } fails { Error } {
     let result: Relation = relation()
     let keys: Vec<CompoundOrderKey> = if q.order.len() > 0 { compound_order_keys(q) } else { [] }
     let pending: u64 = keys.len()
@@ -369,11 +404,26 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
     for ok in q.order {
         if q.exprs[ok.expr.raw].collate is .Some(c) && !(c is .Binary) { any_arm_coll = true }
     }
+    let can_plan = all_ua && !env.describe_only && !(env.pass is .Describe) && !env.tracking
+    let push_arms: Vec<PushArmMeta> = if can_plan {
+        match pushed {
+            .Derived(items) => plan_compound_pushdown(mut p, mut q, schema, mut env, depth, items, []),
+            .View(items, cols) => plan_compound_pushdown(mut p, mut q, schema, mut env, depth, items, cols),
+            .Absent => [],
+        }
+    } else { [] }
     for ai in 0..n_arms {
         let arm = q.arms[ai]
         if arm.after_with { env.no_values_merge = true }
         let child: Query = child_query(mut env, arm.sql, arm.base)?
         if q.derived && ai == 0 { child.derived = true }
+        if push_arms.len() > 0 && !env.describe_only {
+            match pushed {
+                .Derived(items) | .View(items, _) =>
+                    apply_compound_arm_pushdown(mut child, schema, env, push_arms.view_of(), items, ai),
+                .Absent => (),
+            }
+        }
         let outer_charge: u64 = 0
         defer { env.retained -= outer_charge }
         let (co, ce, ob) = if q.outer is .Some {
@@ -409,19 +459,7 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
             rows.order_keys = std.mem.replace(mut keys, [])
             rows.order_wrapped_values = ai > 0 && child.value_rows.len() > 1
         }
-        let sink = Output.memory()
-        let arm_out = if q.outer is .Some {
-            let qo = std.mem.replace(mut q.outer, .None)
-            let qoe = std.mem.replace(mut q.outer_extra, [])
-            let saved_o = std.mem.replace(mut env.outer, move qo)
-            let saved_oe = std.mem.replace(mut env.outer_extra, move qoe)
-            let arm_res = try { run_query(mut p, mut child, schema, mut env, Run { destination: .Typed, depth, exists_only: arm_exists }, mut rows, mut sink)? }
-            q.outer = std.mem.replace(mut env.outer, move saved_o)
-            q.outer_extra = std.mem.replace(mut env.outer_extra, move saved_oe)
-            match arm_res { .Ok(ao) => ao, .Err(ae) => fail ae }
-        } else {
-            run_query(mut p, mut child, schema, mut env, Run { destination: .Typed, depth, exists_only: arm_exists }, mut rows, mut sink)?
-        }
+        let arm_out = run_compound_arm(mut p, mut q, mut child, schema, mut env, depth, arm_exists, mut rows)?
         child.outer = .None
         child.outer_extra = []
         env.retained -= outer_charge

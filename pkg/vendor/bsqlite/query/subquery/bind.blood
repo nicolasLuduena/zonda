@@ -320,7 +320,7 @@ priv fn sub_refs_enclosing_alias(mut p: Pager, q: Query, other: Subquery, alias:
         // so outer-column references alongside a local alias do not fail with NotFound.
         for si in 0..q.sources.len() {
             let psrc = q.sources[si]
-            let sname: str = psrc.alias ?? psrc.name
+            let sname: Option<str> = source_qualifier(psrc)
             let scols: Vec<ColSpec> = []
             let without_rid: bool = true
             let rid_alias: Option<u32> = .None
@@ -359,7 +359,7 @@ priv fn sub_refs_enclosing_alias(mut p: Pager, q: Query, other: Subquery, alias:
             }
             let nc: u64 = scols.len()
             probe_extra.push(OuterScope {
-                name: sname.clone(), cols: move scols, vals: Vec.filled(nc, OwnedVal.Null),
+                name: move sname, cols: move scols, vals: Vec.filled(nc, OwnedVal.Null),
                 rowid: 0, without_rowid: without_rid, depth: src_depth, rowid_alias: rid_alias,
                 require_qualifier: false, from_main,
             })
@@ -390,12 +390,12 @@ priv fn sub_refs_enclosing_alias(mut p: Pager, q: Query, other: Subquery, alias:
         if sib_cols.len() > 0 {
             let nc: u64 = sib_cols.len()
             probe_extra.push(OuterScope {
-                name: "", cols: move sib_cols, vals: Vec.filled(nc, OwnedVal.Null),
+                name: .None, cols: move sib_cols, vals: Vec.filled(nc, OwnedVal.Null),
                 rowid: 0, without_rowid: true, depth: src_depth, require_qualifier: false, from_main: false,
             })
         }
         let synth = OuterScope {
-            name: "",
+            name: .None,
             cols: [result_column(alias.clone(), .None, .Binary, 0)],
             vals: [.Null],
             rowid: 0,
@@ -1189,7 +1189,13 @@ priv fn col_aff_kind_of(q: Query, e: ExprId, depth: u32) -> ColAffKind {
     if depth >= MAX_EXPR_DEPTH { return .Unknown }
     let aff: Affinity = q.facts[e.raw].aff
     if aff is .Text { return .Text }
-    if numeric_affinity(aff) { return .Num }
+    if numeric_affinity(aff) {
+        let node = q.exprs[e.raw]
+        if node.collate is .None && node.kind is .Call(c) && c.func is .Cast {
+            return .CastNum
+        }
+        return .Num
+    }
     if aff is .Blob { return .Blob }
     if (q.exprs[e.raw].hint & EXPR_HINT_SCALAR_SUB) != 0 { return .Unknown }
     match q.exprs[e.raw].kind {
@@ -1242,9 +1248,9 @@ priv fn col_aff_kind_of(q: Query, e: ExprId, depth: u32) -> ColAffKind {
 
 priv fn merge_aff_kind(a: ColAffKind, b: ColAffKind) -> ColAffKind {
     match a {
-        .AnyNull => b,
+        .AnyNull => if b is .CastNum { .Num } else { b },
         .Text => if b is .Text | .AnyNull { .Text } else { .Blob },
-        .Num => if b is .Num | .AnyNull { .Num } else { .Blob },
+        .Num | .CastNum => if b is .Num | .CastNum | .AnyNull { .Num } else { .Blob },
         .Blob | .Unknown => .Blob,
     }
 }
@@ -1253,7 +1259,11 @@ priv fn merge_col_affinity(a_decl: Affinity, a_kind: ColAffKind, b_decl: Affinit
     let kind: ColAffKind = merge_aff_kind(a_kind, b_kind)
     if a_decl is .None && b_decl is .None { return (.None, kind) }
     if a_decl is .Blob || b_decl is .Blob || kind is .Blob | .Unknown { return (.Blob, .Blob) }
-    let decl: Affinity = if !(a_decl is .None) { a_decl } else { b_decl }
+    let decl: Affinity = if !(a_decl is .None) {
+        if a_kind is .CastNum { .Numeric } else { a_decl }
+    } else {
+        b_decl
+    }
     if decl is .Text {
         if kind is .Text | .AnyNull { (.Text, .Text) } else { (.Blob, .Blob) }
     } else if numeric_affinity(decl) {

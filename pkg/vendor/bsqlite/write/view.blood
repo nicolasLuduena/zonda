@@ -282,15 +282,33 @@ priv fn virtual_image(bytes: [u8]) -> WriteRow fails { Error } {
     WriteRow { id: rid, vals: [] }
 }
 
+priv fn virtual_load_row(mut p: Pager, cat: Catalog, id: ObjectRef, rid: i64,
+                         mut d: Decode) -> Option<WriteRow> needs { std.sys.Fs } fails { Error } {
+    let ft = cat.schema.fts[fts_slot(cat, id)?]
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let .Some(cs) = sh.content else { fail Error.Corrupt }
+    let .Some(vals) = fts_get_content_row(mut p, cs, rid, ft.cols.len(), mut d)? else { return .None }
+    while vals.len() < ft.shape.cols.len() { vals.push(OwnedVal.Null) }
+    .Some(WriteRow { id: rid, vals })
+}
+
+
 priv fn modify_virtual(mut p: Pager, cat: Catalog, id: ObjectRef, m: Mutation, mut e: ExecScratch,
                        mut facts: Evidence, mut state: RuleState, mut work: StatementWork, mut tmp: TreeWork,
                        header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
-    if m.targets.len() != 0 || m.returning is .Some || (m.policy is .Some(pol) && pol != .Abort) {
+    if m.returning is .Some || (m.policy is .Some(pol) && pol != .Abort) {
         fail Error.Unsupported
     }
+    let updating = m.targets.len() != 0
     let fi = fts_slot(cat, id)?
     let ft = cat.schema.fts[fi]
-    if ft.content is .External | .Contentless { fail Error.Sql { at: 0 } }
+    if updating {
+        fts_require_updatable(cat, id)?
+    } else if ft.content is .External | .Contentless {
+        fail Error.Sql { at: 0 }
+    }
+    let cache: Vec<SubCacheEntry> = []
+    let in_filter: Vec<bool> = []
     let filter_q: Query = if m.deferred {
         let flags: Vec<bool> = if !m.validated || m.correlated.len() != m.query.subqueries.len() {
             validate_deferred_query(mut p, cat, ft.shape, m.alias, m.query)?
@@ -298,17 +316,36 @@ priv fn modify_virtual(mut p: Pager, cat: Catalog, id: ObjectRef, m: Mutation, m
             m.correlated.clone()
         }
         for fl in flags { if fl { fail Error.Unsupported } }
-        let cache = init_sub_cache(flags.view_of())
-        let in_filter = filter_mask(m.query)
+        cache = init_sub_cache(flags.view_of())
+        in_filter = filter_mask(m.query)
         let dummy = WriteRow { id: 0, vals: Vec.filled(ft.shape.cols.len(), OwnedVal.Null) }
         resolve_dml_subset_with_key(mut p, cat, ft.shape, m.alias, m.query, dummy, mut cache, true, in_filter.view_of(), state.cache.hash_key)?
     } else {
         m.query
     }
     virtual_targets(mut p, cat, id, filter_q, mut work.targets)?
+    // SQLite 3.55.0 reads the statement-start last_insert_rowid() across all
+    // rows of a multi-row FTS5 UPDATE, even though each row updates it.
+    let stmt_sql = live_sql(p)
+    let set_q: Option<Query> = .None
     while spool_take(mut p.work, mut work.targets, mut e.row, MAX_BUFFERED_RECORD)? {
-        let old = virtual_image(e.row.view_of())?
-        let event = mutation_event(cat, m, .Delete(move old))?
+        let img = virtual_image(e.row.view_of())?
+        let change: RowChange = if updating {
+            let .Some(old) = virtual_load_row(mut p, cat, id, img.id, mut e.decode)? else { continue }
+            let next = if m.deferred {
+                if set_q is .None {
+                    set_q = .Some(resolve_dml_subset_with_key(mut p, cat, ft.shape, m.alias, m.query, old, mut cache, false, in_filter.view_of(), state.cache.hash_key)?)
+                }
+                let .Some(sq) = set_q else { fail Error.Corrupt }
+                assign_terms(ft.shape, sq, m.targets.view_of(), old, p.stepped, .StrictInt, mut e.result, stmt_sql)?
+            } else {
+                assign_terms(ft.shape, m.query, m.targets.view_of(), old, p.stepped, .StrictInt, mut e.result, stmt_sql)?
+            }
+            .Update(move old, move next)
+        } else {
+            .Delete(move img)
+        }
+        let event = mutation_event(cat, m, move change)?
         run_event(mut p, cat, mut facts, mut state, mut work, mut tmp, move event,
                   m.policy, .None, [], .None, header, mut out)?
     }

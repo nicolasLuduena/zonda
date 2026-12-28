@@ -102,7 +102,8 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     }
     let .Some(main) = p.files.main else { if shared_writer { fail Error.Busy }; return }
     if p.files.journal is .Some && slot_len(p.files.journal)? != 0 { if shared_writer { fail Error.Busy }; return }
-    if slot_len(p.files.main)? < DB_HEADER_LEN { if shared_writer { fail Error.Busy }; return }
+    let main_st = slot_stat(main)?
+    if main_st.len < DB_HEADER_LEN { if shared_writer { fail Error.Busy }; return }
     read_slot(main, 0, DB_HEADER_LEN, mut p.io.read)?
     let head = p.io.read.view_of()
     if head[18] != 2 || head[19] != 2 { if shared_writer { fail Error.Busy }; return }
@@ -126,13 +127,14 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     }
     if p.files.shm is .Some { fail Error.Busy }
     let create_mode: ShmCreate = if shared_writer { .Required } else { .Optional }
-    let shm_made = try { guard_create_shm(p.files.shm_name, create_mode)? } catch {
+    let file_mode = sidecar_mode_of(main_st.mode)
+    let shm_made = try { guard_create_shm(p.files.shm_name, create_mode, file_mode)? } catch {
         Error.Io => {
             if shared_writer && p.files.wal is .None {
                 // A failed shared-writer open on a missing WAL identity leaves
                 // the empty log probe the caller's error names. Close the probe
                 // immediately and never unlink a racing creator's index.
-                let probe = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p.files.wal_name), .CreateNew, 420)? } catch {
+                let probe = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p.files.wal_name), .CreateNew, file_mode)? } catch {
                     e => {
                         if e.kind is .Exists { fail Error.Io }
                         let _ = e
@@ -207,9 +209,9 @@ priv enum ShmOpen {
 /// the DMS lock. A reader may continue without an index only when its
 /// subsequent namespace check still finds the name absent.
 priv fn guard_create_shm(
-    name: str, mode: ShmCreate,
+    name: str, mode: ShmCreate, file_mode: u32,
 ) -> ShmOpen needs { std.sys.Fs } fails { Error } {
-    match move (try std.sys.Fs.open(name, .CreateNew)) {
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, file_mode)) {
         .Ok(fd) => return match finish_claimed_file(name, move fd, .Single)? {
             .Empty(file) => .Created(file),
             .Populated(file) => .Adopted(file),

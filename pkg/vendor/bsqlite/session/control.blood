@@ -149,15 +149,29 @@ priv fn write_session_trusted(path: str, scratch: str) -> Session needs { std.sy
     write_session_trusted_with_key(path, scratch, default_hash_key())?
 }
 
+@derive(Copy)
+priv enum WriterAdmit { Full, Trusted }
+
+/// Admit a non-empty, non-virtual writer snapshot and return its catalog,
+/// reusing the catalog already built by full admission instead of reloading.
+priv fn admit_writer_catalog(
+    mut p: Pager, mut facts: Evidence, mode: WriterAdmit, hash_key: std.crypto.SipKey,
+) -> Catalog needs { std.sys.Fs } fails { Error } {
+    if page_count(p) != 0 && !is_virtual(p) {
+        match mode {
+            .Full => return admit_writer_with_key(mut p, mut facts, hash_key)?,
+            .Trusted => admit_writer_trusted(mut p, mut facts)?,
+        }
+    }
+    ss_writer_catalog_with_key(mut p, hash_key)?
+}
+
 /// Prove (or trusted-admit) an acquired writer's snapshot and load its writer catalog.
 priv fn writer_session_in(move p: Pager, trusted: bool, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
     let facts = empty_evidence()
+    let mode: WriterAdmit = if trusted { .Trusted } else { .Full }
     let cat = try {
-        if page_count(p) != 0 && !is_virtual(p) {
-            if trusted { admit_writer_trusted(mut p, mut facts)? }
-            else { let _ = admit_writer_with_key(mut p, mut facts, hash_key)? }
-        }
-        ss_writer_catalog_with_key(mut p, hash_key)?
+        admit_writer_catalog(mut p, mut facts, mode, hash_key)?
     } catch { e => { Pager.close(move p); fail e } }
     enable_rollback_dynamic(mut p)
     release_tx_locks(mut p)
@@ -183,9 +197,15 @@ priv fn writer_session(move p: Pager) -> Session needs { std.sys.Fs } fails { Er
 priv fn ss_writer_catalog_with_key(mut p: Pager, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
     let rows: Vec<Vec<OwnedVal>> = []
     let ids: Vec<i64> = []
-    if page_count(p) != 0 { collect_physical(mut p, 1, true, mut ids, mut rows)? }
+    let schema_bytes = if page_count(p) != 0 {
+        collect_physical(mut p, 1, true, mut ids, mut rows)?
+    } else {
+        0
+    }
     p.observed.catalogs += 1
-    physical_catalog_with_key(p, rows.view_of(), ids.view_of(), hash_key)?
+    let cat = physical_catalog_with_key(p, rows.view_of(), ids.view_of(), hash_key)?
+    set_catalog_schema_bytes(mut cat, schema_bytes)?
+    cat
 }
 
 @inline
@@ -214,16 +234,17 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
     s.rules.cache = trigger_cache_with_key(s.hash_key)
     cache_clear(mut s.programs)
     if is_writer {
-        if access is .SharedWriter || s.pager.proof is .Needed {
+        let cat = if access is .SharedWriter || s.pager.proof is .Needed {
             let facts = empty_evidence()
-            if page_count(s.pager) != 0 && !is_virtual(s.pager) {
-                if s.trusted { admit_writer_trusted(mut s.pager, mut facts)? }
-                else { let _ = admit_writer_with_key(mut s.pager, mut facts, s.hash_key)? }
-            }
+            let mode: WriterAdmit = if s.trusted { .Trusted } else { .Full }
+            let admitted = admit_writer_catalog(mut s.pager, mut facts, mode, s.hash_key)?
             facts.trusted = s.trusted
             s.facts = move facts
+            admitted
+        } else {
+            ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
         }
-        s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+        s.catalog = .Some(move cat)
     } else {
         s.facts = empty_evidence()
         s.catalog = .Some(read_catalog_with_key(mut s.pager, .Current, s.hash_key)?)
@@ -631,14 +652,7 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
     // Committed counts follow the published state: adopt proved working
     // counts, drop everything when the working evidence was unproved
     // (ROLLBACK TO, DDL, an unaccounted change). Same keeps them.
-    let held = move s.facts.current
-    s.facts.current = .Same
-    match move held {
-        .Active(classes) => s.facts.committed = move classes,
-        .Unavailable => s.facts.committed = [],
-        .Same => (),
-        .Delta(d) => apply_class_deltas(mut s.facts.committed, d),
-    }
+    commit_class_work(mut s.facts)
     // Publication ticks the epoch even when no schema changed. The live
     // catalog is the committed one then: keep it and its programs.
     let same_cookie = mark.current && schema_cookie_of(s.pager) == mark.cookie

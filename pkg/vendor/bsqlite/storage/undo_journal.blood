@@ -518,9 +518,9 @@ priv fn restore_hot(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         _ => .None
     }
     if hot is .None {
-        // Only a virtual genesis can own an armed zero-page journal.
+        // Only a virtual genesis can own an armed zero-page or deferred stale journal.
         if !(p.snap.base is .Virtual) || !is_virtual(p) { return }
-        if uj_replay_genesis(mut p)? {
+        if retire_virtual_journal(mut p)? {
             p.snap.id = tick(mut p.clock)?
             if proven { p.proof = .Closed(p.lease.id, p.snap.id) } else { p.proof = .Needed }
             set_phase(mut p, .Snapshot)?
@@ -757,7 +757,7 @@ priv fn band_records(b: Band, lock_page: u32) -> u64 fails { Error } {
 priv fn uj_ensure_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if p.files.main is .Some { return }
     let path = p.files.path
-    let main = create_exclusive_file(path, .AllowAliases)?
+    let main = create_exclusive_file(path, .AllowAliases, DEFAULT_FILE_MODE)?
     let id = main.id
     let raw = main.raw
     p.files.main = .Some(main)
@@ -771,6 +771,7 @@ priv fn uj_ensure_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         close_slot(mut p.files.main)
         fail e
     }
+    p.files.main_rw = true
     p.lease.guard = .Private
     p.main_lock = .Exclusive
     if regular_stat("${path}-shm")? is .Some { fail Error.Busy }
@@ -802,7 +803,27 @@ priv fn uj_prepare_journal(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         sync_parent(path)?
         close_slot(mut p.files.journal)
     }
-    p.files.journal = .Some(create_exclusive_file("${p.files.path}-journal", .Single)?)
+    let mode = sidecar_mode(p.files.main)?
+    p.files.journal = .Some(create_exclusive_file("${p.files.path}-journal", .Single, mode)?)
+}
+
+/// Settle a pinned journal on a `.Virtual` snapshot. A zero-length main file
+/// is drained before unlinking a deferred stale journal so an unsynced truncate
+/// from an interrupted genesis rollback cannot revert across power loss; a torn
+/// non-empty main validates and replays its armed genesis journal instead.
+priv fn retire_virtual_journal(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
+    if p.snap.main_bytes == 0 && p.files.main is .Some(main) {
+        if slot_len(p.files.main)? != 0 { fail Error.Busy }
+        if slot_len(p.files.journal)? == 0 { return false }
+        uj_sync_ref(main)?
+        if !remove_stale_sidecar(p.files.path, main, p.files.journal_name, p.files.journal, .Required)? {
+            return false
+        }
+        close_slot(mut p.files.journal)
+        sync_parent(p.files.path)?
+        return true
+    }
+    uj_replay_genesis(mut p)?
 }
 
 /// Before any rollback publication: a nonempty WAL beside a rollback main is
@@ -813,7 +834,7 @@ priv fn uj_prepare_journal(mut p: Pager) needs { std.sys.Fs } fails { Error } {
 priv fn uj_settle_sidecars(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if slot_len(p.files.wal)? != 0 { fail Error.Corrupt }
     if p.snap.base is .Recovered(r) { uj_replay_hot(mut p, r)? }
-    if p.snap.base is .Virtual && p.files.journal is .Some { let _ = uj_replay_genesis(mut p)? }
+    if p.snap.base is .Virtual && p.files.journal is .Some { let _ = retire_virtual_journal(mut p)? }
     let .Some(wal) = p.files.wal else { return }
     uj_sync_ref(wal)?
 }
