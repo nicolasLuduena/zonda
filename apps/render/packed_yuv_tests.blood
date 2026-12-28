@@ -1,0 +1,131 @@
+/// Video pictures that come from a buffer on the GPU, against the same ones uploaded from memory.
+namespace render
+
+/// An odd size, so that the last row and column of the chroma belong to one of luma.
+const PY_W: u32 = 65u32
+const PY_H: u32 = 47u32
+
+priv fn py_picture(seed: u64) -> Yuv420pPlaneData {
+    let (cw, ch) = (33u64, 24u64)
+    let p = Yuv420pPlaneData {
+        width: PY_W, height: PY_H, y_plane: Vec.filled(65u64 * 47u64, 0u8), u_plane: Vec.filled(cw * ch, 0u8), v_plane: Vec.filled(cw * ch, 0u8)
+        y_stride: PY_W, uv_stride: 33u32, color_space: .Bt601, color_range: .Limited
+    }
+    for i in 0..p.y_plane.len() { p.y_plane[i] = (16u64 + (i * 7u64 + seed * 31u64) % 219u64).to_u8() }
+    for i in 0..p.u_plane.len() { p.u_plane[i] = (16u64 + (i * 5u64 + seed * 17u64) % 224u64).to_u8(); p.v_plane[i] = (16u64 + (i * 3u64 + seed * 53u64) % 224u64).to_u8() }
+    p
+}
+
+/// Writes the picture to a buffer of the renderer, laid out as `PackedYuv420p` says.
+priv fn py_pack(mut r: SceneRenderer, queue: u64, p: Yuv420pPlaneData) -> PackedYuv420p needs { Wgpu, WgpuCallbacks, std.Unsafe, Memory } {
+    let bytes: Vec<u8> = Vec.filled(256u64 * 47u64 + 2u64 * 256u64 * 24u64, 0u8)
+    for y in 0u64..47 { for x in 0u64..65 { bytes[y * 256u64 + x] = p.y_plane[y * 65u64 + x] } }
+    for y in 0u64..24 { for x in 0u64..33 {
+        bytes[(47u64 + y) * 256u64 + x] = p.u_plane[y * 33u64 + x]
+        bytes[(71u64 + y) * 256u64 + x] = p.v_plane[y * 33u64 + x]
+    } }
+    let buffer = r.make_yuv_buffer(bytes.len())
+    assert buffer != 0u64
+    let at = Memory.alloc(bytes.len())
+    let _ = Memory.copy(at, bytes.view_of(), bytes.len())
+    Wgpu.write_buffer_raw(queue, buffer, 0u64, at, bytes.len())
+    Memory.free(at)
+    PackedYuv420p { buffer, width: PY_W, height: PY_H, y_stride: 256u32, uv_stride: 256u32, color_space: p.color_space, color_range: p.color_range }
+}
+
+priv fn py_layer(clip: str) -> EvaluatedVideoLayer {
+    EvaluatedVideoLayer {
+        track_id: "t", clip_id: clip.clone(), media_id: "m", storage: .CopiedAsset, asset_path: "assets/clip.mp4", source_time: 0, source_width: PY_W, source_height: PY_H
+        transform: Transform2D { x: 32.0, y: 24.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, opacity: 1.0
+    }
+}
+
+priv fn py_frame(move layers: Vec<EvaluatedLayer>, move compositing: Vec<zonda.doc.LayerCompositing>) -> EvaluatedFrame {
+    EvaluatedFrame {
+        composition_id: "c", canvas_width: PY_W, canvas_height: PY_H, output_width: PY_W, output_height: PY_H
+        background: ColorRgba.from_u8(90u8, 20u8, 160u8, 255u8), layers: move layers, compositing: move compositing
+    }
+}
+
+test "a picture copied from a buffer is the one that is uploaded, plain, filtered and blended" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let gpu = OffscreenGpu.new()?
+        let tint: [[f32; 4]; 4] = [[1.0, 0.5, 0.2, 1.0], [0.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+        let frames = [
+            py_frame([.Video(py_layer("a"))], [])
+            py_frame([.Filtered(EvaluatedFilteredLayer { source: .Some(.Video(py_layer("a"))), filters: [EvaluatedShaderPass.builtin("f", "color-grade", .ColorGrade, tint)] })], [])
+            py_frame([.Video(py_layer("a"))], [zonda.doc.LayerCompositing { layer: 0u64, blend_mode: .Multiply }])
+        ]
+        for frame in frames {
+            // The first of them ever has no textures yet, the second one has another picture in them.
+            let up = SceneRenderer.new()
+            let down = SceneRenderer.new()
+            let _ = up.ensure_device(gpu.device_key(), gpu.device())
+            let _ = down.ensure_device(gpu.device_key(), gpu.device())
+            for seed in 1u64..4 {
+                let p = py_picture(seed)
+                up.upload_yuv420p(gpu.queue(), "t/a", p)?
+                let packed = py_pack(mut down, gpu.queue(), p)
+                down.copy_yuv420p("t/a", packed)?
+                assert down.waiting_copies() == 1u64
+                let want = gpu.render_frame_rgba(mut up, ".", frame)?
+                let got = gpu.render_frame_rgba(mut down, ".", frame)?
+                assert down.waiting_copies() == 0u64
+                assert compare_rgba_images(got, want)?.max_channel_delta == 0u8
+                Wgpu.drop_buffer(packed.buffer)
+            }
+            up.release_gpu()
+            down.release_gpu()
+        }
+        gpu.close()
+    }
+}
+
+test "the last picture given for a video is the one that is drawn, whichever way it came" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        let frame = py_frame([.Video(py_layer("a"))], [])
+        r.upload_yuv420p(gpu.queue(), "t/a", py_picture(9u64))?
+        let want = gpu.render_frame_rgba(mut r, ".", frame)?
+        let old = py_pack(mut r, gpu.queue(), py_picture(1u64))
+        let new = py_pack(mut r, gpu.queue(), py_picture(9u64))
+        // Another copy, then an upload, in place of a copy that was not made yet.
+        r.copy_yuv420p("t/a", old)?
+        r.copy_yuv420p("t/a", new)?
+        assert r.waiting_copies() == 1u64
+        assert compare_rgba_images(gpu.render_frame_rgba(mut r, ".", frame)?, want)?.max_channel_delta == 0u8
+        r.copy_yuv420p("t/a", old)?
+        r.upload_yuv420p(gpu.queue(), "t/a", py_picture(9u64))?
+        assert r.waiting_copies() == 0u64
+        assert compare_rgba_images(gpu.render_frame_rgba(mut r, ".", frame)?, want)?.max_channel_delta == 0u8
+        // A frame that could not be drawn leaves the copy for the next one.
+        r.copy_yuv420p("t/a", new)?
+        assert (try gpu.render_frame_rgba(mut r, ".", py_frame([.Video(py_layer("b"))], []))) is .Err(_)
+        assert r.waiting_copies() == 1u64
+        assert compare_rgba_images(gpu.render_frame_rgba(mut r, ".", frame)?, want)?.max_channel_delta == 0u8
+        // Rows that a copy can't take are refused before they reach the GPU.
+        assert (try r.copy_yuv420p("t/a", PackedYuv420p { y_stride: 100u32, ..new })) is .Err(.InvalidBufferLength { .. })
+        assert (try r.copy_yuv420p("t/a", PackedYuv420p { buffer: 0u64, ..new })) is .Err(.InvalidField { .. })
+        for b in [old.buffer, new.buffer] { Wgpu.drop_buffer(b) }
+        r.release_gpu()
+        gpu.close()
+    }
+}
+
+test "a lost GPU gives no buffer and copies nothing" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        let frame = py_frame([.Video(py_layer("a"))], [])
+        let params = ViewportDrawParams.full_target(PY_W, PY_H, FORMAT_BGRA8_UNORM, true)
+        let target = r.create_render_target(gpu.queue(), PY_W, PY_H, FORMAT_BGRA8_UNORM)?
+        r.copy_yuv420p("t/a", py_pack(mut r, gpu.queue(), py_picture(1u64)))?
+        gpu.destroy_for_test()
+        assert r.make_yuv_buffer(4096u64) == 0u64
+        assert (try r.render_frame_to_target(gpu.queue(), target, ".", frame, params, .None)) is .Err(.DeviceLost { .. })
+        gpu.close()
+    }
+}
