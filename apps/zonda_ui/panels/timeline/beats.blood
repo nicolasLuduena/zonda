@@ -109,21 +109,22 @@ fn State.forget_beats(mut s: State) {
     s.tapping = .None
     s.pad_presses = []
     s.also_picked = []
+    s.picked_through = .None
     s.song_moved = .None
 }
 
-priv struct OpenFilm { project: zonda.doc.Project, id: str, timeline: zonda.doc.Timeline }
+priv struct OpenFilm { project: zonda.doc.Project, id: str, timeline: zonda.doc.Timeline, beats: Vec<zonda.time.Ticks> }
 
 priv fn open_film(desk: zonda_ui.Desk) -> Option<OpenFilm> {
     let .Some(m) = desk.mirror else { return .None }
     let .Some(id) = desk.active_composition_id() else { return .None }
     let .Some(timeline) = get_timed_timeline(m.project, id) else { return .None }
-    .Some(OpenFilm { project: m.project.clone(), id, timeline })
+    .Some(OpenFilm { project: m.project.clone(), beats: desk.sound_of(m.project).beats(id), id, timeline })
 }
 
 /// Makes these all the beats, as one step to undo.
 priv fn store_beats(film: OpenFilm, beats: Vec<zonda.time.Ticks>, says: str, mut out: zonda_ui.Out) {
-    if beats == zonda.doc.beats_of(film.project, film.id) { return }
+    if beats == film.beats { return }
     let made = try zonda.proto.set_beats_command(film.project, film.id, beats)
     if made is .Ok(cmd) { let _ = dispatch_tx(TAG_BEATS, make_single_tx(says, cmd.clone()), mut out) }
 }
@@ -144,7 +145,7 @@ pub fn State.finish_taps(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Ou
     let .Some(done) = std.mem.replace(mut s.tapping, .None) else { return }
     let .Some(film) = open_film(desk) else { return }
     if film.id != done.composition_id || done.taps.is_empty() { return }
-    store_beats(film, beats_with_taps(zonda.doc.beats_of(film.project, film.id), done.taps, s.evens_out, film.timeline.duration), desk.say("beats-tx-tap"), mut out)
+    store_beats(film, beats_with_taps(film.beats, done.taps, s.evens_out, film.timeline.duration), desk.say("beats-tx-tap"), mut out)
 }
 
 priv fn on_beats(mut s: State, act: BeatAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -164,22 +165,22 @@ priv fn on_beats(mut s: State, act: BeatAct, desk: zonda_ui.Desk, mut out: zonda
         .ToggleEven => s.evens_out = !s.evens_out
         .Drag { fraction, dx, rail_w, kind } => drag_beat(mut s, fraction, dx, rail_w, kind, desk, mut out)
         .Pick(by) => if open_film(desk) is .Some(film) {
-            let beats = zonda.doc.beats_of(film.project, film.id)
+            let beats = film.beats.clone()
             let .Some(near) = zonda.doc.nearest_beat(beats, s.picked_beat ?? desk.playhead) else { return }
             let to = if s.picked_beat is .None { near.to_i64() } else { near.to_i64() + by }
             s.beats_open = true
             s.picked_beat = .Some(beats[std.num.clamp(to, 0, beats.len().to_i64() - 1).to_u64()])
         }
         .Nudge(by) => if open_film(desk) is .Some(film) && s.picked_beat is .Some(at) {
-            move_beat(mut s, film, at, zonda.time.Ticks.new(at.value + by * edit_step_ticks(film.timeline.frame_rate, 1).value), desk, mut out)
+            move_beat(mut s, film, at, zonda.time.Ticks.new(at.value.saturating_add(by.saturating_mul(edit_step_ticks(film.timeline.frame_rate, 1).value))), desk, mut out)
         }
         .Remove => if open_film(desk) is .Some(film) && s.picked_beat is .Some(at) {
             s.picked_beat = .None
-            store_beats(film, [b for b in zonda.doc.beats_of(film.project, film.id) if b != at], desk.say("beats-tx-remove"), mut out)
+            store_beats(film, [b for b in film.beats if b != at], desk.say("beats-tx-remove"), mut out)
         }
         .EvenOut => if open_film(desk) is .Some(film) {
             s.picked_beat = .None
-            store_beats(film, zonda.doc.even_out(zonda.doc.beats_of(film.project, film.id), film.timeline.duration), desk.say("beats-tx-even"), mut out)
+            store_beats(film, zonda.doc.even_out(film.beats, film.timeline.duration), desk.say("beats-tx-even"), mut out)
         }
         .Clear => if open_film(desk) is .Some(film) {
             s.leave_beats()
@@ -188,7 +189,7 @@ priv fn on_beats(mut s: State, act: BeatAct, desk: zonda_ui.Desk, mut out: zonda
         .Follow => if s.song_moved is .Some(by) && open_film(desk) is .Some(film) {
             s.song_moved = .None
             s.picked_beat = .None
-            store_beats(film, zonda.doc.shifted_beats(zonda.doc.beats_of(film.project, film.id), by), desk.say("beats-tx-follow"), mut out)
+            store_beats(film, zonda.doc.shifted_beats(film.beats, by), desk.say("beats-tx-follow"), mut out)
         }
         .Stay => s.song_moved = .None
         .OpenCuts => s.cuts = cuts_now(s, desk)
@@ -206,7 +207,7 @@ priv fn on_beats(mut s: State, act: BeatAct, desk: zonda_ui.Desk, mut out: zonda
 
 /// Moves one beat, as far as the beats beside it let it.
 priv fn move_beat(mut s: State, film: OpenFilm, from: zonda.time.Ticks, to: zonda.time.Ticks, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let beats = zonda.doc.beats_of(film.project, film.id)
+    let beats = film.beats.clone()
     let .Some(i) = beats.find_index(|b| b == from) else { return }
     let at = beat_between(beats, i, to, film.timeline.duration)
     s.picked_beat = .Some(at)
@@ -226,7 +227,7 @@ priv fn drag_beat(mut s: State, fraction: f32, dx: f32, rail_w: f32, kind: ui.Dr
     if !(rail_w > 0.0) || !std.f32.is_finite(dx) { return }
     let part = s.part(film.timeline.duration)
     let per_pt = part.span.to_f64() / rail_w.to_f64()
-    let beats = zonda.doc.beats_of(film.project, film.id)
+    let beats = film.beats.clone()
     if kind is .Start {
         s.let_go()
         s.leave_beats()
@@ -243,9 +244,9 @@ priv fn drag_beat(mut s: State, fraction: f32, dx: f32, rail_w: f32, kind: ui.Dr
     let drag = held
     if drag.moved || std.f32.abs(dx) >= CLIP_DRAG_THRESHOLD_PT {
         drag.moved = true
-        let to = drag.from.value + (dx.to_f64() * per_pt).round().to_i64()
+        let to = drag.from.value.saturating_add((dx.to_f64() * per_pt).round().to_i64())
         // The playhead is where one stopped to listen.
-        if !desk.held.opt && (to - desk.playhead.value).abs().to_f64() <= CLIP_SNAP_PT.to_f64() * per_pt { to = desk.playhead.value }
+        if !desk.held.opt && std.f64.abs(to.to_f64() - desk.playhead.value.to_f64()) <= CLIP_SNAP_PT.to_f64() * per_pt { to = desk.playhead.value }
         if beats.find_index(|b| b == drag.from) is .Some(i) { drag.to = beat_between(beats, i, zonda.time.Ticks.new(to), film.timeline.duration) }
     }
     if kind is .Move { s.beat_drag = .Some(drag); return }
@@ -253,16 +254,8 @@ priv fn drag_beat(mut s: State, fraction: f32, dx: f32, rail_w: f32, kind: ui.Dr
     if drag.moved { move_beat(mut s, film, drag.from, drag.to, desk, mut out) }
 }
 
-/// Where cuts on the beats of the film are: each on the frame nearest to its beat.
-pub fn beat_frames(beats: Vec<zonda.time.Ticks>, frame_rate: zonda.time.FrameRate) -> Vec<i64> {
-    let out: Vec<i64> = []
-    for b in beats { if (try frame_rate.nearest_frame_start(b)) is .Ok(at) { out.push(at.value) } }
-    out
-}
-
 /// `at`, or the frame of a beat that is within `near` ticks of it.
-priv fn at_beat(project: zonda.doc.Project, composition_id: str, timeline: zonda.doc.Timeline, at: zonda.time.Ticks, near: f64) -> zonda.time.Ticks {
-    let beats = zonda.doc.beats_of(project, composition_id)
+priv fn at_beat(beats: Vec<zonda.time.Ticks>, timeline: zonda.doc.Timeline, at: zonda.time.Ticks, near: f64) -> zonda.time.Ticks {
     let .Some(i) = zonda.doc.nearest_beat(beats, at) else { return at }
     let .Ok(frame) = (try timeline.frame_rate.nearest_frame_start(beats[i])) else { return at }
     if frame <= timeline.duration && (frame.value - at.value).abs().to_f64() <= near { frame } else { at }
@@ -277,7 +270,7 @@ priv fn clip_start(project: zonda.doc.Project, composition_id: str, sel: Selecte
 priv fn note_song_moved(mut s: State, project: zonda.doc.Project, composition_id: str, sel: SelectedTimelineClip, from: zonda.time.Ticks, to: zonda.time.Ticks) {
     if !sel.is_audio || !zonda.doc.is_guide_track(project, composition_id, sel.track_id) || zonda.doc.beats_of(project, composition_id).is_empty() { return }
     // Moved twice before an answer, the beats are off by both.
-    let by = (to.value - from.value) + (s.song_moved ?? zonda.time.ZERO).value
+    let by = to.value.saturating_sub(from.value).saturating_add((s.song_moved ?? zonda.time.ZERO).value)
     s.song_moved = if by == 0 { Option<zonda.time.Ticks>.None } else { .Some(zonda.time.Ticks.new(by)) }
 }
 
@@ -286,14 +279,15 @@ priv fn mind_beats(mut s: State, desk: zonda_ui.Desk) {
     mind_also_picked(mut s, desk)
     if s.cuts is .Some(_) { s.cuts = cuts_now(s, desk) }
     if !s.beats_open && s.song_moved is .None { return }
-    let beats = if open_film(desk) is .Some(film) { zonda.doc.beats_of(film.project, film.id) } else { [] }
+    let beats = if open_film(desk) is .Some(film) { film.beats.clone() } else { [] }
     if beats.is_empty() { s.leave_beats(); s.song_moved = .None; return }
     if s.picked_beat is .Some(at) && !beats.contains(at) { s.picked_beat = .None }
 }
 
 // ---- Several clips, and cutting them
 
-/// Picks every clip from the picked one to this one, on the same track. Anywhere else it picks only this one.
+/// Picks every clip from the picked one to this one in the order of the film, on the same track. Anywhere else, and among
+/// captions, which nothing here can do anything to together, it picks only this one.
 priv fn pick_through(mut s: State, track_id: str, clip_id: str, is_audio: bool, desk: zonda_ui.Desk) {
     let first = s.selected_clip.clone()
     let .Some(from) = first else { s.select_timeline_clip(track_id, clip_id, is_audio); return }
@@ -301,10 +295,14 @@ priv fn pick_through(mut s: State, track_id: str, clip_id: str, is_audio: bool, 
     let .Some(film) = open_film(desk) else { return }
     for track in film.timeline.tracks {
         if track.id != track_id { continue }
-        let (a, b) = (track.clips.find_index(|c| c.id == from.clip_id), track.clips.find_index(|c| c.id == clip_id))
+        if track.kind is .Caption { s.select_timeline_clip(track_id, clip_id, is_audio); return }
+        // An edit leaves them in any order.
+        let clips = track.clips.clone()
+        clips.sort_by(|a, b| a.timeline_in.value.cmp(b.timeline_in.value))
+        let (a, b) = (clips.find_index(|c| c.id == from.clip_id), clips.find_index(|c| c.id == clip_id))
         let (.Some(i), .Some(j)) = (a, b) else { return }
         s.leave_beats()
-        s.also_picked = [track.clips[k].id.clone() for k in std.num.min(i, j)..std.num.max(i, j) + 1 if k != i]
+        s.also_picked = [clips[k].id.clone() for k in std.num.min(i, j)..std.num.max(i, j) + 1 if k != i]
     }
 }
 

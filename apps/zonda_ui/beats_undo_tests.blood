@@ -1,0 +1,65 @@
+/// Beats that are moved, taken away and evened out in the window, on a real daemon, as in `preview_tests.blood`.
+namespace zonda_ui
+
+fn undo_beat(tenths: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(tenths * zonda.time.TICKS_PER_SECOND / 10) }
+
+/// The reel of one second with four beats that aren't even.
+fn save_reel_with_beats(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_reel_and_deck(dir)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    let ext = zonda.doc.SoundExt {}
+    ext.set_beats("comp-reel", [undo_beat(1), undo_beat(3), undo_beat(6), undo_beat(8)])
+    zonda.doc.write_sound_ext(mut p, ext)?
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+fn beats_kept(app: Shell) -> Vec<zonda.time.Ticks> { if app.desk.mirror is .Some(m) { zonda.doc.beats_of(m.project, "comp-reel") } else { [] } }
+
+fn try_beats(mut app: Shell, mut eye: Eye, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-reel"), page_id: .None })
+    eye.frames(mut app, orders, news, jobs, answers)
+    eye.frames(mut app, orders, news, jobs, answers)
+    let before = held(app.desk.mirror)?
+    let tapped = beats_kept(app)
+    sure(tapped.len() == 4, "the reel has its beats")?
+    for what in ["move", "delete", "even"] {
+        let revision = revision_of(app)
+        // The one at 0.3 s is picked, or all of them are what the actions are about.
+        let (x, y) = eye.point("timeline-beats", 0.3, 0.5)?
+        eye.down(mut app, x, y)
+        eye.scene.input(mut app, ui.Input.Up { x, y })
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(app.panels.timeline.picked_beat == .Some(undo_beat(3)), "a press picks the beat")?
+        if what == "even" {
+            let (bx, by) = eye.point("btn-beats-even-out", 0.5, 0.5)?
+            eye.down(mut app, bx, by)
+            eye.scene.input(mut app, ui.Input.Up { x: bx, y: by })
+        } else {
+            eye.scene.input(mut app, ui.Input.Key { key: if what == "move" { .Char { ch: 46u32 } } else { .Delete } })
+        }
+        eye.frames(mut app, orders, news, jobs, answers)
+        let now = beats_kept(app)
+        sure(revision_of(app) == revision + 1, "to $what is one change")?
+        let fits = if what == "move" { now.len() == 4 && now[1] > undo_beat(3) } else if what == "delete" { now == [tapped[0], tapped[2], tapped[3]] } else { now != tapped && now.len() >= 3 }
+        sure(fits, "the beats are as $what leaves them")?
+        app.do_ask(.Timeline, .Undo)
+        eye.frames(mut app, orders, news, jobs, answers)
+        sure(beats_kept(app) == tapped && held(app.desk.mirror)? == before, "one undo takes back $what")?
+    }
+}
+
+test "moving a beat, deleting one and evening them out are each taken back by one undo" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Beats) == 0
+    }
+}
