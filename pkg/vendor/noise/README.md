@@ -42,5 +42,5 @@ let w = n.wiggle(2.0, 0.5, 3, 0.5, t_seconds)
 - **Bounds.** Value/Perlin/Simplex fields stay within `[-1, 1]` (`Fractal` sums too);
   Worley distances satisfy `0 <= f1 <= f2 <= 2` with `f2_minus_f1 >= 0`.
 - **Cost.** All functions are allocation-free (checked by `@budget(max_heap_allocs: 0)`
-  test wrappers) and keep every production file under 750 lines. Tests live in
+  test wrappers) and keep every file under 750 lines. Tests live in
   `pkg/noise/noise_tests.blood` and `pkg/noise/periodic_tests.blood` (for `periodic.blood`).

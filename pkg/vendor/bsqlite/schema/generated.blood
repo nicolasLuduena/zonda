@@ -39,16 +39,14 @@ priv fn schema_text_arg_ok(q: Query, arg: ExprId, timestring: bool) -> bool {
     let .Lit(v) = q.exprs[arg.raw].kind else { return true }
     if v is .Null || is_num(v) { return true }
     let buf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
-    let s: str = std.text.from_utf8_slice(until_nul(val_bytes(v, buf))) ?? ""
-    let t: str = s.trim()
-    if timestring { return !name_eq(t, "now") }
-    !(name_eq(t, "localtime") || name_eq(t, "utc") || name_eq(t, "subsec"))
+    if timestring { return !dt_is_now_val(v, buf) }
+    !nondeterministic_modifier(until_nul(val_bytes(v, buf)))
 }
 
 priv fn schema_call_allowed(q: Query, c: Call) -> bool {
     match c.func {
         .Core(f) => match f {
-            .Random | .RandomBlob | .SqliteVersion | .Changes | .TotalChanges | .LastInsertRowid | .FtsMatch | .FtsCheck => false,
+            .Random | .RandomBlob | .SqliteVersion | .Changes | .TotalChanges | .LastInsertRowid | .FtsMatch | .FtsCheck | .Bm25 | .FtsBm25 => false,
             _ => true,
         },
         .Date(f) => {
@@ -146,7 +144,7 @@ priv fn bind_default_expr_with(text: str, syntax: SyntaxUse) -> Query fails { Er
                 fail Error.Sql { at: 0 }
             }
             .Call(c) => {
-                if c.func is .Core(.FtsMatch | .FtsCheck) { fail Error.Sql { at: 0 } }
+                if c.func is .Core(.FtsMatch | .FtsCheck | .Bm25 | .FtsBm25) { fail .Sql { at: 0 } }
             }
             _ => (),
         }
@@ -321,4 +319,64 @@ priv fn compute_generated_cols(t: Table, mut row: WriteRow, mut tmp: std.bytes.B
         let val = eval_generated(t.generated[gi].query, view, t.cols[ci.to_u64()].affinity, mut tmp)?
         row.vals[ci.to_u64()] = move val
     }
+}
+
+/// Whether `PRAGMA trusted_schema` permits non-`INNOCUOUS` functions in schema objects.
+@derive(Copy, Eq)
+priv enum SchemaTrust {
+    Trusted,
+    Untrusted,
+}
+
+/// How `run_query` applies `PRAGMA trusted_schema = OFF` to persisted views.
+@derive(Copy, Eq)
+priv enum TrustCheck {
+    /// Reject non-`INNOCUOUS` calls inside any persisted view.
+    Enforce,
+    /// Allow the directly inspected view (`view_stack.len() == 1`) during
+    /// `ALTER TABLE` dependency checks, while still rejecting nested views.
+    InspectDirectView,
+    /// Skip trust rejection during catalog name-site indexing (`view_uses`) so
+    /// cached `SqlObjects` never depend on the transient `trusted_schema` flag.
+    Inspect,
+}
+
+priv fn schema_trust(p: Pager) -> SchemaTrust {
+    if p.trusted_schema { .Trusted } else { .Untrusted }
+}
+
+priv fn view_trust_gated(check: TrustCheck, view_depth: u64) -> bool {
+    match check {
+        .Enforce => view_depth > 0,
+        .InspectDirectView => view_depth > 1,
+        .Inspect => false,
+    }
+}
+
+/// True when `exprs` contains a non-`INNOCUOUS` function gated by `trusted_schema`
+/// (currently FTS5 `bm25()` and `MATCH`, matching SQLite's `flags = 0`).
+priv fn exprs_have_untrusted(exprs: [ExprNode]) -> bool {
+    for node in exprs {
+        if node.kind is .Call(c) && c.func is .Core(.Bm25 | .FtsBm25 | .FtsMatch) { return true }
+    }
+    false
+}
+
+priv fn query_has_untrusted(q: Query) -> bool {
+    q.has_untrusted || exprs_have_untrusted(q.exprs.view_of())
+}
+
+priv fn reject_untrusted_query(q: Query) fails { Error } {
+    if query_has_untrusted(q) { fail .Sql { at: 0 } }
+}
+
+priv fn checks_have_untrusted(checks: [Query]) -> bool {
+    for cq in checks {
+        if query_has_untrusted(cq) { return true }
+    }
+    false
+}
+
+priv fn reject_untrusted_checks(checks: [Query]) fails { Error } {
+    if checks_have_untrusted(checks) { fail .Sql { at: 0 } }
 }

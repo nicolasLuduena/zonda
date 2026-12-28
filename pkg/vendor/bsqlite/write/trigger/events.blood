@@ -368,26 +368,36 @@ priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: 
         stack.budget.work += 1
         if stack.budget.work > 100_000_000 { fail Error.ResourceLimit }
         if dest is .Virtual(vid) {
-            if (frame.event.verb != .Insert && frame.event.verb != .Delete) ||
-                (frame.mode is .Some(m) && m != .Abort) {
+            if frame.mode is .Some(m) && m != .Abort {
                 fail Error.Unsupported
             }
             let fi = fts_slot(cat, vid)?
-            let is_ins = frame.event.verb == .Insert
+            let sets_last = false
             let changed = false
             let rid: i64 = 0i64
-            if is_ins {
-                let .Some(row) = std.mem.replace(mut frame.event.new, .None) else { fail Error.Corrupt }
-                rid = fts_apply_insert(mut p, cat, fi, mut work.fts, row, frame.event.automatic, mut facts, mut tmp)?
-                changed = true
-            } else {
-                let .Some(row) = std.mem.replace(mut frame.event.old, .None) else { fail Error.Corrupt }
-                changed = fts_apply_delete(mut p, cat, cat.schema.fts[fi], row.id, mut facts, mut tmp)?
+            match frame.event.verb {
+                .Insert => {
+                    let .Some(row) = std.mem.replace(mut frame.event.new, .None) else { fail Error.Corrupt }
+                    rid = fts_apply_insert(mut p, cat, fi, mut work.fts, row, frame.event.automatic, mut facts, mut tmp)?
+                    changed = true
+                    sets_last = true
+                }
+                .Update => {
+                    let .Some(old) = std.mem.replace(mut frame.event.old, .None) else { fail Error.Corrupt }
+                    let .Some(row) = std.mem.replace(mut frame.event.new, .None) else { fail Error.Corrupt }
+                    rid = row.id
+                    changed = fts_apply_update(mut p, cat, cat.schema.fts[fi], old.id, row, mut facts, mut tmp)?
+                    sets_last = changed
+                }
+                .Delete => {
+                    let .Some(row) = std.mem.replace(mut frame.event.old, .None) else { fail Error.Corrupt }
+                    changed = fts_apply_delete(mut p, cat, cat.schema.fts[fi], row.id, mut facts, mut tmp)?
+                }
             }
             if changed {
                 if !nested {
                     work.affected += 1
-                    if is_ins && work.record_last {
+                    if sets_last && work.record_last {
                         work.last_rowid = rid
                         work.has_insert = true
                     }
@@ -409,7 +419,7 @@ priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: 
                     state.callbacks = true
                 }
             }
-            if is_ins && p.live_sql is .Some(live) {
+            if sets_last && p.live_sql is .Some(live) {
                 let lst = live
                 lst.last_insert_rowid = rid
                 p.live_sql = .Some(lst)

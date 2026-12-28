@@ -240,6 +240,7 @@ priv const MAX_BUCKETS: u64 = 1 << 31
 /// Strictly below `MAX_BUCKETS / 2` so every hash table keeps load factor <= 0.25 at the limit
 /// and never fills or overflows a `u32` index.
 priv const MAX_ARENA_LEN: u64 = 1 << 29
+priv const MAX_LEN_PROBE: u64 = 1 << 52
 priv const EMPTY_SLOT: u32 = 0xffff_ffffu32
 priv const GC_SHRINK_CAP: u64 = 4096
 priv const STEP_BYTES_STRIDE: u64 = 64
@@ -658,6 +659,8 @@ priv struct Table {
     pub buckets: Vec<u32>
     pub metatable: Option<u32>
     pub live_count: u64
+    /// Cached Lua 5.1 border hint (`0` means unset); always verified before returning.
+    priv len_hint: u64
 }
 
 @derive(Copy)
@@ -1213,6 +1216,7 @@ priv fn new_table(mut vm: VmState) -> u32 fails { LuaErr } {
         buckets: [],
         metatable: .None,
         live_count: 0,
+        len_hint: 0,
     })
     id
 }
@@ -1234,6 +1238,7 @@ priv fn rehash_table(
     if cap == 0 {
         tbl.entries = []
         tbl.buckets = []
+        tbl.len_hint = 0
         return true
     }
     let do_compact: bool = compact is .Compact && live < old_len
@@ -1317,6 +1322,26 @@ priv fn Table.has_int_key(
     !(tbl.rawget_key(sip, .Num(num_key_bits(i.to_f64())), mut b)? is .Nil)
 }
 
+priv fn Table.note_len_insert(mut tbl: Table, key: Key) {
+    if tbl.len_hint > 0 && tbl.len_hint < MAX_LEN_PROBE - 1 {
+        let next = tbl.len_hint + 1
+        if key == .Num(num_key_bits(next.to_f64())) {
+            tbl.len_hint = next
+        }
+    }
+}
+
+priv fn Table.note_len_delete(mut tbl: Table, key: Key) {
+    if tbl.len_hint == 0 {
+        return
+    }
+    if tbl.live_count == 0 || key == .Num(num_key_bits(1.0)) {
+        tbl.len_hint = 0
+    } else if key == .Num(num_key_bits(tbl.len_hint.to_f64())) {
+        tbl.len_hint -= 1
+    }
+}
+
 priv fn Table.rawset_key(
     mut tbl: Table,
     sip: std.crypto.SipKey,
@@ -1332,12 +1357,14 @@ priv fn Table.rawset_key(
                 if was_alive {
                     tbl.entries[slot].val = .Nil
                     tbl.live_count -= 1
+                    tbl.note_len_delete(key)
                 }
             } else {
+                tbl.entries[slot].val = val
                 if !was_alive {
                     tbl.live_count += 1
+                    tbl.note_len_insert(key)
                 }
-                tbl.entries[slot].val = val
             }
         },
         .None => {
@@ -1400,6 +1427,7 @@ priv fn Table.rawset_key(
             tbl.entries.push(TableEntry { key, val })
             tbl.buckets[slot] = idx
             tbl.live_count += 1
+            tbl.note_len_insert(key)
         },
     }
 }
@@ -1463,21 +1491,30 @@ priv fn table_rawlen(mut vm: VmState, tid: u32) -> u64 fails { LuaErr } {
     if vm.tables[ti].live_count == 0 {
         return 0
     }
+    let hint = vm.tables[ti].len_hint
+    if hint > 0 && hint < MAX_LEN_PROBE {
+        if vm.tables[ti].has_int_key(vm.hash_key, hint, mut vm.budget)?
+            && !vm.tables[ti].has_int_key(vm.hash_key, hint + 1, mut vm.budget)?
+        {
+            return hint
+        }
+    }
     if !vm.tables[ti].has_int_key(vm.hash_key, 1, mut vm.budget)? {
+        vm.tables[ti].len_hint = 0
         return 0
     }
     let lo: u64 = 1
     let hi: u64 = 2
-    let max_probe = 1u64 << 52
-    while hi < max_probe && vm.tables[ti].has_int_key(vm.hash_key, hi, mut vm.budget)? {
+    while hi < MAX_LEN_PROBE && vm.tables[ti].has_int_key(vm.hash_key, hi, mut vm.budget)? {
         lo = hi
         hi = hi * 2
     }
-    if hi == max_probe && vm.tables[ti].has_int_key(vm.hash_key, hi, mut vm.budget)? {
+    if hi == MAX_LEN_PROBE && vm.tables[ti].has_int_key(vm.hash_key, hi, mut vm.budget)? {
         let candidate = 1
         while vm.tables[ti].has_int_key(vm.hash_key, candidate, mut vm.budget)? {
             candidate += 1
         }
+        vm.tables[ti].len_hint = 0
         return candidate - 1
     }
     while hi - lo > 1 {
@@ -1488,6 +1525,7 @@ priv fn table_rawlen(mut vm: VmState, tid: u32) -> u64 fails { LuaErr } {
             hi = mid
         }
     }
+    vm.tables[ti].len_hint = lo
     lo
 }
 

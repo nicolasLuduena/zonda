@@ -9,7 +9,8 @@ priv const H2_WINDOW: u32 = 65535
 priv const H2_MAX_WINDOW: i64 = 0x7fff_ffff
 
 /// The most consecutive frames that make no live-stream progress (no event, no body bytes, no
-/// stream opening, no outbound DATA released by credit) before a connection is refused: a peer
+/// stream opening, no outbound DATA released by credit; budgeted late DATA on locally reset
+/// streams is neutral) before a connection is refused: a peer
 /// can otherwise make this endpoint do unbounded frame work without ever completing a request.
 priv const H2_MAX_IDLE_FRAMES: u64 = 512
 /// The most stream resets or refusals a connection may cause (RST_STREAM received or sent for a
@@ -224,6 +225,10 @@ priv enum H2Phase { Magic { seen: u64 }, Settings, Open, Finished, Failed }
 @derive(Copy)
 priv enum H2Receive { Initial, Body, Complete }
 
+/// Effect of one accepted inbound frame on `idle_frames`.
+@derive(Copy)
+priv enum H2Progress { Idle, Neutral, Progress }
+
 @derive(Copy)
 priv enum H2Send { AwaitReply, Sending, Streaming, Complete }
 
@@ -276,6 +281,8 @@ priv struct H2Ring {
     priv ids: Vec<u32> = [],
     priv head: u64 = 0,
     priv max_id: u32 = 0,
+    /// Highest stream ID evicted once the ring wrapped (0 until eviction).
+    priv max_evicted: u32 = 0,
 }
 
 priv const H2_INDEX_TOMB: u32 = 0xffff_ffff
@@ -301,6 +308,9 @@ pub struct H2Conn {
     priv peer_table: u64 = 4096,
     priv send_window: i64,
     priv recv_window: u32 = H2_WINDOW,
+    /// Remaining flow-controlled bytes of late DATA tolerated across locally reset streams
+    /// without incrementing `idle_frames` (capped at `recv_window` on each local reset).
+    priv reset_data_budget: u32 = 0,
     priv streams: Vec<H2Stream> = [],
     /// Open-addressed id -> dense stream slot index (slot + 1; 0 empty, 0xffff_ffff tombstone).
     priv stream_index: Vec<u32> = [],
@@ -324,7 +334,8 @@ pub struct H2Conn {
     priv reserved_resets: u64 = 0,
     /// Streams this endpoint reset: in-flight peer frames on them stay legal (RFC 9113 §5.1).
     priv local_resets: H2Ring = H2Ring {},
-    /// Streams retired or dropped: a later HEADERS or DATA is STREAM_CLOSED.
+    /// Streams retired or dropped without a local reset (disjoint from `local_resets`):
+    /// a later HEADERS or DATA is STREAM_CLOSED.
     priv closed: H2Ring = H2Ring {},
     priv sent_goaway: bool = false,
     priv peer_last: Option<u32> = .None,
@@ -704,14 +715,14 @@ priv fn h2_stream_push(mut c: H2Conn, move s: H2Stream) -> u64 {
 }
 
 /// Flush ready outbound DATA frames when both a connection window and queued bytes exist,
-/// marking `made_progress` if at least one frame was emitted (avoiding a separate readiness scan).
+/// marking `progress` if at least one frame was emitted (avoiding a separate readiness scan).
 @inline
-priv fn h2_flush_track(mut c: H2Conn, mut out: std.bytes.Bytes, mut made_progress: bool) {
+priv fn h2_flush_track(mut c: H2Conn, mut out: std.bytes.Bytes, mut progress: H2Progress) {
     c.pending_flush = false
     if c.send_window <= 0 || c.queued_send_total == 0 { return }
     let before = out.len()
     h2_flush(mut c, mut out)
-    if out.len() > before { made_progress = true }
+    if out.len() > before { progress = .Progress }
 }
 
 @cold
@@ -761,6 +772,8 @@ priv fn h2_remember(mut ring: H2Ring, id: u32) {
     if id > ring.max_id { ring.max_id = id }
     if ring.ids.len() >= H2_STREAM_MEMORY {
         let at = ring.head & (H2_STREAM_MEMORY - 1u64)
+        let evicted = ring.ids[at]
+        if evicted > ring.max_evicted { ring.max_evicted = evicted }
         ring.ids[at] = id
         ring.head = (at + 1u64) & (H2_STREAM_MEMORY - 1u64)
     } else {
@@ -775,12 +788,41 @@ priv fn h2_ring_has(ring: H2Ring, id: u32) -> bool {
     false
 }
 
-priv fn h2_note_local_reset(mut c: H2Conn, id: u32) {
+priv fn h2_note_local_reset(mut c: H2Conn, id: u32, recv_window: u32) {
     h2_remember(mut c.local_resets, id)
+    // TCP delivers this RST_STREAM before any later stream-0 WINDOW_UPDATE, so total
+    // in-flight peer DATA across all locally reset streams cannot exceed c.recv_window.
+    let next = c.reset_data_budget.saturating_add(recv_window)
+    c.reset_data_budget = std.num.min<u32>(next, c.recv_window)
+}
+
+/// Debits `wire` flow-controlled bytes of a discarded late DATA frame from `reset_data_budget`.
+/// Returns `true` only when `payload_len > 0` and the full frame fits, so empty and padding-only
+/// DATA frames still spend `max_idle_frames`.
+@inline(always)
+priv fn h2_spend_reset_data(mut c: H2Conn, wire: u32, payload_len: u64) -> bool {
+    if wire == 0 || c.reset_data_budget == 0 { return false }
+    if wire > c.reset_data_budget {
+        c.reset_data_budget = 0
+        return false
+    }
+    c.reset_data_budget -= wire
+    payload_len > 0
+}
+
+/// Whether `id` may be a locally reset stream evicted from `local_resets` (RFC 9113 §5.1).
+/// Live streams and streams still in `closed` (disjoint from `local_resets`) are excluded;
+/// older skipped or evicted-closed IDs at or below `max_evicted` are intentionally ignored in O(1).
+priv fn h2_forgotten_reset(c: H2Conn, id: u32) -> bool {
+    id <= c.local_resets.max_evicted
+        && id != 0
+        && !h2_idle(c, id)
+        && h2_find(c, id) is .None
+        && !h2_recently_closed(c, id)
 }
 
 priv fn h2_recently_reset(c: H2Conn, id: u32) -> bool {
-    h2_ring_has(c.local_resets, id)
+    h2_ring_has(c.local_resets, id) || h2_forgotten_reset(c, id)
 }
 
 priv fn h2_recently_closed(c: H2Conn, id: u32) -> bool {
@@ -826,10 +868,12 @@ priv fn h2_credit(mut c: H2Conn) {
     c.decoder.credit_stream()
 }
 
-priv fn h2_drop(mut c: H2Conn, index: u64) {
+/// Removes a live stream without recording it in `closed`, returning its remaining inbound
+/// receive window (0 once the peer has sent `END_STREAM`).
+priv fn h2_remove_stream(mut c: H2Conn, index: u64) -> u32 {
+    let win: u32 = if c.streams[index].incoming is .Complete { 0 } else { c.streams[index].recv_window }
     h2_refund_refusal_reset(mut c, index)
     let id = c.streams[index].id
-    h2_remember(mut c.closed, id)
     let queued = c.streams[index].pending.body.len()
     if queued > 0 && c.queued_send_total >= queued { c.queued_send_total -= queued }
     let recvd = c.streams[index].message.body.len()
@@ -843,6 +887,13 @@ priv fn h2_drop(mut c: H2Conn, index: u64) {
     if moved_id is .Some(mid) { h2_index_delete(mut c, mid) }
     try { let _ = c.streams.swap_remove(index)? } catch { std.NotFound { .. } => assert false }
     if moved_id is .Some(mid) { h2_index_put(mut c, mid, index) }
+    win
+}
+
+priv fn h2_drop(mut c: H2Conn, index: u64) {
+    let id = c.streams[index].id
+    h2_remember(mut c.closed, id)
+    let _ = h2_remove_stream(mut c, index)
 }
 
 priv fn h2_retire(mut c: H2Conn, index: u64) {
@@ -857,8 +908,8 @@ priv fn h2_retire(mut c: H2Conn, index: u64) {
 pub fn H2Conn.reset(mut c: H2Conn, id: u32, code: H2Code, mut out: std.bytes.Bytes) {
     if h2_find(c, id) is .Some(i) {
         h2_control(mut out, .RstStream, id, h2_number(code))
-        h2_note_local_reset(mut c, id)
-        h2_drop(mut c, i)
+        let win = h2_remove_stream(mut c, i)
+        h2_note_local_reset(mut c, id, win)
     }
 }
 
@@ -995,7 +1046,7 @@ pub fn H2Conn.finish(mut c: H2Conn) fails { H2Error } {
     c.phase = .Finished
 }
 
-priv fn h2_settings(mut c: H2Conn, flags: H2Flags, p: [u8], mut out: std.bytes.Bytes, mut made_progress: bool) fails { H2Error } {
+priv fn h2_settings(mut c: H2Conn, flags: H2Flags, p: [u8], mut out: std.bytes.Bytes, mut progress: H2Progress) fails { H2Error } {
     if flags.ack() {
         if p.len() != 0 { fail h2_error(0, .FrameSize) }
         if c.settings_ack { fail h2_error(0, .Protocol) }
@@ -1053,10 +1104,10 @@ priv fn h2_settings(mut c: H2Conn, flags: H2Flags, p: [u8], mut out: std.bytes.B
         c.peer_window = cur_win
     }
     h2_prefix(mut out, .Settings, H2_ACK, 0, 0)
-    h2_flush_track(mut c, mut out, mut made_progress)
+    h2_flush_track(mut c, mut out, mut progress)
 }
 
-priv fn h2_update(mut c: H2Conn, id: u32, p: [u8], mut out: std.bytes.Bytes, mut made_progress: bool) fails { H2Error } {
+priv fn h2_update(mut c: H2Conn, id: u32, p: [u8], mut out: std.bytes.Bytes, mut progress: H2Progress) fails { H2Error } {
     if p.len() != 4 { fail h2_error(0, .FrameSize) }
     let inc = h2_id(p, 0).to_i64()
     if h2_idle(c, id) {
@@ -1081,7 +1132,7 @@ priv fn h2_update(mut c: H2Conn, id: u32, p: [u8], mut out: std.bytes.Bytes, mut
     }
     // Credit that turns a stalled stream into one that can send DATA is real progress, unlike
     // an idle WINDOW_UPDATE on a stream with nothing queued.
-    h2_flush_track(mut c, mut out, mut made_progress)
+    h2_flush_track(mut c, mut out, mut progress)
 }
 
 /// Wipes every field's owned name and value buffers across full backing capacity.
@@ -1130,4 +1181,5 @@ priv fn h2_abort(mut c: H2Conn) {
     c.queued_send_total = 0
     c.recv_buffered_total = 0
     c.reserved_resets = 0
+    c.reset_data_budget = 0
 }

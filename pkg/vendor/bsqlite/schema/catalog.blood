@@ -15,11 +15,31 @@ priv enum ObjectSlot { Table(TableId), Index(IndexId), View(u32), Trigger(u32), 
 priv struct CatalogEntry { priv id: ObjectRef, priv slot: ObjectSlot }
 @derive(Copy)
 priv enum BindingState { Deferred, Resolved, InvalidView }
+/// Running byte budgets mirrored from a full `sqlite_schema` load so
+/// incremental DDL enforces the same caps without rescanning page 1.
+/// Stored as `u32` (`MAX_BUFFERED_RECORD` is 64 MiB and `MAX_RETAINED`
+/// is 128 MiB) so it packs beside `BindingState` (+8 B on `SqlObjects`).
+@derive(Copy)
+priv struct CatalogBytes {
+    priv schema: u32 = 0,
+    priv exprs: u32 = 0,
+    priv refs: u32 = 0,
+}
+
+/// Physical rowid and encoded record charge (`payload_len + 128`) of one
+/// appended `sqlite_schema` row.
+@derive(Copy)
+priv struct SchemaRowPos {
+    priv rowid: i64,
+    priv bytes: u64,
+}
+
 priv struct SqlObjects {
     priv triggers: Vec<TriggerRule> = [],
     priv references: Vec<ReferenceRule> = [],
     priv order: Vec<CatalogEntry>, priv names: Vec<NameUse> = [],
     priv joins: Vec<(ObjectRef, ColumnId)> = [], priv state: BindingState = .Deferred,
+    priv bytes: CatalogBytes = CatalogBytes {},
 }
 priv struct SchemaLine { priv id: ObjectRef, priv kind: str, priv name: str, priv owner: str, priv root: u32, priv sql: Option<str> }
 priv enum LineEdit { Insert(SchemaLine), Replace(ObjectRef, SchemaLine), Remove(ObjectRef) }
@@ -138,7 +158,11 @@ priv fn execute_delta(mut s: Session, move delta: SchemaDelta) needs { std.sys.F
         let .Some(before) = s.catalog else { fail Error.Corrupt }
         if rule.non_constant_default && !alter_table_empty(mut s.pager, before, rule.table)? { fail Error.Sql { at: 0 } }
         if rule.stored_added && !alter_table_empty(mut s.pager, before, rule.table)? { fail Error.Sql { at: 0 } }
-        .Some(project_alter(mut s.pager, before, delta.edits.view_of(), rule, s.hash_key)?)
+        let after = project_alter(mut s.pager, before, delta.edits.view_of(), rule, s.hash_key)?
+        if !s.pager.trusted_schema {
+            for rules in after.tables { reject_untrusted_checks(rules.checks.view_of())? }
+        }
+        .Some(move after)
     } else { .None }
     if delta.edits.len() == 0 {
         if !(delta.rewrite is .Metadata) { fail Error.Corrupt }

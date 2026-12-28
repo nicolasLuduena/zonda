@@ -808,3 +808,61 @@ test "active IME preedit on a non-fading field does not allocate ghost_payload o
     assert w.slab.shown.ghost_payload_cap == 0u64
     assert w.slab.shown.id.len() > w.slab.shown.exiting_from.to_u64()
 }
+
+priv fn ml_ghost_draw(s: CardApp, mut v: ui.View<CardMsg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let fld = v.style(ui.Style { fade_exit: true, pad: ui.Insets.all(0.0) })
+    let pad = ui.Insets { top: 20.0 }
+    v.col("root", ui.Box { w: .Fixed(240.0), h: .Fixed(120.0), style: clip, pad }) { mut v =>
+        if s.open {
+            let sel = ui.FieldSelection { anchor: 0, caret: 0 }
+            let spec = ui.FieldSpec {
+                h: .Fixed { pt: 60.0 }, style: fld, top_inset: 16.0, scroll_y: 80.0,
+            }
+            v.platform_field("f", "Msg", "scrolled", sel, 0u64, true, spec)
+        }
+    }
+    let _ = s.ping
+}
+
+priv fn assert_ml_ghost_run(fb: ui.engine.FrameBuffers, zy: f32) {
+    assert fb.runs.len() == 1u64
+    let run = fb.runs[0u64]
+    let rc = std.simd.f32x4.to_array(run.rect)
+    let rs = std.simd.f32x2.to_array(run.shift)
+    let raw_c = std.simd.f32x4.to_array(run.clip)
+    let cr = if (run.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+        std.simd.f32x4.to_array(fb.clips[raw_c[0u64].to_bits().to_u64()].rect)
+    } else {
+        raw_c
+    }
+    assert (rc[3u64] - 140.0 * zy).abs() < 0.001
+    assert (rs[1u64] + 80.0 * zy).abs() < 0.001
+    assert (cr[1u64] - 4.0 * zy).abs() < 0.001
+    assert (cr[3u64] - 76.0 * zy).abs() < 0.001
+}
+
+test "exiting multiline field ghost keeps scaled top_inset and scroll_y height across rebuilds" {
+    assert std.mem.size_of<ui.engine.FadeText>() <= 64u64
+    for zy in [1.0f32, 2.0f32] {
+        let app = CardApp {}
+        let w = ui.Scene.open<CardMsg>(16u64, 400.0, 400.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.eph.set_scale_xy(ui.key("root"), 1.0, zy, 0.0, 0.0)
+        let t = FRAME_NS
+        w.input_with(mut app, .Tick { now_ns: t }, ml_ghost_draw, card_app_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, ml_ghost_draw)
+        assert_ml_ghost_run(sh.core.fb, zy)
+
+        // Unmount (live -> ghost), then rebuild again (ghost -> ghost) while still fading out.
+        for msg in [CardMsg.Toggle, CardMsg.Ping] {
+            t += FRAME_NS
+            ui.dispatch_with(mut w, mut app, msg, ml_ghost_draw, card_app_on)
+            w.input_with(mut app, .Tick { now_ns: t }, ml_ghost_draw, card_app_on)
+            let fk = w.step_with(app, mut sh, ui.OutlineText {}, ml_ghost_draw)
+            assert fk is .Rebuild
+            assert w.slab.shown.id.len() > w.slab.shown.exiting_from.to_u64()
+            assert_ml_ghost_run(sh.core.fb, zy)
+        }
+    }
+}

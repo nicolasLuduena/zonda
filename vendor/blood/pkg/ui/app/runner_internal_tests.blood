@@ -293,6 +293,86 @@ test "Runner.send drains FIFO, schedules Cmds.after, and propagates Cmds.quit" {
     }
 }
 
+priv fn draw_focus_fields(mask: u8, mut v: ui.View<TMsg>) {
+    v.col("root", ui.Box { gap: 4.0 }, |mut v| {
+        v.field("a", "A", "", ui.FieldSpec {}, |move _s| TMsg.A)
+        if (mask & 1u8) != 0u8 { v.field("b", "B", "", ui.FieldSpec {}, |move _s| TMsg.B) }
+        if (mask & 2u8) != 0u8 { v.field("c", "C", "", ui.FieldSpec {}, |move _s| TMsg.Sub1) }
+    })
+}
+
+test "Runner.send defers Cmds.focus on an unmounted field to the next draw only" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(240.0, 160.0), false)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let rt = ui.key("root")
+        let (ka, kb, kc) = (rt.child("a"), rt.child("b"), rt.child("c"))
+        let mask: u8 = 0u8
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.send(mut mask, .Main, .A, |mut _m, move _msg, mut c| { c.focus(ka) })
+        assert r.live[0u64].session.scene.focused() == ka
+
+        // Revealing and focusing "b" clears prior focus at once, survives a later failing send,
+        // and focuses "b" on the next draw and across later turns.
+        assert r.send(mut mask, .Main, .B, |mut m, move _msg, mut c| { m = 1u8; c.focus(kb) })
+        assert r.live[0u64].session.scene.focused().is_none()
+        assert r.live[0u64].session.scene.needs_routes_step()
+        let fail_st = TState {}
+        let caught = false
+        try { let _ = run_failing_send(mut r, mut fail_st)? } catch { Boom {} => { caught = true } }
+        assert caught
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused() == kb
+        assert r.live[0u64].session.scene.pending is ui.engine.FrameKind.Idle
+        r.live[0u64].session.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused() == kb
+
+        // Missing on the next draw clears focus once and does not steal focus when shown later.
+        assert r.send(mut mask, .Main, .Sub1, |mut _m, move _msg, mut c| { c.focus(kc) })
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused().is_none()
+        mask = 3u8; r.live[0u64].session.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused().is_none()
+
+        // Chained Runner.send: later focus (other deferred, none, or visible) wins.
+        mask = 0u8; r.live[0u64].session.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.send(mut mask, .Main, .Chain, |mut m, move msg, mut c| {
+            if msg is .Chain { m = 3u8; c.focus(kb); c.send(.Sub1) } else { c.focus(kc) }
+        })
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused() == kc
+        mask = 0u8; r.live[0u64].session.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.send(mut mask, .Main, .Chain, |mut m, move msg, mut c| {
+            if msg is .Chain { m = 1u8; c.focus(kb); c.send(.A) } else { c.focus(ui.Id.none()) }
+        })
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused().is_none()
+        assert r.send(mut mask, .Main, .Chain, |mut m, move msg, mut c| {
+            if msg is .Chain { m = 3u8; c.focus(kc); c.send(.A) } else { c.focus(ka) }
+        })
+        assert r.live[0u64].session.scene.focused() == ka
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused() == ka
+
+        // Normal dispatch_with already drew, so a missing key clears immediately without deferring.
+        mask = 0u8
+        ui.dispatch_with(mut r.live[0u64].session.scene, mut mask, .Sub1, draw_focus_fields,
+            |mut _m, move _msg, move c| { c.focus(kc); move c })
+        assert r.live[0u64].session.scene.focused().is_none()
+        mask = 2u8
+        r.live[0u64].session.scene.staged = false
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused().is_none()
+    }
+}
+
 test "an empty external image lets the first frame reveal the window and the runner wait" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<TWin, TMsg>()

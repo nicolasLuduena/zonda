@@ -416,8 +416,22 @@ priv struct ReadFragment { priv base: Option<u64>, priv sql: str, priv query: Qu
 priv enum ReadPass { Direct, Describe([SlotUse]), Execute([ReadFragment]) }
 
 priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails { Error } {
+    let defer_untrusted = env.schema_trust is .Untrusted && view_trust_gated(env.trust_check, env.view_stack.len())
     match env.pass {
-        .Direct => if env.view_stack.len() > 0 { parse_bound(sql, [])? } else { parse_bound(sql, env.params)? },
+        .Direct => if env.view_stack.len() > 0 {
+            if defer_untrusted {
+                // Defer untrusted LIMIT/OFFSET evaluation until run_query checks
+                // q.has_untrusted and sets env.trust_rejected.
+                let q = parse_read(sql, [], .Some(SlotSource { uses: [], base: .None }))?
+                if q.bounds.len() > 0 && !q.has_untrusted {
+                    apply_limit_plan(mut q, q.bounds[0], [])?
+                    q.bounds.clear()
+                }
+                q
+            } else {
+                parse_bound(sql, [])?
+            }
+        } else { parse_bound(sql, env.params)? },
         .Describe(uses) => {
             // A referenced view is a different definition (base=None).
             // Bind it normally but do not attribute its tokens to this view.
@@ -436,7 +450,9 @@ priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails 
             for fragment in fragments {
                 if fragment.base == base && fragment.sql == sql {
                     let q = fragment.query.clone()
-                    resolve_operands(mut q, env.params)?
+                    if !(defer_untrusted && q.has_untrusted) {
+                        resolve_operands(mut q, env.params)?
+                    }
                     return q
                 }
             }

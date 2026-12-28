@@ -116,13 +116,13 @@ static bool test_wayland_mods_and_buttons(void) {
     HostEvent ev[16];
     uint64_t n = drain_inbox(&s, ev, 16);
     CHECK(n == 9u);
-    CHECK(ev[1].kind == EV_DOWN && ev[1].mods == (MOD_PRIMARY | MOD_SHIFT | LINUX_BUTTON_LEFT));
-    CHECK(ev[2].kind == EV_UP && ev[2].mods == (MOD_PRIMARY | MOD_SHIFT | LINUX_BUTTON_LEFT));
-    CHECK(ev[4].kind == EV_DOWN && ev[4].mods == (MOD_ALT | LINUX_BUTTON_RIGHT));
-    CHECK(ev[5].kind == EV_UP && ev[5].mods == (MOD_ALT | LINUX_BUTTON_RIGHT));
-    CHECK(ev[6].kind == EV_DOWN && ev[6].mods == (MOD_ALT | LINUX_BUTTON_MIDDLE));
-    CHECK(ev[7].kind == EV_UP && ev[7].mods == (MOD_ALT | LINUX_BUTTON_MIDDLE));
-    CHECK(ev[8].kind == EV_DOWN && ev[8].mods == LINUX_BUTTON_LEFT);
+    CHECK(ev[1].kind == EV_DOWN && ev[1].mods == (MOD_PRIMARY | MOD_SHIFT | (UI_BUTTON_LEFT << UI_BUTTON_SHIFT)));
+    CHECK(ev[2].kind == EV_UP && ev[2].mods == (MOD_PRIMARY | MOD_SHIFT | (UI_BUTTON_LEFT << UI_BUTTON_SHIFT)));
+    CHECK(ev[4].kind == EV_DOWN && ev[4].mods == (MOD_ALT | (UI_BUTTON_RIGHT << UI_BUTTON_SHIFT)));
+    CHECK(ev[5].kind == EV_UP && ev[5].mods == (MOD_ALT | (UI_BUTTON_RIGHT << UI_BUTTON_SHIFT)));
+    CHECK(ev[6].kind == EV_DOWN && ev[6].mods == (MOD_ALT | (UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT)));
+    CHECK(ev[7].kind == EV_UP && ev[7].mods == (MOD_ALT | (UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT)));
+    CHECK(ev[8].kind == EV_DOWN && ev[8].mods == (UI_BUTTON_LEFT << UI_BUTTON_SHIFT));
     fini_shell(&s);
     return true;
 }
@@ -464,8 +464,8 @@ static bool test_x11_input_paths(void) {
     HostEvent ev[16];
     uint64_t n = drain_inbox(&s, ev, 16);
     CHECK(n == 9u);
-    CHECK(ev[0].kind == EV_DOWN && ev[0].mods == (MOD_PRIMARY | MOD_SHIFT | LINUX_BUTTON_RIGHT));
-    CHECK(ev[1].kind == EV_UP && ev[1].mods == (MOD_ALT | LINUX_BUTTON_MIDDLE));
+    CHECK(ev[0].kind == EV_DOWN && ev[0].mods == (MOD_PRIMARY | MOD_SHIFT | (UI_BUTTON_RIGHT << UI_BUTTON_SHIFT)));
+    CHECK(ev[1].kind == EV_UP && ev[1].mods == (MOD_ALT | (UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT)));
     // Each scroll says first where the pointer is.
     CHECK(ev[2].kind == EV_MOVE && ev[2].a == 30 * 16 && ev[2].b == 20 * 16 && ev[2].mods == MOD_SHIFT);
     CHECK(ev[3].kind == EV_SCROLL && ev[3].a == 24 * 16 && ev[3].b == 0 && ev[3].mods == MOD_SHIFT);

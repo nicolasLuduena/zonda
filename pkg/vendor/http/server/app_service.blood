@@ -294,14 +294,14 @@ priv fn match_head_target(router: Router, rx: [u8], head: RequestHead, cfg_max_b
 
 /// Writes a bodyless `204 No Content` reply to asterisk-form `OPTIONS *` with `Allow: <allow>`
 /// (RFC 9110 §9.3.7, §15.3.5), omitting `Content-Length` and allocating nothing when `tx` fits.
-priv fn write_options_star(mut tx: std.bytes.Bytes, allow: [u8], date: [u8], close: bool) {
+priv fn write_options_star(mut tx: std.bytes.Bytes, allow: [u8], date: [u8], conn: ConnHeader) {
     tx.reserve(80u64 + date.len() + allow.len())
     tx_put_status_line_valid(mut tx, 204u16)
     append_date(mut tx, date)
     tx.push_str("Allow: ")
     tx.push_bytes(allow)
     tx.push_str("\r\n")
-    if close { tx.push_str("Connection: close\r\n") }
+    append_conn_header(mut tx, conn)
     tx.push_str("\r\n")
 }
 
@@ -348,9 +348,11 @@ priv fn response_service_dispatch(
     mode: BodyMode,
     mut tx: std.bytes.Bytes,
 ) -> bool needs { App } {
+    let minor = req.head.minor
     let answered: Response = dispatch(router, mut req)
     let interim: bool = valid_status(answered.status) < 200
-    write_response(mut tx, move answered, date, close && !interim, mode)
+    let conn: ConnHeader = if interim { .Omit } else { conn_header_for(close, minor) }
+    write_response_conn(mut tx, move answered, date, conn, mode)
     close || interim
 }
 
@@ -376,7 +378,7 @@ pub fn response_service(router: Router, mut req: Request, date: [u8], mut tx: st
     match outcome {
         TargetOutcome.OptionsStar => {
             let allow: [u8] = router.options_allow()
-            write_options_star(mut tx, allow, date, close)
+            write_options_star(mut tx, allow, date, conn_header_for(close, req.head.minor))
             return close
         },
         TargetOutcome.BadTarget => {
@@ -466,6 +468,7 @@ priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Con
     if c.state.mode != PHASE_READING { recv_non_reading(mut c, cfg); return DriveResult.None }
     let outcome: DriveResult = DriveResult.None
     let close: bool = loop {
+        skip_leading_crlf(mut c)
         if !c.owed() || c.tx.len() >= PIPE_CAP { compact(mut c); break false }
         let active: u8 = c.req_state.chunk_meta
         let scan: u64 = if active == 0 { c.scan } else { 0 }
@@ -494,7 +497,7 @@ priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Con
                 // close whenever the request declared unread content (RFC 9110 §9.3.7, §9.6).
                 let close_now: bool = has_body || force_close || !head.keep_alive || (cfg.max_requests > 0 && n + 1 >= cfg.max_requests)
                 let allow: [u8] = router.options_allow()
-                write_options_star(mut c.tx, allow, now.date, close_now)
+                write_options_star(mut c.tx, allow, now.date, conn_header_for(close_now, head.minor))
                 let wire: WireRequest = WireRequest {
                     head,
                     body: std.bytes.Span { off: end.to_u32(), len: 0u32 },
@@ -635,7 +638,7 @@ priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Con
                 }
                 if streaming {
                     if head_only { omit_body(mut c.tx, start) }
-                    if !close_now && answer_closes(c.tx, start, head_only) { close_now = true }
+                    if !close_now && answer_closes(c.tx, start, head_only, head.minor) { close_now = true }
                 }
                 if advance_after(mut c, req, close_now || rx_mutated || svc_close) { break true }
             }
@@ -854,7 +857,8 @@ pub fn serve_with(port: u16, options: ServeOptions, on_tick: |u64| -> TickAction
 /// caller (never closed here); `options.addr` is ignored.
 ///
 /// On Linux, when [[std.sys.Net.native_fd]] returns `Some` and [[std.sys.Poll.open]] returns a
-/// kernel-backed queue ([[std.sys.Poller.is_system]]), this uses [[try_serve_router_uring]] and
+/// kernel-backed queue ([[std.sys.Poller.is_system]]), this runs the same `io_uring` loop as
+/// [[try_serve_router_uring]] and
 /// falls back to the `Poll` [[Reactor]] if `io_uring` is unavailable. Virtual `Net` layers and
 /// mock `Poll` layers backed by [[std.sys.test_poller]] stay on `Poll` (wrapper layers that
 /// delegate `Poll.open` to [[std.sys.Poll.Live]] return a system queue and are treated as

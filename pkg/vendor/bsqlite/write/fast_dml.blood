@@ -472,20 +472,12 @@ priv fn fd_integer(k: FastValue, values: [OwnedVal]) -> Option<Option<i64>> {
 /// a SET column, or (`all`, a DELETE) any column of the table.
 @inline(always)
 priv fn fd_tracked(facts: Evidence, table: TableId, sets: [FastSet], all: bool) -> bool {
-    if facts.current is .Unavailable { return false }
-    let classes: [Classes] = match facts.current {
-        .Active(c) => c.view_of(),
-        _ => facts.committed.view_of(),
+    evidence_has_tracked(facts, table) { col =>
+        all || for set in sets { if set.col == col { break true } } else { false }
     }
-    for c in classes {
-        if c.table != table || c.state is .Unavailable { continue }
-        if all { return true }
-        for set in sets { if set.col == c.column.raw { return true } }
-    }
-    false
 }
 
-/// A value as a class histogram reads it. mu_adjust counts an integer, skips
+/// A value as a class histogram reads it. `mu_delta` counts an integer, skips
 /// NULL and retires the histogram on any other class, so every other class
 /// stands in as REAL without copying text or blob bytes.
 priv fn fd_class_cell(c: FastCell) -> OwnedVal {
@@ -504,13 +496,18 @@ priv fn fd_class_row(facts: Evidence, t: Table, primary: TreeSpec, table: TableI
     row.id = id
     row.vals.clear()
     for _ in 0..t.cols.len() { row.vals.push(.Null) }
-    let classes: [Classes] = match facts.current {
-        .Active(c) => c.view_of(),
-        _ => facts.committed.view_of(),
+    let count = match facts.current {
+        .Active(c) => c.len(),
+        .Same | .Delta | .Unavailable => facts.committed.len(),
     }
-    for c in classes {
-        let col = c.column.raw
-        if c.table != table || col.to_u64() >= t.cols.len() { continue }
+    for i in 0..count {
+        let (ct, col) = match facts.current {
+            .Active(c) => (c[i].table, c[i].column.raw),
+            .Same | .Delta | .Unavailable => {
+                (facts.committed[i].table, facts.committed[i].column.raw)
+            }
+        }
+        if ct != table || col.to_u64() >= t.cols.len() { continue }
         if t.rowid_alias == .Some(col) {
             row.vals[col] = .Int(id)
             continue
@@ -839,8 +836,7 @@ priv fn fd_int_be(page: [u8], at: u64, ty: u64) -> i64 {
 }
 
 /// Overwrite exactly `w` big-endian bytes of `v` at `dst[at..at + w]` for
-/// SQLite integer widths `{0, 1, 2, 3, 4, 6, 8}` without touching trailing bytes
-/// (unlike `fa_put_int_buf`, which zeroes `buf[at + w..at + 8]` when `at <= 88`).
+/// SQLite integer widths `{0, 1, 2, 3, 4, 6, 8}` without touching trailing bytes.
 /// Returns `false` for unsupported widths without writing.
 @inline(always) @overflow(wrap)
 priv fn put_int_be_slice(mut dst: [u8], at: u64, v: i64, w: u64) -> bool {

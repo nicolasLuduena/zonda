@@ -114,6 +114,7 @@ priv fn expr_strip_set_contains(s: ExprStripSet, id: ExprId) -> bool {
 }
 
 priv struct ColNarrow {
+    priv aff: Affinity,
     priv lo: Option<KeyEdge> = .None,
     priv hi: Option<KeyEdge> = .None,
     priv equal: bool = false,
@@ -451,7 +452,7 @@ priv fn is_strippable_col(t: TableRef, key: IndexKey, aff: Affinity) -> bool {
 }
 
 priv fn extract_bound_val(q: Query, aff: Affinity, allow_params: bool, e: ExprId) -> Option<(BoundVal, bool)> {
-    if !(q.facts[e.raw].aff is .None) { return .None }
+    if folded_comparison_affinity(aff, q.facts[e.raw].aff) != .Some(aff) { return .None }
     match q.exprs[e.raw].kind {
         .Lit(v) => if v is .Null { .None } else { .Some((.Lit(v), true)) },
         .Extension(site) => {
@@ -503,18 +504,35 @@ priv fn apply_cmp_edge(op: u8, edge: KeyEdge, aff: Affinity, coll: Collation, li
 
 priv fn narrow_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, allow_params: bool,
                    e: ExprId, mut n: ColNarrow) {
-    if n.equal { return }
+    if n.equal && n.lo is .Some(e0) && e0.value is .Lit(.Null) { return }
     let lits = q.lits.view_of()
     let expr: ExprKind = q.exprs[e.raw].kind
     if expr is .And(x, y) {
         narrow_col(q, t, key, aff, allow_params, x, mut n)
         narrow_col(q, t, key, aff, allow_params, y, mut n)
-    } else if expr is .CmpCol(x) && x.col == key.column && x.coll == key.coll && !(x.lit is .Null) {
-        if x.op == CMP_NE || x.op < CMP_EQ || x.op > CMP_GE { return }
+    } else if expr is .CmpCol(x) && x.col == key.column && x.coll == key.coll {
+        if !rowid_op(x.op) { return }
+        if x.lit is .Null {
+            // `col <op> NULL` is always UNKNOWN; `compare` returns `.None` and
+            // `access_col_order_slow` maps it to `.Less`, yielding an empty seek.
+            let edge = KeyEdge { value: .Lit(.Null), inclusive: true }
+            apply_cmp_edge(CMP_EQ, edge, n.aff, key.coll, lits, .None, mut n)
+            return
+        }
+        if n.equal { return }
+        if x.aff != n.aff {
+            let can_switch = aff is .Text && (x.aff is .Blob | .Text) &&
+                ((n.lo is .None && n.hi is .None) || x.op == CMP_EQ)
+            if !can_switch { return }
+            n = ColNarrow { aff: x.aff }
+        }
         let edge = KeyEdge { value: .Lit(x.lit), inclusive: x.op != CMP_LT && x.op != CMP_GT }
         let tag: Option<ExprId> = if x.aff == aff && is_strippable_col(t, key, aff) { .Some(e) } else { .None }
-        apply_cmp_edge(x.op, edge, aff, key.coll, lits, tag, mut n)
-    } else if expr is .Bin(bn) && bn.op != CMP_NE && bn.op >= CMP_EQ && bn.op <= CMP_GE {
+        apply_cmp_edge(x.op, edge, n.aff, key.coll, lits, tag, mut n)
+    } else if n.equal {
+        return
+    } else if n.aff == aff && expr is .Bin(bn) &&
+        bn.op != CMP_NE && bn.op >= CMP_EQ && bn.op <= CMP_GE {
         let (col_e, other_e, op) = if q.exprs[bn.lhs.raw].kind is .Col {
             (bn.lhs, bn.rhs, bn.op)
         } else {
@@ -526,7 +544,7 @@ priv fn narrow_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, allow_pa
         let edge = KeyEdge { value: bv, inclusive: op != CMP_LT && op != CMP_GT }
         let tag: Option<ExprId> = if strippable && is_strippable_col(t, key, aff) { .Some(e) } else { .None }
         apply_cmp_edge(op, edge, aff, key.coll, lits, tag, mut n)
-    } else if expr is .Between(b) && !b.negated {
+    } else if n.aff == aff && expr is .Between(b) && !b.negated {
         let .Col(ci) = q.exprs[b.operand.raw].kind else { return }
         if ci != key.column { return }
         let had_lo = n.lo is .Some
@@ -553,7 +571,8 @@ priv fn narrow_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, allow_pa
             n.hi_expr = .Some(e)
             n.between_expr = .Some(e)
         }
-    } else if expr is .Like(la) && !la.negated && la.escape is .None && aff is .Text && key.coll is .NoCase {
+    } else if n.aff == aff && expr is .Like(la) && !la.negated &&
+        la.escape is .None && aff is .Text && key.coll is .NoCase {
         let .Col(ci) = q.exprs[la.operand.raw].kind else { return }
         if ci != key.column || !(q.facts[la.pattern.raw].aff is .None) { return }
         let .Lit(.LitText { off, len }) = q.exprs[la.pattern.raw].kind else { return }
@@ -602,24 +621,25 @@ priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_p
         if key.coll is .Unknown { break }
         if allow_params && is_rowid_col(t, key.column) { break }
         let aff = column_affinity(t, key.column)
-        let n = ColNarrow {}
+        let n = ColNarrow { aff }
         narrow_col(q, t, key, aff, allow_params, fe, mut n)
         if n.equal {
             if spec.eq_count.to_u64() >= MAX_INDEX_EQ { break }
             let .Some(edge) = n.lo else { break }
             let slot = spec.eq_count.to_u64()
             spec.eq_keys[slot] = key
-            spec.eq_affs[slot] = aff
+            spec.eq_affs[slot] = n.aff
             spec.eq_vals[slot] = edge.value
             spec.eq_count += 1
             record_col_strip(n, mut strip)
+            if edge.value is .Lit(.Null) { break }
             k += 1
             continue
         }
         if n.lo is .Some || n.hi is .Some {
             spec.has_range = true
             spec.range_key = key
-            spec.range_aff = aff
+            spec.range_aff = n.aff
             spec.range_lo = n.lo
             spec.range_hi = n.hi
             spec.like_byte = n.like_byte

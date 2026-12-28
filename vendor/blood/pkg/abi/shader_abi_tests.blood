@@ -1,6 +1,7 @@
 /// Tests for `@derive(abi.Wgsl)` and `@derive(abi.Hlsl)`, `abi.derive_wgsl`, `abi.derive_hlsl`,
-/// `abi.wgsl_header`, and `abi.hlsl_header`, covering live derives, layouts, padding, vectors,
-/// arrays, wrappers, enums, nested structs, header preludes, and refusal paths.
+/// `abi.wgsl_header`, `abi.hlsl_header`, and `abi.Metal` identifier refusals, covering live
+/// derives, layouts, padding, vectors, arrays, wrappers, enums, nested structs, header
+/// preludes, and refusal paths.
 namespace abi
 
 priv fn sh_wgsl(s: std.meta.Schema) -> str { emitted(derive_wgsl(s)) }
@@ -431,4 +432,96 @@ test "wgsl_header ignores f16 inside line and nested block comments" {
         assert !s_before.contains("enable f16;")
     }
     assert !abi.wgsl_header(["// notef16"]).contains("enable f16;")
+}
+
+priv fn metal_refusal(field: str, what: str, name: str) -> str {
+    "!${field}: ${what} `${name}` is not a legal non-keyword Metal identifier"
+}
+
+test "Metal refuses C++14 keywords, MSL qualifiers, and built-in types while C stays unchanged" {
+    let c_lay = lay(std.meta.Repr.C { nopad: false }, 0, [])
+    let bad: [str; 42] = [
+        "class", "namespace", "new", "template", "operator", "decltype", "char16_t",
+        "and", "or", "not_eq", "xor", "xor_eq",
+        "device", "constant", "thread", "threadgroup", "threadgroup_imageblock",
+        "ray_data", "object_data", "coherent", "kernel", "vertex", "fragment",
+        "as_type", "addrspace_cast",
+        "half", "bfloat", "uchar", "ushort", "uint", "ulong",
+        "int2", "bool2", "float4", "uint3", "bfloat4", "packed_float3", "packed_uchar2",
+        "packed_bfloat4", "half2x2", "float2x4", "float4x4",
+    ]
+    for kw in bad {
+        let as_field = extended(9, [strukt("Ok", [fld(kw, U32)], c_lay)], [])
+        assert emitted(derive_metal(as_field)) == metal_refusal(kw, "field name", kw)
+        assert !emitted(derive_c(as_field)).starts_with("!")
+        let as_type = extended(9, [strukt(kw, [fld("x", U32)], c_lay)], [])
+        assert emitted(derive_metal(as_type)) == metal_refusal("", "type name", kw)
+        assert !emitted(derive_c(as_type)).starts_with("!")
+    }
+    let c_int = extended(9, [strukt("Ok", [fld("int", U32)], c_lay)], [])
+    assert emitted(derive_metal(c_int)) == metal_refusal("int", "field name", "int")
+    assert emitted(derive_c(c_int)).ends_with("not a legal non-keyword C identifier")
+    let c_asm = extended(9, [strukt("Ok", [fld("asm", U32)], c_lay)], [])
+    assert emitted(derive_metal(c_asm)) == metal_refusal("asm", "field name", "asm")
+    let c_sz = extended(9, [strukt("size_t", [fld("x", U32)], c_lay)], [])
+    assert emitted(derive_metal(c_sz)) == metal_refusal("", "type name", "size_t")
+    let ok_names: [str; 18] = [
+        "object", "visible", "stitchable", "final", "override", "char8_t", "concept",
+        "float1", "float5", "int2x2", "bfloat2x2", "half1x1", "packed_float", "packed_2",
+        "packed_float2x2", "Float4", "halfway", "uint_count",
+    ]
+    for ok in ok_names {
+        let as_field = extended(9, [strukt("Ok", [fld(ok, U32)], c_lay)], [])
+        assert !emitted(derive_metal(as_field)).starts_with("!")
+        let as_type = extended(9, [strukt(ok, [fld("x", U32)], c_lay)], [])
+        assert !emitted(derive_metal(as_type)).starts_with("!")
+    }
+    let hlsl_cpp20 = extended(9, [strukt("Ok", [fld("co_await", U32)], c_lay)], [])
+    assert sh_hlsl(hlsl_cpp20).contains("HLSL identifier")
+    let hlsl_cpp14 = extended(9, [strukt("Ok", [fld("not_eq", U32)], c_lay)], [])
+    assert sh_hlsl(hlsl_cpp14).contains("HLSL identifier")
+}
+
+test "Metal refuses reserved enum variants, variant fields, nested enums, and joined constants" {
+    let c_lay = lay(std.meta.Repr.C { nopad: false }, 0, [])
+    let u32_r = std.meta.Repr.Int { int: std.meta.Scalar.U32 }
+    let cu32_r = std.meta.Repr.CInt { int: std.meta.Scalar.U32 }
+    for v in ["device", "class", "uint", "int"] {
+        let s = extended(9, [enum_of("Mode", [arm(v, [])], u32_r, 0)], [])
+        assert emitted(derive_metal(s)) == metal_refusal(v, "variant name", v)
+    }
+    let c_unit_dev = extended(9, [enum_of("Mode", [arm("device", [])], u32_r, 0)], [])
+    assert !emitted(derive_c(c_unit_dev)).starts_with("!")
+    let tagged_dev = extended(9, [enum_of("Msg", [arm("device", [fld("z", F32)])], cu32_r, 0)], [])
+    assert emitted(derive_metal(tagged_dev)) == metal_refusal("device", "variant name", "device")
+    assert !emitted(derive_c(tagged_dev)).starts_with("!")
+    let tagged_tup = extended(9, [enum_of("Msg", [arm("kernel", [fld("0", U32)])], cu32_r, 0)], [])
+    assert emitted(derive_metal(tagged_tup)) == metal_refusal("kernel", "variant name", "kernel")
+    let unit_arm = enum_of("Msg", [arm("Ok", [fld("x", U32)]), arm("float4", [])], cu32_r, 0)
+    assert emitted(derive_metal(extended(9, [unit_arm], [])))
+        == metal_refusal("float4", "variant name", "float4")
+    let bad_vf = enum_of("Msg", [arm("Ok", [fld("threadgroup", U32)])], cu32_r, 0)
+    assert emitted(derive_metal(extended(9, [bad_vf], [])))
+        == metal_refusal("threadgroup", "field name", "threadgroup")
+    let inner_tag = enum_of("Inner", [arm("device", [fld("x", U32)])], cu32_r, 0)
+    let outer_tag = extended(10, [inner_tag, strukt("Outer", [fld("e", 16)], c_lay)], [sh_named(9)])
+    assert emitted(derive_metal(outer_tag)) == metal_refusal("device", "variant name", "device")
+    let inner_u = enum_of("InnerU", [arm("device", [])], u32_r, 0)
+    let outer_u = extended(10, [inner_u, strukt("Outer", [fld("e", 16)], c_lay)], [sh_named(9)])
+    assert emitted(derive_metal(outer_u)) == metal_refusal("device", "variant name", "device")
+    let pairs: [(str, str); 3] = [("ray", "data"), ("dynamic", "cast"), ("as", "type")]
+    for pair in pairs {
+        let (en, vn) = pair
+        let want = metal_refusal(vn, "enum constant", "${en}_${vn}")
+        let su = extended(9, [enum_of(en, [arm(vn, [])], u32_r, 0)], [])
+        assert emitted(derive_metal(su)) == want
+        assert !emitted(derive_c(su)).starts_with("!")
+        let st_s = extended(9, [enum_of(en, [arm(vn, [fld("x", U32)])], cu32_r, 0)], [])
+        assert emitted(derive_metal(st_s)) == want
+        assert !emitted(derive_c(st_s)).starts_with("!")
+    }
+    let hlsl_cls = extended(9, [enum_of("Mode", [arm("class", [])], u32_r, 0)], [])
+    assert !sh_hlsl(hlsl_cls).starts_with("!")
+    let ok_e = enum_of("Msg", [arm("Empty", []), arm("Val", [fld("0", U32)])], cu32_r, 0)
+    assert !emitted(derive_metal(extended(9, [ok_e], []))).starts_with("!")
 }

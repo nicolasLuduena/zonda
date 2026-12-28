@@ -99,11 +99,6 @@ typedef struct LinuxPosts {
     uint64_t  quit_pending_ns;
 } LinuxPosts;
 
-// EV_DOWN / EV_UP button packing in HostEvent.mods (bits 16..17; pkg/ui/window/core.blood).
-#define LINUX_BUTTON_LEFT   0u
-#define LINUX_BUTTON_RIGHT  (1u << 16)
-#define LINUX_BUTTON_MIDDLE (2u << 16)
-
 typedef struct LinuxShell {
     UiSurfaceKind kind;
     UiGpu        *gpu;
@@ -155,7 +150,7 @@ typedef struct LinuxShell {
     uint32_t              cur_kind;
     uint32_t              ptr_serial;
     bool                  ptr_inside;
-    uint8_t               ptr_buttons;
+    uint8_t               ptr_buttons; // bit 0 left, bit 1 right, bit 2 middle
     struct wl_output     *wl_out[MAX_OUTPUTS];
     int32_t               out_x[MAX_OUTPUTS];
     int32_t               out_y[MAX_OUTPUTS];

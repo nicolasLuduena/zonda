@@ -2758,6 +2758,7 @@ static inline int bs_pbind_try_bytes(sqlite3_stmt *stmt, int idx, const void *da
     return 1;
 }
 
+BS_COLD static int bs_sync_dirty_meta_on_err(sqlite3_stmt *stmt, int32_t rc);
 BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc);
 
 static inline int bs_step_finish_locked(sqlite3_stmt *stmt, uint8_t prev_on, int32_t rc,
@@ -2790,6 +2791,9 @@ static inline int32_t bs_step_bas_locked(sqlite3_stmt *stmt, uint32_t *out_appli
         stmt->db->reset_epoch++;
         *out_bad = bs_step_one_bad(stmt, "invalid step result");
         return rc;
+    }
+    if (BS_UNLIKELY(rc != BSQLITE_TRAP && rc < BSQLITE_ROW)) {
+        bs_latch_rebound(stmt, applied);
     }
     return rc;
 }
@@ -2946,7 +2950,27 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
         return bs_set_simple_err(db, SQLITE_INTERNAL, "invalid step result");
     }
     if (rc != BSQLITE_BUSY) stmt->step_state = BS_STEP_OTHER;
+    bs_latch_rebound(stmt, out_applied);
+    if (BS_UNLIKELY(stmt->meta_state == BS_META_DIRTY) && bs_sync_dirty_meta_on_err(stmt, rc)) {
+        return SQLITE_INTERNAL;
+    }
     return bs_record_err(db, stmt->handle, rc);
+}
+
+BS_COLD static int bs_sync_dirty_meta_on_err(sqlite3_stmt *stmt, int32_t rc) {
+    if (stmt->meta_state != BS_META_DIRTY || rc == BSQLITE_TRAP ||
+        stmt->handle == 0 || stmt->db->trapped) {
+        return 0;
+    }
+    /* Best-effort: bsqlite_stmt_info is read-only and does not touch the
+     * statement's recorded error info (a failed info call transiently records
+     * on db before the caller records rc). Keep BS_META_DIRTY latched on
+     * failure; on success re-arm unconditionally because pre-step errors
+     * (such as BSQLITE_FILE_BUSY) can leave the statement ready. */
+    (void)bs_refresh_stmt_meta_locked(stmt);
+    if (stmt->db->trapped) return 1;
+    bs_arm_meta_refresh(stmt);
+    return 0;
 }
 
 BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc) {
@@ -2957,6 +2981,9 @@ BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc) {
     bs_flush_col_dirty(stmt);
     if (stmt->handle == 0 && rc == BSQLITE_MISUSE) {
         return bs_set_simple_err(stmt->db, SQLITE_SCHEMA, "database schema has changed");
+    }
+    if (BS_UNLIKELY(stmt->meta_state == BS_META_DIRTY) && bs_sync_dirty_meta_on_err(stmt, rc)) {
+        return SQLITE_INTERNAL;
     }
     return bs_record_err(stmt->db, stmt->handle, rc);
 }
@@ -3045,6 +3072,10 @@ BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
         if (BS_LIKELY(rc != BSQLITE_FILE_BUSY) || !db->busy_handler || stmt->on_row ||
             busy_count == INT_MAX) {
             break;
+        }
+        if (BS_UNLIKELY(stmt->meta_state == BS_META_DIRTY) && bs_sync_dirty_meta_on_err(stmt, rc)) {
+            if (locked) (void)pthread_mutex_unlock(&db->db_mtx.mtx);
+            return SQLITE_INTERNAL;
         }
         int (*bh)(void *, int) = db->busy_handler;
         void *ba = db->busy_arg;

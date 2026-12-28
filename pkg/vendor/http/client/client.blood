@@ -675,12 +675,17 @@ pub fn http.parse_reply_head_span(rx: [u8], head_only: bool) -> http.ReplyHeadSp
     http.ReplyHeadSpan { status, minor, head_start, head_end, framing, body_start: head_end + 2u64 }
 }
 
-/// Cold fallback for [[http.parse_reply_head]] when `parse_reply_head_span` stops at an `obs-fold`
-/// continuation line. Enforces `MAX_REPLY_HEAD` on the wire bytes before copying the head, unfolds
-/// into a zeroized scratch buffer, and preserves `body_start` as the original offset in `rx`.
+/// Shared cold fallback when [[http.parse_reply_head_span]] stops at an `obs-fold` continuation
+/// line. Enforces `MAX_REPLY_HEAD` on the wire bytes before copying into `tmp` (which the caller
+/// must zeroize), unfolds in place, and returns `(span, wire_end)` where `wire_end` is the original
+/// `body_start` offset in `rx`.
 @cold
-priv fn parse_reply_head_folded(rx: [u8], head_only: bool, first_at: u64) -> http.ReplyHead
-    fails { http.BadReply } {
+priv fn unfold_reply_head_span(
+    rx: [u8],
+    head_only: bool,
+    first_at: u64,
+    mut tmp: std.bytes.Bytes,
+) -> (http.ReplyHeadSpan, u64) fails { http.BadReply } {
     let capped = rx.len() > http.MAX_REPLY_HEAD + 2
     let limit = if capped { http.MAX_REPLY_HEAD + 2 } else { rx.len() }
     if first_at < 2 || first_at >= limit { fail http.BadReply { at: first_at } }
@@ -695,13 +700,24 @@ priv fn parse_reply_head_folded(rx: [u8], head_only: bool, first_at: u64) -> htt
             at: if capped { http.MAX_REPLY_HEAD } else { first_at },
         },
     }
-    let tmp = std.bytes.Bytes.with_capacity(wire_end)
-    defer tmp.zeroize()
+    tmp.clear()
+    tmp.reserve(wire_end)
     tmp.push_bytes(rx[0..wire_end])
     let .Some(unfolded_end) = unfold_reply_head_in_place(mut tmp, wire_end) else {
         fail http.BadReply { at: first_at }
     }
     let sp = http.parse_reply_head_span(tmp.view_of()[0..unfolded_end], head_only)?
+    (sp, wire_end)
+}
+
+/// Cold fallback for [[http.parse_reply_head]] delegating to [[unfold_reply_head_span]] over a
+/// zeroized scratch buffer while preserving `body_start` as the original offset in `rx`.
+@cold
+priv fn parse_reply_head_folded(rx: [u8], head_only: bool, first_at: u64) -> http.ReplyHead
+    fails { http.BadReply } {
+    let tmp = std.bytes.Bytes.new()
+    defer tmp.zeroize()
+    let (sp, wire_end) = unfold_reply_head_span(rx, head_only, first_at, mut tmp)?
     let head = reply_head_at(tmp.view_of(), sp)
     http.ReplyHead {
         status: head.status,

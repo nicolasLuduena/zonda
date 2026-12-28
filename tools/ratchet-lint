@@ -240,11 +240,17 @@ def parse_lint_json(
             raise RatchetError(f"{prefix} ({err_kind})")
         raise RatchetError(prefix)
 
+    schema_version = data.get("schema_version")
+    if schema_version is not None:
+        if not isinstance(schema_version, int) or isinstance(schema_version, bool) or schema_version != 1:
+            raise RatchetError(f"{label}: unsupported blood lint JSON schema_version {schema_version!r}")
+
     raw_findings = data.get("findings")
     if not isinstance(raw_findings, list):
         raise RatchetError(f"{label}: missing 'findings' array")
 
     findings: list[LintFinding] = []
+    errors = 0
     warnings = 0
     advices = 0
     norm_prefix = normalize_rel_path(file_prefix).rstrip("/")
@@ -260,7 +266,9 @@ def parse_lint_json(
         if not isinstance(sev_raw, str):
             raise RatchetError(f"{loc}: 'severity' must be a string")
         sev = sev_raw.lower()
-        if sev == "warning":
+        if sev == "error":
+            errors += 1
+        elif sev == "warning":
             warnings += 1
         elif sev == "advice":
             advices += 1
@@ -316,6 +324,7 @@ def parse_lint_json(
 
     for key, expected in (
         ("count", len(findings)),
+        ("errors", errors),
         ("warnings", warnings),
         ("advice", advices),
     ):
@@ -326,7 +335,7 @@ def parse_lint_json(
                     f"{label}: counter '{key}' ({val!r}) does not match findings ({expected})"
                 )
 
-    return warnings, findings
+    return errors + warnings, findings
 
 
 def diff_findings(
@@ -377,6 +386,47 @@ def diff_findings(
                 suggestion=hf.suggestion,
             )
         )
+
+    # When a compiler upgrade adds source spans to previously spanless findings for the exact
+    # same `(rule, def_name, severity, message)`, transfer unused spanless BASE credit
+    # to the spanned bucket so newly-populated spans do not trigger false regressions while
+    # unrelated messages in the same definition still fail closed.
+    for key in sorted(head_counts.keys()):
+        rule, norm_file, def_name, sev = key
+        if not norm_file or not def_name:
+            continue
+        need = head_counts[key] - base_counts.get(key, 0)
+        if need <= 0:
+            continue
+        spanless_key: BucketKey = (rule, "", def_name, sev)
+        avail = base_counts.get(spanless_key, 0) - head_counts.get(spanless_key, 0)
+        if avail <= 0:
+            continue
+        cap = min(need, avail)
+        head_spanless_msgs: collections.Counter[str] = collections.Counter(
+            f.message for f in head_by_bucket.get(spanless_key, ())
+        )
+        spanned_head_msgs: collections.Counter[str] = collections.Counter(
+            f.message for f in head_by_bucket[key]
+        )
+        moved = 0
+        for msg in sorted(spanned_head_msgs.keys()):
+            if moved >= cap:
+                break
+            unmatched_in_head = spanned_head_msgs[msg] - base_msgs.get((key, msg), 0)
+            if unmatched_in_head <= 0:
+                continue
+            smk = (spanless_key, msg)
+            avail_msg = base_msgs.get(smk, 0) - head_spanless_msgs.get(msg, 0)
+            if avail_msg <= 0:
+                continue
+            take = min(cap - moved, unmatched_in_head, avail_msg)
+            base_msgs[smk] -= take
+            base_msgs[(key, msg)] += take
+            moved += take
+        if moved > 0:
+            base_counts[spanless_key] -= moved
+            base_counts[key] += moved
 
     added = 0
     resolved = 0
@@ -738,7 +788,12 @@ def run_blood_lint(
     if blood_bin is not None:
         cmd = [str(blood_bin), "lint", "--json", *operands]
     else:
-        default_blood = repo_root / "tools" / "blood"
+        checkout_blood = checkout / "tools" / "blood"
+        default_blood = (
+            checkout_blood
+            if checkout_blood.is_file() and os.access(checkout_blood, os.X_OK)
+            else repo_root / "tools" / "blood"
+        )
         heavy = repo_root / "tools" / "heavy"
         if heavy.is_file() and os.access(heavy, os.X_OK):
             cmd = [str(heavy), str(default_blood), "lint", "--json", *operands]
@@ -771,8 +826,8 @@ def run_blood_lint(
         detail = res.stderr.strip()
         suffix = f": {detail}" if detail else ""
         raise RatchetError(
-            f"{label}: blood lint exited {res.returncode} with {warnings} warning(s) "
-            f"(expected 0 with 0 warnings or 1 with >=1 warning){suffix}"
+            f"{label}: blood lint exited {res.returncode} with {warnings} error(s)/warning(s) "
+            f"(expected 0 with 0 errors/warnings or 1 with >=1 error/warning){suffix}"
         )
     return findings
 

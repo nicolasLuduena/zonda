@@ -74,6 +74,7 @@ priv const SERVER_STATE_READY: u8 = 1u8
 priv const SERVER_STATE_STOPPING: u8 = 2u8
 priv const SERVER_STATE_DONE: u8 = 4u8
 priv const SERVER_STATE_DRAINING: u8 = 8u8
+priv const SERVER_STATE_READY_PUBLISHED: u8 = 16u8
 priv const SERVER_STATE_NOT_READY_MASK: u8 = 254u8
 priv const SERVER_STATE_TERMINAL_MASK: u8 = 14u8
 
@@ -178,6 +179,23 @@ pub fn ServerHandle.set_ready(h: ServerHandle, ready: bool) {
                 break
             }
             let (prev, won): (u8, bool) = c.state.compare_exchange(cur, cur | SERVER_STATE_READY, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if won { break }
+            cur = prev
+        }
+    })
+}
+
+/// Publishes initial readiness at most once per [[BoundServer]] so an `io_uring` -> `Poll`
+/// fallback neither flaps `READY` nor overwrites an external [[ServerHandle.set_ready]](`false`).
+priv fn server_handle_publish_ready(h: ServerHandle) {
+    std.sync.Shared.with<ServerControl, ()>(h.inner, { c: ServerControl =>
+        let cur = c.state.load(std.sync.Ordering.Acquire)
+        loop {
+            if (cur & (SERVER_STATE_TERMINAL_MASK | SERVER_STATE_READY_PUBLISHED)) != 0u8 {
+                break
+            }
+            let next = cur | SERVER_STATE_READY | SERVER_STATE_READY_PUBLISHED
+            let (prev, won) = c.state.compare_exchange(cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
             if won { break }
             cur = prev
         }
@@ -692,8 +710,8 @@ priv fn bound_server_arm(
     if handle.is_stopping() {
         server_begin_drain(handle, mut r, mut listener, start_ms, drain_ms, .AlreadyFlushed)
     } else {
-        // Atomic CAS refuses to set READY if a concurrent shutdown/drain already flipped state.
-        handle.set_ready(true)
+        // One-shot CAS refuses to set READY after shutdown/drain or a prior backend publication.
+        server_handle_publish_ready(handle)
     }
     (has_sig_fd, next_tick_ms)
 }
@@ -715,8 +733,7 @@ priv layer UringControl.Server(handle: ServerHandle): UringControl needs { Excha
     fn install_wake(move wake: OffloadWake) { server_handle_install_waker(handle, move wake) }
     fn clear_wake() { server_handle_clear_waker(handle) }
     fn is_stopping() -> bool { handle.is_stopping() }
-    fn mark_ready() { handle.set_ready(true) }
-    fn clear_ready() { handle.set_ready(false) }
+    fn mark_ready() { server_handle_publish_ready(handle) }
     fn mark_draining() { server_handle_mark_draining(handle) }
     fn maybe_reload(mut seen_gen: u64, mut router: Router) {
         server_maybe_reload(handle, mut seen_gen, mut router)
@@ -909,6 +926,7 @@ pub fn BoundServer.run(move s: BoundServer) needs { Exchange, Ticker, SseHub, Wo
 /// [[ServerHandle.reload]]) and recompiles [[Exchange.routes]] without draining (leaving
 /// [[ServerHandle.applied_generation]] unchanged on [[RouteConflict]]), while any other watched
 /// signal (such as `SIGINT` or `SIGTERM`) clears readiness and triggers graceful drain.
+/// Always runs on the `Poll` [[Reactor]] rather than `io_uring` on Linux.
 pub fn BoundServer.run_on_signals(move s: BoundServer, signals: std.sys.SignalWatcher) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, RouteConflict } {
     provide { LiveServerSignals(signals), TcpServerAccept } {
         bound_server_loop(move s, .TcpSignals)?
@@ -918,6 +936,7 @@ pub fn BoundServer.run_on_signals(move s: BoundServer, signals: std.sys.SignalWa
 /// Like [[BoundServer.run]], for a Unix-domain [[BoundServer]] created with
 /// [[BoundServer.bind_unix]] (or [[BoundServer.from_listener]] with [[BoundAddr.Unix]]). Accepts
 /// via `std.sys.Unix.accept` so `TCP_NODELAY` is not applied to `AF_UNIX` sockets.
+/// Always runs on the `Poll` [[Reactor]] rather than `io_uring` on Linux.
 pub fn BoundServer.run_unix(move s: BoundServer) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
     provide { NoServerSignals, UnixServerAccept } {
         bound_server_loop(move s, .Unix)?
@@ -935,6 +954,7 @@ pub fn BoundServer.run_unix_on_signals(move s: BoundServer, signals: std.sys.Sig
 /// to `None` or `"http/1.1"`; other negotiated ALPN values fail closed). Fails closed with
 /// `501 Not Implemented` on [[Outcome.Upgrade]] until `on_upgrade` transfers a linear [[Duplex]],
 /// and fails with `IoKind.Invalid` if `s` was bound with [[BoundServer.bind_unix]].
+/// Always runs on the `Poll` [[Reactor]] rather than `io_uring` on Linux.
 pub fn BoundServer.run_tls(move s: BoundServer, move server: tls.TlsServer) needs { Exchange, Ticker, SseHub, WorkerLane, PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, RouteConflict } {
     provide { NoServerSignals } {
         bound_server_tls_loop(move s, move server)?

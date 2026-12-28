@@ -25,7 +25,6 @@ priv service UringControl {
     fn clear_wake()
     fn is_stopping() -> bool
     fn mark_ready()
-    fn clear_ready()
     fn mark_draining()
     fn maybe_reload(mut seen_gen: u64, mut router: Router)
 }
@@ -36,7 +35,6 @@ priv layer UringControl.None: UringControl {
     fn clear_wake() {}
     fn is_stopping() -> bool { false }
     fn mark_ready() {}
-    fn clear_ready() {}
     fn mark_draining() {}
     fn maybe_reload(mut _seen_gen: u64, mut _router: Router) {}
 }
@@ -209,6 +207,9 @@ priv fn uring_drain_stream(mut ring: std.sys.Uring, mut st: UringState, idx: u64
         } else {
             std.num.min<u64>(SERVE_READ, budget)
         }
+        if cap > IDLE_CAP {
+            ur_pop_rx(mut st.rx_pool, mut st.slots[idx].conn.rx)
+        }
         if wipe_discarded {
             conn_reserve_rx_wipe(mut st.slots[idx].conn, cap)
         }
@@ -219,9 +220,8 @@ priv fn uring_drain_stream(mut ring: std.sys.Uring, mut st: UringState, idx: u64
                     st.slots[idx].poll_ready = true
                     break
                 }
-                if wipe_discarded { conn_zeroize_rx(mut st.slots[idx].conn) }
-                if st.slots[idx].conn.rx.cap() > IDLE_CAP {
-                    st.slots[idx].conn.rx = std.bytes.Bytes.new()
+                if wipe_discarded {
+                    conn_zeroize_rx(mut st.slots[idx].conn)
                 } else {
                     st.slots[idx].conn.rx.clear()
                 }
@@ -248,6 +248,11 @@ priv fn uring_drain_stream(mut ring: std.sys.Uring, mut st: UringState, idx: u64
             }
         }
     }
+    if wipe_discarded && !st.slots[idx].conn.owed() {
+        conn_zeroize_rx(mut st.slots[idx].conn)
+        st.slots[idx].conn.at = 0u64
+    }
+    ur_recycle_rx_if_drained(mut st.rx_pool, mut st.slots[idx])
     if hit_cap {
         ur_queue_drain(mut st.slots[idx], mut st.pending_drain, idx)
     }
@@ -358,6 +363,7 @@ priv fn uring_promote_resume_http(
     }
     st.slots[idx].kind = .Http
     st.slots[idx].tx_head_uncounted = 0u64
+    st.slots[idx].tx_stalled = false
     ur_recycle_rx_if_drained(mut st.rx_pool, mut st.slots[idx])
     let keep = !(st.phase is .Draining)
     // The staged worker reply is non-empty, so resume_http_reply enters .Writing; ur_on_send_cqe
@@ -575,6 +581,7 @@ priv fn uring_update_stream_config(
     if prev.pause_reads {
         mark_wipe_rx(mut st.slots[idx].conn)
         drop_rx(mut st.slots[idx].conn)
+        ur_recycle_rx_if_drained(mut st.rx_pool, mut st.slots[idx])
         uring_sync_stream_rx(mut ring, mut st, idx)
     }
     true
@@ -639,7 +646,17 @@ priv fn uring_stream_op(
             .None => .None
         })
         .UpdateConfig { id, config, role } => .Flag(uring_update_stream_config(mut ring, mut st, id, config, role, now_ms))
-        .PushPull { id, finish } => .Push(uring_push_stream_raw(mut ring, mut st, id, bytes, now_ms, .Pull, finish))
+        .PushPull { id, finish } => {
+            let res = uring_push_stream_raw(mut ring, mut st, id, bytes, now_ms, .Pull, finish)
+            if res is .Queued && finish is .Open {
+                if uring_resolve_stream(st, id) is .Some((idx, _)) {
+                    if st.slots[idx].tx_inflight && !st.slots[idx].tx_stalled && !st.slots[idx].tx_dirty {
+                        return .PushAsync { queued: uring_slot_pending(st.slots[idx]) }
+                    }
+                }
+            }
+            .Push(res)
+        }
         .PushHead { id, finish } => .Push(uring_push_stream_head(mut ring, mut st, id, bytes, now_ms, finish))
         .FinishWorkerKeepalive(id) => .Push(uring_finish_worker_keepalive(mut ring, mut st, id, bytes, now_ms))
         .Close { id, reason } => match uring_resolve_stream(st, id) {
@@ -775,10 +792,13 @@ priv fn serve_exchange_uring_core(
         .Some(iv) => sat_add_ms(start_ms, iv)
         .None => 0u64
     }
+    // Only UringControl layers that publish readiness (needs_wake) need the startup probe turn.
+    let ready_marked = !UringControl.needs_wake()
     if UringControl.is_stopping() {
         uring_exchange_begin_drain(mut ring, mut st, mut owned, session, start_ms, options.drain_ms, .AlreadyFlushed)
-    } else {
-        UringControl.mark_ready()
+    } else if !ready_marked {
+        // Submit the initial ACCEPT and wake POLL_ADD without blocking before publishing readiness.
+        st.pending_work = true
     }
 
     provide { ExchangeDispatchOps(session, rid) } {
@@ -798,6 +818,7 @@ priv fn serve_exchange_uring_core(
                 // post-wait check and wake.drain() in reap_uring_turn cannot be slept past.
                 UringControl.maybe_reload(mut seen_gen, mut router)
             }
+            let probe_turn = !ready_marked && !(st.phase is .Draining)
             let .Some(cur) = wait_uring_turn(mut ring, mut st, lraw, router, mut date_cache, eff_tick, next_tick_ms, wake) else {
                 if st.fatal_err is .None {
                     uring_deliver_exchange(mut st, session, rid)
@@ -811,10 +832,18 @@ priv fn serve_exchange_uring_core(
                     UringControl.maybe_reload(mut seen_gen, mut router)
                 }
             }
-            reap_uring_turn(mut ring, mut st, mut owned, lraw, router, cur, wake)
+            let reaped = reap_uring_turn(mut ring, mut st, mut owned, lraw, router, cur, wake)
             if st.fatal_err is .Some { break }
             uring_deliver_exchange(mut st, session, rid)
             if !st.running { break }
+            if !ready_marked && !(st.phase is .Draining) {
+                if st.enter_ok {
+                    UringControl.mark_ready()
+                    ready_marked = true
+                } else {
+                    st.pending_work = true
+                }
+            }
 
             if (pump_exchange_pulls_with(session) { op, bytes =>
                 uring_stream_op(mut ring, mut st, op, bytes, cur.ms)
@@ -833,9 +862,11 @@ priv fn serve_exchange_uring_core(
             uring_deliver_exchange(mut st, session, rid)
 
             if !(st.phase is .Draining) {
+                // Keep a synthetic probe turn from firing on_tick or latching ever_entered early.
+                let skip_tick = probe_turn && (!st.enter_ok || (eff_tick is .None && reaped == 0u32))
                 if UringControl.is_stopping() {
                     uring_exchange_begin_drain(mut ring, mut st, mut owned, session, cur.ms, options.drain_ms, .FlushFirst)
-                } else if tick_due(eff_tick, cur.ms, next_tick_ms) is .Some(ms) {
+                } else if !skip_tick && tick_due(eff_tick, cur.ms, next_tick_ms) is .Some(ms) {
                     st.ever_entered = true
                     let action = Ticker.on_tick(ms)
                     uring_flush_sse_hub(mut ring, mut st, cur.ms)
@@ -860,9 +891,7 @@ priv fn serve_exchange_uring_core(
     if attached_workers {
         WorkerLane.release_reactor(rid)
     }
-    if exit_kind is .Unavailable {
-        UringControl.clear_ready()
-    } else {
+    if !(exit_kind is .Unavailable) {
         UringControl.mark_draining()
     }
     UringControl.clear_wake()

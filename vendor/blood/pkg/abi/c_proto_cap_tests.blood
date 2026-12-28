@@ -197,3 +197,145 @@ test "abi.C mirrors callback/ffi_ctx caps, pairing, and refined-callback refusal
     assert cap_derive_export(mut s, id_svc, "exp_ref_fn", [cap_refined_param("cb", t_ref_cb, t_fn_void, r)]) == "!cb: refined parameter `cb` cannot cross from C on `@export` or callbacks"
     assert cap_derive_op(mut s, id_svc, op_of("f", "ref_cfn", [cap_refined_param("cb", t_ref_cb, t_cfn_void, r)], 16, [], false)) == "extern void ref_cfn(void (*cb)(void));\n"
 }
+
+priv fn var_ptr_op(
+    sym: str, params: Vec<std.meta.ParamSig>, ret: u64, variadic_from: Option<u32>, ptr_params: Vec<u32>,
+) -> std.meta.OpSig {
+    std.meta.OpSig { variadic_from, ptr_params: ptr_params.clone(), ..op_of(sym, sym, params, ret, [], false) }
+}
+
+test "abi.C preserves variadic tails and @ptr slice parameters and refuses invalid ones" {
+    let base = ffi_base_decls()
+    let id_svc = 9 + base.len()
+    base.push(svc_decl("VarPtrHost", []))
+    let id_csize = 9 + base.len()
+    base.push(path_decl("CSize", "std.ffi.CSize", .Other))
+    let id_ctx = 9 + base.len()
+    base.push(Decl {
+        layout: lay(.Transparent, 0, []),
+        ..path_decl("Ctx", "std.ffi.Ctx", .Struct { linear: false, fields: [priv_fld("ffi_ctx", U64)] })
+    })
+    let id_word = 9 + base.len()
+    base.push(decl_of("Word", .Struct { linear: false, fields: [fld("bits", U32)] }, lay(.Transparent, 0, [])))
+    let id_tag16 = 9 + base.len()
+    base.push(enum_of("Tag16", [arm("Off", []), arm("On", [])], .Int(.U16), 0))
+    let id_ref = 9 + base.len()
+    base.push(path_decl("RefBuf", "test.RefBuf", .Other))
+
+    let tys = ffi_base_types()
+    let t0 = 16 + tys.len()
+    let t_csize = t0
+    let t_opt_u8s = t0 + 1
+    let t_f64 = t0 + 2
+    let t_ctx = t0 + 3
+    let t_word = t0 + 4
+    let t_tag16 = t0 + 5
+    let t_ref = t0 + 6
+    let t_fn = t0 + 7
+    let t_opt_hs = t0 + 8
+    let t_i8 = t0 + 9
+    let t_i16 = t0 + 10
+    let t_f16 = t0 + 11
+    tys.push(.Named { def: mdef(id_csize), args: [] })
+    tys.push(.Named { def: mdef(9), args: [mty(26)] })
+    tys.push(.Scalar(.F64))
+    tys.push(.Named { def: mdef(id_ctx), args: [] })
+    tys.push(.Named { def: mdef(id_word), args: [] })
+    tys.push(.Named { def: mdef(id_tag16), args: [] })
+    tys.push(.Named { def: mdef(id_ref), args: [] })
+    tys.push(.Fn(std.meta.FnType { from: std.meta.FromClause { rows: [] }, params: [], ret: mty(16) }))
+    tys.push(.Named { def: mdef(9), args: [mty(47)] })
+    tys.push(.Scalar(.I8))
+    tys.push(.Scalar(.I16))
+    tys.push(.Scalar(.F16))
+
+    let s = extended(id_svc, base, tys)
+    let r = std.meta.Convention.Read
+    let m = std.meta.Convention.Inout
+    let mv = std.meta.Convention.Move
+
+    // @ptr emits a single pointer (no _len), preserves mutability, and does not collide with `buf_len`.
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("c_fixed_ptr", [ps_of("buf", 26, r), ps_of("n", 18, r)], 18, .None, [0]))
+        == "extern int32_t c_fixed_ptr(const uint8_t *buf, int32_t n);\n"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("fill", [ps_of("out", 26, m), ps_of("n", t_csize, r)], 18, .None, [0]))
+        == "extern int32_t fill(uint8_t *out, size_t n);\n"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("no_clash", [ps_of("buf", 26, r), ps_of("buf_len", t_csize, r)], 16, .None, [0]))
+        == "extern void no_clash(const uint8_t *buf, size_t buf_len);\n"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("opt_ptr", [ps_of("src", t_opt_u8s, r), ps_of("dst", t_opt_u8s, m)], 16, .None, [0, 1]))
+        == "extern void opt_ptr(const uint8_t *src, uint8_t *dst);\n"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("h_ptr", [ps_of("hs", 47, r)], 16, .None, [0]))
+        == "extern void h_ptr(const HostHandle *hs);\n"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("clash", [ps_of("a", 26, r), ps_of("a_ptr", 26, r)], 16, .None, [1]))
+        == "!a_ptr: duplicate expanded C parameter name `a_ptr`"
+
+    // @ptr refusals: move, writable handle slice, non-flat/non-slice/refined, OOB, dup, unsorted, and index > 63.
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_mv", [ps_of("b", 26, mv)], 16, .None, [0]))
+        == "!b: `@ptr` slices cross by view or `mut`, not `move`"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_hm", [ps_of("hs", t_opt_hs, m)], 16, .None, [0])).starts_with("!hs: writable slice")
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_str", [ps_of("b", 35, r)], 16, .None, [0])) == "!b: type has no flat C ABI crossing"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_iov", [ps_of("b", 36, r)], 16, .None, [0])) == "!b: type has no flat C ABI crossing"
+    let bad_ptr = "!b: `@ptr` parameter `b` must be `[T]` or `Option<[T]>` of flat elements"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_i32", [ps_of("b", 18, r)], 16, .None, [0])) == bad_ptr
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_ou32", [ps_of("b", 33, r)], 16, .None, [0])) == bad_ptr
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_ctx", [ps_of("b", t_ctx, r)], 16, .None, [0])) == bad_ptr
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_ref", [cap_refined_param("b", t_ref, 26, r)], 16, .None, [0])) == bad_ptr
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_oob", [ps_of("b", 26, r)], 16, .None, [1])).starts_with("!p_oob: `@ptr` parameter index 1 is out of range")
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_dup", [ps_of("b", 26, r)], 16, .None, [0, 0])) == "!b: duplicate `@ptr` parameter index 0"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_unsorted", [ps_of("a", 26, r), ps_of("b", 26, r), ps_of("c", 26, r)], 16, .None, [2, 0]))
+        == "!a: `@ptr` parameter indices must be sorted (found 0 after 2)"
+    let p65 = cap_params(65, 26)
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_63", p65, 16, .None, [63])).contains("const uint8_t *p63, const uint8_t *p64_ptr")
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("p_64", p65, 16, .None, [64])) == "!p64: `@ptr` parameter index 64 exceeds the 63 limit"
+
+    // Variadic ops emit `, ...`, accept promoted tail types (including @ptr and C-keyword tail names),
+    // and keep unused tail-type typedefs (such as `blood_bytes_t`) out of the prelude.
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("c_var_sum", [ps_of("n", 18, r), ps_of("extra", 18, r)], 18, .Some(1), []))
+        == "extern int32_t c_var_sum(int32_t n, ...);\n"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("c_var_ptr", [ps_of("n", 18, r), ps_of("buf", 26, r)], 18, .Some(1), [1]))
+        == "extern int32_t c_var_ptr(int32_t n, ...);\n"
+    let promoted: Vec<std.meta.ParamSig> = [
+        ps_of("buf", 26, r),
+        ps_of("buf_len", t_f64, r),
+        ps_of("register", t_csize, r),
+        ps_of("mu8", U8, m),
+        ps_of("cs", 23, r),
+        ps_of("argv", 35, r),
+        ps_of("rc", RECT, r),
+        ps_of("orc", 29, r),
+        ps_of("mw", t_word, m),
+        ps_of("st", STYLE, r),
+        ps_of("sink", 24, m),
+        cap_refined_param("ri32", t_ref, 18, r),
+    ]
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("c_var_ok", promoted, 16, .Some(1), []))
+        == "extern void c_var_ok(const uint8_t *buf_ptr, size_t buf_len, ...);\n"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("v_255", cap_params(256, 18), 16, .Some(255), [])).ends_with("int32_t p254, ...);\n")
+
+    // Variadic refusals: bad boundary, unpromoted tail types, plain slices, callbacks, and ffi_ctx in tail.
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("v_zero", [ps_of("n", 18, r)], 16, .Some(0), [])).starts_with("!v_zero: variadic `...` boundary 0")
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("v_end", [ps_of("n", 18, r)], 16, .Some(1), [])).starts_with("!v_end: variadic `...` boundary 1")
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("v_256", cap_params(257, 18), 16, .Some(256), [])).starts_with("!v_256: variadic `...` boundary 256")
+    for (ty, conv) in [(t_i8, r), (U8, r), (t_i16, r), (U16, r), (17, r), (t_f16, r), (F32, r), (t_tag16, r), (26, r), (36, r), (RECT, mv), (t_word, r), (t_fn, r)] {
+        assert cap_derive_op(mut s, id_svc, var_ptr_op("v_bad", [ps_of("n", 18, r), ps_of("x", ty, conv)], 16, .Some(1), [])).starts_with("!x: variadic parameter `x` must be a C-promoted type")
+    }
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("v_ref_u8", [ps_of("n", 18, r), cap_refined_param("x", t_ref, U8, r)], 16, .Some(1), []))
+        .starts_with("!x: variadic parameter `x` must be a C-promoted type")
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("v_ctx", [ps_of("cb", t_fn, r), ps_of("ctx", t_ctx, r)], 16, .Some(1), []))
+        == "!ctx: `ffi_ctx` handle cannot appear in a variadic `...` tail"
+
+    // Direct `fn_decl_with` callers cannot pass markers on non-extern ops or out-of-range `@ptr` indices.
+    let exp_sig = std.meta.FnSig { name: "exp", params: [ps_of("b", 26, r), ps_of("n", 18, r)], return_type: mty(16), fails: [], needs: [] }
+    let exp_pre = prelude_new()
+    let non_ext = "variadic and `@ptr` parameters are only permitted on `extern service` ops"
+    assert (try { fn_decl_with(s, exp_sig, .Export, "exp", .Some(1), [], mut exp_pre)? } catch { std.meta.Refused { reason, .. } => reason }) == non_ext
+    assert (try { fn_decl_with(s, exp_sig, .Callback, "exp", .None, [0], mut exp_pre)? } catch { std.meta.Refused { reason, .. } => reason }) == non_ext
+    assert (try { fn_decl_with(s, exp_sig, .Extern, "exp", .None, [2], mut exp_pre)? } catch { std.meta.Refused { reason, .. } => reason })
+        == "`@ptr` parameter index 2 is out of range for 2 parameter(s)"
+
+    // @c_symbol address bindings refuse variadic_from and ptr_params.
+    let csym_attr: Vec<std.meta.Attr> = [std.meta.Attr { by: mdef(20), args: [std.meta.AttrArg { key: "", value: .Str("g_fn") }] }]
+    let csym_var = std.meta.OpSig { variadic_from: .Some(0), ..op_with_attrs("g_fn", csym_attr, [], 40) }
+    let csym_ptr = std.meta.OpSig { ptr_params: [0], ..op_with_attrs("g_fn", csym_attr, [], 40) }
+    assert cap_derive_op(mut s, id_svc, csym_var) == "!g_fn: `@c_symbol(\"g_fn\")` cannot be variadic or carry `@ptr` parameters"
+    assert cap_derive_op(mut s, id_svc, csym_ptr) == "!g_fn: `@c_symbol(\"g_fn\")` cannot be variadic or carry `@ptr` parameters"
+}

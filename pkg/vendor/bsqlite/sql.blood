@@ -42,9 +42,11 @@ pub struct ExprId { priv raw: u32 }
 
 priv fn expr_id(raw: u64) -> ExprId { ExprId { raw: raw.to_u32() } }
 
-/// Marks an unnegated `2^63` `.Lit` node (disambiguated by `Val`: `.Int(std.i64.MIN)`
-/// is hex `0x8000000000000000`; `.Real(_)` is decimal `9223372036854775808`).
-priv const EXPR_HINT_INT_MIN_LIT: u8 = 1
+/// Marks an unnegated numeric `.Lit` node whose first unary `-` needs special
+/// folding, disambiguated by `Val`: `.Int(std.i64.MIN)` is hex
+/// `0x8000000000000000`, `.Real(+0.0)` is a positive-zero float literal, and
+/// `.Real(9223372036854775808.0)` is decimal `9223372036854775808`.
+priv const EXPR_HINT_NEG_LIT: u8 = 1
 priv const EXPR_HINT_STRIP_DECL_COLL: u8 = 2
 priv const EXPR_HINT_QUOTED: u8 = 4
 priv const EXPR_HINT_BET_TRUE: u8 = 8
@@ -155,7 +157,7 @@ priv enum CoreFn {
     Substr, Instr, Replace, Trim, LTrim, RTrim, Round, Sign, Quote, Unhex,
     Zeroblob, Likely, Unlikely, Likelihood, Printf, Concat, ConcatWs, Glob, Like,
     Unicode, Random, RandomBlob, SqliteVersion, Soundex, Changes, TotalChanges,
-    LastInsertRowid, FtsMatch, FtsCheck,
+    LastInsertRowid, FtsMatch, FtsCheck, Bm25, FtsBm25,
 }
 
 @derive(Copy, Eq, Show)
@@ -228,6 +230,10 @@ pub struct CommonTable {
     pub body_at: u32 = 0,
 }
 
+/// Lexical scope of non-trigger column references inside a subquery or aggregate.
+@derive(Copy, Eq)
+priv enum ScopeRef { Empty, Local, Outer, Mixed }
+
 @derive(Copy)
 priv enum SubqueryKind { ScalarValue, Exists, Membership(ExprId, bool) }
 
@@ -244,6 +250,7 @@ priv struct Subquery {
     priv row_at: u32 = 0,
     priv per_row: bool = false,
     priv empty_in: bool = false,
+    priv scope_ref: ScopeRef = .Empty,
 }
 
 /// Computed bottom-up in expression order. A parent cannot refer to a later node.
@@ -296,7 +303,7 @@ priv struct ColDefault { priv col: u32, priv val: Val }
 
 /// A parsed, unbound `SELECT`.
 priv struct OuterScope {
-    priv name: str,
+    priv name: Option<str>,
     priv cols: Vec<ColSpec>,
     priv vals: Vec<OwnedVal>,
     priv rowid: i64,
@@ -332,6 +339,8 @@ pub struct Query {
     /// rather than renaming to an INTEGER PRIMARY KEY column.
     priv derived: bool = false,
     priv has_empty_in_sub: bool = false,
+    /// True when a `LIMIT`/`OFFSET` arena (or validated trigger subquery) calls a non-`INNOCUOUS` function.
+    priv has_untrusted: bool = false,
     priv outer_refs: Vec<(u32, u32)> = [],
     priv per_row_need_cols: Vec<bool> = [],
     priv outer_track: Vec<OuterTrackSite> = [],
@@ -511,42 +520,53 @@ priv fn is_hex_token(b: [u8], t: Token) -> bool {
     t.kind == TK_NUM && t.len > 2 && b[t.off] == '0' && std.text.ascii_upper(b[t.off + 1]) == 'X'
 }
 
-/// Spelling kind of an unnegated `2^63` numeric literal, shared by expression
-/// parsing and `DEFAULT` constant folding so unary `-` across parentheses and
-/// unary `+` rejects hex `0x8000000000000000` and folds decimal
-/// `9223372036854775808` to `INTEGER` (`std.i64.MIN`) without altering floats
-/// or already-negated values.
+/// Provenance of an unnegated numeric literal whose first unary `-` differs
+/// from runtime negation, shared by expression parsing and `DEFAULT` constant
+/// folding across parentheses and unary `+`: rejects hex `0x8000000000000000`,
+/// folds decimal `9223372036854775808` to `INTEGER` (`std.i64.MIN`), and folds
+/// positive-zero float literals to `-0.0` without altering bound parameters,
+/// other floats, or already-negated values.
 @derive(Copy, Eq)
-priv enum IntMinLit { Hex, Dec }
+priv enum NegLit { Hex, Dec, PosZero }
 
 /// Calls `literal_number` once on unsigned `TK_NUM` token `t` and classifies
-/// whether it represents `2^63`: `.Some(.Hex)` for `.Int(std.i64.MIN)` (only
-/// reachable from hex because `TK_NUM` carries no sign), or `.Some(.Dec)` when
-/// a `.Real(9223372036854775808.0)` candidate matches exact decimal spelling
-/// in `neg_int_min`.
-priv fn literal_number_int_min(b: [u8], t: Token) -> Option<(Val, Option<IntMinLit>)> {
+/// special unary-minus provenance: `.Some(.Hex)` for `.Int(std.i64.MIN)` (only
+/// reachable from hex because `TK_NUM` carries no sign), `.Some(.PosZero)` for
+/// `.Real(+0.0)`, or `.Some(.Dec)` when a `.Real(9223372036854775808.0)`
+/// candidate matches exact decimal spelling in `neg_int_min`.
+priv fn literal_number_neg_lit(b: [u8], t: Token) -> Option<(Val, Option<NegLit>)> {
     let .Some(value) = literal_number(b, t) else { return .None }
-    let int_min: Option<IntMinLit> = match value {
+    let neg_lit: Option<NegLit> = match value {
         .Int(i) if i == std.i64.MIN => .Some(.Hex),
-        .Real(f) if f == 9223372036854775808.0 && neg_int_min(b, t) is .Some(_) => .Some(.Dec),
+        .Real(f) => {
+            if f.to_bits() == 0 { .Some(.PosZero) }
+            else if f == 9223372036854775808.0 && neg_int_min(b, t) is .Some { .Some(.Dec) }
+            else { .None }
+        }
         _ => .None,
     }
-    .Some((value, int_min))
+    .Some((value, neg_lit))
 }
 
-priv fn expr_int_min_lit(q: Query, e: ExprId) -> Option<IntMinLit> {
+/// Returns the unnegated numeric-literal provenance of `e` when `e` is an
+/// uncollated literal (ignoring uncollated unary `+`) tagged by `parse_number`.
+priv fn expr_neg_lit(q: Query, e: ExprId) -> Option<NegLit> {
     let cur: ExprId = e
     let steps: u32 = 0
     while steps < MAX_EXPR_DEPTH {
         let node: ExprNode = q.exprs[cur.raw]
-        if node.collate is .Some(_) { return .None }
+        if node.collate is .Some { return .None }
         match node.kind {
             .Positive(inner) => cur = inner,
             .Lit(v) => {
-                if (node.hint & EXPR_HINT_INT_MIN_LIT) == 0 { return .None }
+                if (node.hint & EXPR_HINT_NEG_LIT) == 0 { return .None }
                 return match v {
                     .Int(i) if i == std.i64.MIN => .Some(.Hex),
-                    .Real(_) => .Some(.Dec),
+                    .Real(f) => {
+                        if f.to_bits() == 0 { .Some(.PosZero) }
+                        else if f == 9223372036854775808.0 { .Some(.Dec) }
+                        else { .None }
+                    }
                     _ => .None,
                 }
             }
@@ -558,9 +578,9 @@ priv fn expr_int_min_lit(q: Query, e: ExprId) -> Option<IntMinLit> {
 }
 
 priv fn parse_number(mut q: Query, b: [u8], t: Token) -> ExprId fails { Error } {
-    let .Some((value, int_min)) = literal_number_int_min(b, t) else { fail .Sql { at: t.off } }
+    let .Some((value, neg_lit)) = literal_number_neg_lit(b, t) else { fail .Sql { at: t.off } }
     let id: ExprId = push_node(mut q, ExprKind.Lit(value))
-    if int_min is .Some(_) { q.exprs[id.raw].hint |= EXPR_HINT_INT_MIN_LIT }
+    if neg_lit is .Some { q.exprs[id.raw].hint |= EXPR_HINT_NEG_LIT }
     if value is .Int(i) && i >= 0 && i <= 2_147_483_647 {
         let has_us: bool = for bi in t.off..(t.off + t.len) {
             if b[bi] == '_' { break true }
@@ -931,6 +951,7 @@ priv fn core_of(name: str) -> Option<CoreFn> {
     if name_eq(name, "changes") { return .Some(.Changes) }
     if name_eq(name, "total_changes") { return .Some(.TotalChanges) }
     if name_eq(name, "last_insert_rowid") { return .Some(.LastInsertRowid) }
+    if name_eq(name, "bm25") { return .Some(.Bm25) }
     .None
 }
 
@@ -949,6 +970,8 @@ priv fn core_arity(f: CoreFn, n: u64) -> bool {
         .Random | .SqliteVersion | .Changes | .TotalChanges | .LastInsertRowid => n == 0,
         .FtsMatch => n == 2,
         .FtsCheck => n == 3,
+        .Bm25 => true,
+        .FtsBm25 => n >= 1,
     }
 }
 

@@ -444,27 +444,6 @@ pub fn filter_row(row: [u8], above: [u8], rgb: bool, mut out: [u8]) {
     let _ = filter_row_hint(row, above, rgb, 3u8, mut out)
 }
 
-/// Scalar Average unfilter for a single RGB8 (`bpp == 3`) span `[start, end)`.
-@cold
-priv fn wave_avg_rgb_span(mut raw: [u8], dst: u64, prev: u64, start: u64, end: u64) {
-    let n = raw.len()
-    if start >= end || end > n || dst > n - end || prev > n - end { return }
-    let i = start
-    while i < end {
-        let a: u16 = if i >= 3u64 { raw[dst + i - 3u64].to_u16() } else { 0u16 }
-        let b: u16 = raw[prev + i].to_u16()
-        raw[dst + i] = raw[dst + i].wrapping_add(((a + b) >> 1u16).to_u8())
-        i += 1u64
-    }
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn wave_load_rgb(raw: [u8], off: u64) -> u32 {
-    if raw.len() < 3u64 || off > raw.len() - 3u64 { return 0u32 }
-    raw[off].to_u32() | (raw[off + 1u64].to_u32() << 8u32) | (raw[off + 2u64].to_u32() << 16u32)
-}
-
 @inline(always)
 @overflow(wrap)
 priv fn wave_pack_u32x4(a: u32, b: u32, c: u32, d: u32) -> simd<u8, 16> {
@@ -476,66 +455,10 @@ priv fn wave_pack_u32x4(a: u32, b: u32, c: u32, d: u32) -> simd<u8, 16> {
     std.simd.u8x16.load(tmp, 0u64)
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn wave_pack_pair16(lo: simd<u8, 16>, hi: simd<u8, 16>) -> simd<u8, 32> {
-    let tmp = [0u8; 32]
-    std.simd.u8x16.store(lo, mut tmp, 0u64)
-    std.simd.u8x16.store(hi, mut tmp, 16u64)
-    std.simd.u8x32.load(tmp, 0u64)
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn wave_store_pair12(mut raw: [u8], a: u64, b: u64, v: simd<u8, 32>) {
-    let n = raw.len()
-    if n < 12u64 || a > n - 12u64 || b > n - 12u64 { return }
-    let sh = std.simd.u8x32.from_array([
-        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
-        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
-    ])
-    let p = std.simd.u8x32.swizzle(v, sh)
-    let tmp = [0u8; 32]
-    std.simd.u8x32.store(p, mut tmp, 0u64)
-    std.bytes.store_u64_le_slice(mut raw, a, std.bytes.load_u64_le(tmp, 0u64))
-    std.bytes.store_u32_le_slice(mut raw, a + 8u64, std.bytes.load_u32_le(tmp, 8u64))
-    std.bytes.store_u64_le_slice(mut raw, b, std.bytes.load_u64_le(tmp, 16u64))
-    std.bytes.store_u32_le_slice(mut raw, b + 8u64, std.bytes.load_u32_le(tmp, 24u64))
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn wave_transpose_4x4(
-    r0: simd<u8, 32>,
-    r1: simd<u8, 32>,
-    r2: simd<u8, 32>,
-    r3: simd<u8, 32>,
-) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
-    let lo0 = std.simd.u8x32.from_array([0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16])
-    let lo1 = std.simd.u8x32.from_array([16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7])
-    let hi0 = std.simd.u8x32.from_array([8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16])
-    let hi1 = std.simd.u8x32.from_array([16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15])
-    let q_lo0 = std.simd.u8x32.from_array([0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16])
-    let q_lo1 = std.simd.u8x32.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7])
-    let q_hi0 = std.simd.u8x32.from_array([8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16])
-    let q_hi1 = std.simd.u8x32.from_array([16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15])
-    let t0 = std.simd.u8x32.swizzle(r0, lo0) | std.simd.u8x32.swizzle(r1, lo1)
-    let t1 = std.simd.u8x32.swizzle(r2, lo0) | std.simd.u8x32.swizzle(r3, lo1)
-    let t2 = std.simd.u8x32.swizzle(r0, hi0) | std.simd.u8x32.swizzle(r1, hi1)
-    let t3 = std.simd.u8x32.swizzle(r2, hi0) | std.simd.u8x32.swizzle(r3, hi1)
-    (
-        std.simd.u8x32.swizzle(t0, q_lo0) | std.simd.u8x32.swizzle(t1, q_lo1),
-        std.simd.u8x32.swizzle(t0, q_hi0) | std.simd.u8x32.swizzle(t1, q_hi1),
-        std.simd.u8x32.swizzle(t2, q_lo0) | std.simd.u8x32.swizzle(t3, q_lo1),
-        std.simd.u8x32.swizzle(t2, q_hi0) | std.simd.u8x32.swizzle(t3, q_hi1),
-    )
-}
-
 /// 8-row `u8x32` diagonal-wavefront in-place Average unfilter for RGB8
-/// (`bpp == 3`). Lives beside `average32` with isolated private helpers so
-/// `png_wave8_rgb` / `png_wave8_rgba` keep their exact inline budgets. Writes
-/// exact 12-byte stores per row so unread bytes and inter-row filter bytes are
-/// untouched. `prev` and the 8 target rows must be pairwise disjoint.
+/// (`bpp == 3`). Writes exact 12-byte stores per row so unread bytes and
+/// inter-row filter bytes are untouched. `prev` and the 8 target rows must be
+/// pairwise disjoint.
 pub fn wave8_rgb_avg(mut raw: [u8], r0: u64, prev: u64, stride: u64, row_bytes: u64) {
     let n = raw.len()
     if row_bytes < 48u64 || (row_bytes % 3u64) != 0u64 || stride < row_bytes { return }
@@ -543,16 +466,16 @@ pub fn wave8_rgb_avg(mut raw: [u8], r0: u64, prev: u64, stride: u64, row_bytes: 
     if stride > (n - r0 - row_bytes) / 7u64 { return }
     let r1 = r0 + stride; let r2 = r1 + stride; let r3 = r2 + stride
     let r4 = r3 + stride; let r5 = r4 + stride; let r6 = r5 + stride; let r7 = r6 + stride
-    wave_avg_rgb_span(mut raw, r0, prev, 0u64, 21u64)
-    wave_avg_rgb_span(mut raw, r1, r0, 0u64, 18u64)
-    wave_avg_rgb_span(mut raw, r2, r1, 0u64, 15u64)
-    wave_avg_rgb_span(mut raw, r3, r2, 0u64, 12u64)
-    wave_avg_rgb_span(mut raw, r4, r3, 0u64, 9u64)
-    wave_avg_rgb_span(mut raw, r5, r4, 0u64, 6u64)
-    wave_avg_rgb_span(mut raw, r6, r5, 0u64, 3u64)
-    let cur = wave_pack_pair16(
-        wave_pack_u32x4(wave_load_rgb(raw, r0 + 18u64), wave_load_rgb(raw, r1 + 15u64), wave_load_rgb(raw, r2 + 12u64), wave_load_rgb(raw, r3 + 9u64)),
-        wave_pack_u32x4(wave_load_rgb(raw, r4 + 6u64), wave_load_rgb(raw, r5 + 3u64), wave_load_rgb(raw, r6), 0u32),
+    image.wave_scalar_span_cold(mut raw, r0, prev, 0u64, 21u64, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r1, r0, 0u64, 18u64, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r2, r1, 0u64, 15u64, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r3, r2, 0u64, 12u64, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r4, r3, 0u64, 9u64, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r5, r4, 0u64, 6u64, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r6, r5, 0u64, 3u64, 3u64, 3u8)
+    let cur = image.pack_pair16(
+        wave_pack_u32x4(image.load_px_word(raw, r0 + 18u64, 3u64), image.load_px_word(raw, r1 + 15u64, 3u64), image.load_px_word(raw, r2 + 12u64, 3u64), image.load_px_word(raw, r3 + 9u64, 3u64)),
+        wave_pack_u32x4(image.load_px_word(raw, r4 + 6u64, 3u64), image.load_px_word(raw, r5 + 3u64, 3u64), image.load_px_word(raw, r6, 3u64), 0u32),
     )
     let exp_sh = std.simd.u8x32.from_array([
         0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
@@ -567,12 +490,12 @@ pub fn wave8_rgb_avg(mut raw: [u8], r0: u64, prev: u64, stride: u64, row_bytes: 
         && r4 + x - 12u64 <= rlim && r5 + x - 15u64 <= rlim && r6 + x - 18u64 <= rlim
     {
         let u16 = std.simd.u8x16.swizzle(std.simd.u8x16.load(raw, prev + x), exp16)
-        let up_pair = wave_pack_pair16(u16, u16)
-        let p0 = std.simd.u8x32.swizzle(wave_pack_pair16(std.simd.u8x16.load(raw, r0 + x), std.simd.u8x16.load(raw, r4 + x - 12u64)), exp_sh)
-        let p1 = std.simd.u8x32.swizzle(wave_pack_pair16(std.simd.u8x16.load(raw, r1 + x - 3u64), std.simd.u8x16.load(raw, r5 + x - 15u64)), exp_sh)
-        let p2 = std.simd.u8x32.swizzle(wave_pack_pair16(std.simd.u8x16.load(raw, r2 + x - 6u64), std.simd.u8x16.load(raw, r6 + x - 18u64)), exp_sh)
-        let p3 = std.simd.u8x32.swizzle(wave_pack_pair16(std.simd.u8x16.load(raw, r3 + x - 9u64), std.simd.u8x16.load(raw, r7 + x - 21u64)), exp_sh)
-        let (d0, d1, d2, d3) = wave_transpose_4x4(p0, p1, p2, p3)
+        let up_pair = image.pack_pair16(u16, u16)
+        let p0 = std.simd.u8x32.swizzle(image.pack_pair16(std.simd.u8x16.load(raw, r0 + x), std.simd.u8x16.load(raw, r4 + x - 12u64)), exp_sh)
+        let p1 = std.simd.u8x32.swizzle(image.pack_pair16(std.simd.u8x16.load(raw, r1 + x - 3u64), std.simd.u8x16.load(raw, r5 + x - 15u64)), exp_sh)
+        let p2 = std.simd.u8x32.swizzle(image.pack_pair16(std.simd.u8x16.load(raw, r2 + x - 6u64), std.simd.u8x16.load(raw, r6 + x - 18u64)), exp_sh)
+        let p3 = std.simd.u8x32.swizzle(image.pack_pair16(std.simd.u8x16.load(raw, r3 + x - 9u64), std.simd.u8x16.load(raw, r7 + x - 21u64)), exp_sh)
+        let (d0, d1, d2, d3) = image.transpose_4x4_px_x2(p0, p1, p2, p3)
         let up0 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 4u32), cur, 28u32)
         let o0 = std.simd.u8x32.wrapping_add(average32(cur, up0), d0)
         let up1 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 8u32), o0, 28u32)
@@ -582,19 +505,19 @@ pub fn wave8_rgb_avg(mut raw: [u8], r0: u64, prev: u64, stride: u64, row_bytes: 
         let up3 = std.simd.u8x32.alignr(up_pair, o2, 28u32)
         let o3 = std.simd.u8x32.wrapping_add(average32(o2, up3), d3)
         cur = o3
-        let (w0, w1, w2, w3) = wave_transpose_4x4(o0, o1, o2, o3)
-        wave_store_pair12(mut raw, r0 + x, r4 + x - 12u64, w0)
-        wave_store_pair12(mut raw, r1 + x - 3u64, r5 + x - 15u64, w1)
-        wave_store_pair12(mut raw, r2 + x - 6u64, r6 + x - 18u64, w2)
-        wave_store_pair12(mut raw, r3 + x - 9u64, r7 + x - 21u64, w3)
+        let (w0, w1, w2, w3) = image.transpose_4x4_px_x2(o0, o1, o2, o3)
+        image.store_pair12(mut raw, r0 + x, r4 + x - 12u64, w0)
+        image.store_pair12(mut raw, r1 + x - 3u64, r5 + x - 15u64, w1)
+        image.store_pair12(mut raw, r2 + x - 6u64, r6 + x - 18u64, w2)
+        image.store_pair12(mut raw, r3 + x - 9u64, r7 + x - 21u64, w3)
         x += 12u64
     }
-    wave_avg_rgb_span(mut raw, r0, prev, x, row_bytes)
-    wave_avg_rgb_span(mut raw, r1, r0, x - 3u64, row_bytes)
-    wave_avg_rgb_span(mut raw, r2, r1, x - 6u64, row_bytes)
-    wave_avg_rgb_span(mut raw, r3, r2, x - 9u64, row_bytes)
-    wave_avg_rgb_span(mut raw, r4, r3, x - 12u64, row_bytes)
-    wave_avg_rgb_span(mut raw, r5, r4, x - 15u64, row_bytes)
-    wave_avg_rgb_span(mut raw, r6, r5, x - 18u64, row_bytes)
-    wave_avg_rgb_span(mut raw, r7, r6, x - 21u64, row_bytes)
+    image.wave_scalar_span_cold(mut raw, r0, prev, x, row_bytes, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r1, r0, x - 3u64, row_bytes, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r2, r1, x - 6u64, row_bytes, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r3, r2, x - 9u64, row_bytes, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r4, r3, x - 12u64, row_bytes, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r5, r4, x - 15u64, row_bytes, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r6, r5, x - 18u64, row_bytes, 3u64, 3u8)
+    image.wave_scalar_span_cold(mut raw, r7, r6, x - 21u64, row_bytes, 3u64, 3u8)
 }

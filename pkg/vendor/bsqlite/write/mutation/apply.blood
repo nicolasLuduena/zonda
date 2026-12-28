@@ -506,31 +506,17 @@ priv fn check_change(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexS
     }
 }
 
-// Fork the two bounded histograms once. An uncountable stored value or an
-// inexact delta kills only that column, never a sibling's evidence.
-priv fn mu_adjust(mut counts: Vec<u16>, value: OwnedVal, adding: bool) -> bool {
-    if value is .Null { return true }
-    let .Int(n) = value else { return false }
-    let slot = n.to_u64() & (CLASS_BUCKETS - 1)
-    if counts.len() != CLASS_BUCKETS { return false }
-    if adding {
-        if counts[slot] == 65535 { return false }
-        counts[slot] += 1
-    } else {
-        if counts[slot] == 0 { return false }
-        counts[slot] -= 1
+/// Fork a tracked histogram on its first write. NULL leaves it untouched; any
+/// non-integer value or saturating/underflowing delta retires only that column.
+priv fn mu_delta(committed: [Classes], mut c: WorkClass, row: WriteRow, dir: ClassDeltaDir) {
+    if !(class_entry_kind(committed, c.state) is .Ready) {
+        c.state = .Owned(.Unavailable)
+        return
     }
-    true
-}
-
-priv fn mu_delta(mut c: Classes, row: WriteRow, adding: bool) {
-    let held = move c.state
-    c.state = .Unavailable
-    match move held {
-        .Ready(counts) => {
-            if mu_adjust(mut counts, row.vals[c.column.raw], adding) { c.state = .Ready(move counts) }
-        }
-        _ => ()
+    match row.vals[c.column.raw] {
+        .Null => (),
+        .Int(n) => class_entry_apply(committed, mut c.state, n.to_u64() & (CLASS_BUCKETS - 1), dir),
+        _ => c.state = .Owned(.Unavailable),
     }
 }
 
@@ -542,17 +528,17 @@ priv fn mu_account(mut facts: Evidence, table: TableId, row: WriteRow, adding: b
     if facts.current is .Same {
         if facts.committed.len() == 0 { return }
     }
+    let dir: ClassDeltaDir = if adding { .Add } else { .Sub }
     if facts.current is .Same || facts.current is .Delta(_) {
         let pending: ClassDelta = if facts.current is .Delta(d) { d } else { ClassDelta {} }
         let next: ClassDelta = pending
-        let dir: ClassDeltaDir = if adding { .Add } else { .Sub }
         let mask = CLASS_BUCKETS - 1u64
         let ci = 0u64
         let fallback: bool = for class in facts.committed.view_of() {
             let idx = ci
             ci += 1u64
             if class.table != table || class.state is .Unavailable { continue }
-            if !(class.state is .Ready(_)) { break true }
+            if !(class_counts_kind(class.state) is .Ready) { break true }
             let col = class.column.raw.to_u64()
             if col >= row.vals.len() { break true }
             match row.vals[col] {
@@ -575,10 +561,14 @@ priv fn mu_account(mut facts: Evidence, table: TableId, row: WriteRow, adding: b
     facts.current = .Unavailable
     match move held {
         .Active(classes) => {
+            let committed = facts.committed.view_of()
             for class in mut classes {
                 if class.table != table { continue }
-                if class.column.raw.to_u64() >= row.vals.len() { class.state = .Unavailable }
-                else { mu_delta(mut class, row, adding) }
+                if class.column.raw.to_u64() >= row.vals.len() {
+                    class.state = .Owned(.Unavailable)
+                } else {
+                    mu_delta(committed, mut class, row, dir)
+                }
             }
             facts.current = .Active(move classes)
         }
@@ -1060,11 +1050,15 @@ priv fn mu_update(t: Table, m: Mutation, old: WriteRow, stepped: bool, mut tmp: 
     mu_update_q(t, m.query, m.targets.view_of(), old, stepped, mut tmp, sql)?
 }
 
+@derive(Copy, Eq)
+priv enum RowidMode { Table, StrictInt }
+
 priv fn mu_update_q(t: Table, q: Query, targets: [Target], old: WriteRow, stepped: bool, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
-    assign_terms(t, q, targets, old, stepped, mut tmp, sql)?
+    assign_terms(t, q, targets, old, stepped, .Table, mut tmp, sql)?
 }
 
-priv fn assign_terms(t: Table, q: Query, fields: [Target], old: WriteRow, stepped: bool, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
+priv fn assign_terms(t: Table, q: Query, fields: [Target], old: WriteRow, stepped: bool,
+                     rowid_mode: RowidMode, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
     let tuple = mu_tuple(t, old)?
     let row = mu_view(writable_ref(t), tuple, old.id, [], sql)
     // hand: clone until the editor can project unchanged fields from old.
@@ -1073,12 +1067,27 @@ priv fn assign_terms(t: Table, q: Query, fields: [Target], old: WriteRow, steppe
     for i in 0..fields.len {
         tmp.clear()
         let v = eval_expr(q, row, q.cols[i].expr, mut tmp)?
+        let buf = row.buf(q, tmp)
+        if fields[i] is .Rowid && rowid_mode is .StrictInt {
+            // SQLite 3.55.0 rejects REAL and float-text rowids (such as 20.0
+            // or '20.0') on FTS5 UPDATE, unlike regular-table coerce_rowid.
+            let id = if v is .Int(n) {
+                n
+            } else if is_text(v) && parse_numeric(val_bytes(v, buf), true) is .Some(.Int(n)) {
+                n
+            } else {
+                fail Error.Mismatch
+            }
+            next.id = id
+            if t.rowid_alias is .Some(ci) { next.vals[ci] = .Int(id) }
+            continue
+        }
         // Measure before copying: a repeated large binding fails here, not
         // after a second clone. Numeric text may shrink, so mu_assign decides it.
         let affinity = assignment_affinity(t, fields[i])
         if stepped && fields[i] is .Column && !(is_text(v) && numeric_affinity(affinity)) &&
-            data + val_bytes(v, row.buf(q, tmp)).len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
-        let value = owned_of(v, row.buf(q, tmp))
+            val_bytes(v, buf).len > MAX_BUFFERED_RECORD - data { fail Error.ResourceLimit }
+        let value = owned_of(v, buf)
         mu_assign(mut next, fields[i], move value, affinity, t.rowid_alias, stepped, mut data)?
     }
     compute_generated_row(t, mut next, mut tmp, sql)?

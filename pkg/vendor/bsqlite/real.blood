@@ -1,13 +1,13 @@
 namespace bsqlite
 
-// SQLite 3.54's %!.17g is neither 15-digit printf nor shortest-roundtrip.
+// SQLite's %!.17g is neither 15-digit printf nor shortest-roundtrip.
 // First round a binary binade to an 18/19-digit decimal, *then* round to 17
 // digits. An extra decimal guard digit changes the last place even for 1/3.
 //
 // Cache only every 24th power. For j = -13..14 the two limbs are the top
 // 128 bits of 10^(24*j), normalized, rounded down. Multiplying by 5^r and
 // renormalizing recovers the high word for every intervening exponent.
-// Domain: [-290,341], including all the binary64 subnormals.
+// Domain: [-305,341], including all the binary64 subnormals.
 priv const SCALE_HI: [u64; 28] = [
     0xbc807527ed3e12bcu64, 0x9becce62836ac577u64, 0x80fa687f881c7f8eu64, 0xd5605fcdcf32e1d6u64,
     0xb080392cc4349decu64, 0x91ff83775423cc06u64, 0xf18899b1bc3f8ca1u64, 0xc7caba6e7c5382c8u64,
@@ -67,30 +67,43 @@ priv fn reads_as(m: u64, e: i64, x: f64) -> bool {
     parse_f64_opt("${m}e$e") == .Some(x)
 }
 
-priv fn decimal_parts(x: f64) -> (u64, i64) {
+/// Positive rounding positions count significant digits; nonpositive positions
+/// select a fixed number of places after the decimal point.
+priv fn decimal_parts(x: f64, round: i64, limit: u64) -> (u64, i64) {
+    if x == 0.0 { return (0, 0) }
     let bits: u64 = x.to_bits()
     let biased: u64 = bits >> 52
     let fraction: u64 = bits & 0x000f_ffff_ffff_ffff
     let sig: u64 = if biased == 0 { fraction } else { fraction | 0x0010_0000_0000_0000 }
     let zeros: u64 = sig.leading_zeros()
     let power: i64 = (if biased == 0 { 1i64 } else { biased.to_i64() }) - 1012 - zeros.to_i64()
-    let scale: i64 = 17 - ((power * 315653i64) >> 20i64)
-    let shift: u64 = (61 - power - log2_ten(scale)).to_u64()
-    let guard: u64 = (sig << zeros).mul_hi(high_ten(scale)) >> shift
-    let digits: u64 = (guard >> 1) + (guard & 1)
-    let width: u64 = std.text.decimal_len(digits)
-    let point: i64 = width.to_i64() - scale
-    let head: u64 = digits / ten(width - 16)
-    // 3.54 only tries a shorter form after two nines or three zeroes.
-    if head % 100 == 99 {
-        let rounded: u64 = head / 100 + 1
-        if reads_as(rounded, point - 14, x) { return (rounded, point - 14) }
-    } else if scale <= 0 || head % 1000 == 0 {
-        let prefix: u64 = head / 1000
-        if reads_as(prefix, point - 13, x) { return (prefix, point - 13) }
+    // Short scientific conversions truncate with three guard digits. At full
+    // precision SQLite rounds the intermediate decimal before the final cut.
+    let places = if round > 0 && round < 15 { round + 2 } else { 17 }
+    let scale = places - ((power * 315653) >> 20)
+    let shift = (61 - power - log2_ten(scale)).to_u64()
+    let guard = (sig << zeros).mul_hi(high_ten(scale)) >> shift
+    let digits = if places == 17 { (guard >> 1) + (guard & 1) } else { guard >> 1 }
+    let width = std.text.decimal_len(digits)
+    let point = width.to_i64() - scale
+    let keep = if round > 0 { round } else { point - round }
+    if keep < 0 { return (0, 0) }
+    let count = std.num.min(keep.to_u64(), limit)
+    if count >= width { return (digits, 0 - scale) }
+    if count == 17 {
+        let head = digits / ten(width - 16)
+        if head % 100 == 99 {
+            let rounded: u64 = head / 100 + 1
+            if reads_as(rounded, point - 14, x) { return (rounded, point - 14) }
+        } else if scale <= 0 || head % 1000 == 0 {
+            let prefix: u64 = head / 1000
+            if reads_as(prefix, point - 13, x) { return (prefix, point - 13) }
+        }
     }
-    let unit: u64 = ten(width - 17)
-    ((digits + unit / 2) / unit, point - 17)
+    let unit = ten(width - count)
+    let rounded = (digits + unit / 2) / unit
+    if rounded == 0 { return (0, 0) }
+    (rounded, point - count.to_i64())
 }
 
 priv fn fraction_digits(part: u64, width: u64, mut out: std.bytes.Bytes) {
@@ -112,7 +125,7 @@ priv fn fmt_real(x: f64, mut out: std.bytes.Bytes) {
         out.push_str(".0")
         return
     }
-    let (mantissa, exp) = decimal_parts(mag)
+    let (mantissa, exp) = decimal_parts(mag, 17, 17)
     let m: u64 = mantissa
     let e: i64 = exp
     while m > 0 && m % 10 == 0 { m /= 10; e += 1 }

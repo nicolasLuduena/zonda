@@ -50,8 +50,10 @@ priv enum BetweenMode { Value, CondTrue, CondFalse }
 priv enum ExprCollate { None, Unspecified, Seq(Collation) }
 
 /// Natural storage category used to combine compound/VALUES column affinities.
+/// `CastNum` marks an uncollated numeric `CAST`, which SQLite lowers to `NUMERIC`
+/// when it appears on the leftmost arm of a compound or multi-row `VALUES`.
 @derive(Copy, Eq)
-priv enum ColAffKind { Unknown, AnyNull, Text, Num, Blob }
+priv enum ColAffKind { Unknown, AnyNull, Text, Num, CastNum, Blob }
 
 /// How a multi-row `VALUES` clause partitioned under SQLite's greedy plain-run
 /// merging (`SCAN k-ROW VALUES CLAUSE`, `k >= 2`): `SingleRun` merges every row,
@@ -184,10 +186,6 @@ priv fn int_probe_key(v: Val, numeric: bool, buf: Buf) -> Option<i64> {
             }
         }
     }
-}
-
-priv fn try_build_int_set(keys: [Val], mut has_null: bool, mut retained: u64) -> Option<IntSet> {
-    try_build_int_set_with_key(keys, default_hash_key(), mut has_null, mut retained)
 }
 
 priv fn try_build_int_set_with_key(keys: [Val], hash_key: std.crypto.SipKey, mut has_null: bool, mut retained: u64) -> Option<IntSet> {
@@ -644,7 +642,7 @@ priv fn trigger_outer_covers_parent_refs(parent: Query, child: Query, outer: Out
                 } else { false }
                 if in_parent {
                     let name: str = span_str(child.lits.view_of(), nspan)
-                    if node.in_main || !name_eq(qname, outer.name) || !outer_has_name(outer, name) {
+                    if node.in_main || !outer_qual_matches(outer, qname) || !outer_has_name(outer, name) {
                         return false
                     }
                 }
@@ -840,9 +838,7 @@ priv fn is_base_table_source(src: Source, env: Scope) -> bool {
 priv fn resolve_single_source_col(child: Query, s: Schema, table_idx: Option<u64>, derived: [ColSpec],
                              name: str, qualifier: Option<StrSpan>, in_main: bool) -> bool fails { Error } {
     if table_idx is .Some(cidx) {
-        let ctbl: Table = s.tables[cidx]
-        let ct: TableRef = TableRef { cols: ctbl.cols.view_of(), without_rowid: ctbl.without_rowid, root: ctbl.root, rowid_alias: ctbl.rowid_alias, generated: .Some(ctbl.generated.view_of()) }
-        return resolve_column(child, ct, name, qualifier, in_main)? is .Some
+        return resolve_column(child, table_ref_of(s.tables[cidx]), name, qualifier, in_main)? is .Some
     }
     let ct: TableRef = TableRef { cols: derived, without_rowid: true, root: 0, rowid_alias: .None }
     resolve_column(child, ct, name, qualifier, in_main)? is .Some
@@ -919,6 +915,7 @@ priv fn charge_clone_outer_pair(
 priv fn outer_has_name_mode(outer: OuterScope, name: str, qualified: bool) -> bool {
     for oi in 0..outer.cols.len() {
         let c: ColSpec = outer.cols[oi]
+        if c.visibility is .Internal { continue }
         if !qualified && (c.visibility is .Merged | .MergedHidden) { continue }
         if name_eq(c.name, name) { return true }
     }
@@ -945,7 +942,7 @@ priv fn parent_aliases_shadow_scope(parent: Query, probe: ExprId, outer: OuterSc
     if outer.require_qualifier { return false }
     for oi in 0..outer.cols.len() {
         let c: ColSpec = outer.cols[oi]
-        if c.visibility is .Merged | .MergedHidden { continue }
+        if c.visibility is .Merged | .MergedHidden | .Internal { continue }
         if parent_has_alias(parent, probe, c.name) { return true }
     }
     !outer.without_rowid && (parent_has_alias(parent, probe, "rowid") ||
@@ -1203,9 +1200,9 @@ priv fn query_uses_outer_truth(child: Query, s: Schema, mut env: Scope, ctes: [C
 }
 
 priv fn env_outer_has_qual(env: Scope, qname: str, name: str, in_main: bool) -> bool {
-    if env.outer is .Some(o) && !(in_main && (o.require_qualifier || !o.from_main)) && name_eq(o.name, qname) && outer_has_name_mode(o, name, true) { return true }
+    if env.outer is .Some(o) && !(in_main && (o.require_qualifier || !o.from_main)) && outer_qual_matches(o, qname) && outer_has_name_mode(o, name, true) { return true }
     for o in env.outer_extra {
-        if !(in_main && (o.require_qualifier || !o.from_main)) && name_eq(o.name, qname) && outer_has_name_mode(o, name, true) { return true }
+        if !(in_main && (o.require_qualifier || !o.from_main)) && outer_qual_matches(o, qname) && outer_has_name_mode(o, name, true) { return true }
     }
     false
 }
@@ -1326,7 +1323,7 @@ priv fn order_term_is_const(q: Query, e: ExprId, depth: u32) -> bool {
             true
         }
         .Call(c) => {
-            if c.func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid) {
+            if c.func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid | .Bm25 | .FtsBm25) {
                 return false
             }
             if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return false }
@@ -1445,7 +1442,7 @@ priv fn build_row_outer_scopes(
     let first: Option<OuterScope> = .None
     let extra: Vec<OuterScope> = []
     for si in 0..q.sources.len() {
-        let src_name: str = q.sources[si].alias ?? q.sources[si].name
+        let src_name: Option<str> = source_qualifier(q.sources[si])
         let from_main: bool = q.sources[si].is_main_table
         let track_table: Option<u32> = if track && from_main {
             match s.table_index(q.sources[si].name) {
@@ -1463,7 +1460,7 @@ priv fn build_row_outer_scopes(
         let rowid_null: bool = false
         for ci in 0..t.cols.len {
             let c = t.cols[ci]
-            if c.source.to_u64() != si { continue }
+            if c.source.to_u64() != si || c.visibility is .Internal { continue }
             if c.visibility is .Rowid {
                 has_rowid = true
                 if ci < vals.len && vals[ci] is .Int(n) {
@@ -1491,7 +1488,7 @@ priv fn build_row_outer_scopes(
             }
         }
         let scope = OuterScope {
-            name: src_name.clone(),
+            name: move src_name,
             cols: move scols,
             vals: move svals,
             rowid: srowid,
@@ -1644,7 +1641,7 @@ priv fn expr_has_nondet(q: Query, e: ExprId, depth: u32) -> bool {
             false
         }
         .Call(c) => {
-            if c.func is .Core(.Random | .RandomBlob) { return true }
+            if c.func is .Core(.Random | .RandomBlob | .Bm25) { return true }
             if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return true }
             for k in 0..c.count.to_u64() { if expr_has_nondet(q, q.args[c.first.to_u64() + k], depth + 1) { return true } }
             false
@@ -1899,26 +1896,13 @@ priv fn is_const_false(c: ExprEvalClass) -> bool { c is .LitZero | .ConstFalse |
 priv fn is_const_true(c: ExprEvalClass) -> bool { c is .ConstTrue | .ConstTrueSub }
 
 priv fn is_syntax_int(q: Query, raw: u32) -> bool {
-    let lo: u64 = 0
-    let hi: u64 = q.syntax_ints.len()
-    while lo < hi {
-        let mid: u64 = lo + ((hi - lo) >> 1u64)
-        let v: u32 = q.syntax_ints[mid]
-        if v < raw { lo = mid + 1 }
-        else if v > raw { hi = mid }
-        else { return true }
-    }
-    false
+    (try q.syntax_ints.binary_search(raw)) is .Ok
 }
 
-priv fn plain_const_class(q: Query, e: ExprId) -> Option<ExprEvalClass> {
-    if e.raw.to_u64() >= q.exprs.len() { return .None }
-    let node: ExprNode = q.exprs[e.raw]
-    if node.from_outer || node.collate is .Some ||
-        (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 ||
-        find_sub_by_target(q, e) is .Some {
-        return .None
-    }
+/// Caller must already have excluded subquery targets (`EXPR_HINT_SCALAR_SUB`,
+/// `EXPR_HINT_LIFTED_IN`, and `find_sub_by_target`).
+priv fn plain_const_class(q: Query, e: ExprId, node: ExprNode) -> Option<ExprEvalClass> {
+    if node.from_outer || node.collate is .Some { return .None }
     match node.kind {
         .Truth(false) => .Some(.ConstFalse),
         .Truth(true) => .Some(.ConstTrue),
@@ -1962,90 +1946,83 @@ priv fn apply_coll_class(c: ExprEvalClass, has_coll: bool, allow_root_coll: bool
     }
 }
 
-priv fn expr_empty_in_has_sub(q: Query, e: ExprId, coll_drops_sub: bool, depth: u32) -> bool {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+priv fn expr_empty_in_has_sub_in(q: Query, e: ExprId, coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> bool {
+    if depth >= MAX_EXPR_DEPTH { memo.hit_cap = true; return true }
+    if depth > memo.max_depth { memo.max_depth = depth }
+    if e.raw.to_u64() >= q.exprs.len() { return true }
     match q.exprs[e.raw].kind {
-        .InList(x) => is_sub_bearing(expr_eval_class(q, x.operand, false, coll_drops_sub, depth)),
+        .InList(x) => eval_slice_has_sub(q, [x.operand], coll_drops_sub, depth, mut memo),
         .SetTest(x) => {
             let .Some((base, n, visit_probe)) = set_test_children(q, x) else { return true }
-            if visit_probe && is_sub_bearing(expr_eval_class(q, x.probe, false, coll_drops_sub, depth)) { return true }
-            for k in 0..n {
-                if is_sub_bearing(expr_eval_class(q, q.args[base + k], false, coll_drops_sub, depth)) { return true }
-            }
-            false
+            (visit_probe && eval_slice_has_sub(q, [x.probe], coll_drops_sub, depth, mut memo)) ||
+                eval_args_has_sub(q, base, n, coll_drops_sub, depth, mut memo)
         }
         _ => false,
     }
 }
 
-priv fn empty_in_class(q: Query, e: ExprId, neg: bool, has_coll: bool, allow_root_coll: bool, coll_drops_sub: bool, depth: u32) -> ExprEvalClass {
-    let raw: ExprEvalClass = if !empty_in_has_ep_func(q, e) {
+priv fn empty_in_class_in(q: Query, e: ExprId, neg: bool, has_coll: bool, allow_root_coll: bool, coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> ExprEvalClass {
+    if has_coll && coll_drops_sub && !allow_root_coll { return .Pure }
+    let cache = eval_ep_cache(mut memo)
+    let raw: ExprEvalClass = if !empty_in_has_ep_func_in(q, e, cache, mut memo.ep) {
         if neg { .ConstTrue } else { .LitZero }
     } else {
-        let has_s: bool = expr_empty_in_has_sub(q, e, coll_drops_sub, depth)
-        if neg {
-            if has_s { .ConstTrueSub } else { .ConstTrue }
-        } else {
-            if has_s { .ConstFalseSub } else { .ConstFalse }
-        }
+        let has_s: bool = expr_empty_in_has_sub_in(q, e, coll_drops_sub, depth, mut memo)
+        if neg { if has_s { .ConstTrueSub } else { .ConstTrue } }
+        else { if has_s { .ConstFalseSub } else { .ConstFalse } }
     }
     apply_coll_class(raw, has_coll, allow_root_coll, coll_drops_sub)
 }
 
-priv fn expr_eval_class(q: Query, e: ExprId, allow_root_coll: bool, coll_drops_sub: bool, depth: u32) -> ExprEvalClass {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .HasSub }
+priv fn empty_in_class(q: Query, e: ExprId, neg: bool, has_coll: bool, allow_root_coll: bool, coll_drops_sub: bool, depth: u32) -> ExprEvalClass {
+    let memo = eval_memo_new()
+    empty_in_class_in(q, e, neg, has_coll, allow_root_coll, coll_drops_sub, depth, mut memo)
+}
+
+priv fn expr_eval_class_in(q: Query, e: ExprId, allow_root_coll: bool, coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> ExprEvalClass {
+    if depth >= MAX_EXPR_DEPTH { memo.hit_cap = true; return .HasSub }
+    if depth > memo.max_depth { memo.max_depth = depth }
+    if e.raw.to_u64() >= q.exprs.len() { return .HasSub }
     let node: ExprNode = q.exprs[e.raw]
     let has_coll: bool = node.collate is .Some
-    let sub_idx = find_sub_by_target(q, e)
-    if (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 || sub_idx is .Some {
+    if (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 || find_sub_by_target(q, e) is .Some {
         return if has_coll && coll_drops_sub { .Pure } else { .HasSub }
     }
-    if plain_const_class(q, e) is .Some(c) { return c }
+    if plain_const_class(q, e, node) is .Some(c) { return c }
+    if has_coll && coll_drops_sub && !allow_root_coll && !(node.kind is .SetTest(_)) { return .Pure }
+    if expr_kind_is_eval_leaf(node.kind) { return .Pure }
+    if memo.alias_depth > 0 && !allow_root_coll { return eval_cached(q, e, node, coll_drops_sub, depth, mut memo) }
+    expr_eval_class_body(q, e, node, allow_root_coll, coll_drops_sub, depth, mut memo)
+}
+
+priv fn expr_eval_class_body(q: Query, e: ExprId, node: ExprNode, allow_root_coll: bool, coll_drops_sub: bool, depth: u32, mut memo: EvalMemo) -> ExprEvalClass {
+    let has_coll: bool = node.collate is .Some
     let next: u32 = depth + 1
     match node.kind {
-        .Alias(x) => apply_coll_class(expr_eval_class(q, x, false, coll_drops_sub, next), has_coll, allow_root_coll, coll_drops_sub),
+        .Alias(x) => apply_coll_class(eval_alias(q, x, coll_drops_sub, next, mut memo), has_coll, allow_root_coll, coll_drops_sub),
         .And(a, b) => {
-            let ca = expr_eval_class(q, a, false, coll_drops_sub, next)
-            let cb = expr_eval_class(q, b, false, coll_drops_sub, next)
-            let drop_ok: bool = if ca is .LitZero { (cb is .LitZero) || !expr_has_ep_func(q, b, 0) }
-                else if cb is .LitZero { !expr_has_ep_func(q, a, 0) }
-                else { false }
+            let ca = expr_eval_class_in(q, a, false, coll_drops_sub, next, mut memo)
+            let cb = expr_eval_class_in(q, b, false, coll_drops_sub, next, mut memo)
+            let drop_ok: bool = if ca is .LitZero {
+                (cb is .LitZero) || !ep_has_func_in(q, b, 0, eval_ep_cache(mut memo), mut memo.ep)
+            } else if cb is .LitZero {
+                !ep_has_func_in(q, a, 0, eval_ep_cache(mut memo), mut memo.ep)
+            } else { false }
             apply_coll_class(combine_and_class(ca, cb, drop_ok), has_coll, allow_root_coll, coll_drops_sub)
         }
         .Or(a, b) => apply_coll_class(
-            combine_or_class(expr_eval_class(q, a, false, coll_drops_sub, next), expr_eval_class(q, b, false, coll_drops_sub, next)),
+            combine_or_class(expr_eval_class_in(q, a, false, coll_drops_sub, next, mut memo), expr_eval_class_in(q, b, false, coll_drops_sub, next, mut memo)),
             has_coll, allow_root_coll, coll_drops_sub,
         ),
-        .InList(x) if x.count == 0 => empty_in_class(q, e, x.negated, has_coll, allow_root_coll, coll_drops_sub, next),
-        .SetTest(x) => {
-            if x.kind is .RowListIn(neg, 0) {
-                return empty_in_class(q, e, neg, has_coll, allow_root_coll, coll_drops_sub, next)
-            }
-            if !is_pure_row_list_kind(x.kind) {
-                return if has_coll && coll_drops_sub { .Pure } else { .HasSub }
-            }
-            let .Some((base, n, visit_probe)) = set_test_children(q, x) else { return .HasSub }
-            let has_s: bool = visit_probe && is_sub_bearing(expr_eval_class(q, x.probe, false, coll_drops_sub, next))
-            if !has_s {
-                for k in 0..n {
-                    if is_sub_bearing(expr_eval_class(q, q.args[base + k], false, coll_drops_sub, next)) { has_s = true; break }
-                }
-            }
-            if has_s && !(has_coll && coll_drops_sub) { .HasSub } else { .Pure }
-        }
-        _ => {
-            let wm: ExprWalk = if coll_drops_sub { .HasSub } else { .HasSubRaw }
-            if expr_any_std_child(q, node.kind, wm, next, [], []) && !(has_coll && coll_drops_sub) {
-                .HasSub
-            } else {
-                .Pure
-            }
-        }
+        .InList(x) if x.count == 0 => empty_in_class_in(q, e, x.negated, has_coll, allow_root_coll, coll_drops_sub, next, mut memo),
+        .SetTest(x) => eval_set_test_class(q, e, x, has_coll, allow_root_coll, coll_drops_sub, next, mut memo),
+        _ => if (has_coll && coll_drops_sub) || !eval_std_child_has_sub(q, node.kind, coll_drops_sub, next, mut memo) { .Pure } else { .HasSub },
     }
 }
 
-priv fn expr_has_sub(q: Query, e: ExprId, depth: u32) -> bool {
-    is_sub_bearing(expr_eval_class(q, e, false, true, depth))
+priv fn expr_eval_class(q: Query, e: ExprId, allow_root_coll: bool, coll_drops_sub: bool, depth: u32) -> ExprEvalClass {
+    let memo = eval_memo_new()
+    expr_eval_class_in(q, e, allow_root_coll, coll_drops_sub, depth, mut memo)
 }
 
 /// Pin syntactically absorbed `.And`/`.Or` subtrees to `Val.Int(0|1)` in one bottom-up pass
@@ -2062,7 +2039,7 @@ priv fn pin_absorbed_consts(mut q: Query, e: ExprId, mut pinned: Vec<(u32, ExprK
         if node.kind is .Lit(_) { return if has_coll { .Pure } else { .HasSub } }
         if is_pr && !(node.kind is .SetTest(_)) { return if has_coll { .Pure } else { .HasSub } }
     }
-    if plain_const_class(q, e) is .Some(c) { return c }
+    if !is_sub_target && plain_const_class(q, e, node) is .Some(c) { return c }
     let next: u32 = depth + 1
     let res: ExprEvalClass = match node.kind {
         .Alias(x) => apply_coll_class(pin_absorbed_consts(mut q, x, mut pinned, next), has_coll, false, true),

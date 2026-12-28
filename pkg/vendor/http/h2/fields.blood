@@ -67,7 +67,10 @@ pub fn H2Message.response(status: u16, body: [u8]) -> H2Message {
 }
 
 @derive(Copy)
-priv enum H2Section { Request, Response { head_only: bool }, Trailers }
+priv enum H2Direction { Inbound, Outbound }
+
+@derive(Copy)
+priv enum H2Section { Request, Response { head_only: bool, direction: H2Direction }, Trailers }
 
 @derive(Copy)
 priv enum H2Expectation { None, Continue, Unsupported }
@@ -121,22 +124,34 @@ priv fn h2_name(name: [u8]) -> bool {
     true
 }
 
-/// Shared with pkg/grpc: exact 3 ASCII digits in 100..=599.
+/// Exact 3 ASCII digits in `100..=999`, matching HTTP/1.1 client replies.
 @inline
 @overflow(wrap)
-pub fn http.h2.parse_status_bytes(value: [u8]) -> Option<u16> {
-    if value.len() != 3u64 { return .None }
-    let d0: u8 = value[0u64] - 48u8
-    let d1: u8 = value[1u64] - 48u8
-    let d2: u8 = value[2u64] - 48u8
-    if d0 == 0u8 || d0 > 5u8 || d1 > 9u8 || d2 > 9u8 { return .None }
-    .Some((d0.to_u32() * 100u32 + d1.to_u32() * 10u32 + d2.to_u32()).to_u16())
+priv fn h2_parse_status_digits(value: [u8]) -> Option<u16> {
+    if value.len() != 3 { return .None }
+    let d0 = value[0] - 48u8
+    let d1 = value[1] - 48u8
+    let d2 = value[2] - 48u8
+    if d0 == 0 || d0 > 9 || d1 > 9 || d2 > 9 { return .None }
+    .Some((d0.to_u32() * 100 + d1.to_u32() * 10 + d2.to_u32()).to_u16())
 }
 
+/// Shared with pkg/grpc and pkg/http/h3: exact 3 ASCII digits in 100..=599.
+@inline
+pub fn http.h2.parse_status_bytes(value: [u8]) -> Option<u16> {
+    let .Some(code) = h2_parse_status_digits(value) else { return .None }
+    if code > 599 { .None } else { .Some(code) }
+}
+
+/// Parses `:status` for HTTP/2, rejecting `101`; inbound replies allow `100..=999` and
+/// outbound responses stay within `100..=599`.
 @inline(always)
-priv fn h2_status(value: [u8]) -> u16 {
-    let status: u16 = http.h2.parse_status_bytes(value) ?? 0u16
-    if status == 101u16 { 0u16 } else { status }
+priv fn h2_status(value: [u8], direction: H2Direction) -> u16 {
+    let status = match direction {
+        .Inbound => h2_parse_status_digits(value) ?? 0,
+        .Outbound => http.h2.parse_status_bytes(value) ?? 0,
+    }
+    if status == 101 { 0 } else { status }
 }
 
 @inline(always)
@@ -144,10 +159,10 @@ priv fn h2_pseudo(f: H2Field, idx: u64, kind: H2Section, mut ctl: H2Control, mut
     if kind is .Trailers { return false }
     let nb: [u8] = f.name.view_of()
     let vb: [u8] = f.value.view_of()
-    if kind is .Response { .. } {
+    if kind is .Response { direction, .. } {
         if nb.len != 7u64 || meta.status != 0u16 || std.bytes.load_u32_le(nb, 0u64) != 0x6174_733au32
             || std.bytes.load_u16_le(nb, 4u64) != 0x7574u16 || nb[6u64] != 115u8 { return false }
-        meta.status = h2_status(vb)
+        meta.status = h2_status(vb, direction)
         return meta.status != 0u16
     }
     match nb.len {
@@ -503,7 +518,7 @@ priv fn h2_meta(id: u32, fields: Vec<H2Field>, kind: H2Section, limit: u64, max_
     }
     match kind {
         .Request => if !h2_request_meta(fields, ctl, mut meta) { fail h2_error(id, .Protocol) },
-        .Response(head_only) => {
+        .Response { head_only, .. } => {
             let code = meta.status
             if code == 0 || (code < 200 && meta.length is .Some { .. }) { fail h2_error(id, .Protocol) }
             // RFC 9110 §8.6: a 204 never carries Content-Length, and a 205 only when it is zero.

@@ -115,7 +115,7 @@ test "abi.C pins every field of the nopad GPU structs with portable Clang/GCC ve
     let c = bridge_c()
     assert c.contains("_Static_assert(sizeof(GlassConfig) == 64, \"GlassConfig: size\");")
     assert c.contains("_Static_assert(_Alignof(GlassConfig) == 16, \"GlassConfig: align\");")
-    assert c.contains("    _Alignas(16) NativeGlassStyle style;\n")
+    assert c.contains("typedef struct BLOOD_ALIGN(16) GlassConfig {\n    NativeGlassStyle style;\n")
     assert c.contains("    uint8_t rim_rgba[4];\n")
     assert c.contains("_Static_assert(offsetof(GlassConfig, rim_rgba) == 60, \"GlassConfig.rim_rgba: offset\");")
     assert c.contains("#if defined(__clang__)\ntypedef float blood_f32x4 __attribute__((ext_vector_type(4)));\n#elif defined(__GNUC__)\ntypedef float blood_f32x4 __attribute__((vector_size(16)));\n")
@@ -245,11 +245,19 @@ test "a vector typedef is declared once per declaration and once per header, wit
     iso.push("#define blood_f16x2_defined\ntypedef struct { _Alignas(4) uint16_t v[2]; } blood_f16x2;\n")
     iso.push(header)
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let ink_file = std.r#test.ClangFile { name: "abi-ink.h", text: header }
+        let iso_file = std.r#test.ClangFile { name: "abi-ink-iso.c", text: iso }
         std.r#test.assert_clang_c11(
-            "abi-ink",
-            [std.r#test.ClangFile { name: "abi-ink.h", text: header }, std.r#test.ClangFile { name: "abi-ink-iso.c", text: iso }],
-            ["abi-ink.h", "abi-ink-iso.c"],
-            [],
+            "abi-ink", [ink_file.clone(), iso_file], ["abi-ink.h", "abi-ink-iso.c"], [],
+        )?
+        // Targets where Clang lacks _Float16 (including MSVC mode without __GNUC__).
+        std.r#test.assert_clang_c11(
+            "abi-ink-wasm32", [ink_file.clone()], ["abi-ink.h"],
+            ["--target=wasm32-unknown-unknown", "-ffreestanding"],
+        )?
+        std.r#test.assert_clang_c11(
+            "abi-ink-msvc-nosse2", [ink_file], ["abi-ink.h"],
+            ["--target=x86_64-pc-windows-msvc", "-mno-sse2", "-ffreestanding"],
         )?
     }
 }
@@ -289,7 +297,8 @@ test "a @repr(C, uN) enum with fields is its tag, then a union of one struct per
     let m = emitted(derive_metal(extended(9, [enum_of("Shape", shape_arms(), std.meta.Repr.CInt { int: std.meta.Scalar.U32 }, 0)], [])))
     assert m.contains("struct Shape {\n    uint tag;\n    union {\n") && m.contains("static_assert(__builtin_offsetof(Shape, payload.Bar.h) == 16, \"Shape.payload.Bar.h: offset\");")
     let wide = emitted(derive_c(extended(9, [enum_of("Wide", shape_arms(), std.meta.Repr.CInt { int: std.meta.Scalar.U8 }, 16)], [])))
-    assert wide.contains("    _Alignas(16) uint8_t tag;\n") && wide.contains("_Static_assert(sizeof(Wide) == 32, \"Wide: size\");")
+    assert wide.contains("typedef struct BLOOD_ALIGN(16) Wide {\n    uint8_t tag;\n")
+    assert wide.contains("_Static_assert(sizeof(Wide) == 32, \"Wide: size\");")
     let list = enum_of("List", [arm("Nil", []), arm("Cons", [fld("head", U32), fld("tail", 16)])], std.meta.Repr.CInt { int: std.meta.Scalar.U32 }, 0)
     assert emitted(derive_c(extended(9, [list], [std.meta.TyNode.Named { def: std.meta.Def { id: 9 }, args: [] }]))) == "!tail: variant `Cons` holds its own enum, which Blood boxes, so it has no C layout"
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } { assert_clang_header("abi-tagged", "abi-tagged.h", abi.c_header("BLOOD_ABI_TAGGED_TESTS_H", [c, wide]))? }
@@ -346,6 +355,72 @@ test "tagged bridge refuses mutually recursive cells before recursively spelling
     let s = extended(9, [a, b], [std.meta.TyNode.Named { def: std.meta.Def { id: 10 }, args: [] }, std.meta.TyNode.Named { def: std.meta.Def { id: 9 }, args: [] }])
     assert emitted(derive_c(s)).starts_with("!other: variant")
     assert emitted(derive_metal(s)).starts_with("!other: variant")
+}
+
+@repr(C, u8) @derive(Copy, abi.C, abi.Metal)
+priv enum LiveTupleMsg { Empty, Num(u32), Pair(u32, u64), Named { b_0: u16, x: u32 } }
+
+@repr(C) @derive(Copy, abi.C, abi.Metal)
+priv struct LiveTupleWrap { priv msg: LiveTupleMsg, priv tail: u16 }
+
+@derive(abi.C)
+priv fn abi_live_tuple_msg(m: LiveTupleMsg, move out_m: LiveTupleMsg) -> LiveTupleMsg {
+    let _ = m
+    out_m
+}
+
+test "abi.C and abi.Metal sanitize @repr(C, uN) tuple variant fields and keep bad names refused" {
+    let msg_probe: Option<LiveTupleMsg> = .None
+    let wrap_probe: Option<LiveTupleWrap> = .None
+    let c = abi.C.c_decl(msg_probe)
+    let m = abi.Metal.metal_decl(msg_probe)
+    let wc = abi.C.c_decl(wrap_probe)
+    let wm = abi.Metal.metal_decl(wrap_probe)
+    assert std.mem.size_of<LiveTupleMsg>() == 24
+    assert std.mem.align_of<LiveTupleMsg>() == 8
+    assert std.mem.size_of<LiveTupleWrap>() == 32
+    assert std.mem.align_of<LiveTupleWrap>() == 8
+    assert c.contains("LiveTupleMsg_Num = 1, LiveTupleMsg_Pair = 2, LiveTupleMsg_Named = 3")
+    assert c.contains("        struct {\n            uint32_t b_0;\n        } Num;\n")
+    assert c.contains(
+        "        struct {\n            uint32_t b_0;\n            uint64_t b_1;\n        } Pair;\n",
+    )
+    assert c.contains("offsetof(LiveTupleMsg, payload.Num.b_0) == 8")
+    assert c.contains("offsetof(LiveTupleMsg, payload.Pair.b_0) == 8")
+    assert c.contains("offsetof(LiveTupleMsg, payload.Pair.b_1) == 16")
+    assert c.contains("offsetof(LiveTupleMsg, payload.Named.b_0) == 8")
+    assert c.contains("sizeof(LiveTupleMsg) == 24")
+    assert m.contains(
+        "        struct {\n            uint b_0;\n            ulong b_1;\n        } Pair;\n",
+    )
+    assert m.contains("__builtin_offsetof(LiveTupleMsg, payload.Pair.b_1) == 16")
+    assert wc.contains("sizeof(LiveTupleWrap) == 32")
+    assert wm.contains("sizeof(LiveTupleWrap) == 32")
+    let fn_c = C_for_abi_live_tuple_msg()
+    let want_fn = "extern LiveTupleMsg abi_live_tuple_msg("
+    want_fn.push("const struct LiveTupleMsg *m, LiveTupleMsg out_m);\n")
+    assert fn_c == want_fn
+    let aligned_arms: Vec<std.meta.Variant> = [arm("Pair", [fld("0", U32), fld("1", U64)])]
+    let sa = extended(9, [enum_of("AlignedTuple", aligned_arms, .CInt { int: .U8 }, 0)], [])
+    sa.layouts[9].fields = [0, 16]
+    let ac = emitted(derive_c(sa))
+    assert ac.contains("_Alignas(16) uint64_t b_1;")
+    assert ac.contains("sizeof(AlignedTuple) == 48")
+    assert ac.contains("offsetof(AlignedTuple, payload.Pair.b_1) == 32")
+    let bad_lists: Vec<Vec<str>> = [["0", "b_1"], ["0", "bad name"], ["0", "0"], ["1", "2"]]
+    for names in bad_lists {
+        let fs_bad = [fld(n, U32) for n in names]
+        let sb = extended(9, [enum_of("BadTuple", [arm("V", fs_bad)], .CInt { int: .U8 }, 0)], [])
+        assert emitted(derive_c(sb)).starts_with("!${names[0]}: field name")
+    }
+    let bad_ty = enum_of("BadTupleTy", [arm("V", [fld("0", STR)])], .CInt { int: .U8 }, 0)
+    assert emitted(derive_c(extended(9, [bad_ty], []))).starts_with("!b_0: its type has no C")
+    let bad_decl = strukt("BadStruct", [fld("0", U32)], lay(.C { nopad: false }, 0, []))
+    assert emitted(derive_c(extended(9, [bad_decl], []))).starts_with("!0: field name")
+    let hdr = abi.c_header("BLOOD_ABI_TUPLE_ENUM_H", [c, wc, fn_c, ac])
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        assert_clang_header("abi-tuple-enum", "abi-tuple-enum.h", hdr)?
+    }
 }
 
 /// Helpers for building `extern service` and `@export` schemas over `gpu_decls`.
@@ -899,33 +974,51 @@ test "abi.C emits host-OS-independent blood_cnfds_t and blood_coff_t typedefs an
     let c = emitted(derive_c(extended(id_svc, base, tys)))
     let want_nfds = "#ifndef blood_cnfds_t_defined\n#define blood_cnfds_t_defined\n"
     want_nfds.push("#if defined(__linux__) && !defined(__ANDROID__)\n")
-    want_nfds.push("typedef uint64_t blood_cnfds_t;\n#else\n")
+    want_nfds.push("typedef uint64_t blood_cnfds_t;\n")
+    want_nfds.push("#elif defined(_WIN32)\n")
+    want_nfds.push("typedef unsigned long blood_cnfds_t;\n#else\n")
     want_nfds.push("typedef uint32_t blood_cnfds_t;\n#endif\n#endif\n")
     assert c.contains(want_nfds)
-    assert c.contains("#ifndef blood_coff_t_defined\n#define blood_coff_t_defined\n#ifdef _WIN32\ntypedef int32_t blood_coff_t;\n#else\ntypedef int64_t blood_coff_t;\n#endif\n#endif\n")
+    let want_off = "#ifndef blood_coff_t_defined\n#define blood_coff_t_defined\n"
+    want_off.push("#ifdef _WIN32\ntypedef long blood_coff_t;\n")
+    want_off.push("#else\ntypedef int64_t blood_coff_t;\n#endif\n#endif\n")
+    assert c.contains(want_off)
     assert c.contains("extern blood_coff_t c_poll_n(blood_cnfds_t nfds, blood_coff_t off);\n")
     let hdr = abi.c_header("BLOOD_ABI_TARGET_INTS_H", [c.clone(), c])
     assert std.text.count(hdr, "#ifndef blood_cnfds_t_defined\n") == 1
     assert std.text.count(hdr, "#if defined(__linux__) && !defined(__ANDROID__)\n") == 1
+    assert std.text.count(hdr, "#elif defined(_WIN32)\n") == 1
     assert std.text.count(hdr, "#ifndef blood_coff_t_defined\n") == 1
-    let targets: [(str, u64); 6] = [
-        ("aarch64-unknown-linux-android28", 4),
-        ("x86_64-unknown-linux-gnu", 8),
-        ("aarch64-unknown-linux-gnu", 8),
-        ("aarch64-apple-darwin", 4),
-        ("x86_64-pc-windows-msvc", 4),
-        ("wasm32-unknown-unknown", 4),
+    assert std.text.count(hdr, "#ifdef _WIN32\n") == 1
+    let targets: [(str, u64, str, u64, str); 7] = [
+        ("aarch64-unknown-linux-android28", 4, "uint32_t", 8, "int64_t"),
+        ("x86_64-unknown-linux-gnu", 8, "uint64_t", 8, "int64_t"),
+        ("aarch64-unknown-linux-gnu", 8, "uint64_t", 8, "int64_t"),
+        ("aarch64-apple-darwin", 4, "uint32_t", 8, "int64_t"),
+        ("x86_64-pc-windows-msvc", 4, "unsigned long", 4, "long"),
+        ("aarch64-pc-windows-msvc", 4, "unsigned long", 4, "long"),
+        ("wasm32-unknown-unknown", 4, "uint32_t", 8, "int64_t"),
     ]
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        for (triple, want_size) in targets {
+        for (triple, nfds_size, nfds_ty, off_size, off_ty) in targets {
             let probe = "#include \"target_ints.h\"\n"
-            probe.push("_Static_assert(sizeof(blood_cnfds_t) == ${want_size}, \"nfds size\");\n")
+            probe.push("_Static_assert(sizeof(blood_cnfds_t) == ${nfds_size}, \"nfds size\");\n")
+            probe.push("_Static_assert(sizeof(blood_coff_t) == ${off_size}, \"off size\");\n")
+            probe.push("_Static_assert(_Generic((blood_cnfds_t)0, ")
+            probe.push("${nfds_ty}: 1, default: 0), \"nfds type\");\n")
+            probe.push("_Static_assert(_Generic((blood_coff_t)0, ")
+            probe.push("${off_ty}: 1, default: 0), \"off type\");\n")
+            probe.push("_Static_assert(_Generic((blood_cnfds_t *)0, ")
+            probe.push("${nfds_ty} *: 1, default: 0), \"nfds ptr\");\n")
+            probe.push("_Static_assert(_Generic((blood_coff_t *)0, ")
+            probe.push("${off_ty} *: 1, default: 0), \"off ptr\");\n")
+            probe.push("extern ${off_ty} c_poll_n(${nfds_ty} nfds, ${off_ty} off);\n")
             let files = [
                 std.r#test.ClangFile { name: "target_ints.h", text: hdr.clone() },
                 std.r#test.ClangFile { name: "probe.c", text: probe },
             ]
             let flags = ["--target=${triple}", "-ffreestanding"]
-            std.r#test.assert_clang_c11("abi-cnfds", files, ["probe.c"], flags)?
+            std.r#test.assert_clang_c11("abi-target-ints", files, ["probe.c"], flags)?
         }
     }
 }
@@ -1016,7 +1109,10 @@ test "abi.C emits deduplicated blood_f16_abi_checked guard only for by-value f16
     base.push(hfa_svc)
     base.push(simd_svc)
 
-    let guard_block: str = "#ifndef blood_f16_abi_checked\n#define blood_f16_abi_checked 1\n#if !defined(__clang__) && !defined(__FLT16_MANT_DIG__)\n#error \"by-value blood_f16 prototypes require native _Float16 support (Clang or GCC 12+)\"\n#endif\n#endif\n"
+    let guard_block = "#ifndef blood_f16_abi_checked\n#define blood_f16_abi_checked 1\n"
+    guard_block.push("#if !defined(__FLT16_MANT_DIG__)\n")
+    guard_block.push("#error \"by-value blood_f16 prototypes require native _Float16 support ")
+    guard_block.push("(Clang or GCC 12+)\"\n#endif\n#endif\n")
 
     // Layout decls and pointer/mut/slice-only services never emit blood_f16_abi_checked.
     let c_wrap = emitted(derive_c(extended(id_wrap, base.clone(), tys.clone())))
@@ -1054,10 +1150,29 @@ test "abi.C emits deduplicated blood_f16_abi_checked guard only for by-value f16
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         std.r#test.assert_clang_c11(
             "abi-f16-guard",
-            [std.r#test.ClangFile { name: "byval.h", text: hdr_byval }, std.r#test.ClangFile { name: "ptr.h", text: hdr_ptr }],
+            [std.r#test.ClangFile { name: "byval.h", text: hdr_byval.clone() },
+                std.r#test.ClangFile { name: "ptr.h", text: hdr_ptr.clone() }],
             ["byval.h", "ptr.h"],
             [],
         )?
+        std.r#test.assert_clang_c11(
+            "abi-f16-ptr-wasm32",
+            [std.r#test.ClangFile { name: "ptr.h", text: hdr_ptr }],
+            ["ptr.h"],
+            ["--target=wasm32-unknown-unknown", "-ffreestanding"],
+        )?
+        let td = std.r#test.TempDir.with_prefix("abi-f16-byval-wasm32")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bpath = td.join("byval.h")?
+        std.sys.write_text(bpath, hdr_byval)?
+        let cmd = std.sys.command(std.r#test.find_clang())
+        for a in ["--target=wasm32-unknown-unknown", "-ffreestanding", "-x", "c", "-std=c11",
+            "-fsyntax-only", bpath] {
+            std.sys.arg(mut cmd, a)
+        }
+        let out = std.sys.Process.run_status(cmd)?
+        assert !(out.status is .Code { code: 0 })
+        assert out.stderr.contains("by-value blood_f16 prototypes require native _Float16 support")
     }
 }
 
@@ -1101,22 +1216,32 @@ test "abi.C emits a Name_Variant tag constant for every variant of a tagged unio
 }
 
 test "refuses joined enum C identifiers reserved by standard headers" {
-    let why = "!MAX: enum constant `INT8_MAX` is not a legal non-keyword C identifier"
+    let why_c = "!MAX: enum constant `INT8_MAX` is not a legal non-keyword C identifier"
+    let why_metal = "!MAX: enum constant `INT8_MAX` is not a legal non-keyword Metal identifier"
     let bad_unit: Vec<std.meta.Variant> = [arm("Ok", []), arm("MAX", [])]
     let bad_tagged: Vec<std.meta.Variant> = [arm("Ok", []), arm("MAX", [fld("v", U8)])]
 
     // Direct calls refuse the whole declaration without returning partial output for earlier variants.
     let direct_c: str = try { enum_decl("INT8", bad_unit, std.meta.Scalar.U8, Dialect.C)? } catch { std.meta.Refused { field, reason } => "!${field}: ${reason}" }
     let direct_metal: str = try { enum_decl("INT8", bad_unit, std.meta.Scalar.U8, Dialect.Metal)? } catch { std.meta.Refused { field, reason } => "!${field}: ${reason}" }
-    let direct_tagged: str = try { tagged_enum_decl("INT8", bad_tagged)? } catch { std.meta.Refused { field, reason } => "!${field}: ${reason}" }
-    assert direct_c == why && direct_metal == why && direct_tagged == why
+    let direct_tagged_c = try { tagged_enum_decl("INT8", bad_tagged, .C)? }
+        catch { std.meta.Refused { field, reason } => "!${field}: ${reason}" }
+    let direct_tagged_metal = try { tagged_enum_decl("INT8", bad_tagged, .Metal)? }
+        catch { std.meta.Refused { field, reason } => "!${field}: ${reason}" }
+    assert direct_c == why_c
+    assert direct_metal == why_metal
+    assert direct_tagged_c == why_c
+    assert direct_tagged_metal == why_metal
 
     let unit_schema = extended(9, [enum_of("INT8", bad_unit, std.meta.Repr.Int { int: std.meta.Scalar.U8 }, 0)], [])
     let unit_c_schema = extended(9, [enum_of("INT8", bad_unit, std.meta.Repr.CInt { int: std.meta.Scalar.U8 }, 0)], [])
     let tagged_schema = extended(9, [enum_of("INT8", bad_tagged, std.meta.Repr.CInt { int: std.meta.Scalar.U8 }, 0)], [])
-    assert emitted(derive_c(unit_schema)) == why && emitted(derive_metal(unit_schema)) == why
-    assert emitted(derive_c(unit_c_schema)) == why && emitted(derive_metal(unit_c_schema)) == why
-    assert emitted(derive_c(tagged_schema)) == why && emitted(derive_metal(tagged_schema)) == why
+    assert emitted(derive_c(unit_schema)) == why_c
+    assert emitted(derive_metal(unit_schema)) == why_metal
+    assert emitted(derive_c(unit_c_schema)) == why_c
+    assert emitted(derive_metal(unit_c_schema)) == why_metal
+    assert emitted(derive_c(tagged_schema)) == why_c
+    assert emitted(derive_metal(tagged_schema)) == why_metal
 }
 
 test "compiles INT8 High fieldless and tagged enum controls under clang" {
@@ -1407,9 +1532,161 @@ test "abi.C @c_symbol keeps array suffixes and refuses Ptr/MutPtr function or cl
     s.defs[id_svc].shape = std.meta.DefShape.Service { ops: [op_with_attrs("sym", csym, [], t0 + 47)], mounts: [], attrs: [], doc: "" }
     assert emitted(derive_c(s)).starts_with("!sym:")
     s.defs[id_svc].shape = std.meta.DefShape.Service { ops: [op_of("f", "c_f", [ps_of("p", t0 + 9, std.meta.Convention.Read)], 16, [], false)], mounts: [], attrs: [], doc: "" }
-    assert emitted(derive_c(s)) == "!p: pointer element cannot be an inline C array; wrap it in a `@repr(C)` struct"
+    assert emitted(derive_c(s)) == "extern void c_f(const uint32_t (*p)[4]);\n"
     s.target = mdef(id_cyc_ok2)
     assert emitted(derive_c(s)).contains("typedef struct CycOk2 {\n    blood_cfn_t cb;\n} CycOk2;\n")
+}
+
+priv fn fn_type_node(params: Vec<std.meta.Binder>, ret: u64) -> std.meta.TyNode {
+    let from = std.meta.FromClause { rows: [] }
+    .Fn { ty: std.meta.FnType { from, params: params.clone(), ret: mty(ret) } }
+}
+
+priv fn named_arg_node(def: u64, arg: u64) -> std.meta.TyNode {
+    .Named { def: mdef(def), args: [mty(arg)] }
+}
+
+priv fn c_symbol_attr(name: str) -> Vec<std.meta.Attr> {
+    let arg = std.meta.AttrArg { key: "", value: .Str { value: name.clone() } }
+    [std.meta.Attr { by: mdef(20), args: [arg] }]
+}
+
+@derive(abi.C)
+priv fn abi_live_cfn_target_ints(
+    f: std.ffi.CFn<fn(std.ffi.CSize, std.ffi.CSsize) -> std.ffi.CLong>,
+    g: std.ffi.CFn<fn(std.ffi.CULong, std.ffi.CNfds) -> std.ffi.COff>,
+) -> std.ffi.CFn<fn(std.ffi.CSize, std.ffi.CSsize) -> std.ffi.CLong> {
+    let _ = g
+    f
+}
+
+test "abi.C accepts direct target-sized C integers in CFn and @c_symbol while keeping refusals" {
+    let live = C_for_abi_live_cfn_target_ints()
+    let want_live = "extern long (*abi_live_cfn_target_ints(long (*f)(size_t a0, ptrdiff_t a1), "
+    want_live.push("blood_coff_t (*g)(unsigned long a0, blood_cnfds_t a1)))")
+    want_live.push("(size_t a0, ptrdiff_t a1);\n")
+    assert live.contains("#ifndef blood_cnfds_t_defined\n")
+    assert live.contains("#ifndef blood_coff_t_defined\n")
+    assert live.contains(want_live)
+    let r = std.meta.Convention.Read
+    let base = ffi_base_decls()
+    let id_sz: u64 = 9 + base.len()
+    let id_lg: u64 = id_sz + 1
+    let id_nf: u64 = id_sz + 2
+    let id_of: u64 = id_sz + 3
+    let id_vt: u64 = id_sz + 4
+    let id_svc: u64 = id_sz + 5
+    let tys = ffi_base_types()
+    let t0: u64 = 16 + tys.len()
+    let ti_shape = std.meta.DefShape.Struct { linear: false, fields: [priv_fld("bits", t0 + 34)] }
+    for (nm, p) in [
+        ("CSize", "std.ffi.CSize"), ("CLong", "std.ffi.CLong"),
+        ("CNfds", "std.ffi.CNfds"), ("COff", "std.ffi.COff"),
+    ] {
+        let d = path_decl(nm, p, ti_shape)
+        base.push(Decl { layout: lay(.Transparent, 0, []), ..d })
+    }
+    let cl_sz_lg = std.meta.TyNode.Closure { ty: std.meta.ClosureType {
+        params: [.View { ty: mty(t0) }], ret: mty(t0 + 1), forwards_fails: false,
+    } }
+    // 0:CSize 1:CLong 2:CNfds 3:COff 4:MutPtr<u8> 5:Ptr<CSize> 6:[CSize] 7:fn(CSize)->CLong
+    // 8:fn(CNfds)->COff 9:fn(CSize)->MutPtr<u8> 10:CFn<7> 11:CFn<8> 12:CFn<9> 13:Ptr<CFn<7>>
+    // 14:Option<CFn<7>> 15:fn(CFn<8>)->CLong 16:CFn<15> 17:fn(CFn<7>)->() 18:fn()->CLong
+    // 19..24: bad bodies (mut CSize/Handle/CFn/OptCFn, Ptr<CSize>, [CSize]); 25..30: CFn<19..24>
+    // 31:CFn<CSize> 32:CSize->CLong 33:CFn<32> 34:i64 35..37:CFn<fn(Option<CSize>)>
+    // 38..39:CFn<fn(move CSize)> 40..41:CFn<fn()->Ptr<CSize>>
+    let extra: Vec<std.meta.TyNode> = [
+        .Named { def: mdef(id_sz), args: [] }, .Named { def: mdef(id_lg), args: [] },
+        .Named { def: mdef(id_nf), args: [] }, .Named { def: mdef(id_of), args: [] },
+        named_arg_node(17, U8), named_arg_node(16, t0), .Slice { elem: mty(t0) },
+        fn_type_node([.View { ty: mty(t0) }], t0 + 1),
+        fn_type_node([.View { ty: mty(t0 + 2) }], t0 + 3),
+        fn_type_node([.View { ty: mty(t0) }], t0 + 4),
+        named_arg_node(15, t0 + 7), named_arg_node(15, t0 + 8), named_arg_node(15, t0 + 9),
+        named_arg_node(16, t0 + 10), named_arg_node(9, t0 + 10),
+        fn_type_node([.View { ty: mty(t0 + 11) }], t0 + 1), named_arg_node(15, t0 + 15),
+        fn_type_node([.View { ty: mty(t0 + 10) }], 16), fn_type_node([], t0 + 1),
+        fn_type_node([.Mut { ty: mty(t0) }], 16), fn_type_node([.Mut { ty: mty(HANDLE) }], 16),
+        fn_type_node([.Mut { ty: mty(37) }], 16), fn_type_node([.Mut { ty: mty(38) }], 16),
+        fn_type_node([.View { ty: mty(t0 + 5) }], 16),
+        fn_type_node([.View { ty: mty(t0 + 6) }], 16),
+        named_arg_node(15, t0 + 19), named_arg_node(15, t0 + 20), named_arg_node(15, t0 + 21),
+        named_arg_node(15, t0 + 22), named_arg_node(15, t0 + 23), named_arg_node(15, t0 + 24),
+        named_arg_node(15, t0), cl_sz_lg, named_arg_node(15, t0 + 32),
+        .Scalar { kind: .I64 }, named_arg_node(9, t0),
+        fn_type_node([.View { ty: mty(t0 + 35) }], 16), named_arg_node(15, t0 + 36),
+        fn_type_node([.Move { ty: mty(t0) }], 16), named_arg_node(15, t0 + 38),
+        fn_type_node([], t0 + 5), named_arg_node(15, t0 + 40),
+    ]
+    tys.append_move(move extra)
+    base.push(strukt("TiVTable", [fld("f", t0 + 11)], lay(.C { nopad: false }, 0, [])))
+    base.push(svc_decl("SymSvc", [
+        op_with_attrs("alloc", c_symbol_attr("my_alloc"), [], t0 + 12),
+        op_with_attrs("slot", c_symbol_attr("fn_slot"), [], t0 + 13),
+        op_with_attrs("poll_cb", c_symbol_attr("poll_cb"), [], t0 + 11),
+        op_of("take", "c_take", [ps_of("f", t0 + 16, r)], t0 + 14, [], false),
+        op_of("cb_cfn", "c_cb_cfn", [ps_of("cb", t0 + 17, r)], 16, [], false),
+        op_of("cl_cfn", "c_cl_cfn", [ps_of("f", t0 + 33, r)], 16, [], false),
+        op_of("mv_cfn", "c_mv_cfn", [ps_of("f", t0 + 39, r)], 16, [], false),
+    ]))
+    let s = extended(id_svc, base, tys)
+    let svc_c = emitted(derive_c(s))
+    assert svc_c.contains("extern uint8_t *my_alloc(size_t a0);\n")
+    assert svc_c.contains("extern long (*const fn_slot)(size_t a0);\n")
+    assert svc_c.contains("extern blood_coff_t poll_cb(blood_cnfds_t a0);\n")
+    let want_take = "extern long (*c_take(long (*f)(blood_coff_t (*a0)(blood_cnfds_t a0))))"
+    assert svc_c.contains("${want_take}(size_t a0);\n")
+    assert svc_c.contains("extern void c_cb_cfn(void (*cb)(long (*a0)(size_t a0)));\n")
+    assert svc_c.contains("extern void c_cl_cfn(long (*f)(size_t a0));\n")
+    assert svc_c.contains("extern void c_mv_cfn(void (*f)(size_t a0));\n")
+    s.target = mdef(id_vt)
+    let vt_c = emitted(derive_c(s))
+    assert vt_c.contains("    blood_cfn_t f;\n")
+    assert !vt_c.contains("blood_cnfds_t")
+    assert !vt_c.contains("blood_coff_t")
+    s.target = mdef(id_svc)
+    let bad: Vec<(u64, str)> = [
+        (t0 + 7, "cannot cross on C callbacks"), (t0 + 18, "cannot cross on C callbacks"),
+        (t0 + 32, "cannot cross on C callbacks"),
+        (t0 + 25, "`CFn` refuses a mutable target-sized"),
+        (t0 + 26, "`mut` handle out-parameter"), (t0 + 27, "`mut` handle out-parameter"),
+        (t0 + 28, "`mut` handle out-parameter"), (t0 + 29, "cannot sit inside"),
+        (t0 + 30, "cannot sit inside"), (t0 + 31, "cannot sit inside"),
+        (t0 + 37, "cannot sit inside"), (t0 + 41, "cannot sit inside"),
+    ]
+    for (tid, want_err) in bad {
+        let op = op_of("b", "b", [ps_of("f", tid, r)], 16, [], false)
+        s.defs[id_svc].shape = .Service { ops: [op], mounts: [], attrs: [], doc: "" }
+        assert emitted(derive_c(s)).contains(want_err)
+    }
+    let bad_sym = op_with_attrs("bs", c_symbol_attr("bad_ptr"), [], t0 + 5)
+    s.defs[id_svc].shape = .Service { ops: [bad_sym], mounts: [], attrs: [], doc: "" }
+    assert emitted(derive_c(s)).contains("cannot sit inside")
+    let hdr = abi.c_header("BLOOD_ABI_CFN_TI_H", [live, svc_c])
+    let targets: [(str, str, str); 4] = [
+        ("x86_64-unknown-linux-gnu", "int64_t", "uint64_t"),
+        ("aarch64-apple-darwin", "int64_t", "uint32_t"),
+        ("aarch64-unknown-linux-android28", "int64_t", "uint32_t"),
+        ("x86_64-pc-windows-msvc", "long", "unsigned long"),
+    ]
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        for (triple, off_ty, nfds_ty) in targets {
+            let probe = "#include \"cfn_ti.h\"\nuint8_t *(*p_alloc)(size_t) = my_alloc;\n"
+            probe.push("long (*const *p_slot)(size_t) = &fn_slot;\n${off_ty} (*p_poll)(${nfds_ty}) = poll_cb;\n")
+            probe.push("long (*(*p_live)(long (*)(size_t, ptrdiff_t), ")
+            probe.push("${off_ty} (*)(unsigned long, ${nfds_ty})))(size_t, ptrdiff_t) ")
+            probe.push("= abi_live_cfn_target_ints;\nvoid cfn_ti_use(void) ")
+            probe.push("{ (void)p_alloc; (void)p_slot; (void)p_poll; (void)p_live; }\n")
+            let files = [
+                std.r#test.ClangFile { name: "cfn_ti.h", text: hdr.clone() },
+                std.r#test.ClangFile { name: "probe.c", text: probe },
+            ]
+            let flags = [
+                "--target=${triple}", "-ffreestanding", "-Werror=incompatible-pointer-types",
+            ]
+            std.r#test.assert_clang_c11("abi-cfn-ti", files, ["probe.c"], flags)?
+        }
+    }
 }
 
 test "abi.C rejects nested Ptr/MutPtr bare fn/closure pointees and overflowing array suffixes" {
@@ -1919,7 +2196,7 @@ test "abi.C spells 16-level Ptr<CFn<fn() -> ...>> chains in one pass and refuses
     s.defs[id_svc].shape = std.meta.DefShape.Service { ops: [op_with_attrs("sym", csym, [], t16)], mounts: [], attrs: [], doc: "" }
     assert emitted(derive_c(s)) == "${pre}(*const table)${suf};\n"
     s.defs[id_svc].shape = std.meta.DefShape.Service { ops: [op_of("g", "c_g", [ps_of("p", t16, std.meta.Convention.Read)], 16, [], false)], mounts: [], attrs: [], doc: "" }
-    assert emitted(derive_c(s)).contains("extern void c_g(const blood_cfn_t *p);\n")
+    assert emitted(derive_c(s)) == "extern void c_g(${pre[7..pre.len()]}(*const *p)${suf});\n"
     s.defs[id_svc].shape = std.meta.DefShape.Service { ops: [op_of("g", "c_g", [], t17, [], false)], mounts: [], attrs: [], doc: "" }
     assert emitted(derive_c(s)).contains("type nests deeper than")
     s.defs[id_svc].shape = std.meta.DefShape.Service { ops: [op_with_attrs("sym", csym, [], t17)], mounts: [], attrs: [], doc: "" }
@@ -2533,4 +2810,167 @@ test "abi.C requires private field for handle wrappers/ffi_ctx and private varia
     assert pub_enum_why.contains("`PubEnum` is not `@repr(C)`") && pub_enum_why.contains("has no C layout")
     assert emitted(derive_c(extended(id_pub_var_priv_fld, base.clone(), tys.clone()))).contains("has no C layout")
     assert emitted(derive_c(extended(id_priv_var_pub_fld, base.clone(), tys.clone()))).contains("typedef uint64_t PrivVarPubFld;")
+}
+
+priv fn find_declare_line(ir: str, sym: str) -> Option<str> {
+    let needle = "@$sym("
+    for line in std.text.lines(ir) {
+        if line.starts_with("declare ") && line.contains(needle) { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn clang_emit_ir(triple: str, td: std.r#test.TempDir, src: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.r#test.find_clang())
+    for a in ["--target=$triple", "-ffreestanding", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O0", "-S", "-emit-llvm", "-I", td.path(), "-o", "-"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, src)
+    let out = std.sys.Process.run_status(cmd)?
+    let err = if out.status is .Code { code: 0 } { "" } else { "clang $triple failed:\n${out.stderr}" }
+    assert err == ""
+    out.stdout
+}
+
+test "abi.C spells record-level @align(N) on the struct specifier and matches AAPCS64 ABI" {
+    let padded = std.meta.Repr.C { nopad: false }
+    let tag_u8 = std.meta.Repr.CInt { int: .U8 }
+    let trans = std.meta.Repr.Transparent
+    // Def ids: 9 Pair, 10 Small, 11 TagE, 12 Hfa, 13 Field16, 14 Outer, 15 Redund, 16 RedundE,
+    // 17 Late16, 18 Mix32, 19 Wrap, 20 Wrap2, 21 WrapE, 22 WrapHfa, 23 OuterWrap, 24 PairHost.
+    let defs: Vec<Decl> = [
+        strukt("Pair", [fld("a", U64), fld("b", U64)], lay(padded, 16, [])),
+        strukt("Small", [fld("a", U8)], lay(padded, 16, [])),
+        enum_of("TagE", [arm("A", []), arm("B", [fld("x", U64)])], tag_u8, 16),
+        strukt("Hfa", fs(["a", "b", "c", "d"], F32), lay(padded, 16, [])),
+        strukt("Field16", [fld("a", U64), fld("b", U64)], lay(padded, 0, [16, 0])),
+        strukt("Outer", [fld("inner", 16)], lay(padded, 0, [])),
+        strukt("Redund", [fld("a", U8), fld("b", U64)], lay(padded, 8, [])),
+        enum_of("RedundE", [arm("A", []), arm("B", [fld("x", U64)])], tag_u8, 8),
+        strukt("Late16", [fld("a", U8), fld("b", U64)], lay(padded, 16, [0, 16])),
+        strukt("Mix32", [fld("a", U64), fld("b", U64)], lay(padded, 32, [16, 0])),
+        strukt("Wrap", [fld("inner", 16)], lay(trans, 0, [])),
+        strukt("Wrap2", [fld("inner", 19)], lay(trans, 0, [])),
+        strukt("WrapE", [fld("inner", 17)], lay(trans, 0, [])),
+        strukt("WrapHfa", [fld("inner", 18)], lay(trans, 0, [])),
+        strukt("OuterWrap", [fld("w", 19)], lay(padded, 0, [])),
+        svc_decl("PairHost", [
+            op_of("take_pair", "abi_take_pair", [ps_of("k", U64, .Read), ps_of("p", 16, .Move)], U64, [], false),
+            op_of("take_wrap", "abi_take_wrap", [ps_of("k", U64, .Read), ps_of("w", 19, .Read)], U64, [], false),
+        ]),
+    ]
+    // Type ids: 16 Pair, 17 TagE, 18 Hfa, 19 Wrap.
+    let tys: Vec<std.meta.TyNode> = [
+        .Named { def: mdef(9), args: [] },
+        .Named { def: mdef(11), args: [] },
+        .Named { def: mdef(12), args: [] },
+        .Named { def: mdef(19), args: [] },
+    ]
+    let c_pair = emitted(derive_c(extended(9, defs, tys)))
+    let c_small = emitted(derive_c(extended(10, defs, tys)))
+    let c_tag = emitted(derive_c(extended(11, defs, tys)))
+    let c_hfa = emitted(derive_c(extended(12, defs, tys)))
+    let c_f16 = emitted(derive_c(extended(13, defs, tys)))
+    let c_outer = emitted(derive_c(extended(14, defs, tys)))
+    let c_red = emitted(derive_c(extended(15, defs, tys)))
+    let c_rede = emitted(derive_c(extended(16, defs, tys)))
+    let c_late = emitted(derive_c(extended(17, defs, tys)))
+    let c_mix = emitted(derive_c(extended(18, defs, tys)))
+    let c_wrap = emitted(derive_c(extended(19, defs, tys)))
+    let c_wrap2 = emitted(derive_c(extended(20, defs, tys)))
+    let c_wrape = emitted(derive_c(extended(21, defs, tys)))
+    let c_wraph = emitted(derive_c(extended(22, defs, tys)))
+    let c_owrap = emitted(derive_c(extended(23, defs, tys)))
+    let c_svc = emitted(derive_c(extended(24, defs, tys)))
+
+    assert c_pair.contains("typedef struct BLOOD_ALIGN(16) Pair {\n    uint64_t a;\n    uint64_t b;\n} Pair;\n")
+    assert c_small.contains("typedef struct BLOOD_ALIGN(16) Small {\n    uint8_t a;\n} Small;\n")
+    assert c_tag.contains("typedef struct BLOOD_ALIGN(16) TagE {\n    uint8_t tag;\n")
+    assert c_hfa.contains("typedef struct BLOOD_ALIGN(16) Hfa {\n    float a;\n")
+    assert c_f16.contains("typedef struct Field16 {\n    _Alignas(16) uint64_t a;\n    uint64_t b;\n} Field16;\n")
+    assert c_outer.contains("typedef struct Outer {\n    Pair inner;\n} Outer;\n")
+    assert c_red.contains("typedef struct Redund {\n    uint8_t a;\n    uint64_t b;\n} Redund;\n")
+    assert c_rede.contains("typedef struct RedundE {\n    uint8_t tag;\n")
+    assert c_late.contains("typedef struct Late16 {\n    uint8_t a;\n    _Alignas(16) uint64_t b;\n} Late16;\n")
+    assert c_mix.contains("typedef struct BLOOD_ALIGN(32) Mix32 {\n    _Alignas(16) uint64_t a;\n    uint64_t b;\n} Mix32;\n")
+    assert c_wrap.starts_with("typedef Pair Wrap;\n")
+    assert c_wrap2.starts_with("typedef Wrap Wrap2;\n")
+    assert c_wrape.starts_with("typedef TagE WrapE;\n")
+    assert c_wraph.starts_with("typedef Hfa WrapHfa;\n")
+    assert c_owrap.contains("typedef struct OuterWrap {\n    Wrap w;\n} OuterWrap;\n")
+    assert c_svc.contains("extern uint64_t abi_take_pair(uint64_t k, Pair p);\n")
+    assert c_svc.contains("extern uint64_t abi_take_wrap(uint64_t k, Wrap w);\n")
+
+    // Nested lookups, wrappers, prototypes, field-aligned and redundant types emit no prelude.
+    for plain in [c_f16.clone(), c_outer.clone(), c_red.clone(), c_rede.clone(), c_late.clone(), c_wrap.clone(), c_wrap2.clone(), c_wrape.clone(), c_wraph.clone(), c_owrap.clone(), c_svc.clone()] {
+        assert !plain.contains("blood_align_defined")
+        assert !plain.contains("BLOOD_ALIGN")
+    }
+
+    // Metal and WGSL keep record-level alignment on field 0 / tag.
+    let m_pair = emitted(derive_metal(extended(9, defs, tys)))
+    assert m_pair.contains("struct Pair {\n    alignas(16) ulong a;\n")
+    assert !m_pair.contains("BLOOD_ALIGN")
+    let m_tag = emitted(derive_metal(extended(11, defs, tys)))
+    assert m_tag.contains("struct TagE {\n    alignas(16) uchar tag;\n")
+    assert !m_tag.contains("BLOOD_ALIGN")
+    let w_hfa = emitted(derive_wgsl(extended(12, defs, tys)))
+    assert w_hfa.contains("    @align(16) a: f32, // offset 0\n")
+
+    // Pin the exact macro block (must match cdylib_header's hdr_align_define after its `\n`).
+    let want_block = "#ifndef blood_align_defined\n#define blood_align_defined\n#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))\n#define BLOOD_ALIGN(blood_align_n) alignas(blood_align_n)\n#elif defined(_MSC_VER) && !defined(__clang__)\n#define BLOOD_ALIGN(blood_align_n) __declspec(align(blood_align_n))\n#elif defined(__clang__) || defined(__GNUC__)\n#define BLOOD_ALIGN(blood_align_n) __attribute__((__aligned__(blood_align_n)))\n#else\n#error \"BLOOD_ALIGN requires Clang, GCC, MSVC, or C++11+ for record-level alignment\"\n#endif\n#endif\n"
+    let hdr = abi.c_header("BLOOD_ABI_REC_ALIGN_H", [c_pair, c_small, c_tag, c_hfa, c_f16, c_outer, c_red, c_rede, c_late, c_mix, c_wrap, c_wrap2, c_wrape, c_wraph, c_owrap, c_svc])
+    assert std.text.count(hdr, "#ifndef blood_align_defined\n") == 1
+    assert hdr.contains(want_block)
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("abi-rec-align")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let hp = td.join("rec.h")?
+        let cp = td.join("caller.c")?
+        std.sys.write_text(hp, hdr)?
+        let caller = "#include \"rec.h\"\n"
+        caller.push("extern uint64_t abi_take_small(uint64_t k, Small s);\n")
+        caller.push("extern uint64_t abi_take_tag(uint64_t k, TagE e);\n")
+        caller.push("extern float abi_take_hfa(Hfa h);\n")
+        caller.push("extern uint64_t abi_take_f16(uint64_t k, Field16 f);\n")
+        caller.push("extern uint64_t abi_take_outer(uint64_t k, Outer o);\n")
+        caller.push("extern uint64_t abi_take_wrap2(uint64_t k, Wrap2 w);\n")
+        caller.push("extern uint64_t abi_take_wrape(uint64_t k, WrapE w);\n")
+        caller.push("extern float abi_take_wraph(WrapHfa w);\n")
+        caller.push("extern uint64_t abi_take_owrap(uint64_t k, OuterWrap o);\n")
+        caller.push("uint64_t call_all(Pair p, Small s, TagE e, Hfa h, Field16 f, Outer o, Wrap w, Wrap2 w2, WrapE we, WrapHfa wh, OuterWrap ow) {\n")
+        caller.push("    return abi_take_pair(1, p) + abi_take_small(1, s) + abi_take_tag(1, e)\n")
+        caller.push("        + (uint64_t)abi_take_hfa(h) + abi_take_f16(1, f) + abi_take_outer(1, o)\n")
+        caller.push("        + abi_take_wrap(1, w) + abi_take_wrap2(1, w2) + abi_take_wrape(1, we)\n")
+        caller.push("        + (uint64_t)abi_take_wraph(wh) + abi_take_owrap(1, ow);\n}\n")
+        std.sys.write_text(cp, caller)?
+        let linux_want: Vec<(str, str)> = [
+            ("abi_take_pair", ", [2 x i64])"),
+            ("abi_take_small", ", [2 x i64])"),
+            ("abi_take_tag", ", [2 x i64])"),
+            ("abi_take_wrap", ", [2 x i64])"),
+            ("abi_take_wrap2", ", [2 x i64])"),
+            ("abi_take_wrape", ", [2 x i64])"),
+            ("abi_take_hfa", "([4 x float] alignstack(8))"),
+            ("abi_take_wraph", "([4 x float] alignstack(8))"),
+            ("abi_take_f16", ", i128)"),
+            ("abi_take_outer", ", i128)"),
+            ("abi_take_owrap", ", i128)"),
+        ]
+        for triple in ["aarch64-unknown-linux-gnu", "aarch64-linux-android"] {
+            let ir = clang_emit_ir(triple, td, cp)?
+            for (sym, want) in linux_want {
+                let dl = find_declare_line(ir, sym) ?? "<missing>"
+                let got = if dl.contains(want) { want.clone() } else { "$triple $sym: $dl" }
+                assert got == want
+            }
+        }
+        let mac_ir = clang_emit_ir("arm64-apple-macosx14.0", td, cp)?
+        for sym in ["abi_take_pair", "abi_take_wrap"] {
+            let dl = find_declare_line(mac_ir, sym) ?? "<missing>"
+            let got = if dl.contains(", i128)") { ", i128)" } else { "mac $sym: $dl" }
+            assert got == ", i128)"
+        }
+    }
 }

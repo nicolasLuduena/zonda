@@ -129,11 +129,35 @@ pub fn LadderFilter.set_params(mut lf: LadderFilter, cutoff_hz: f32, resonance: 
     lf.set_params_at_sr(cutoff_hz, resonance, drive, SR_F32)
 }
 
-/// Secant gain `tanh7(x) / x` with continuous unit limit at zero, used as the pivotal predictor
-/// for the 4-stage nonlinear ZDF ladder.
+/// `tanh7(4.97)`: the saturation plateau of the scalar and 4-wide secant predictors.
+priv const TANH7_SAT: f32 = 0.9999994
+
+/// Secant gain `tanh7(x) / x` in one divide: the Pade ratio `P(x^2) / Q(x^2)` inside the
+/// clamp (exact unit limit at zero) and `TANH7_SAT / |x|` beyond it.
 @inline
 priv fn tanh7_secant(x: f32) -> f32 {
-    if x.abs() < 1.0e-5 { 1.0 } else { tanh7(x) / x }
+    let ax = x.abs()
+    if ax <= 4.97 {
+        let (p, q) = tanh7_pq(ax * ax)
+        p / q
+    } else {
+        TANH7_SAT / ax
+    }
+}
+
+/// 4-wide [[tanh7_secant]]: one packed divide for four stage secant gains, with the same clamp
+/// and `TANH7_SAT / |x|` tail (NaN lanes stay NaN).
+@inline
+priv fn tanh7_secant_x4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let lane = std.simd.f32x4.to_array(x)
+    let ax = std.simd.f32x4.from_array([lane[0].abs(), lane[1].abs(), lane[2].abs(), lane[3].abs()])
+    let lim = std.simd.f32x4.splat(4.97)
+    let xc = std.simd.f32x4.min(ax, lim)
+    let (p, q) = tanh7_pq_x4(xc * xc)
+    let under = ax <= lim
+    let num = std.simd.f32x4.select(under, p, std.simd.f32x4.splat(TANH7_SAT))
+    let den = std.simd.f32x4.select(under, q, ax)
+    num / den
 }
 
 priv fn sanitize_ladder_core_sr(sr_hz: f32) -> f32 {
@@ -218,66 +242,61 @@ pub fn LadderFilter.step(mut lf: LadderFilter, x: f32) -> f32 {
     let s3 = lf.s3
     let xin = clamp_f32(finite_f32_or_zero(x), -1.0e6, 1.0e6) * lf.drive
 
+    let gv = std.simd.f32x4.splat(g)
+    let one = std.simd.f32x4.splat(1.0)
+    let s4 = std.simd.f32x4.from_array([s0, s1, s2, s3])
+
     // Mystran pivotal predictor: linearize each stage around its current integrator state.
-    let a0 = tanh7_secant(s0)
-    let a1 = tanh7_secant(s1)
-    let a2 = tanh7_secant(s2)
-    let a3 = tanh7_secant(s3)
-    let d0 = 1.0 / (1.0 + g * a0)
-    let d1 = 1.0 / (1.0 + g * a1)
-    let d2 = 1.0 / (1.0 + g * a2)
-    let d3 = 1.0 / (1.0 + g * a3)
-    let b0 = a0 * g * d1
-    let b1 = a1 * g * d2
-    let b2 = a2 * g * d3
-    let gain = g * d0 * b0 * b1 * b2
-    let state_sum = ((s0 * d0 * b0 + s1 * d1) * b1 + s2 * d2) * b2 + s3 * d3
+    let a4 = tanh7_secant_x4(s4)
+    let d4 = one / (one + gv * a4)
+    let a = std.simd.f32x4.to_array(a4)
+    let d = std.simd.f32x4.to_array(d4)
+    let b0 = a[0] * g * d[1]
+    let b1 = a[1] * g * d[2]
+    let b2 = a[2] * g * d[3]
+    let gain = g * d[0] * b0 * b1 * b2
+    let state_sum = ((s0 * d[0] * b0 + s1 * d[1]) * b1 + s2 * d[2]) * b2 + s3 * d[3]
     let ain = tanh7_secant((xin - k * state_sum) / (1.0 + k * gain))
     let y3_p = (state_sum + gain * ain * xin) / (1.0 + k * gain * ain)
-    let y0 = (s0 + g * tanh7(xin - k * y3_p)) * d0
-    let y1 = (s1 + g * a0 * y0) * d1
-    let y2 = (s2 + g * a1 * y1) * d2
-    let y3 = (s3 + g * a2 * y2) * d3
+    let y0 = (s0 + g * tanh7(xin - k * y3_p)) * d[0]
+    let y1 = (s1 + g * a[0] * y0) * d[1]
+    let y2 = (s2 + g * a[1] * y1) * d[2]
+    let y3 = (s3 + g * a[2] * y2) * d[3]
+    let y4 = std.simd.f32x4.from_array([y0, y1, y2, y3])
 
     // Two Newton-Raphson passes on `y_i = s_i + g * (tanh7(y_{i-1}) - tanh7(y_i))`.
     for _ in 0..2 {
-        let tu = tanh7(xin - k * y3)
-        let t0 = tanh7(y0)
-        let t1 = tanh7(y1)
-        let t2 = tanh7(y2)
-        let t3 = tanh7(y3)
-        let r0 = s0 + g * (tu - t0) - y0
-        let r1 = s1 + g * (t0 - t1) - y1
-        let r2 = s2 + g * (t1 - t2) - y2
-        let r3 = s3 + g * (t2 - t3) - y3
-        let c0 = g * (1.0 - t0 * t0)
-        let c1 = g * (1.0 - t1 * t1)
-        let c2 = g * (1.0 - t2 * t2)
-        let c3 = g * (1.0 - t3 * t3)
+        let yprev = std.simd.f32x4.to_array(y4)
+        let tu = tanh7(xin - k * yprev[3])
+        let t4 = tanh7_x4(y4)
+        let c4 = gv * (one - t4 * t4)
+        let q4 = one / (one + c4)
+        let t = std.simd.f32x4.to_array(t4)
+        let tprev = std.simd.f32x4.from_array([tu, t[0], t[1], t[2]])
+        let r4 = s4 + gv * (tprev - t4) - y4
+        let c = std.simd.f32x4.to_array(c4)
+        let q = std.simd.f32x4.to_array(q4)
+        let r = std.simd.f32x4.to_array(r4)
         let ck = g * k * (1.0 - tu * tu)
-        let q0 = 1.0 / (1.0 + c0)
-        let e0 = -ck * q0
-        let f0 = r0 * q0
-        let q1 = 1.0 / (1.0 + c1)
-        let e1 = c0 * e0 * q1
-        let f1 = (r1 + c0 * f0) * q1
-        let q2 = 1.0 / (1.0 + c2)
-        let e2 = c1 * e1 * q2
-        let f2 = (r2 + c1 * f1) * q2
-        let dy3 = (r3 + c2 * f2) / (1.0 + c3 - c2 * e2)
-        y0 += f0 + e0 * dy3
-        y1 += f1 + e1 * dy3
-        y2 += f2 + e2 * dy3
-        y3 += dy3
+        let e0 = -ck * q[0]
+        let f0 = r[0] * q[0]
+        let e1 = c[0] * e0 * q[1]
+        let f1 = (r[1] + c[0] * f0) * q[1]
+        let e2 = c[1] * e1 * q[2]
+        let f2 = (r[2] + c[1] * f1) * q[2]
+        let dy3 = (r[3] + c[2] * f2) / (1.0 + c[3] - c[2] * e2)
+        let step4 = std.simd.f32x4.from_array([f0 + e0 * dy3, f1 + e1 * dy3, f2 + e2 * dy3, dy3])
+        y4 = y4 + step4
     }
 
-    lf.s0 = 2.0 * y0 - s0
-    lf.s1 = 2.0 * y1 - s1
-    lf.s2 = 2.0 * y2 - s2
-    lf.s3 = 2.0 * y3 - s3
+    let yf = std.simd.f32x4.to_array(y4)
+    lf.s0 = 2.0 * yf[0] - s0
+    lf.s1 = 2.0 * yf[1] - s1
+    lf.s2 = 2.0 * yf[2] - s2
+    lf.s3 = 2.0 * yf[3] - s3
 
     // Passband bass compensation (`1 + 0.42 * k`) keeps sub fundamental solid under resonance.
-    y3 * (1.0 + 0.42 * k) / clamp_f32(lf.drive, 1.0, 2.5)
+    yf[3] * (1.0 + 0.42 * k) / clamp_f32(lf.drive, 1.0, 2.5)
 }
 
 /// Small-signal phase (cycles) of the Ladder at `hz` with its current `g` and resonance at

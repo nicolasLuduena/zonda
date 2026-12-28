@@ -1,7 +1,7 @@
 /// `bsqlite` session `schema_edit`, `dml_statement`, and script execution.
 namespace bsqlite;
 
-priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str) -> SchemaEdit fails { Error } {
+priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str, trust: SchemaTrust) -> SchemaEdit fails { Error } {
     let p = Parser { b: sql, toks: tokenize(sql)?, params: [], pos: 0 }
     if p.word("ALTER") {
         let ad = Ddl { b: sql, at: 0 }
@@ -75,20 +75,24 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str) -> SchemaEdit fails {
         if table {
             let def = write_table_with_key(sql, cat.schema.hash_key)?
             let retained = 0u64
-            let _ = ss_check_exprs(def.table, def.checks.view_of(), mut retained)?
+            let checks = ss_check_exprs(def.table, def.checks.view_of(), mut retained)?
+            let untrusted_check = checks_have_untrusted(checks.view_of())
             let _ = ss_default_exprs(def.table, .Strict, mut retained)?
             let fi = cat.schema.fts_index(name)
             if (vi is .Some || fi is .Some) && !optional { fail Error.Sql { at: 0 } }
             let named = if ti is .Some { ti } else if vi is .Some { vi } else { fi }
             ss_create_target(name, named, ii, optional)?
             if named is .Some { return .NoChange }
-            .CreateTable(move def)
+            if trust is .Untrusted && untrusted_check { fail .Sql { at: 0 } }
+            .CreateTable { def: move def, untrusted_check }
         } else {
             p.expect("ON")?
             let owner: str = p.ident()?
             if cat.schema.fts_index(owner) is .Some { fail Error.Sql { at: 0 } }
             if fts_is_shadow(cat.schema, owner) { fail Error.Unsupported }
+            if is_schema_table(owner) { fail Error.Sql { at: 0 } }
             let .Some(oi) = cat.schema.table_index(owner) else { fail Error.NotFound }
+            if admit_prefix(owner, "sqlite_") { fail Error.Sql { at: 0 } }
             let ix = write_index(sql, cat.schema.tables[oi])?
             if vi is .Some || cat.schema.fts_index(name) is .Some { fail Error.Sql { at: 0 } }
             ss_create_target(name, ii, ti, optional)?
@@ -148,76 +152,293 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str) -> SchemaEdit fails {
     }
 }
 
-priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.sys.Fs } fails { Error } {
-    let .Some(cat) = s.catalog else { fail Error.Corrupt }
-    match edit {
-        .NoChange => return false,
-        .Delta(_) => fail Error.Corrupt,
-        .CreateTable(def) => {
-            ss_format_schema(mut s.pager)?
-            let base: u64 = cat.trees.len()
-            let make_seq: bool = def.table.autoincrement is .Some && seq_table(cat) is .None
-            let next: TreeId = if make_seq {
-                let seq_id = TreeId { raw: base.to_u32() }
-                let seq_root = ss_new_root(mut s.pager, seq_id, PAGE_LEAF_TABLE)?
-                ss_schema_row(mut s.pager, cat, "table", "sqlite_sequence", "sqlite_sequence", seq_root, "CREATE TABLE sqlite_sequence(name,seq)", mut s.work, mut s.tree)?
-                TreeId { raw: (base + 1).to_u32() }
-            } else { TreeId { raw: base.to_u32() } }
-            let ty = if def.table.without_rowid { PAGE_LEAF_INDEX } else { PAGE_LEAF_TABLE }
-            let root = ss_new_root(mut s.pager, next, ty)?
-            ss_schema_row(mut s.pager, cat, "table", def.table.name, def.table.name, root, def.table.sql, mut s.work, mut s.tree)?
-            for k in 0..def.autos.len() {
-                let id = TreeId { raw: next.raw + 1 + k.to_u32() }
-                let ix_root = ss_new_root(mut s.pager, id, PAGE_LEAF_INDEX)?
-                ss_schema_row(mut s.pager, cat, "index", def.autos[k].name, def.table.name, ix_root, "", mut s.work, mut s.tree)?
+@derive(Copy, Eq)
+priv enum StatColumn {
+    Table,
+    Index,
+}
+
+@derive(Copy)
+priv struct StatDeletePlan {
+    priv table: u64,
+    priv slot: u64,
+    priv affinity: Affinity,
+}
+
+/// Validate every present `sqlite_stat1` through `sqlite_stat4` table (including
+/// a stat table being dropped) for shape and `DELETE` foreign-key rules, and
+/// return the surviving stat tables to scan for `target`.
+priv fn plan_stat_delete(
+    cat: Catalog,
+    rules: RuleState,
+    field: StatColumn,
+    target: str,
+) -> Vec<StatDeletePlan> fails { Error } {
+    let want_col: str = match field {
+        .Table => "tbl",
+        .Index => "idx",
+    }
+    let plans: Vec<StatDeletePlan> = []
+    for stat_name in STAT_TABLES {
+        let .Some(si) = cat.schema.table_index(stat_name) else { continue }
+        if si >= cat.tables.len() { fail Error.Corrupt }
+        let st = cat.schema.tables[si]
+        let spec = cat.trees[cat.tables[si].primary.raw]
+        if !(spec.kind is .Rowids) || cat.tables[si].secondaries.len() != 0 {
+            fail Error.Unsupported
+        }
+        let .Some(ci) = st.col_index(want_col) else { fail Error.Unsupported }
+        let col = st.cols[ci]
+        if !is_plain_stat_column(col) { fail Error.Unsupported }
+        let tid = TableId { raw: si.to_u32() }
+        if rules.foreign_keys {
+            validate_event(cat, tid, .Delete, [], false)?
+        }
+        if needs_events(cat, rules, tid) { fail Error.Unsupported }
+        // Run the FK check above on the dropped stat table itself too (SQLite
+        // rejects DROP TABLE sqlite_stat* on mismatch), then skip scanning its
+        // rows because its tree is dropped with the table.
+        if field is .Table && name_eq(stat_name, target) { continue }
+        plans.push(StatDeletePlan {
+            table: si,
+            slot: col.slot.to_u64(),
+            affinity: col.affinity,
+        })
+    }
+    plans
+}
+
+/// Validate `sqlite_stat*` cleanup rules for a resolved `SchemaEdit.Drop` at
+/// prepare time and before `drop_effects` runs.
+priv fn validate_stat_drop(cat: Catalog, rules: RuleState, names: [str]) fails { Error } {
+    if names.len() == 0 { return }
+    let head = names[0]
+    let field: StatColumn = if cat.schema.table_index(head) is .Some ||
+        cat.schema.fts_index(head) is .Some {
+        .Table
+    } else if ss_index_of(cat, head) is .Some {
+        .Index
+    } else {
+        return
+    }
+    let _ = plan_stat_delete(cat, rules, field, head)?
+}
+
+priv const STAT_DELETE_BATCH: u64 = 1024
+
+/// Remove rows matching `target` (using `BINARY` collation and the column's
+/// affinity, matching SQLite DROP cleanup) from `sqlite_stat1` through
+/// `sqlite_stat4` when present, skipping the row scan only for the stat table
+/// being dropped. Matching rowids are removed in bounded batches so large
+/// statistics tables use O(1) memory.
+priv fn stat_delete(
+    mut p: Pager,
+    cat: Catalog,
+    rules: RuleState,
+    field: StatColumn,
+    target: str,
+    mut tw: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    // Validate every present stat table before deleting any cell so a shape
+    // or foreign-key error never leaves a partial sibling deletion behind.
+    let plans = plan_stat_delete(cat, rules, field, target)?
+    if plans.len() == 0 { return }
+    let want = std.bytes.of_str(target)
+    let want_val = Val.LitText { off: 0, len: want.len().to_u32() }
+    let doomed: Vec<i64> = []
+    let d = decode_new()
+    for plan in plans {
+        let spec = cat.trees[cat.tables[plan.table].primary.raw]
+        let after: Option<i64> = .None
+        loop {
+            doomed.clear()
+            let c = open_cursor(p, spec, .Current, .Asc)
+            let at = match after {
+                .None => first(mut p, spec, mut c)?,
+                .Some(last) => seek(mut p, spec, mut c, .Rowid(last), .Upper, mut d)?,
             }
+            let last_seen = 0i64
+            let more = false
+            while at is .Some(pos) {
+                let rowid = place_rowid(mut p, spec, c, pos)?
+                last_seen = rowid
+                let data = payload_at(mut p, spec, c, pos)?
+                load_payload(mut p, .Current, data, mut d.bytes)?
+                let raw = d.bytes.view_of()
+                checked_record(raw, raw.len(), mut d.left)?
+                // rec_val yields Val.Null for short records lacking `plan.slot`.
+                let v = rec_val(raw, d.left, plan.slot)?
+                let buf = Buf { row: raw, lits: want, agg: b"" }
+                if compare(v, plan.affinity, want_val, .None, .Binary, buf) is .Some(.Equal) {
+                    doomed.push(rowid)
+                    if doomed.len() == STAT_DELETE_BATCH {
+                        more = rowid < std.i64.MAX
+                        break
+                    }
+                }
+                at = advance(mut p, spec, mut c, mut d)?
+            }
+            for rowid in doomed {
+                change_cell(mut p, spec, .Remove(.Rowid(rowid)), mut tw)?
+            }
+            if !more { break }
+            after = .Some(last_seen)
+        }
+    }
+}
+
+/// Validate and remove `sqlite_stat*` rows for a resolved `SchemaEdit.Drop`
+/// before `drop_effects` runs, matching SQLite's DROP order so cascading
+/// triggers observe cleared statistics and rows they insert survive.
+priv fn delete_drop_stats(mut s: Session, names: [str]) needs { std.sys.Fs } fails { Error } {
+    if names.len() == 0 { return }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if cat.schema.table_index(names[0]) is .Some(ti) {
+        stat_delete(mut s.pager, cat, s.rules, .Table, cat.schema.tables[ti].name, mut s.tree)?
+    } else if ss_index_of(cat, names[0]) is .Some(ji) {
+        stat_delete(mut s.pager, cat, s.rules, .Index, cat.schema.indexes[ji].name, mut s.tree)?
+    } else if cat.schema.fts_index(names[0]) is .Some(fi) {
+        stat_delete(mut s.pager, cat, s.rules, .Table, cat.schema.fts[fi].name, mut s.tree)?
+        for k in 1..names.len() {
+            if cat.schema.table_index(names[k]) is .Some(sti) {
+                stat_delete(
+                    mut s.pager, cat, s.rules, .Table, cat.schema.tables[sti].name, mut s.tree,
+                )?
+            }
+        }
+    }
+}
+
+priv enum AppliedSchema {
+    Unchanged,
+    NeedsReload,
+    Ready(Catalog),
+}
+
+priv fn apply_schema_edit(
+    mut s: Session, edit: SchemaEdit,
+) -> AppliedSchema needs { std.sys.Fs } fails { Error } {
+    if s.catalog is .None { fail Error.Corrupt }
+    match edit {
+        .NoChange => .Unchanged,
+        .Delta => fail Error.Corrupt,
+        .CreateTable { def, .. } => {
+            let (make_seq, root, table_row, auto_rows) = {
+                let .Some(cat) = s.catalog else { fail Error.Corrupt }
+                ss_format_schema(mut s.pager)?
+                let base = cat.trees.len()
+                let make_seq = def.table.autoincrement is .Some && seq_table(cat) is .None
+                let next = if make_seq {
+                    let seq_id = TreeId { raw: base.to_u32() }
+                    let seq_root = ss_new_root(mut s.pager, seq_id, PAGE_LEAF_TABLE)?
+                    let _ = ss_schema_row(
+                        mut s.pager, cat, "table", "sqlite_sequence", "sqlite_sequence",
+                        seq_root, "CREATE TABLE sqlite_sequence(name,seq)", mut s.work, mut s.tree,
+                    )?
+                    TreeId { raw: (base + 1).to_u32() }
+                } else {
+                    TreeId { raw: base.to_u32() }
+                }
+                let ty = if def.table.without_rowid { PAGE_LEAF_INDEX } else { PAGE_LEAF_TABLE }
+                let root = ss_new_root(mut s.pager, next, ty)?
+                let table_row = ss_schema_row(
+                    mut s.pager, cat, "table", def.table.name, def.table.name,
+                    root, def.table.sql, mut s.work, mut s.tree,
+                )?
+                let auto_rows: Vec<(SchemaRowPos, PageId)> = []
+                for k in 0..def.autos.len() {
+                    let id = TreeId { raw: next.raw + 1 + k.to_u32() }
+                    let ix_root = ss_new_root(mut s.pager, id, PAGE_LEAF_INDEX)?
+                    let arow = ss_schema_row(
+                        mut s.pager, cat, "index", def.autos[k].name, def.table.name,
+                        ix_root, "", mut s.work, mut s.tree,
+                    )?
+                    auto_rows.push((arow, ix_root))
+                }
+                (make_seq, root, table_row, auto_rows)
+            }
+            let before_epoch = s.pager.schema_epoch
+            ss_bump_cookie(mut s.pager)?
+            // First AUTOINCREMENT table also creates sqlite_sequence; reload once for it.
+            if make_seq || header(s.pager).schema_format != 4 { return .NeedsReload }
+            let held = std.mem.replace(mut s.catalog, .None)
+            let .Some(cur) = move held else { fail Error.Corrupt }
+            if cur.epoch != before_epoch { return .NeedsReload }
+            let now = catalog_append_table(
+                s.pager, move cur, def, table_row, root, auto_rows.view_of(),
+            )?
+            .Ready(move now)
         }
         .CreateIndex(ix) => {
-            let next = TreeId { raw: cat.trees.len().to_u32() }
-            let root = ss_new_root(mut s.pager, next, PAGE_LEAF_INDEX)?
-            ss_schema_row(mut s.pager, cat, "index", ix.name, ix.table, root, ix.sql, mut s.work, mut s.tree)?
-            // Reload so the new tree has its compiled spec, then fill it.
+            let (root, row) = {
+                let .Some(cat) = s.catalog else { fail Error.Corrupt }
+                let next = TreeId { raw: cat.trees.len().to_u32() }
+                let root = ss_new_root(mut s.pager, next, PAGE_LEAF_INDEX)?
+                let row = ss_schema_row(
+                    mut s.pager, cat, "index", ix.name, ix.table,
+                    root, ix.sql, mut s.work, mut s.tree,
+                )?
+                (root, row)
+            }
+            let before_epoch = s.pager.schema_epoch
             ss_bump_cookie(mut s.pager)?
-            s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
-            let .Some(now) = s.catalog else { fail Error.Corrupt }
-            let .Some(new_ii) = ss_index_of(now, ix.name) else { fail Error.Corrupt }
-            let .Some(owner_i) = now.schema.table_index(ix.table) else { fail Error.Corrupt }
-            let tree = ss_index_tree(now, new_ii)?
+            let held = std.mem.replace(mut s.catalog, .None)
+            let (now, owner_i, tree) = match move held {
+                .Some(cur) if cur.epoch == before_epoch && header(s.pager).schema_format == 4 => {
+                    catalog_append_index(s.pager, move cur, ix, row, root)?
+                }
+                .Some | .None => {
+                    let reloaded = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+                    let .Some(new_ii) = ss_index_of(reloaded, ix.name) else { fail Error.Corrupt }
+                    let .Some(oi) = reloaded.schema.table_index(ix.table) else {
+                        fail Error.Corrupt
+                    }
+                    let tid = ss_index_tree(reloaded, new_ii)?
+                    (reloaded, oi, tid)
+                }
+            }
             ss_build_index(mut s.pager, now, owner_i, tree, mut s.work, mut s.tree)?
-            return true
+            .Ready(move now)
         }
         .CreateFts(ft) => {
-            ss_format_schema(mut s.pager)?
-            ss_schema_row(mut s.pager, cat, "table", ft.name, ft.name, PageId { raw: 0 }, ft.sql, mut s.work, mut s.tree)?
-            let base: u64 = cat.trees.len()
-            let si = 0u32
-            while si < fts_shadow_count(ft) {
-                let (sn, ssql, ty) = fts_shadow_sql(ft, si)
-                let id = TreeId { raw: base.to_u32() + si }
-                let root = ss_new_root(mut s.pager, id, ty)?
-                ss_schema_row(mut s.pager, cat, "table", sn, sn, root, ssql, mut s.work, mut s.tree)?
-                si += 1u32
+            {
+                let .Some(cat) = s.catalog else { fail Error.Corrupt }
+                ss_format_schema(mut s.pager)?
+                let _ = ss_schema_row(
+                    mut s.pager, cat, "table", ft.name, ft.name,
+                    PageId { raw: 0 }, ft.sql, mut s.work, mut s.tree,
+                )?
+                let base = cat.trees.len()
+                let si = 0u32
+                while si < fts_shadow_count(ft) {
+                    let (sn, ssql, ty) = fts_shadow_sql(ft, si)
+                    let id = TreeId { raw: base.to_u32() + si }
+                    let root = ss_new_root(mut s.pager, id, ty)?
+                    let _ = ss_schema_row(
+                        mut s.pager, cat, "table", sn, sn, root, ssql, mut s.work, mut s.tree,
+                    )?
+                    si += 1
+                }
             }
             ss_bump_cookie(mut s.pager)?
-            s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
-            let .Some(now) = s.catalog else { fail Error.Corrupt }
+            let now = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
             fts_init_rows(mut s.pager, now, ft, mut s.tree)?
-            return true
+            .Ready(move now)
         }
         .Drop(names, trees) => {
+            let .Some(cat) = s.catalog else { fail Error.Corrupt }
             if names.len() > 0 {
-                let seq_ti = cat.schema.table_index(names[0])
-                if seq_ti is .Some(ti) {
+                if cat.schema.table_index(names[0]) is .Some(ti) {
                     let t = cat.schema.tables[ti]
                     if t.autoincrement is .Some { seq_delete(mut s.pager, cat, t.name)? }
                 }
             }
             ss_drop_rows(mut s.pager, cat, names.view_of(), mut s.tree)?
             for tree in trees { ss_drop_tree(mut s.pager, cat.trees[tree.raw], mut s.tree)? }
+            ss_bump_cookie(mut s.pager)?
+            .NeedsReload
         }
     }
-    ss_bump_cookie(mut s.pager)?
-    true
 }
 
 @derive(Copy)
@@ -393,8 +614,14 @@ priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Err
     fresh_catalog(mut s)?
     prepare_names(mut s, sql)?
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
-    let edit = try { schema_edit(cat, s.layout, sql)? } catch {
+    let edit = try { schema_edit(cat, s.layout, sql, schema_trust(s.pager))? } catch {
         e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
+    }
+    // Reject mismatched sqlite_stat* foreign keys before fts_flush and
+    // begin_statement so prepare-time errors do not clear defer_foreign_keys
+    // or upgrade a deferred transaction's write lock.
+    if edit is .Drop(names, _) {
+        validate_stat_drop(cat, s.rules, names.view_of())?
     }
     run_schema_edit(mut s, edit)?
 }
@@ -403,20 +630,34 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
     fts_flush(mut s)?
     stamp_sql_clock(mut s.pager)
     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
-    let keep = !s.trusted && (edit is .CreateTable(_) || edit is .CreateIndex(_))
+    if !s.pager.trusted_schema && edit is .CreateTable { untrusted_check: true, .. } { fail .Sql { at: 0 } }
+    let keep = !s.trusted && (edit is .CreateTable || edit is .CreateIndex(_))
     let boundary = begin_statement(mut s)?
     let floor = s.pager.work.spool_top
     let changed = try {
-        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false), and CreateIndex
-        // reloads s.catalog mid-edit to build the new tree, so snapshot before apply_schema_edit.
+        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false); apply_schema_edit
+        // consumes s.catalog for incremental updates, so snapshot before it runs.
         let before: Option<Catalog> = if keep { s.catalog.clone() } else { .None }
+        if edit is .Drop(names, _) {
+            delete_drop_stats(mut s, names.view_of())?
+        }
         drop_effects(mut s, edit)?
-        if apply_schema_edit(mut s, edit)? {
+        let applied = apply_schema_edit(mut s, edit)?
+        if !(applied is .Unchanged) {
             advance_layout(mut s)?
-            let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+            let next = match move applied {
+                .Ready(cat) => cat,
+                .NeedsReload => ss_writer_catalog_with_key(mut s.pager, s.hash_key)?,
+                .Unchanged => fail Error.Corrupt,
+            }
             if keep {
                 match move before {
-                    .Some(old) => s.facts.current = preserve_classes_with_key(mut s.pager, old, next, s.facts, s.hash_key)?,
+                    .Some(old) => {
+                        let kept = preserve_classes_with_key(
+                            mut s.pager, old, next, mut s.facts, s.hash_key,
+                        )?
+                        s.facts.current = move kept
+                    }
                     .None => s.facts.current = .Unavailable,
                 }
             } else { s.facts.current = .Unavailable }

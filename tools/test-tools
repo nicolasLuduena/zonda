@@ -447,6 +447,42 @@ else
     fail "4j: an update without conflicts" "rc=$rc $out"
 fi
 
+# 4k: take_into conditionally archives pkg/{color,gpu,motion} when declared by pkg/ui/package.blood.
+git -C "$UP" checkout -qb with_ui_deps "$C1"
+cat > "$UP/pkg/ui/package.blood" <<'EOF'
+Package {
+    name: "ui"
+    deps: [
+        Dep { name: "abi" },
+        Dep { name: "color" },
+        Dep { name: "gpu" },
+        Dep { name: "motion" },
+    ]
+}
+EOF
+for d in color gpu motion; do
+    mkdir -p "$UP/pkg/$d"
+    printf 'Package { name: "%s" }\n' "$d" > "$UP/pkg/$d/package.blood"
+    printf 'const D_%s = 1\n' "$d" > "$UP/pkg/$d/lib.blood"
+done
+git_commit "$UP" "upstream adds color/gpu/motion deps to pkg/ui"
+C_DEPS=$(git -C "$UP" rev-parse HEAD)
+git -C "$UP" checkout -q main
+
+R=$TMP/r4k; S=$TMP/s4k; make_repo "$R"
+before=$(run_vb "$R" "$S" diff)
+out=$(run_vb "$R" "$S" update "$C_DEPS" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$R/vendor/blood.commit")" = "$C_DEPS" ] \
+    && [ -f "$R/vendor/blood/pkg/color/lib.blood" ] \
+    && [ -f "$R/vendor/blood/pkg/gpu/lib.blood" ] \
+    && [ -f "$R/vendor/blood/pkg/motion/lib.blood" ] \
+    && ! printf '%s\n' "$out" | grep -q 'lost\|extra' \
+    && [ "$(run_vb "$R" "$S" diff)" = "$before" ]; then
+    pass "4k: vendor-blood conditionally archives pkg/{color,gpu,motion} when pkg/ui declares them"
+else
+    fail "4k: vendor-blood conditional ui deps" "rc=$rc $out"
+fi
+
 # --- Case 5a (Fix 2): SIGTERM during rsync stops rsync immediately; rerun finish -> new, abort -> old ---
 WRAP_RSYNC=$TMP/wrap_rsync
 mkdir -p "$WRAP_RSYNC"
@@ -1369,7 +1405,7 @@ chmod +x "$out"
 EOF
 chmod +x "$B11/tools/blood"
 printf 'Workspace { members: ["pkg/*", "apps/*"] }\n' > "$B11/workspace.blood"
-printf 'VERSION=0.0.23\n' > "$B11/tools/fetch-toolchain"
+printf 'VERSION=0.0.25\n' > "$B11/tools/fetch-toolchain"
 printf 'Package { name: "zonda.acp" }\n' > "$B11/pkg/acp/package.blood"
 printf 'Package { name: "mock_acp" deps: [ Dep { name: "zonda.acp" } ] }\n' > "$B11/apps/mock_acp/package.blood"
 printf 'const V = 1\n' > "$B11/apps/mock_acp/main.blood"
@@ -1594,6 +1630,46 @@ else
     fail "11k: build-bin zonda.catalog.main" "$bad11k"
 fi
 
+# 11l: build-bin resolves color/motion to pkg/vendor/ (not vendor/blood/pkg/) and tracks vendor/blood/pkg/gpu.
+mkdir -p "$B11"/pkg/vendor/{color,motion} "$B11"/vendor/blood/pkg/{color,motion,gpu} "$B11/apps/mock_media_tool"
+for d in color motion; do
+    printf 'Package { name: "%s" }\n' "$d" > "$B11/pkg/vendor/$d/package.blood"
+    printf 'const PV_%s = 1\n' "$d" > "$B11/pkg/vendor/$d/lib.blood"
+    printf 'Package { name: "%s" }\n' "$d" > "$B11/vendor/blood/pkg/$d/package.blood"
+    printf 'const VB_%s = 1\n' "$d" > "$B11/vendor/blood/pkg/$d/lib.blood"
+done
+printf 'Package { name: "gpu" }\n' > "$B11/vendor/blood/pkg/gpu/package.blood"
+printf 'const GPU = 1\n' > "$B11/vendor/blood/pkg/gpu/gpu.blood"
+printf 'Package { name: "mock_acp" deps: [ Dep { name: "color" }, Dep { name: "motion" } ] }\n' > "$B11/apps/mock_acp/package.blood"
+printf 'Package { name: "mock_media_tool" deps: [ Dep { name: "gpu" } ] }\n' > "$B11/apps/mock_media_tool/package.blood"
+printf 'const MM = 1\n' > "$B11/apps/mock_media_tool/main.blood"
+git_commit "$B11" "add color/motion in pkg/vendor + vendor/blood and gpu in vendor/blood for 11l"
+bad11l=
+b11_new b11_run mock_acp.main -o "$TMP/b11_l1"
+[ "$rc $new" = "0 1" ] || bad11l+="acp_first: rc=$rc new=$new; "
+b11_new b11_run mock_media_tool.main -o "$TMP/b11_l2"
+[ "$rc $new" = "0 1" ] || bad11l+="mm_first: rc=$rc new=$new; "
+# Editing vendor/blood/pkg/ui must NOT invalidate mock_acp (color/motion resolve to pkg/vendor).
+echo "// vb ui edit" >> "$B11/vendor/blood/pkg/ui/linux/shell_linux.c"
+git_commit "$B11" "edit vendor/blood ui for 11l"
+b11_new b11_run mock_acp.main -o "$TMP/b11_l1"
+[ "$rc $new" = "0 0" ] || bad11l+="acp_vb_hit: rc=$rc new=$new; "
+# Editing pkg/vendor/color DOES invalidate mock_acp.
+echo "// pv color edit" >> "$B11/pkg/vendor/color/lib.blood"
+git_commit "$B11" "edit pkg/vendor/color for 11l"
+b11_new b11_run mock_acp.main -o "$TMP/b11_l1"
+[ "$rc $new" = "0 1" ] || bad11l+="acp_pv_inval: rc=$rc new=$new; "
+# Editing vendor/blood/pkg/gpu DOES invalidate mock_media_tool (which depends on gpu).
+echo "// vb gpu edit" >> "$B11/vendor/blood/pkg/gpu/gpu.blood"
+git_commit "$B11" "edit vendor/blood/pkg/gpu for 11l"
+b11_new b11_run mock_media_tool.main -o "$TMP/b11_l2"
+[ "$rc $new" = "0 1" ] || bad11l+="mm_gpu_inval: rc=$rc new=$new; "
+if [ -z "$bad11l" ]; then
+    pass "11l: build-bin resolves color/motion to pkg/vendor/ and tracks vendor/blood/pkg/gpu"
+else
+    fail "11l: build-bin pkg/vendor vs vendor/blood scope" "$bad11l"
+fi
+
 # --- Case 12: another fetch-harfbuzz.patch means another HarfBuzz ---
 H=$TMP/r12; HC=$TMP/c12
 HT=$HC/$(sed -n 's/^T=$C\///p' "$BLOOD"); mkdir -p "$H/tools" "$H/bin" "$HT"/{bin,release}
@@ -1798,7 +1874,7 @@ empty_dir = tmp / "empty_lib"
 empty_dir.mkdir()
 
 cache = tmp / "cache"
-tc = cache / "blood-0.0.23"
+tc = cache / "blood-0.0.25"
 (tc / "bin").mkdir(parents=True)
 (tc / "release").mkdir(parents=True)
 (tc / "home").mkdir(parents=True)

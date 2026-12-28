@@ -794,21 +794,38 @@ test "Window.set_theme and multi-window LiveRelayoutPool dispatch to any parked 
             assert !win_c.contains("tl_win_live_host")
             assert !win_c.contains("theme_explicit")
             assert !win_c.contains("win_system_prefers_dark")
-            assert !win_c.contains("AppsUseLightTheme")
+            // Restrict AppsUseLightTheme to blood_win_system_appearance so explicit UI_WINDOW_LIGHT and blood_ui_set_theme stay authoritative.
+            let ap_ix = win_c.find("uint32_t blood_win_system_appearance(") ?? 0
+            let ap_end = win_c.find("static bool win_cursor_in_client(") ?? 0
+            assert ap_ix > 0 && ap_end > ap_ix
+            let ap_fn: str = win_c[ap_ix..ap_end].clone()
+            assert ap_fn.contains("AppsUseLightTheme")
+            assert std.text.count(win_c, "AppsUseLightTheme") == 1u64
+            assert std.text.count(win_c, "blood_win_system_appearance") == 1u64
 
+            let dl_ix = win_c.find("static void dispatch_live_resize(WinShell *s, HostEvent ev)") ?? 0
+            let dl_end = win_c.find("static inline LRESULT def_window_proc_unborrowed(") ?? 0
+            assert dl_ix > 0 && dl_end > dl_ix
+            let dl_fn: str = win_c[dl_ix..dl_end].clone()
+            assert !dl_fn.contains("tl_win_live_host")
+            assert dl_fn.contains("BORROW_SHELL(live_s, target)")
+            assert dl_fn.contains("tl_win_live_fn(target, &ev, tl_win_live_ctx)")
+            assert dl_fn.contains("ui_shell_core_is_closing(&live_s->core)")
+            assert dl_fn.contains("push_event_shell(live_s, ev)")
+            assert dl_fn.contains("inbox_drop_resize_locked(live_s)")
+            let drop_ix = dl_fn.find("inbox_drop_resize_locked(live_s)") ?? 0
+            let live_cb_ix = dl_fn.find("tl_win_live_fn(target, &ev, tl_win_live_ctx)") ?? 0
+            assert drop_ix > 0 && live_cb_ix > drop_ix
+
+            let dpi_ix = win_c.find("case WM_DPICHANGED:") ?? 0
             let wm_ix = win_c.find("case WM_SIZE:") ?? 0
             let wm_end = win_c.find("case WM_SETTINGCHANGE:") ?? 0
-            assert wm_ix > 0 && wm_end > wm_ix
+            assert dpi_ix > 0 && wm_ix > dpi_ix && wm_end > wm_ix
+            let wm_dpi: str = win_c[dpi_ix..wm_ix].clone()
             let wm_size: str = win_c[wm_ix..wm_end].clone()
+            assert wm_dpi.contains("dispatch_live_resize(s, ev);")
+            assert wm_size.contains("dispatch_live_resize(s, ev);")
             assert !wm_size.contains("tl_win_live_host")
-            assert wm_size.contains("BORROW_SHELL(live_s, target)")
-            assert wm_size.contains("tl_win_live_fn(target, &ev, tl_win_live_ctx)")
-            assert wm_size.contains("ui_shell_core_is_closing(&live_s->core)")
-            assert wm_size.contains("push_event_shell(live_s, ev)")
-            assert wm_size.contains("inbox_drop_resize_locked(live_s)")
-            let drop_ix = wm_size.find("inbox_drop_resize_locked(live_s)") ?? 0
-            let live_cb_ix = wm_size.find("tl_win_live_fn(target, &ev, tl_win_live_ctx)") ?? 0
-            assert drop_ix > 0 && live_cb_ix > drop_ix
 
             let ip_ix = win_c.find("static void inbox_drop_resize_locked(WinShell *s)") ?? 0
             let ip_end = win_c.find("static bool push_event_shell(") ?? 0
@@ -1618,7 +1635,7 @@ priv fn shell_fix_app_on(mut s: ShellFixApp, move msg: ShellFixMsg, move cmds: u
         .ArmQuit => cmds.after(std.time.millis(50), .Quit)
         .ArmPing => {
             cmds.after(std.time.millis(100), .Ping)
-            cmds.animate(ui.key("root").child("lbl"), .Alpha, 0.2, ui.motion.REFLOW)
+            cmds.animate(ui.key("root").child("lbl"), .Alpha, 0.2, motion.REFLOW)
         }
     }
     cmds
@@ -2361,8 +2378,8 @@ test "blood_ui_wait caps waits, guards live callbacks, and Runner.next waits on 
         // Linux (UI_LINUX_HAS_SHELL): caps at 2000 ms, guards live callbacks, polls; stub is a no-op.
         assert lin_c.contains("void blood_ui_wait(uint64_t wait_ms) {\n    if (wait_ms == 0uLL || tl_linux_in_live_cb) return;\n    int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;\n    (void)poll(NULL, 0, timeout);\n}")
         assert lin_c.contains("void blood_ui_wait(uint64_t wait_ms) { (void)wait_ms; }")
-        // Windows: caps at 2000 ms, guards live callbacks, waits with QS_ALLINPUT + pump.
-        assert win_c.contains("void blood_ui_wait(uint64_t wait_ms) {\n    if (wait_ms == 0uLL || tl_win_in_live_cb) return;\n    DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;\n    (void)MsgWaitForMultipleObjectsEx(0u, NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);\n    pump_win_messages();\n}")
+        // Windows: caps at 2000 ms, guards live callbacks/pending inboxes, waits on global wake + QS_ALLINPUT + pump.
+        assert win_c.contains("void blood_ui_wait(uint64_t wait_ms) {\n    if (wait_ms == 0uLL || tl_win_in_live_cb || any_live_inbox_pending() ||\n        ui_host_table_for_each(&g_shells, match_scripted_headless, NULL)) {\n        return;\n    }\n    DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;\n    HANDLE gw = win_global_wake_event();\n    (void)MsgWaitForMultipleObjectsEx(\n        gw ? 1u : 0u, gw ? &gw : NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE\n    );\n    pump_win_messages();\n}")
         // Runner.next zero-window wait wiring.
         assert runner_b.contains("} else if !r.headless && wait_ms > 0u64 {\n        ui.WindowHost.wait(wait_ms)\n    }")
         assert runner_b.contains("while `Runner.open_headless` returns without waiting.")

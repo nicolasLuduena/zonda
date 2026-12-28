@@ -1,6 +1,6 @@
 # Zonda
 
-Local-first, non-destructive creative studio in Blood (`0.0.23`): `pkg/time`, `pkg/doc`, `pkg/proto`, `pkg/engine`, `apps/render`, `apps/zondad`, `apps/zonda_cli`, and `apps/zonda_ui` (Fluent BCP-47 i18n, Plugins, Skills, ACP).
+Local-first, non-destructive creative studio in Blood (`0.0.25`): `pkg/time`, `pkg/doc`, `pkg/proto`, `pkg/engine`, `apps/render`, `apps/zondad`, `apps/zonda_cli`, and `apps/zonda_ui` (Fluent BCP-47 i18n, Plugins, Skills, ACP).
 
 Layer order (`docs/adr/0001-crate-dag-and-boundaries.md`), lowest first: `time` → `doc` → `proto` → `engine`, `render`, `media`, `plugin` → `acp` → `daemon` → `UI`. The UI reaches the engine only through `zondad`.
 
@@ -20,11 +20,11 @@ Blood loads the entire workspace even for one package, so run from the smallest 
 | `.` | Everything: `apps/` (window, daemon, CLI) and C-calling packages | `tools/build-bin APP.main -o out/APP`, `tools/heavy tools/blood test apps/APP` (path form avoids clashes like `probe`; bare `test` runs 1,300+ `ui` tests) |
 | `vendor/blood/` | Upstream `ui` + Linux host patch | `../../tools/heavy ../../tools/blood test pkg/ui` |
 
-`tools/blood` is the pinned `0.0.23` toolchain (fetches toolchain, `wgpu-native`, HarfBuzz into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`). Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood.
+`tools/blood` is the pinned `0.0.25` toolchain (fetches toolchain, `wgpu-native`, HarfBuzz into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`). Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood.
 
 Live tests in `pkg/acp/acceptance_client_tests.blood` require `tools/build-bin mock_acp.main -o out/zonda-mock-acp` (`out/` or absolute `ZONDA_MOCK_ACP_BIN`); `apps/zonda_ui` live tests also need `zondad` and `zonda-mock-media-tool` (`docs/agents/verification.md`). The daemon searches only beside itself and on `PATH`.
 
-Blood `0.0.23` tracks freshness via `StatCacheV3`, not `git`; uncommitted files only cause `tools/build-bin` to bypass its clean-tree binary cache and `tools/warm-store` to miss dirty edits (Windows disables `StatCacheV3`).
+Blood `0.0.25` tracks freshness via `StatCacheV3`, not `git`; uncommitted files only cause `tools/build-bin` to bypass its clean-tree binary cache and `tools/warm-store` to miss dirty edits (Windows disables `StatCacheV3`).
 
 Build stores live outside the checkout at `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/stores/<workspace>/.blood`. Concurrent builds in one workspace end the first with `superseded by a newer owner`. A new checkout's first build clones the nearest clean store via `tools/warm-store` (~1 s via reflink) and prunes deleted checkouts; set `BLOOD_DB` outside the checkout to start empty.
 

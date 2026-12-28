@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Cross-platform wrapper for the pinned Blood 0.0.23 toolchain.
+"""Cross-platform wrapper for the pinned Blood 0.0.25 toolchain.
 
 Everything downloaded or built by this wrapper lives under $ZONDA_BLOOD_CACHE
 (default ~/.cache/zonda), shared across worktrees:
-  - Blood 0.0.23 release archives (Linux x86_64/arm64, macOS arm64, Windows x86_64)
+  - Blood 0.0.25 release archives (Linux x86_64/arm64, macOS arm64, Windows x86_64)
   - wgpu-native v29.0.1.1 static library (non-pure runs only)
   - Patched HarfBuzz 13.0.0 static library (non-pure runs only)
   - Per-workspace Blood build stores ($ZONDA_BLOOD_CACHE/stores/...)
@@ -34,7 +34,7 @@ import zipfile
 from pathlib import Path
 from typing import Iterator
 
-BLOOD_VERSION = "0.0.23"
+BLOOD_VERSION = "0.0.25"
 MIN_CLANG_FULL = 19
 MIN_CLANG_PURE = 16
 
@@ -42,25 +42,25 @@ BLOOD_RELEASE_BASE = f"https://github.com/anomalyco/blood/releases/download/v{BL
 BLOOD_ARCHIVES = {
     ("linux", "x86_64"): {
         "filename": f"blood-{BLOOD_VERSION}-linux-x86_64.tar.gz",
-        "sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a",
+        "sha256": "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84",
         "format": "tar.gz",
         "bin_rel": "blood",
     },
     ("linux", "arm64"): {
         "filename": f"blood-{BLOOD_VERSION}-linux-arm64.tar.gz",
-        "sha256": "d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e",
+        "sha256": "68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249",
         "format": "tar.gz",
         "bin_rel": "blood",
     },
     ("macos", "arm64"): {
         "filename": f"blood-{BLOOD_VERSION}-macos-arm64.tar.gz",
-        "sha256": "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355",
+        "sha256": "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566",
         "format": "tar.gz",
         "bin_rel": "blood",
     },
     ("windows", "x86_64"): {
         "filename": f"blood-{BLOOD_VERSION}-windows-x86_64.zip",
-        "sha256": "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc",
+        "sha256": "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914",
         "format": "zip",
         "bin_rel": "bin/blood.exe",
     },
@@ -1395,7 +1395,7 @@ def configure_blood_env(
             env["BLOOD_RELEASE_CC"] = "clang"
 
     # Do not force BLOOD_CC on Linux or macOS (preserve any caller override): exporting BLOOD_CC
-    # disables Blood 0.0.23's in-process libLLVM backend, while $T/bin is first on PATH so Blood
+    # disables Blood's in-process libLLVM backend, while $T/bin is first on PATH so Blood
     # resolves clang (and the macOS FFmpeg wrapper) and ld.lld cleanly.
     if os_name == "linux":
         env["CC"] = str(toolchain_dir / "bin" / "clang")

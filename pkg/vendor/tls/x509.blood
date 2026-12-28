@@ -269,18 +269,41 @@ priv fn x509_next_is(r: DerReader, der: [u8], tag: u8) -> bool {
     if r.peek(der) is .Some(next) { next == tag } else { false }
 }
 
-/// Reads all of one certificate (§4.1), then judges it in `Cert.parse`'s order, taking a SHA-1
-/// signature only when `role` is `X509Role.Anchor`. What is not DER or not the grammar fails
-/// `BadDer` wherever it sits, so a certificate refused for anything else was well formed
-/// throughout, its subject included.
-priv fn x509_read(der: [u8], role: X509Role) -> X509Read fails { BadDer } {
+/// Opens a strict DER `Certificate` outer `SEQUENCE` with no trailing bytes and consumes the
+/// `TBSCertificate` `SEQUENCE` TLV (RFC 5280 §4.1), returning the cursor positioned at
+/// `signatureAlgorithm` and the `TBSCertificate` item.
+priv fn x509_open_cert(der: [u8]) -> (DerReader, DerItem) fails { BadDer } {
     // A `DerReader` counts in 32 bits.
-    if der.len > 0xffffffff { fail BadDer { at: 0 } }
+    if der.len() > 0xffffffff { fail BadDer { at: 0 } }
     let top: DerReader = DerReader.new(der)
     let whole: DerItem = top.expect(der, DER_SEQUENCE)?
     top.finish()?
     let outer: DerReader = top.enter(whole)?
     let tbs_item: DerItem = outer.expect(der, DER_SEQUENCE)?
+    (outer, tbs_item)
+}
+
+/// Returns the `TBSCertificate` TLV span when `der` has the strict DER outer envelope of an X.509
+/// `Certificate` (`SEQUENCE { SEQUENCE, SEQUENCE, BIT STRING }`, no trailing bytes, RFC 5280 §4.1),
+/// without decoding the `TBSCertificate`, algorithm, or signature contents.
+priv fn x509_tbs_span(der: [u8]) -> Option<std.bytes.Span> {
+    try {
+        let (outer, tbs_item) = x509_open_cert(der)?
+        let _alg = outer.expect(der, DER_SEQUENCE)?
+        let _sig = outer.expect(der, DER_BIT_STRING)?
+        outer.finish()?
+        .Some(tbs_item.whole)
+    } catch {
+        BadDer { .. } => .None
+    }
+}
+
+/// Reads all of one certificate (§4.1), then judges it in `Cert.parse`'s order, taking a SHA-1
+/// signature only when `role` is `X509Role.Anchor`. What is not DER or not the grammar fails
+/// `BadDer` wherever it sits, so a certificate refused for anything else was well formed
+/// throughout, its subject included.
+priv fn x509_read(der: [u8], role: X509Role) -> X509Read fails { BadDer } {
+    let (outer, tbs_item) = x509_open_cert(der)?
     let outer_alg: X509SigAlg = x509_read_sig_alg(mut outer, der)?
     let sig_item: DerItem = outer.expect(der, DER_BIT_STRING)?
     let sig: DerBits = der_bits(der, sig_item)?

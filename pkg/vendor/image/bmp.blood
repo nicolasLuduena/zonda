@@ -63,6 +63,10 @@ priv fn bmp_read_palette(data: [u8], dib: u32, bits: u32, colors_used: u32, star
     (palette, entries)
 }
 
+priv fn bmp_row_stride(w: u32, bits: u32) -> u64 {
+    (w.to_u64() * bits.to_u64() + 31) / 32 * 4
+}
+
 priv fn bmp_decode_rle(
     data: [u8],
     w: u32,
@@ -74,6 +78,8 @@ priv fn bmp_decode_rle(
 ) -> Vec<u8> fails { Error } {
     require(data, pixel_offset, 2)?
     let wu = w.to_u64()
+    let stride = bmp_row_stride(w, bits)
+    let row_limit = (if bits == 4 { stride * 2 } else { stride }).to_u32()
     let total_bytes = wu * h.to_u64() * 4u64
     let pixels: Vec<u8> = Vec.filled(total_bytes, 0)
     let dst: [u8] = pixels.view_of_mut()
@@ -97,25 +103,39 @@ priv fn bmp_decode_rle(
         let op = data[at + 1]
         at += 2
         if control > 0 {
-            if control.to_u32() > w - x { fail Error.Malformed }
-            let row_base = ((h - 1u32 - row).to_u64() * wu + x.to_u64()) * 4u64
-            let cnt = control.to_u64()
-            let (c0, c1) = if bits == 4 {
-                (lut[(op >> 4u8).to_u64()], lut[(op & 15u8).to_u64()])
-            } else {
-                let c = lut[op.to_u64()]
-                (c, c)
+            let count = control.to_u32()
+            if count > row_limit - x { fail Error.Malformed }
+            let visible = if x < w { if count < w - x { count } else { w - x } } else { 0 }
+            if visible < count {
+                if bits == 4 {
+                    for i in visible..count {
+                        let nibble = if (i & 1) == 0 { op >> 4 } else { op & 15 }
+                        if nibble != 0 { fail Error.Malformed }
+                    }
+                } else if op != 0 {
+                    fail Error.Malformed
+                }
             }
-            let pair = c0.to_u64() | (c1.to_u64() << 32u64)
-            let i: u64 = 0
-            while i + 2u64 <= cnt {
-                std.bytes.store_u64_le_slice(mut dst, row_base + i * 4u64, pair)
-                i += 2u64
+            if visible > 0 {
+                let row_base = ((h - 1 - row).to_u64() * wu + x.to_u64()) * 4
+                let cnt = visible.to_u64()
+                let (c0, c1) = if bits == 4 {
+                    (lut[(op >> 4).to_u64()], lut[(op & 15).to_u64()])
+                } else {
+                    let c = lut[op.to_u64()]
+                    (c, c)
+                }
+                let pair = c0.to_u64() | (c1.to_u64() << 32)
+                let i: u64 = 0
+                while i + 2 <= cnt {
+                    std.bytes.store_u64_le_slice(mut dst, row_base + i * 4, pair)
+                    i += 2
+                }
+                if i < cnt {
+                    std.bytes.store_u32_le_slice(mut dst, row_base + i * 4, c0)
+                }
             }
-            if i < cnt {
-                std.bytes.store_u32_le_slice(mut dst, row_base + i * 4u64, c0)
-            }
-            x += control.to_u32()
+            x += count
             continue
         }
         if op == 0 {
@@ -129,31 +149,50 @@ priv fn bmp_decode_rle(
             let dx = data[at].to_u32()
             let dy = data[at + 1].to_u32()
             at += 2
-            if dx > w - x || dy >= h - row { fail Error.Malformed }
+            if x > w || dx > w - x || dy >= h - row { fail Error.Malformed }
             x += dx
             row += dy
             continue
         }
         let count = op.to_u32()
-        if count > w - x { fail Error.Malformed }
+        if count > row_limit - x { fail Error.Malformed }
         let raw_bytes = if bits == 4 { (count + 1) / 2 } else { count }
         let padded = raw_bytes + raw_bytes % 2
         require(data, at, padded.to_u64())?
-        let row_base = ((h - 1u32 - row).to_u64() * wu + x.to_u64()) * 4u64
-        let cnt = count.to_u64()
-        if bits == 4 {
-            let pairs = cnt / 2u64
-            for p in 0u64..pairs {
-                let byte = data[at + p]
-                let pair = lut[(byte >> 4u8).to_u64()].to_u64() | (lut[(byte & 15u8).to_u64()].to_u64() << 32u64)
-                std.bytes.store_u64_le_slice(mut dst, row_base + p * 8u64, pair)
+        let visible = if x < w { if count < w - x { count } else { w - x } } else { 0 }
+        if visible < count {
+            if bits == 4 {
+                for i in visible..count {
+                    let byte = data[at + (i / 2).to_u64()]
+                    let nibble = if (i & 1) == 0 { byte >> 4 } else { byte & 15 }
+                    if nibble != 0 { fail Error.Malformed }
+                }
+            } else {
+                for i in visible..count {
+                    if data[at + i.to_u64()] != 0 { fail Error.Malformed }
+                }
             }
-            if (cnt & 1u64) != 0u64 {
-                std.bytes.store_u32_le_slice(mut dst, row_base + pairs * 8u64, lut[(data[at + pairs] >> 4u8).to_u64()])
-            }
-        } else {
-            for i in 0u64..cnt {
-                std.bytes.store_u32_le_slice(mut dst, row_base + i * 4u64, lut[data[at + i].to_u64()])
+        }
+        if visible > 0 {
+            let row_base = ((h - 1 - row).to_u64() * wu + x.to_u64()) * 4
+            let cnt = visible.to_u64()
+            if bits == 4 {
+                let pairs = cnt / 2
+                for p in 0..pairs {
+                    let byte = data[at + p]
+                    let lo = lut[(byte >> 4).to_u64()].to_u64()
+                    let hi = lut[(byte & 15).to_u64()].to_u64()
+                    std.bytes.store_u64_le_slice(mut dst, row_base + p * 8, lo | (hi << 32))
+                }
+                if (cnt & 1) != 0 {
+                    let tail = lut[(data[at + pairs] >> 4).to_u64()]
+                    std.bytes.store_u32_le_slice(mut dst, row_base + pairs * 8, tail)
+                }
+            } else {
+                for i in 0..cnt {
+                    let color = lut[data[at + i].to_u64()]
+                    std.bytes.store_u32_le_slice(mut dst, row_base + i * 4, color)
+                }
             }
         }
         at += padded.to_u64()
@@ -207,7 +246,7 @@ priv fn bmp_decode(data: [u8], header: Header, caps: Caps) -> Image fails { Erro
             return Image { w, h, pixels: move pixels }
         }
         if compression != 0 { fail Error.Unsupported }
-        let stride = (w.to_u64() * bits.to_u64() + 31) / 32 * 4
+        let stride = bmp_row_stride(w, bits)
         require(data, pixel_offset, stride * h.to_u64())?
         let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
         let lut = bmp_palette_lut(palette, entries)
@@ -248,7 +287,7 @@ priv fn bmp_decode(data: [u8], header: Header, caps: Caps) -> Image fails { Erro
         return Image { w, h, pixels: move pixels }
     }
     if compression != 0 && (compression != 3 || (bits != 16 && bits != 32)) { fail Error.Unsupported }
-    let stride = (w.to_u64() * bits.to_u64() + 31) / 32 * 4
+    let stride = bmp_row_stride(w, bits)
     require(data, pixel_offset, stride * h.to_u64())?
     let fields = if compression == 3 {
         let alpha_mask = if dib >= 56 { le32(data, 66) } else { 0 }

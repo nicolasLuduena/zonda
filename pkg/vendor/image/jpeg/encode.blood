@@ -65,55 +65,32 @@ pub fn scaled_quant(base: [u16; 64], quality: u32) -> [u16; 64] {
     out
 }
 
+/// Convert one RGB pixel to rounded ITU-T T.871 YCbCr via `rgba8_to_ycc_420`.
 @inline(always)
 priv fn rgb_ycc_direct(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
-    let rf = r.to_u32().to_f32()
-    let gf = g.to_u32().to_f32()
-    let bf = b.to_u32().to_f32()
-    let y = (76.245f32 / 255.0f32) * rf + (149.685f32 / 255.0f32) * gf + (29.07f32 / 255.0f32) * bf
-    let cb = (-43.0185f32 / 255.0f32) * rf + (-84.4815f32 / 255.0f32) * gf + (127.5f32 / 255.0f32) * bf + 128.0f32
-    let cr = (127.5f32 / 255.0f32) * rf + (-106.7685f32 / 255.0f32) * gf + (-20.7315f32 / 255.0f32) * bf + 128.0f32
-    (y.to_u8(), cb.to_u8(), cr.to_u8())
+    let packed = r.to_i32() | (g.to_i32() << 8) | (b.to_i32() << 16)
+    let (y16, cb, cr) = rgba8_to_ycc_420(lanes8(packed))
+    let y = (y16.to_array()[0].to_i32() + 128).to_u8()
+    let u = (cb.to_array()[0] + 128).to_u8()
+    let v = (cr.to_array()[0] + 128).to_u8()
+    (y, u, v)
 }
 
+/// Interior 8x8 4:4:4 tile; shares `rgba8_to_ycc_420` with `rgb_ycc_direct` and 4:2:0.
 @inline(always)
 @overflow(wrap)
-priv fn u8_lanes_to_f32(v: simd<i32, 8>) -> simd<f32, 8> {
-    let a = v.to_array()
-    std.simd.f32x8.from_array([
-        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
-        a[4].to_f32(), a[5].to_f32(), a[6].to_f32(), a[7].to_f32(),
-    ])
-}
-
-/// Truncate non-negative `f32x8` in `[0.0, 255.0]` toward zero and center by -128.
-@inline(always)
-@overflow(wrap)
-priv fn f32_lanes_to_centered(v: simd<f32, 8>) -> simd<i32, 8> {
-    let magic = std.simd.f32x8.splat(8388608.0f32); let sum = v + magic; let buf = [0u8; 32]
-    std.simd.f32x8.store(sum, mut buf, 0)
-    std.simd.i32x8.load(buf, 0) - lanes8(0x4b00_0080) - std.simd.i32x8.select((sum - magic) > v, lanes8(1), lanes8(0))
-}
-
-/// Interior 8x8 4:4:4 tile in f32x8; exact IEEE-754 match to `rgb_ycc_direct`.
-@inline(always)
-@overflow(wrap)
-priv fn tile_444_interior(pixels: [u8], stride: u64, base: u64, mut y_block: [i32; 64], mut cb_block: [i32; 64], mut cr_block: [i32; 64]) {
+priv fn tile_444_interior(pixels: [u8], stride: u64, base: u64,
+    mut y_block: [i32; 64], mut cb_block: [i32; 64], mut cr_block: [i32; 64]) {
     if stride > 1_000_000_000u64 { return }
     let span = stride * 7u64 + 32u64
     if span > pixels.len() || base > pixels.len() - span { return }
     let ps: [u8] = pixels[base..base + span]
-    let yr = std.simd.f32x8.splat(76.245f32 / 255.0f32); let yg = std.simd.f32x8.splat(149.685f32 / 255.0f32); let yb = std.simd.f32x8.splat(29.07f32 / 255.0f32)
-    let cbr = std.simd.f32x8.splat(-43.0185f32 / 255.0f32); let cbg = std.simd.f32x8.splat(-84.4815f32 / 255.0f32); let half = std.simd.f32x8.splat(127.5f32 / 255.0f32)
-    let crg = std.simd.f32x8.splat(-106.7685f32 / 255.0f32); let crb = std.simd.f32x8.splat(-20.7315f32 / 255.0f32)
-    let c128 = std.simd.f32x8.splat(128.0f32); let c255 = std.simd.f32x8.splat(255.0f32); let mask = lanes8(255)
     for y in 0..8u64 {
-        let rgba = std.simd.i32x8.load(ps, y * stride)
-        let r = u8_lanes_to_f32(rgba & mask); let g = u8_lanes_to_f32((rgba >> lanes8(8)) & mask); let b = u8_lanes_to_f32((rgba >> lanes8(16)) & mask)
+        let (y16, cb, cr) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, y * stride))
         let off = y * 8
-        std.simd.i32x8.store_slice(f32_lanes_to_centered(((yr * r) + (yg * g)) + (yb * b)), mut y_block, off)
-        std.simd.i32x8.store_slice(f32_lanes_to_centered(std.simd.f32x8.min((((cbr * r) + (cbg * g)) + (half * b)) + c128, c255)), mut cb_block, off)
-        std.simd.i32x8.store_slice(f32_lanes_to_centered(std.simd.f32x8.min((((half * r) + (crg * g)) + (crb * b)) + c128, c255)), mut cr_block, off)
+        std.simd.i32x8.store_slice(std.simd.i32x8.widen_i16(y16), mut y_block, off)
+        std.simd.i32x8.store_slice(cb, mut cb_block, off)
+        std.simd.i32x8.store_slice(cr, mut cr_block, off)
     }
 }
 
