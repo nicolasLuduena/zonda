@@ -4048,6 +4048,7 @@ bool ui_gpu_upload_external_premul(
     uint32_t tight = w * 4u;
     uint32_t rb = row_bytes >= tight ? row_bytes : tight;
     if ((uint64_t)rb * (uint64_t)(h - 1u) + (uint64_t)tight > pixels_len) return false;
+    if (!check_device_ok(g)) return false;
     uint32_t pitch = 0u, si = 0u;
     uint8_t *dst = prepare_external_staging(g, slot, w, h, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, &pitch, &si);
     if (!dst) return false;
@@ -4075,6 +4076,7 @@ bool ui_gpu_upload_external_yuv420(
         strides[0] < w || strides[1] < cw || strides[2] < cw) {
         return false;
     }
+    if (!check_device_ok(g)) return false;
     uint32_t pitch = 0u, si = 0u;
     uint8_t *dst = prepare_external_staging(g, slot, w, h, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, &pitch, &si);
     if (!dst) return false;

@@ -209,6 +209,23 @@ class RatchetDiffUnitTests(unittest.TestCase):
         self.assertEqual(resolved2, 1)
         self.assertEqual(regs2[0].def_name, "zonda.acp.AcpSession.other")
 
+        # Same def_name + rule + severity but different message must NOT inherit spanless credit.
+        head_diff_msg = [
+            _finding(
+                "unused_needs",
+                "advice",
+                "pkg/acp/client.blood",
+                "zonda.acp.AcpSession.launch",
+                209,
+                1,
+                "unused fs",
+            )
+        ]
+        added3, resolved3, regs3 = rl.diff_findings(base, head_diff_msg)
+        self.assertEqual(added3, 1)
+        self.assertEqual(resolved3, 1)
+        self.assertEqual(regs3[0].message, "unused fs")
+
     def test_parse_lint_json_and_refusals(self) -> None:
         payload = json.dumps(
             {
@@ -645,7 +662,7 @@ sys.exit(1 if warnings > 0 else 0)
             )
             r1 = self._run_cli(repo, bad_rc1, "--base", "main", "--packages", "apps/demo")
             self.assertEqual(r1.returncode, 2)
-            self.assertIn("exited 1 with 0 warning(s)", r1.stderr)
+            self.assertIn("exited 1 with 0 error(s)/warning(s)", r1.stderr)
 
             # 2) Exit 2 with valid JSON -> rc_ok mismatch (exit 2).
             bad_rc2 = _make_custom_stub(
@@ -654,7 +671,7 @@ sys.exit(1 if warnings > 0 else 0)
             )
             r2 = self._run_cli(repo, bad_rc2, "--base", "main", "--packages", "apps/demo")
             self.assertEqual(r2.returncode, 2)
-            self.assertIn("exited 2 with 0 warning(s)", r2.stderr)
+            self.assertIn("exited 2 with 0 error(s)/warning(s)", r2.stderr)
 
             # 3) Empty stdout crash -> exit 2.
             empty_stub = _make_custom_stub("stub-empty", 'import sys; sys.stderr.write("segfault\\n"); sys.exit(139)')
@@ -681,6 +698,81 @@ sys.exit(1 if warnings > 0 else 0)
             r6 = self._run_cli(repo, stub, "--base", "main")
             self.assertEqual(r6.returncode, 2)
             self.assertIn("git merge-base", r6.stderr)
+
+    def test_per_checkout_tools_blood_dispatch_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo, _stub, _ = self._init_repo(tmp)
+            log_file = tmp / "dispatch.log"
+
+            def _write_checkout_blood(tag: str, *, fail_refusal: bool = False) -> None:
+                tools_dir = repo / "tools"
+                tools_dir.mkdir(exist_ok=True)
+                blood_p = tools_dir / "blood"
+                if fail_refusal:
+                    body = (
+                        f"#!/usr/bin/env python3\n"
+                        f"import json, pathlib, sys\n"
+                        f"with pathlib.Path({str(log_file)!r}).open('a', encoding='utf-8') as f: f.write({tag!r} + '\\n')\n"
+                        f"print(json.dumps({{'ok': False, 'stage': 'check', 'diagnostics': ['base refusal']}}))\n"
+                        f"sys.exit(2)\n"
+                    )
+                else:
+                    body = (
+                        f"#!/usr/bin/env python3\n"
+                        f"import json, pathlib, sys\n"
+                        f"with pathlib.Path({str(log_file)!r}).open('a', encoding='utf-8') as f: f.write({tag!r} + '\\n')\n"
+                        f"finding = {{'rule': 'unused_needs', 'severity': 'advice', 'def_name': 'demo.run', "
+                        f"'span': {{'file': 'apps/demo/main.blood', 'line': 2, 'col': 1}}, 'message': 'existing'}}\n"
+                        f"print(json.dumps({{'schema_version': 1, 'count': 1, 'errors': 0, 'warnings': 0, 'advice': 1, 'findings': [finding]}}))\n"
+                        f"sys.exit(0)\n"
+                    )
+                blood_p.write_text(body, encoding="utf-8")
+                blood_p.chmod(blood_p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            # BASE (main) has its own tools/blood.
+            _write_checkout_blood("BASE")
+            self._commit(repo, "add base tools/blood")
+
+            # HEAD (upgrade branch) updates tools/blood and touches apps/demo.
+            self._git(repo, "checkout", "-qb", "upgrade")
+            _write_checkout_blood("HEAD")
+            (repo / "apps" / "demo" / "main.blood").write_text(
+                "\npub fn run() {\n  // touched\n}\n", encoding="utf-8"
+            )
+            self._commit(repo, "upgrade tools/blood and touch demo")
+
+            # Run WITHOUT --blood so ratchet-lint dispatches per-checkout tools/blood.
+            res = subprocess.run(
+                [str(SCRIPT_PATH), "--repo-root", str(repo), "--base", "main"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("ok: lint ratchet clean", res.stdout)
+            calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(calls, ["HEAD", "BASE"])
+
+            # Fail closed when BASE's tools/blood refuses.
+            self._git(repo, "checkout", "-qb", "bad-base", "main")
+            _write_checkout_blood("BASE_BAD", fail_refusal=True)
+            self._commit(repo, "broken base tools/blood")
+            self._git(repo, "checkout", "-qb", "head-on-bad-base")
+            _write_checkout_blood("HEAD_OK")
+            (repo / "apps" / "demo" / "main.blood").write_text(
+                "\npub fn run() {\n  // touched 2\n}\n", encoding="utf-8"
+            )
+            self._commit(repo, "head ok over broken base")
+            log_file.write_text("", encoding="utf-8")
+
+            res_bad = subprocess.run(
+                [str(SCRIPT_PATH), "--repo-root", str(repo), "--base", "bad-base"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_bad.returncode, 2, res_bad.stderr + res_bad.stdout)
+            self.assertIn("base refusal", res_bad.stderr)
+            self.assertEqual(log_file.read_text(encoding="utf-8").splitlines(), ["HEAD_OK", "BASE_BAD"])
 
 
 if __name__ == "__main__":

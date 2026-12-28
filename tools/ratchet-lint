@@ -388,8 +388,9 @@ def diff_findings(
         )
 
     # When a compiler upgrade adds source spans to previously spanless findings for the exact
-    # same fully-qualified `(rule, def_name, severity)`, transfer unused spanless BASE credit
-    # to the spanned bucket so newly-populated spans do not trigger false regressions.
+    # same `(rule, def_name, severity, message)`, transfer unused spanless BASE credit
+    # to the spanned bucket so newly-populated spans do not trigger false regressions while
+    # unrelated messages in the same definition still fail closed.
     for key in sorted(head_counts.keys()):
         rule, norm_file, def_name, sev = key
         if not norm_file or not def_name:
@@ -401,18 +402,31 @@ def diff_findings(
         avail = base_counts.get(spanless_key, 0) - head_counts.get(spanless_key, 0)
         if avail <= 0:
             continue
-        credit = min(need, avail)
-        base_counts[spanless_key] -= credit
-        base_counts[key] += credit
+        cap = min(need, avail)
+        head_spanless_msgs: collections.Counter[str] = collections.Counter(
+            f.message for f in head_by_bucket.get(spanless_key, ())
+        )
+        spanned_head_msgs: collections.Counter[str] = collections.Counter(
+            f.message for f in head_by_bucket[key]
+        )
         moved = 0
-        for item in head_by_bucket[key]:
-            if moved >= credit:
+        for msg in sorted(spanned_head_msgs.keys()):
+            if moved >= cap:
                 break
-            smk = (spanless_key, item.message)
-            if base_msgs[smk] > 0:
-                base_msgs[smk] -= 1
-                base_msgs[(key, item.message)] += 1
-                moved += 1
+            unmatched_in_head = spanned_head_msgs[msg] - base_msgs.get((key, msg), 0)
+            if unmatched_in_head <= 0:
+                continue
+            smk = (spanless_key, msg)
+            avail_msg = base_msgs.get(smk, 0) - head_spanless_msgs.get(msg, 0)
+            if avail_msg <= 0:
+                continue
+            take = min(cap - moved, unmatched_in_head, avail_msg)
+            base_msgs[smk] -= take
+            base_msgs[(key, msg)] += take
+            moved += take
+        if moved > 0:
+            base_counts[spanless_key] -= moved
+            base_counts[key] += moved
 
     added = 0
     resolved = 0
@@ -812,8 +826,8 @@ def run_blood_lint(
         detail = res.stderr.strip()
         suffix = f": {detail}" if detail else ""
         raise RatchetError(
-            f"{label}: blood lint exited {res.returncode} with {warnings} warning(s) "
-            f"(expected 0 with 0 warnings or 1 with >=1 warning){suffix}"
+            f"{label}: blood lint exited {res.returncode} with {warnings} error(s)/warning(s) "
+            f"(expected 0 with 0 errors/warnings or 1 with >=1 error/warning){suffix}"
         )
     return findings
 
