@@ -73,11 +73,12 @@ pub fn StrokeCover.add(mut c: StrokeCover, point: NormalizedMaskPoint) {
     let end = (c.rows.len() - 1u64).to_f64()
     let first = std.f64.clamp(std.f64.floor((std.num.min(a.1, b.1) - c.radius) / c.apart), 0.0, end).to_u64()
     let last = std.f64.clamp(std.f64.ceil((std.num.max(a.1, b.1) + c.radius) / c.apart), 0.0, end).to_u64()
-    // Between rows that are so far apart a stroke could be lost, so there each has what is near it.
-    let is_coarse = c.apart > 0.5 * c.radius
+    // Between rows that are far apart a stroke could be lost, so there each has what is near it too: as far as it takes
+    // for each point to be within half the radius of what every other row has.
+    let far = std.num.max(c.apart - 0.5 * c.radius, 0.0)
     for k in first..=last {
         let y = k.to_f64() * c.apart
-        if (if is_coarse { pen.span_near(y, c.apart) } else { pen.span_at(y) }) is .Some(s) && s.to >= 0.0 && s.from <= w {
+        if (if far > 0.0 { pen.span_near(y, far) } else { pen.span_at(y) }) is .Some(s) && s.to >= 0.0 && s.from <= w {
             cover(mut c.rows[k], Span { from: std.num.max(s.from, 0.0), to: std.num.min(s.to, w) })
             // Many at once, so that it isn't needed again for each point.
             if c.rows[k].len() > MAX_SPANS { close_gaps(mut c.rows[k], w / SPANS_LEFT) }
@@ -121,7 +122,7 @@ priv fn take_out(mut row: Vec<Span>, i: u64, j: u64) {
     if i >= j { return }
     let n = row.len()
     for k in j..n { row[i + k - j] = row[k] }
-    for _ in i..j { let _ = try row.pop() }
+    row.truncate(n - (j - i))
 }
 
 /// Closes the gaps no wider than `gap`.
@@ -271,7 +272,6 @@ priv fn without_gaps(row: [Span], gap: f64) -> Vec<Span> {
 
 /// A brush that is pulled straight from `a` to `b`: a round at either end, and a box between them. `slope` is how far
 /// it goes to the side with each step down, and `half` is half of its width there.
-@derive(Copy)
 priv struct Pen { a: (f64, f64), b: (f64, f64), r: f64, slope: f64, half: f64, corners: Option<[(f64, f64); 4]> }
 
 priv fn Pen.between(a: (f64, f64), b: (f64, f64), r: f64) -> Pen {
@@ -313,26 +313,23 @@ priv fn Pen.span_at(p: Pen, y: f64) -> Option<Span> {
     if from <= to { .Some(Span { from, to }) } else { .None }
 }
 
-/// What lies under it less than `far` above or below `y`, rounded up to the whole width of the brush.
+/// What lies under it from `far` above `y` to `far` below it. It bulges nowhere inwards, so it is widest there at the
+/// first or the last height, or where one of its rounds is widest.
 priv fn Pen.span_near(p: Pen, y: f64, far: f64) -> Option<Span> {
-    let (low, high) = (y - far - p.r, y + far + p.r)
-    if (low > p.a.1 && high < p.b.1) || (low > p.b.1 && high < p.a.1) {
-        let x = p.a.0 + (y - p.a.1) * p.slope
-        let aside = (far + p.r) * std.f64.abs(p.slope) + p.r
-        return .Some(Span { from: x - aside, to: x + aside })
+    let from = std.f64.INFINITY
+    let to = std.f64.NEG_INFINITY
+    for at in [y - far, y + far] {
+        if p.span_at(at) is .Some(s) {
+            from = std.num.min(from, s.from)
+            to = std.num.max(to, s.to)
+        }
     }
-    let way = p.b.1 - p.a.1
-    let (s, t) = (0.0f64, 1.0f64)
-    if way == 0.0 {
-        if p.a.1 < low || p.a.1 > high { return .None }
-    } else {
-        let (one, other) = ((low - p.a.1) / way, (high - p.a.1) / way)
-        s = std.num.max(s, std.num.min(one, other))
-        t = std.num.min(t, std.num.max(one, other))
-        if s > t { return .None }
+    for end in [p.a, p.b] {
+        if std.f64.abs(end.1 - y) > far { continue }
+        from = std.num.min(from, end.0 - p.r)
+        to = std.num.max(to, end.0 + p.r)
     }
-    let (from, to) = (p.a.0 + (p.b.0 - p.a.0) * s, p.a.0 + (p.b.0 - p.a.0) * t)
-    .Some(Span { from: std.num.min(from, to) - p.r, to: std.num.max(from, to) + p.r })
+    if from <= to { .Some(Span { from, to }) } else { .None }
 }
 
 /// A stroke with its parts.
@@ -406,14 +403,6 @@ priv fn DrawnStrokes.share(mut d: DrawnStrokes) {
         let most = 1u64 + d.done[i].finest * (MAX_DONE_PARTS - n) / all
         if d.done[i].parts.len() > most { d.done[i].parts = d.done[i].cover.parts(most) }
     }
-}
-
-/// How many triangles these are.
-pub fn DrawnStrokes.triangles(d: DrawnStrokes) -> u64 {
-    let n: u64 = 0
-    for one in d.done { n += 2u64 * one.parts.len() }
-    if d.live is .Some(one) { n += 2u64 * one.parts.len() }
-    n
 }
 
 /// Draws them, each in a box that goes by the name of a region, from the number `first` on.
