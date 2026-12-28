@@ -6,6 +6,7 @@
 #   bin/zonda-ui, bin/zondad, bin/zonda   (DT_RPATH=$ORIGIN/../lib)
 #   lib/lib*.so.<ver>                     (FFmpeg and the libraries that only it needs, zero symlinks)
 #   share/zonda-ui/install-linux.sh       (uninstalls an installed bundle)
+#   share/zonda-ui/library/               (the sounds and stickers that work without internet)
 #   share/applications/com.zonda.studio.desktop
 #   share/icons/hicolor/<size>x<size>/apps/zonda-ui.png
 #   share/doc/zonda-ui/                   (notices, Blood & font licences, LICENSES-MANIFEST.{md,json},
@@ -133,8 +134,11 @@ for sz in 16 22 24 32 48 64 128 256 512; do
   icon="icons/hicolor/${sz}x${sz}/apps/zonda-ui.png"
   install -D -m 0644 "${REPO_ROOT}/packaging/${icon}" "${STAGE_DIR}/share/${icon}"
 done
+python3 "${REPO_ROOT}/packaging/starter_library.py" stage "${STAGE_DIR}/share/zonda-ui/library" \
+  || die "the starter library can't be staged"
 DOC_DIR="${STAGE_DIR}/share/doc/zonda-ui"
-install -m 0644 "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt "${DOC_DIR}/"
+install -m 0644 "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt \
+  "${REPO_ROOT}/packaging/library/LICENSE-CC0-1.0.txt" "${DOC_DIR}/"
 install -m 0644 "${REPO_ROOT}/pkg/vendor/LICENSE" "${DOC_DIR}/BLOOD-LICENSE.txt"
 install -m 0644 "${REPO_ROOT}/pkg/vendor/THIRD-PARTY-NOTICES.md" "${DOC_DIR}/BLOOD-THIRD-PARTY-NOTICES.md"
 install -m 0644 "${REPO_ROOT}/pkg/vendor/UNICODE-LICENSE.txt" "${DOC_DIR}/UNICODE-LICENSE.txt"

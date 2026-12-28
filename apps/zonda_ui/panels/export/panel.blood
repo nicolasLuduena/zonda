@@ -33,6 +33,8 @@ pub enum Msg {
     CopyDetails(str)
     /// Somebody selects or copies some of a banner.
     Text(kit.TextAct)
+    /// See `song.blood`.
+    Song(SongAct)
     Nothing
 }
 
@@ -47,7 +49,9 @@ priv fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Text(act) => out.answer_text(act)
+        .Song(act) => s.on_song(act, desk, mut out)
         .Close => {
+            s.keep_song(desk, mut out)
             s.close_drawer()
             out.ask(.Close)
         }
@@ -93,6 +97,8 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 s.tell_trouble("$e", desk, mut out)
                 return
             }
+            // The export says what the project says, so what is typed goes there first.
+            s.keep_song(desk, mut out)
             for (deliv_id, prof) in planned {
                 let body = encode_start_export_body(m.project_dir, deliv_id, .Some(prof.format()), .None, s.folder(desk), .Some(s.quality_now(desk)))
                 out.call_project_edit(desk, start_tag(deliv_id, prof), "/v1/exports/start", .Some(body))
@@ -124,6 +130,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
     match event {
         .OverlayChanged { was, now } => {
             if was == .Some(.Export) && now != .Some(.Export) {
+                s.keep_song(desk, mut out)
                 s.close_drawer()
             } else if now == .Some(.Export) && was != .Some(.Export) {
                 s.open = true
@@ -167,6 +174,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .Synced { .. } => {
             if desk.mirror is .Some(m) {
+                s.song_synced(m.project, desk)
                 s.sync_with_project(m.project, desk.layout.selection.selected_deliverable_id)
             }
         }
@@ -185,12 +193,14 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Refused { tag, .. } => {
+            if s.song_answered(tag, true, desk, mut out) { return }
             if tag == TAG_LIST {
                 s.listed_project_dir = .None
             }
             s.has_answered(tag)
         }
         .Answer { tag, result } => {
+            if s.song_answered(tag, result is .Err(_), desk, mut out) { return }
             s.has_answered(tag)
             if tag == TAG_LIST {
                 match result {
@@ -352,6 +362,7 @@ priv fn view_scroll_body(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         view_deliverables_section(mut v, s, desk)
         view_profile_section(mut v, s, desk)
         view_place(mut v, s, desk)
+        view_song_section(mut v, s, desk)
         view_start_export_bar(mut v, s, desk)
         if s.reveal_status is .Some(outcome) {
             let tone: kit.BannerTone = if outcome.is_failed() { .Error } else { .Success }
@@ -464,7 +475,7 @@ priv fn view_profile_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk)
         let current_profile = s.profile_for_deliverable(focused_id, m.project)
             ?? ExportProfile.default_for_kind(ExportTargetKind.from_composition_kind(comp.body))
         let current_desc: Option<str> = .None
-        view_format_line(mut v, heading, desk.say(current_profile.label_key()), s.details, t)
+        view_fold_line(mut v, "btn-export-details", heading, desk.say(current_profile.label_key()), s.details, t, Msg.ToggleDetails)
         if !s.details { return }
 
         v.row("export-profile-segments", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
@@ -520,12 +531,12 @@ priv fn view_place(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     }
 }
 
-/// The kind of file in one line. A press on it shows the other kinds.
-priv fn view_format_line(mut v: ui.View<Msg>, heading: str, kind: str, open: bool, t: kit.Theme) {
+/// What something is, in one line. A press on it unfolds how to change it.
+fn view_fold_line(mut v: ui.View<Msg>, key: str, heading: str, kind: str, open: bool, t: kit.Theme, move msg: Msg) {
     let look = kit.button_style(t, .Quiet)
-    v.row("btn-export-details", ui.Box { w: .Hug, h: .Fixed { pt: kit.CONTROL_MD }, align: .Center, gap: kit.SPACE_SM, style: v.style(look) }) { mut v =>
-        v.on_click(Msg.ToggleDetails)
-        probe.name(mut v, "btn-export-details")
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: kit.CONTROL_MD }, align: .Center, gap: kit.SPACE_SM, style: v.style(look) }) { mut v =>
+        v.on_click(move msg)
+        probe.name(mut v, key)
         probe.note(mut v, .Role, "button")
         probe.note(mut v, .Label, "$heading: $kind")
         v.describe(if open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
@@ -724,6 +735,8 @@ priv fn view_jobs_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                         zonda_ui.line(mut v, "export-job-skipped-$idx", lacks, kit.font_small(), t.status_warn, WORDS_W)
                         probe.name(mut v, "export-job-skipped-$idx")
                     }
+
+                    if job.progress.state == .Completed && job.song is .Some(song) { view_song_card(mut v, idx, song, desk) }
 
                     // Error callout when Failed.
                     if job.progress.state == .Failed && job.progress.error is .Some(err_msg) {

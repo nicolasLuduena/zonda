@@ -13,6 +13,8 @@ pub const MENU_BOTTOM: f32 = 350.0
 pub const TRANSPORT_H: f32 = 276.0
 /// While the menu is open, a canvas lower than this gets the room of the pane below it as well.
 priv const LEAST_STAGE_H: f32 = 200.0
+/// The canvas never gets lower.
+priv const LEAST_CANVAS_H: f32 = 160.0
 priv const BAR_MAX_W: f32 = 620.0
 priv const BAR_MIN_W: f32 = 200.0
 /// What a long name leaves of it: its words and its key in both languages.
@@ -168,7 +170,8 @@ priv fn overlay_shortcuts(mut v: ui.View<Msg>) {
     shortcut(mut v, 'k', true, .Toggle(.Settings(.Advanced)))
     for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] { v.key(.Char { ch: ',' }, mods, .OpenSettings) }
     shortcut(mut v, 'g', true, .Toggle(.ImageGen))
-    shortcut(mut v, 'v', true, .Toggle(.VideoGen))
+    // Only with the key that also pastes: a text field takes it then, and with the other one it wouldn't.
+    for ch in [118u32, 86u32] { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, .Toggle(.VideoGen)) }
     shortcut(mut v, 'h', true, .Toggle(.TimeTravel))
 }
 
@@ -695,11 +698,13 @@ priv fn right_pane(mut v: ui.View<Msg>, s: Shell, edge: f32, w: f32) {
         }
         kit.tab_bar(mut v, "chat-pane-tabs", items.view_of(), active, w, t, |i| Msg.Tab(tabs[i]))
         if open { v.scope("banner", from_chat) { mut v => zonda_ui.panels.chat.view_global_permission_banner(mut v, s.panels.chat, s.desk, w) } }
+        // Not in what scrolls below, where nobody might see it.
+        let high = right_notice_high(mut v, s, tab)
+        if s.desk.notice is .Some(n) { v.col("notice", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: PANE_PAD, right: PANE_PAD, bottom: kit.SPACE_SM } }) { mut v => notice(mut v, s, n.text, w - 2.0 * PANE_PAD, high) } }
         if open && tab == .Chat { v.scope("header", from_chat) { mut v => zonda_ui.panels.chat.view_header(mut v, s.panels.chat, s.desk) } }
         if open && tab == .Chat { v.scope("search", from_chat) { mut v => zonda_ui.panels.chat.view_list_search(mut v, s.panels.chat, s.desk) } }
         v.scroll(right_place(s, tab), ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_MD, style: v.style(ui.Style { pad: ui.Insets { left: PANE_PAD, right: PANE_PAD, bottom: zonda_ui.panels.chat.END_PAD } }) }) { mut v =>
             probe.name(mut v, "slot-chat-content")
-            if s.desk.notice is .Some(n) { notice(mut v, s, n.text, w - 2.0 * PANE_PAD) }
             if tab == .Inspector && !is_picked(s) { v.scope("presets", from_presets) { mut v => zonda_ui.panels.presets.view(mut v, s.panels.presets, s.desk) } }
             match tab {
                 .Chat => v.scope("chat", from_chat) { mut v => zonda_ui.panels.chat.view(mut v, s.panels.chat, s.desk) }
@@ -708,7 +713,7 @@ priv fn right_pane(mut v: ui.View<Msg>, s: Shell, edge: f32, w: f32) {
                 .Inspector => v.scope("inspector", from_inspector) { mut v => zonda_ui.panels.inspector.view(mut v, s.panels.inspector, s.desk) }
             }
         }
-        if open && tab == .Chat { connect_dock(mut v, s) }
+        if open && tab == .Chat { connect_dock(mut v, s, w, high) }
         // Without a project there is no one to write to, but the skills are there to look at.
         if tab == .Chat { v.scope("composer", from_chat) { mut v => zonda_ui.panels.chat.view_acp_chat_composer(mut v, s.panels.chat, s.desk) } }
     }
@@ -737,11 +742,26 @@ fn Shell.follow_settings(mut s: Shell, mut w: ui.Scene<Msg>) -> bool {
 /// What a low window leaves of the conversation, with the message box below it.
 priv const TALK_KEEPS_H: f32 = 190.0
 
-/// What waits for an AI, and the block that connects one. They never leave the conversation without room.
-priv fn connect_dock(mut v: ui.View<Msg>, s: Shell) {
+/// The least of what waits for an AI.
+priv const DOCK_KEEPS_H: f32 = 120.0
+
+priv fn has_dock(s: Shell) -> bool { s.desk.mirror is .Some(_) && (s.panels.chat.has_waiting(s.desk) || s.panels.connect.shows_block(s.desk)) }
+
+/// What there is below the tabs of the right pane.
+priv fn below_tabs(mut v: ui.View<Msg>) -> f32 { v.height() - TOP_BAR_H - zonda.layout.EDGE_WIDTH - kit.TAB_H - 2.0 * kit.TAB_PAD }
+
+/// How high the notice may be there.
+priv fn right_notice_high(mut v: ui.View<Msg>, s: Shell, tab: zonda.layout.ChatPaneTab) -> f32 {
+    notice_high(below_tabs(mut v) - permission_banner_reserve(s) - kit.SPACE_SM - TALK_KEEPS_H - if tab == .Chat && has_dock(s) { DOCK_KEEPS_H + kit.CONTROL_LG } else { 0.0 })
+}
+
+/// What waits for an AI, and the block that connects one. They never leave the conversation without room. Below a
+/// notice, which is up to `high`, it keeps a line more: with all three it would be too low to read.
+priv fn connect_dock(mut v: ui.View<Msg>, s: Shell, w: f32, high: f32) {
+    if !has_dock(s) { return }
     let waits = s.panels.chat.has_waiting(s.desk)
-    if !waits && !s.panels.connect.shows_block(s.desk) { return }
-    v.scroll("connect-dock", ui.Box { w: .Fill, h: .Hug, max_h: std.num.max(v.height() - TOP_BAR_H - zonda.layout.EDGE_WIDTH - kit.TAB_H - 2.0 * kit.TAB_PAD - TALK_KEEPS_H, 120.0) }) { mut v =>
+    let max_h = connect_dock_max_h(mut v, s, w - 2.0 * PANE_PAD, high, below_tabs(mut v), TALK_KEEPS_H, DOCK_KEEPS_H)
+    v.scroll("connect-dock", ui.Box { w: .Fill, h: .Hug, max_h }) { mut v =>
         probe.name(mut v, "connect-dock")
         v.scope("waiting", from_chat) { mut v => zonda_ui.panels.chat.view_waiting(mut v, s.panels.chat, s.desk) }
         v.scope("connect", from_connect) { mut v => zonda_ui.panels.connect.view_block(mut v, s.panels.connect, s.desk, waits) }
@@ -757,7 +777,7 @@ priv fn start_screen(mut v: ui.View<Msg>, s: Shell) {
         let room = std.num.min(w - 2.0 * kit.SPACE_XL, BAR_MAX_W)
         let has_words = s.desk.notice is .Some(_) || s.panels.copy_docs.has_drafts_to_show()
         v.col("words", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
-            if s.desk.notice is .Some(n) { notice(mut v, s, n.text, room) }
+            if s.desk.notice is .Some(n) { notice(mut v, s, n.text, room, NOTICE_MAX_H) }
             // Without a project this is the only place left to reach text that was not saved.
             if has_words { v.scope("drafts", from_copy_docs) { mut v => zonda_ui.panels.copy_docs.view_drafts(mut v, s.panels.copy_docs, s.desk) } }
         }
@@ -849,25 +869,6 @@ priv fn badge_of<Msg>(mut v: ui.View<Msg>, m: Mirror, desk: Desk, key: str, room
     }
 }
 
-priv fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
-
-/// `room` is the width of the pane's content.
-priv fn notice(mut v: ui.View<Msg>, s: Shell, text: str, room: f32) {
-    let t = s.desk.theme
-    let dismiss = s.desk.say("error-banner-dismiss")
-    let button = kit.ButtonSpec { kind: .Quiet, size: .Sm, in_box: true }
-    let text_w = room - 2.0 * kit.SPACE_SM - kit.SPACE_XS - kit.button_width(mut v, dismiss, button)
-    let back = v.style(ui.Style { bg: .Some(t.status_error_soft), radius: kit.RADIUS_CONTROL, pad: ui.Insets { left: kit.SPACE_SM, right: kit.SPACE_XS } })
-    v.row("shell-error-banner", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center, style: back }) { mut v =>
-        probe.name(mut v, "shell-error-banner")
-        v.col("message", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, kit.SPACE_SM) }) { mut v =>
-            let spot = kit.TextSpot { owner: "shell-error-banner", width: text_w }
-            kit.selectable_text(mut v, "shell-error-banner-text", text, kit.font_ui(), t.text_primary, spot, s.desk.text, t, text_msg)
-        }
-        kit.button(mut v, "shell-error-banner-dismiss", dismiss, button, t, Msg.DismissNotice)
-    }
-}
-
 /// The composition that is open, on the stage, and its pages or its timeline in a pane below. Without
 /// one, two lines that say so. During a preview all of it shows the project of the preview.
 priv fn canvas_pane(mut v: ui.View<Msg>, s: Shell, w: f32, right_open: bool) {
@@ -885,7 +886,7 @@ priv fn canvas_pane(mut v: ui.View<Msg>, s: Shell, w: f32, right_open: bool) {
                 v.spacer("banner-gap", .Fill, .Fixed { pt: kit.SPACE_SM })
             }
             if s.desk.notice is .Some(n) {
-                notice(mut v, s, n.text, w)
+                notice(mut v, s, n.text, w, canvas_notice_high(s, place.h, LEAST_CANVAS_H))
                 v.spacer("notice-gap", .Fill, .Fixed { pt: kit.SPACE_SM })
             }
         }
@@ -893,7 +894,7 @@ priv fn canvas_pane(mut v: ui.View<Msg>, s: Shell, w: f32, right_open: bool) {
         v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if is_wheel_below(v, place.top + place.h) { return }
             let pointed = zonda_ui.panels.layers.pointed(s.panels.layers, s.desk)
-            v.col("slot-canvas-viewport", ui.Box { w: .Fill, h: .Fill, min_h: 160.0 }) { mut v =>
+            v.col("slot-canvas-viewport", ui.Box { w: .Fill, h: .Fill, min_h: LEAST_CANVAS_H }) { mut v =>
                 probe.name(mut v, "slot-canvas-viewport")
                 v.col("fill", ui.Box { w: .Fill, h: .Fill }) { mut v => v.scope("canvas", from_canvas) { mut v => zonda_ui.panels.canvas.view(mut v, s.panels.canvas, s.panels.compare, s.panels.player, s.panels.mask, s.desk, pointed) } }
                 if timed { v.scope("hud", from_player) { mut v => zonda_ui.panels.player.view_hud(mut v, s.panels.player, s.desk, !chat_popover(s)) } }
@@ -922,7 +923,7 @@ priv fn transport(mut v: ui.View<Msg>, s: Shell, top: f32) {
 
 priv fn nothing_to_draw(mut v: ui.View<Msg>, s: Shell) {
     let t = s.desk.theme
-    v.col("slot-canvas-viewport", ui.Box { w: .Fill, h: .Fill, min_h: 160.0, gap: kit.SPACE_XS, align: .Center, justify: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_XL, 0.0) }) }) { mut v =>
+    v.col("slot-canvas-viewport", ui.Box { w: .Fill, h: .Fill, min_h: LEAST_CANVAS_H, gap: kit.SPACE_XS, align: .Center, justify: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_XL, 0.0) }) }) { mut v =>
         probe.name(mut v, "slot-canvas-viewport")
         let title = tint(mut v, kit.font_ui_medium(), t.text_secondary)
         v.text("title", s.desk.say("pane-viewport-ready-title"), title)

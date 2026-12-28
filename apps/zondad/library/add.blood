@@ -2,7 +2,7 @@
 /// 1. `prepare_library_add` runs on the non-blocking reader pool (never blocks `EDIT_WORKERS`):
 ///    validates request, project, and placement targets (`composition_id`/`page_id`) upfront,
 ///    checks for an already-imported matching SHA-256 asset, downloads & verifies size/SHA-256/
-///    format, and writes verified bytes to a per-request unique temp file.
+///    format (or takes the file that came with the app, `starter.blood`), and writes verified bytes to a per-request unique temp file.
 /// 2. `Desk.commit_prepared_library_add` runs serialized on the project's edit worker:
 ///    imports into `assets/`, writes `ext["zonda.library"]`, and places it on the active
 ///    page or timeline (shifting synced audio clips when a photo or clip is dropped on a video lane) in ONE undoable step.
@@ -67,15 +67,10 @@ pub fn prepare_library_add(
         .Ok(dir) => dir,
         .Err(err) => return .Err(err.to_reply()),
     }
-    let idx_opt = match load_or_refresh_index(cache_dir, policy, stopped, base_override) {
-        .Ok(opt) => opt,
+    let starter = StarterLibrary.open(facts)
+    let item = match starter.item_or_listed(req.item_id, cache_dir, policy, stopped, base_override) {
+        .Ok(found) => found,
         .Err(err) => return .Err(err.to_reply()),
-    }
-    let .Some(idx) = idx_opt else {
-        return .Err(LibraryError.ItemNotFound { item_id: req.item_id }.to_reply())
-    }
-    let .Some(item) = find_library_item(idx, req.item_id) else {
-        return .Err(LibraryError.ItemNotFound { item_id: req.item_id }.to_reply())
     }
     if req.placement is .Some(place) && item.kind.runs_in_time() {
         let .Some(comp) = snapshot.compositions.get_view(place.composition_id) else { return .Err(LibraryError.NeedsVideo.to_reply()) }
@@ -93,17 +88,12 @@ pub fn prepare_library_add(
         })
     }
 
-    let base_url = match base_override {
-        .Some(b) => b.clone(),
-        .None => match library_base_url(policy) {
-            .Ok(.Some(b)) => b,
-            .Ok(.None) => return .Err(LibraryError.Unconfigured.to_reply()),
+    let fetched = match starter.bytes(item.kind, item.file) {
+        .Some(f) => f,
+        .None => match fetch_hosted_bytes(item.kind, item.file, item.kind.max_file_bytes(), policy, stopped, base_override) {
+            .Ok(f) => f,
             .Err(err) => return .Err(err.to_reply()),
         },
-    }
-    let fetched = match fetch_library_bytes(base_url, item.kind, item.file, item.kind.max_file_bytes(), policy, stopped) {
-        .Ok(f) => f,
-        .Err(err) => return .Err(err.to_reply()),
     }
     let tmp_dir = match ensure_library_subdir(cache_dir, LIBRARY_TMP_DIR) {
         .Ok(td) => td,
