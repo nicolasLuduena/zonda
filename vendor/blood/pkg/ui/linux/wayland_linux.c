@@ -678,6 +678,8 @@ static void reset_axis_frame(LinuxShell *s) {
     s->axis_stop_h = false;
     s->axis_dx = 0.0;
     s->axis_dy = 0.0;
+    s->axis_v120_x = 0;
+    s->axis_v120_y = 0;
 }
 // Nothing is under a pointer that has left: the scene sees it move outside the window. As on macOS,
 // not while a button is down, when the move would drag what it holds there.
@@ -724,6 +726,18 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
         push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
     }
 }
+// 120ths of a notch as 1/16 pt. The remainder waits in `rest`, so the parts of a notch add up to all of it.
+static int32_t notch_fp16(int64_t v120, int32_t *rest) {
+    int64_t n = v120 * WHEEL_NOTCH_PT * 16 + *rest;
+    *rest = (int32_t)(n % 120);
+    return clamp_fp16((double)(n / 120) / 16.0);
+}
+// A finger's own distance, or a wheel's notches. A compositor that counts no notches says 10 units for each.
+static int32_t axis_fp16(bool fine, double units, int64_t v120, int32_t *rest) {
+    if (fine) return clamp_fp16(-units);
+    if (v120 != 0) return notch_fp16(-v120, rest);
+    return clamp_fp16(-units * (WHEEL_NOTCH_PT / 10.0));
+}
 static void flush_axis_frame(LinuxShell *s) {
     bool has_delta = s->axis_has_v || s->axis_has_h;
     bool has_stop = s->axis_stop_v || s->axis_stop_h;
@@ -732,9 +746,8 @@ static void flush_axis_frame(LinuxShell *s) {
         return;
     }
     bool fine = s->axis_has_source && s->axis_fine;
-    double mult = fine ? 1.0 : 2.4;
-    int32_t a = s->axis_has_h ? clamp_fp16(-s->axis_dx * mult) : 0;
-    int32_t b = s->axis_has_v ? clamp_fp16(-s->axis_dy * mult) : 0;
+    int32_t a = s->axis_has_h ? axis_fp16(fine, s->axis_dx, s->axis_v120_x, &s->axis_rest_x) : 0;
+    int32_t b = s->axis_has_v ? axis_fp16(fine, s->axis_dy, s->axis_v120_y, &s->axis_rest_y) : 0;
     uint32_t phase = UI_WHEEL_PHASE_NONE;
     bool emit = false;
     if (fine) {
@@ -761,7 +774,7 @@ static void flush_axis_frame(LinuxShell *s) {
     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .a = a, .b = b, .t_ns = mono_ns() });
 }
 
-// Wayland scrolls down/right by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+// Wayland scrolls down/right by positive points; the Mac's deltas run the other way.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
@@ -792,11 +805,36 @@ static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) s->axis_stop_v = true;
     else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) s->axis_stop_h = true;
 }
-static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)d; (void)p; (void)axis; (void)v; }
+static void add_notches(LinuxShell *s, uint32_t axis, int64_t v) {
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        s->axis_v120_y += v;
+        s->axis_has_v = true;
+    } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+        s->axis_v120_x += v;
+        s->axis_has_h = true;
+    }
+}
+// From v8 on, which has no axis_discrete any more.
+[[maybe_unused]] static void ptr_value120(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)p; add_notches(d, axis, v); }
+static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)p; add_notches(d, axis, (int64_t)v * 120); }
 static const struct wl_pointer_listener ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
     .frame = ptr_frame, .axis_source = ptr_source, .axis_stop = ptr_stop, .axis_discrete = ptr_discrete,
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    .axis_value120 = ptr_value120,
+#endif
 };
+// The newest seat whose events `ptr_l` takes. libwayland ends the connection over an event that it doesn't
+// know itself, so one older than these headers lowers it.
+static uint32_t seat_version(uint32_t offered) {
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    uint32_t most = WL_POINTER_AXIS_VALUE120_SINCE_VERSION;
+#else
+    uint32_t most = 7u;
+#endif
+    if ((uint32_t)wl_seat_interface.version < most) most = (uint32_t)wl_seat_interface.version;
+    return offered < most ? offered : most;
+}
 
 static void release_wl_keyboard(LinuxShell *s) {
     if (!s->wl_kbd) return;
@@ -1147,7 +1185,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
             }
         }
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !s->wl_seat) {
-        uint32_t bind_ver = ver < 5u ? ver : 5u;
+        uint32_t bind_ver = seat_version(ver);
         s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, bind_ver);
         if (s->wl_seat) {
             s->wl_seat_ver = bind_ver;

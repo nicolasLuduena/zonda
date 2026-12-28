@@ -66,6 +66,8 @@
 #define MAX_OUTPUTS 8u
 #define TICK_NS     8333333uLL
 #define WL_FRAME_WAIT_NS 100000000uLL
+// What one notch of a mouse wheel scrolls, in points. `kit.wheel_notches` counts by it.
+#define WHEEL_NOTCH_PT 72
 
 #define EV_TICK   1u
 #define EV_RESIZE 2u
@@ -209,6 +211,10 @@ typedef struct LinuxShell {
     bool                  axis_touch_active;
     double                axis_dx;
     double                axis_dy;
+    int64_t               axis_v120_x;   // this frame's wheel notches, in 120ths
+    int64_t               axis_v120_y;
+    int32_t               axis_rest_x;   // what they left of a 1/16 pt, for the next frame
+    int32_t               axis_rest_y;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;

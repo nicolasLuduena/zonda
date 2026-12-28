@@ -1377,8 +1377,8 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),
                         bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail >= 4 && bp->detail <= 7)) {
-                    int32_t a = bp->detail == 6 ? 24 * 16 : (bp->detail == 7 ? -24 * 16 : 0);
-                    int32_t b = bp->detail == 4 ? 24 * 16 : (bp->detail == 5 ? -24 * 16 : 0);
+                    int32_t a = bp->detail == 6 ? WHEEL_NOTCH_PT * 16 : (bp->detail == 7 ? -WHEEL_NOTCH_PT * 16 : 0);
+                    int32_t b = bp->detail == 4 ? WHEEL_NOTCH_PT * 16 : (bp->detail == 5 ? -WHEEL_NOTCH_PT * 16 : 0);
                     // EV_SCROLL carries no point; emit EV_MOVE first with the same timestamp so
                     // the wheel hits the event's logical position with no tick in between.
                     uint32_t mods = x11_pointer_mods(s, bp->state);

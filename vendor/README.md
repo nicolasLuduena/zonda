@@ -19,7 +19,7 @@ Our changes are what `../tools/vendor-blood diff` prints, and nothing else marks
 file reveal via `sd-bus` in `libsystemd`), `pkg/ui/package.blood` (linking `dialog_linux.c`,
 `optional=systemd`, and `linux/third_party/lib`), `pkg/ui/ui_icons.h` (two icons stay letters, not emojis),
 `pkg/ui/linux_shell_tests.blood` (where our host sends more than upstream's: a key let go, the tilt wheel, drags
-on any button),
+on any button, and 72 pt for a notch of the wheel where upstream has 24),
 and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`.
 Outside the host there are four: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
 order, and `pkg/ui/authority/contract.blood`, `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and
@@ -41,6 +41,10 @@ each visual run with its own direction (and script-covering font on Linux) in `l
 breaking before L1/L2 in `emit_wrapped`). `pkg/ui/field/offsets.blood` repairs negative Arabic
 contextual overshoots while preserving zero-width clusters. Pure LTR/ASCII runs exit on an 8-byte scan.
 The tests are `apps/gpu_route/bidi_test.c` and the DirectWrite bidi contract check in `pkg/ui/win_shell_tests.blood`.
+The wheel on Linux: a notch is `WHEEL_NOTCH_PT` (`shell_linux.h`) on Wayland and X11. `wayland_linux.c` binds
+`wl_seat` up to v8 and counts in `axis_value120`, before v8 in `axis_discrete`, and without either takes 10 axis
+units for a notch. Touchpads are as upstream. The test is in `apps/input_check/host_test.c`. A change of the
+constant also goes into `kit.wheel_notches`.
 Emojis: `pkg/ui/linux/emoji_linux.h` (new) finds them in a text and gets their pictures from the system's
 colour font. `text_linux.c` draws them, `ui_text_measure` in `wgpu_linux.c` measures them the same way, and
 `glyph_fs` in `shaders.wgsl.inc` colours them. Upstream has none on Linux: its only other font is DejaVu Sans
