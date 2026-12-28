@@ -2,6 +2,18 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.10.0] - 2026-12-28
+
+### Features
+
+- Import SVG logos and icons, which stay sharp at any size in the preview and in exports. Zonda names the parts of an SVG that it doesn't draw, and refuses one that holds scripts or refers to other files.
+- Several chats can edit one Project at the same time: an agent's edit to something that you or another agent changed since it last looked is refused with the current content, instead of overwriting it, and going back to before a turn asks first when others worked meanwhile.
+- Tap along with the song to mark its beats, snap clips and the playhead to them, and cut the picked clips to the beat.
+
+### Fixes & Improvements
+
+- Flipped layers stay flipped in Edit, brand-bound values say so, locked and hidden layers can be picked in Layers, and brush masks are drawn as painted and kept when an edit fails.
+
 ## [0.9.0] - 2026-12-28
 
 ### Features
