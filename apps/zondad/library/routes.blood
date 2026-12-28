@@ -140,9 +140,9 @@ pub fn answer_library_reads(
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
     stopped: || -> bool,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     match (request.path, request.method) {
-        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy),
+        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy, stopped),
         (path, .Post) if path == LIBRARY_THUMBNAIL_PATH => handle_library_thumbnail(request.body.view_of(), facts, policy, stopped),
         (path, .Post) if path == LIBRARY_PREVIEW_PATH => handle_library_preview(request.body.view_of(), facts, policy, stopped),
         (path, _) if path == LIBRARY_INDEX_PATH || path == LIBRARY_THUMBNAIL_PATH || path == LIBRARY_PREVIEW_PATH => Reply.error(405, "method not allowed"),
@@ -154,6 +154,7 @@ pub fn answer_library_reads(
 pub fn handle_library_index(
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
     base_override: Option<str> = .None,
 ) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     let base_opt: Option<str> = match base_override {
@@ -183,7 +184,7 @@ pub fn handle_library_index(
     let error: Option<LibraryError> = .None
 
     if stale {
-        let fetched = fetch_library_index(base_url, policy)
+        let fetched = fetch_library_index(base_url, policy, stopped)
         match move fetched {
             .Ok(fresh) => {
                 let _ = save_cached_index(cache_dir, fresh, now_s)
@@ -212,7 +213,7 @@ pub fn handle_library_thumbnail(
     stopped: || -> bool,
     max_total_bytes: u64 = LIBRARY_THUMB_CACHE_MAX_BYTES,
     base_override: Option<str> = .None,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     answer_library_file(.Thumbs, body, facts, policy, stopped, max_total_bytes, base_override)
 }
 
@@ -224,7 +225,7 @@ pub fn handle_library_preview(
     stopped: || -> bool,
     max_total_bytes: u64 = LIBRARY_PREVIEW_CACHE_MAX_BYTES,
     base_override: Option<str> = .None,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     answer_library_file(.Previews, body, facts, policy, stopped, max_total_bytes, base_override)
 }
 
@@ -237,7 +238,7 @@ priv fn answer_library_file(
     stopped: || -> bool,
     max_total_bytes: u64,
     base_override: Option<str>,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     let req = match decode_library_file_request(body) {
         .Ok(r) => r,
         .Err(err) => return err.to_reply(),
@@ -246,7 +247,7 @@ priv fn answer_library_file(
         .Ok(d) => d,
         .Err(err) => return err.to_reply(),
     }
-    let idx_opt = match load_or_refresh_index(cache_dir, policy, base_override) {
+    let idx_opt = match load_or_refresh_index(cache_dir, policy, stopped, base_override) {
         .Ok(opt) => opt,
         .Err(err) => return err.to_reply(),
     }
@@ -279,11 +280,31 @@ priv fn answer_library_file(
         .Ok(f) => f,
         .Err(err) => return err.to_reply(),
     }
+    if shelf is .Previews && check_library_preview(cache_dir, kind, file, fetched) is .Err(err) { return err.to_reply() }
     let saved_path = match store_library_file(cache_dir, shelf, file.sha256, fetched.bytes.view_of(), max_total_bytes) {
         .Ok(p) => p,
         .Err(err) => return err.to_reply(),
     }
     Reply { status: 200, body: encode_library_file_reply(item.id, file.sha256, saved_path, false) }
+}
+
+/// Opens a fetched preview the way an added file is opened, before the shelf keeps it: a film may be listed as a sound,
+/// or have another size than the list says.
+priv fn check_library_preview(
+    cache_dir: str,
+    kind: zonda.doc.LibraryKind,
+    expected: zonda.doc.LibraryMediaFile,
+    fetched: LibraryFetched,
+) -> Result<(), LibraryError> needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs } {
+    let tmp_dir = ensure_library_subdir(cache_dir, LIBRARY_TMP_DIR)?
+    let path = write_unique_temp_private(tmp_dir, expected.sha256, fetched.ext, fetched.bytes.view_of())?
+    defer { let _ = remove_media_file_quiet(path) }
+    let (found, width, height, _) = match (try media_import.probe_container(path)) {
+        .Ok(probed) => probed,
+        .Err(_) => return .Err(.HashMismatch),
+    }
+    if found != kind.media_kind() || width != expected.width || height != expected.height { return .Err(.HashMismatch) }
+    .Ok(())
 }
 
 pub fn find_library_item(idx: zonda.doc.LibraryIndex, item_id: str) -> Option<zonda.doc.LibraryItem> {

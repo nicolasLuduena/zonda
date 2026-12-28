@@ -104,6 +104,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except BrokenPipeError:
                 pass
             return
+        if mode == "slow_index" and self.path == "/index.json":
+            time.sleep(10)
         if mode == "slow" and self.path != "/index.json":
             time.sleep(10)
         name = self.path.lstrip("/")
@@ -250,14 +252,14 @@ test "library unconfigured host returns configured=false and strict policy block
         let strict = zonda.tools.HttpEndpointPolicy.strict()
 
         // LIBRARY_HOST is empty -> hidden / unconfigured.
-        let r = handle_library_index(facts, strict)
+        let r = handle_library_index(facts, strict, || false)
         assert r.status == 200u16
         assert r.body.contains("\"configured\":false")
 
         // Strict policy rejects private / loopback / metadata addresses even if called directly.
-        assert fetch_library_index("http://127.0.0.1:9999", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
-        assert fetch_library_index("https://169.254.169.254", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
-        assert fetch_library_index("https://10.0.0.1", strict) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+        assert fetch_library_index("http://127.0.0.1:9999", strict, || false) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+        assert fetch_library_index("https://169.254.169.254", strict, || false) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
+        assert fetch_library_index("https://10.0.0.1", strict, || false) is .Err(.RedirectBlocked) | .Err(.ConnectionFailed) | .Err(.NeedsInternet)
     }
 }
 
@@ -294,7 +296,7 @@ test "library index daily cache, privacy audit, bounded thumbnail cache, atomic 
         let base: Option<str> = .Some(srv.base_url.clone())
 
         // 1. First index fetch downloads index.json and skips unknown kind "hologram".
-        let r1 = handle_library_index(facts, policy, base)
+        let r1 = handle_library_index(facts, policy, || false, base)
         assert r1.status == 200u16
         assert r1.body.contains("\"configured\":true")
         assert r1.body.contains("\"sunset-beach\"")
@@ -303,7 +305,7 @@ test "library index daily cache, privacy audit, bounded thumbnail cache, atomic 
         assert count_log_lines(srv.log_path) == 1u64
 
         // 2. Second index fetch within 24 hours uses disk cache: ZERO extra HTTP requests!
-        let r2 = handle_library_index(facts, policy, base)
+        let r2 = handle_library_index(facts, policy, || false, base)
         assert r2.status == 200u16 && r2.body.contains("\"sunset-beach\"")
         assert count_log_lines(srv.log_path) == 1u64
 
@@ -414,7 +416,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         let base: Option<str> = .Some(srv.base_url.clone())
 
         // Seed the good index first.
-        let seed = handle_library_index(facts, policy, base)
+        let seed = handle_library_index(facts, policy, || false, base)
         assert seed.status == 200u16 && seed.body.contains("\"p-adv\"")
         let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
 
@@ -443,7 +445,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         // D. Malformed index (force stale meta) -> keeps last good cached list AND reports error!
         let _ = save_index_meta(cache_dir, 0i64)
         std.sys.write_text(srv.mode_path, "malformed_index")?
-        let r_bad_idx = handle_library_index(facts, policy, base)
+        let r_bad_idx = handle_library_index(facts, policy, || false, base)
         assert r_bad_idx.status == 200u16
         assert r_bad_idx.body.contains("\"p-adv\"")
         assert r_bad_idx.body.contains("\"malformed_index\"")
@@ -451,7 +453,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         // E. Huge index (> 4 MiB) -> keeps last good cached list AND reports oversized!
         let _ = save_index_meta(cache_dir, 0i64)
         std.sys.write_text(srv.mode_path, "huge_index")?
-        let r_huge_idx = handle_library_index(facts, policy, base)
+        let r_huge_idx = handle_library_index(facts, policy, || false, base)
         assert r_huge_idx.status == 200u16
         assert r_huge_idx.body.contains("\"p-adv\"")
         assert r_huge_idx.body.contains("\"oversized\"")
@@ -459,7 +461,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         // F. Redirect on index -> keeps last good cached list AND reports redirect_blocked!
         let _ = save_index_meta(cache_dir, 0i64)
         std.sys.write_text(srv.mode_path, "redirect")?
-        let r_redir_idx = handle_library_index(facts, policy, base)
+        let r_redir_idx = handle_library_index(facts, policy, || false, base)
         assert r_redir_idx.status == 200u16
         assert r_redir_idx.body.contains("\"p-adv\"")
         assert r_redir_idx.body.contains("\"redirect_blocked\"")
@@ -482,7 +484,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         assert tr_seed.status == 200u16
         let _ = save_index_meta(cache_dir, 0i64)
         std.sys.write_text(srv.mode_path, "cut")?
-        let r_off_idx = handle_library_index(facts, policy, base)
+        let r_off_idx = handle_library_index(facts, policy, || false, base)
         assert r_off_idx.status == 200u16 && r_off_idx.body.contains("\"offline\":true") && r_off_idx.body.contains("\"p-adv\"") && r_off_idx.body.contains(sha_p)
         let r_off_thumb = handle_library_thumbnail(std.bytes.of_str(t_req).view_of(), facts, policy, || false, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
         assert r_off_thumb.status == 200u16 && r_off_thumb.body.contains("\"cached\":true")
@@ -492,7 +494,7 @@ test "library rejects wrong hash, oversized file, malformed/huge index, redirect
         let bad_dim_idx = "{\"schema_version\":1,\"items\":[{\"id\":\"p-dim\",\"kind\":\"photo\",\"title\":\"Dim\",\"keywords\":{\"en\":[\"d\"]},\"file\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":999,\"height\":999},\"thumbnail\":{\"sha256\":\"${sha_p}\",\"size_bytes\":${photo.len()},\"width\":32,\"height\":32},\"author\":\"A\",\"source_page\":\"https://example.org/a\",\"licence\":\"CC0\",\"licence_page\":\"https://example.org/l\",\"date_checked\":\"2026-12-20\"}]}"
         std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), bad_dim_idx)?
         let _ = save_index_meta(cache_dir, 0i64)
-        let _ = handle_library_index(facts, policy, base)
+        let _ = handle_library_index(facts, policy, || false, base)
         let dim_body = "{\"project_dir\":${quoted(proj)},\"item_id\":\"p-dim\"}"
         let (r_dim, _) = run_library_add(mut desk, std.bytes.of_str(dim_body).view_of(), facts, policy, base)?
         assert r_dim.status == 422u16
@@ -573,7 +575,7 @@ test "library timed-reel click lands on Video track, video-lane drop shifts sync
         let facts = lib_facts(root)
         let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
         let base: Option<str> = .Some(srv.base_url.clone())
-        let _ = handle_library_index(facts, policy, base)
+        let _ = handle_library_index(facts, policy, || false, base)
 
         // 1. Plain click on an empty timed reel (`playhead_ticks`, NO `time_ticks`) lands on a `.Video` track!
         let empty_proj = make_test_timed_project(root, "proj_empty_reel", false)?
