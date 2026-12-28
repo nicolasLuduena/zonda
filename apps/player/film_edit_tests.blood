@@ -1,0 +1,531 @@
+/// Edits of a film that plays. A cut that changes nothing seen or heard must not be seen or heard, and one that
+/// changes something later must not halt what is on.
+namespace player
+
+fn with_timeline(mut p: zonda.doc.Project, comp: str, timeline: zonda.doc.Timeline) {
+    p.compositions.insert(comp.clone(), zonda.doc.Composition { id: comp.clone(), name: comp.clone(), body: .Timed { timeline: timeline.clone() } })
+}
+
+/// Cuts every clip and sound that is on at `at` in two there, as `SplitClip` does: the right part follows the left one
+/// in the list, and starts where the left one stops in the file.
+fn cut_all(p: zonda.doc.Project, comp: str, at: zonda.time.Ticks) -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let q = p.clone()
+    let .Some(c) = p.compositions.get_view(comp) else { return q }
+    if c.body is .Timed { timeline } {
+        let tl = timeline.clone()
+        for t in 0..tl.tracks.len() {
+            let clips: Vec<zonda.doc.Clip> = []
+            for one in tl.tracks[t].clips {
+                let on = at.value - one.timeline_in.value
+                if on <= 0 || on >= one.duration.value { clips.push(one.clone()); continue }
+                let (left, right) = (one.clone(), one.clone())
+                left.duration = zonda.time.Ticks.new(on)
+                right.id = "${one.id}-r${at.value}"
+                right.timeline_in = at
+                right.duration = zonda.time.Ticks.new(one.duration.value - on)
+                // A photo has no places in it.
+                if !(p.media.get_view(one.media_id) is .Some(m) && m.kind is .Image) { right.source_in = one.source_time(at)? }
+                clips.push(left)
+                clips.push(right)
+            }
+            tl.tracks[t].clips = clips
+        }
+        with_timeline(mut q, comp, tl)
+    }
+    let lanes: Vec<zonda.doc.AudioTrack> = []
+    for lane in p.audio_tracks_for(comp) {
+        let clips: Vec<zonda.doc.AudioClip> = []
+        for one in lane.clips {
+            let on = at.value - one.timeline_in.value
+            if on <= 0 || on >= one.duration.value { clips.push(one.clone()); continue }
+            let (left, right) = (one.clone(), one.clone())
+            left.duration = zonda.time.Ticks.new(on)
+            right.id = "${one.id}-r${at.value}"
+            right.timeline_in = at
+            right.duration = zonda.time.Ticks.new(one.duration.value - on)
+            right.source_in = one.source_in.checked_add(zonda.time.Ticks.new(on).checked_mul_rational(one.playback_rate)?)?
+            clips.push(left)
+            clips.push(right)
+        }
+        let cut = lane.clone()
+        cut.clips = clips
+        lanes.push(cut)
+    }
+    if !lanes.is_empty() { q.audio_tracks.insert(comp.clone(), lanes) }
+    q.validate()?
+    q
+}
+
+/// A project with one track of video `c`, and one of sound when there are any.
+fn row(dir: str, move clips: Vec<zonda.doc.Clip>, move sounds: Vec<zonda.doc.AudioClip>) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
+    let p = zonda.doc.Project.new("Row", "2026-12-28T10:00:00Z")?
+    add_media(mut p, dir, "av", "p5_av_sample.mp4", .Video, 64, 64)?
+    add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+    add_media(mut p, dir, "picture", "a2_sample_quad.png", .Image, 64, 64)?
+    add_media_bytes(mut p, dir, "other", "other.png", std.sys.Fs.read(fixture("a2_sample_quad.png")?)?, .Image, 64, 64)?
+    add_media(mut p, dir, "mp3", "media_cover.mp3", .Audio, 0, 0)?
+    add_media(mut p, dir, "flac", "media_cover.flac", .Audio, 0, 0)?
+    add_timed(mut p, "c", 128, 96, 2000, [track("v", .Video, clips)])?
+    if !sounds.is_empty() { p.add_audio_track("c", zonda.doc.AudioTrack { id: "m", name: "m", gain: 1.0f32, muted: false, clips: sounds })? }
+    p.validate()?
+    p
+}
+
+test "clips, sounds and photos that carry straight on are one, at any speed" {
+    provide { Media, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("film_joined")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        // Between two samples, where a cut at the playhead mostly is. And where the slower and faster ones come out even.
+        for (num, den, at) in [(1i64, 1i64, ms(400).value + 7_777), (2, 1, ms(400).value), (2, 3, ms(300).value), (5, 4, ms(400).value), (1, 2, ms(500).value)] {
+            let p = row(dir, [clip("a", "av", 0, 700, 50, num, den)?, clip("i", "picture", 700, 900, 0, 1, 1)?], [sound("s", "flac", 0, 1500, 20, num, den, 0.5f32, false)?])?
+            let q = cut_all(cut_all(p, "c", zonda.time.Ticks.new(at))?, "c", ms(1000))?
+            let whole = read_film(p, dir, "c", false)?
+            let cut = read_film(q, dir, "c", false)?
+            assert whole.1.len() == 1 && whole.2.len() == 1 && whole.3.len() == 2
+            assert cut.1 == whole.1 && cut.2 == whole.2 && cut.3 == whole.3
+        }
+        // Whatever the order in the file.
+        let a = clip("a", "av", 0, 300, 0, 1, 1)?
+        let b = clip("b", "av", 300, 300, 300, 1, 1)?
+        let turned = read_film(row(dir, [b, a], [])?, dir, "c", false)?
+        assert turned.1.len() == 1 && turned.3.len() == 1 && turned.1[0].end == ms(600).value
+    }
+}
+
+test "what does not carry straight on stays apart" {
+    provide { Media, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("film_apart")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let a = clip("a", "av", 0, 300, 0, 1, 1)?
+        let b = clip("b", "av", 300, 300, 300, 1, 1)?
+        let early = b.clone()
+        early.source_in = zonda.time.Ticks.new(ms(300).value - 1)
+        let gap = b.clone()
+        gap.timeline_in = zonda.time.Ticks.new(ms(300).value + 1)
+        // Another place in the file, by one tick. Another speed, file, or time.
+        for next in [early, gap, clip("b", "av", 300, 300, 300, 2, 1)?, clip("b", "quads", 300, 300, 300, 1, 1)?] {
+            assert read_film(row(dir, [a.clone(), next.clone()], [])?, dir, "c", false)?.1.len() == 2
+        }
+        // Another content at the same path, and another track.
+        let same = FilmClip { track: "v", path: "/a", sha: "1", start: 0, end: 100, source_in: ms(0), rate: zonda.time.Rational.new(1, 1)? }
+        let goes_on = FilmClip { track: "v", path: "/a", sha: "1", start: 100, end: 200, source_in: zonda.time.Ticks.new(100), rate: same.rate }
+        let (sha, lane) = (goes_on.clone(), goes_on.clone())
+        sha.sha = "2"
+        lane.track = "w"
+        for (next, one) in [(goes_on, true), (sha, false), (lane, false)] { let c = same.clone(); assert c.take_in(next) == one }
+
+        // Sounds: loudness, silence, speed, place, file. A video's own sound is not that of a sound track.
+        let s = sound("s", "flac", 0, 300, 0, 1, 1, 0.5f32, false)?
+        for (next, count) in [
+            (sound("t", "flac", 300, 300, 300, 1, 1, 0.5f32, false)?, 1u64), (sound("t", "flac", 300, 300, 300, 1, 1, 0.6f32, false)?, 2)
+            (sound("t", "flac", 300, 300, 300, 1, 1, 0.5f32, true)?, 1), (sound("t", "flac", 300, 300, 300, 2, 1, 0.5f32, false)?, 2)
+            (sound("t", "flac", 300, 300, 301, 1, 1, 0.5f32, false)?, 2), (sound("t", "mp3", 300, 300, 300, 1, 1, 0.5f32, false)?, 2)
+        ] {
+            let sounds = read_film(row(dir, [], [s.clone(), next.clone()])?, dir, "c", false)?.3
+            assert sounds.len() == count
+            // The muted one is not heard, and the first one ends where it did.
+            if next.muted { assert sounds[0].end == ms(300).value / SAMPLE }
+        }
+        let x = FilmSound { path: "/a", sha: "1", only_sound: true, start: 0, end: 3, src: 0, src_end: 4, num: 2, den: 3, gain: 1.0f32 }
+        let y = FilmSound { path: "/a", sha: "1", only_sound: true, start: 3, end: 6, src: 2, src_end: 6, num: 2, den: 3, gain: 1.0f32 }
+        let (kind, odd, late, other, content) = (y.clone(), y.clone(), x.clone(), y.clone(), y.clone())
+        content.sha = "2"
+        kind.only_sound = false
+        odd.src = 3
+        // Four samples at 2/3 end between two of the file.
+        late.end = 4
+        other.start = 4
+        let whole = x.clone()
+        assert whole.take_in(y) && whole.end == 6 && whole.src_end == 6
+        for next in [kind, odd, content, other.clone()] { let c = x.clone(); assert !c.take_in(next) }
+        assert !late.take_in(other)
+
+        // Two tracks that go on in the same file, one after the other.
+        let two = row(dir, [a.clone()], [s.clone()])?
+        two.add_audio_track("c", zonda.doc.AudioTrack { id: "n", name: "n", gain: 1.0f32, muted: false, clips: [sound("t", "flac", 300, 300, 300, 1, 1, 0.5f32, false)?] })?
+        assert read_film(two, dir, "c", false)?.3.len() == 3
+
+        // And two that are on at once: each is joined by itself.
+        let both = row(dir, [], [s.clone(), sound("t", "flac", 300, 300, 300, 1, 1, 0.5f32, false)?])?
+        both.add_audio_track("c", zonda.doc.AudioTrack { id: "n", name: "n", gain: 1.0f32, muted: false, clips: [sound("u", "flac", 0, 300, 0, 1, 1, 0.5f32, false)?, sound("w", "flac", 300, 300, 300, 1, 1, 0.5f32, false)?] })?
+        let heard = read_film(both, dir, "c", false)?.3
+        assert heard.len() == 2 && heard[0] == heard[1] && heard[0].start == 0 && heard[0].end == ms(600).value / SAMPLE
+
+        // A clip that starts between two samples of its file: cut between two of the timeline, its right part starts
+        // one sample further on. Only the picture is one.
+        let off = clip("a", "av", 0, 600, 0, 1, 1)?
+        off.source_in = zonda.time.Ticks.new(ms(50).value + 10_000)
+        let floored = read_film(cut_all(row(dir, [off], [])?, "c", zonda.time.Ticks.new(ms(300).value + 7_777))?, dir, "c", false)?
+        assert floored.1.len() == 1 && floored.3.len() == 2 && floored.3[1].src == floored.3[0].src + floored.3[0].end + 1
+
+        // Another content under the same name.
+        let still = FilmPhoto { media: "p", file: "/p", sha: "1", bytes: 4, start: 0, end: 3 }
+        let on = FilmPhoto { media: "p", file: "/p", sha: "1", bytes: 4, start: 3, end: 6 }
+        let changed = on.clone()
+        changed.sha = "2"
+        for (next, one) in [(on, true), (changed, false)] { let c = still.clone(); assert c.take_in(next) == one }
+
+        // Photos: another one, and the same one after a gap.
+        for (next, count) in [(clip("j", "picture", 300, 300, 0, 1, 1)?, 1u64), (clip("j", "other", 300, 300, 0, 1, 1)?, 2), (clip("j", "picture", 301, 300, 0, 1, 1)?, 2)] {
+            assert read_film(row(dir, [clip("i", "picture", 0, 300, 0, 1, 1)?, next.clone()], [])?, dir, "c", false)?.2.len() == count
+        }
+    }
+}
+
+/// Waits until the mixer has come to `cue`. What is taken before is still of the cue that was, and an exact film starts
+/// without waiting. False: it never came.
+fn sound_is_ready(cue: u64) -> bool needs { Media, std.sys.Clock } {
+    let none = Vec.filled(2, 0.0f32)
+    for _ in 0..5000 {
+        // As a speaker does: only that makes room for the new cue where the old one filled it all.
+        let _ = Media.sound_take(mut none.items.slice_mut(0, 0))
+        if Media.sound_ready(cue) == 1 { return true }
+        a_moment()
+    }
+    false
+}
+
+/// `seconds` of noise at 48 kHz, as a WAV file: no two places in it are alike, and nothing has to resample it.
+fn hiss(seconds: u64) -> Vec<u8> {
+    let samples = seconds * 48_000
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("RIFF") { out.push(b) }
+    put(mut out, 36 + samples * 2, 4)
+    for b in std.bytes.of_str("WAVEfmt ") { out.push(b) }
+    for (n, bytes) in [(16u64, 4u64), (1, 2), (1, 2), (48_000, 4), (96_000, 4), (2, 2), (16, 2)] { put(mut out, n, bytes) }
+    for b in std.bytes.of_str("data") { out.push(b) }
+    put(mut out, samples * 2, 4)
+    let x: u64 = 369
+    for _ in 0..samples {
+        x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+        put(mut out, (x / 65_536 % 16_384 + 65_536 - 8192) % 65_536, 2)
+    }
+    out
+}
+
+test "every sample of a film full of cuts is the one that is exported" {
+    provide { Media, mix.MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("film_cut_sound")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        // At 2, 2/3, 1/2 and 5/4 the speed, some cuts come out even and some don't. The file is one that gives the same
+        // samples wherever it is opened.
+        let mixed = row(dir, [], [sound("s1", "flac", 0, 200, 0, 1, 1, 0.5f32, false)?])?
+        add_file(mut mixed, dir, "hiss", "hiss.wav", hiss(2), .Audio)?
+        mixed.add_audio_track("c", zonda.doc.AudioTrack { id: "n", name: "n", gain: 0.5f32, muted: false, clips: [
+            sound("a2", "hiss", 0, 400, 100, 2, 1, 1.0f32, false)?, sound("a3", "hiss", 500, 703, 7, 2, 3, 1.0f32, false)?
+        ] })?
+        mixed.add_audio_track("c", zonda.doc.AudioTrack { id: "o", name: "o", gain: 0.5f32, muted: false, clips: [
+            sound("s3", "hiss", 0, 700, 50, 1, 2, 0.8f32, false)?, sound("s4", "hiss", 700, 700, 111, 5, 4, 0.9f32, false)?
+        ] })?
+        for at in [ms(100).value, ms(300).value + 5_001, ms(620).value, ms(950).value, ms(1000).value + 14_700] { mixed = cut_all(mixed, "c", zonda.time.Ticks.new(at))? }
+        // An MP3 or AAC that is opened in its middle may give samples that are a little off, in an export too: whether it
+        // does differs between versions of FFmpeg. A film doesn't open it there, and so sounds as if nothing was cut.
+        let whole = row(dir, [clip("a", "av", 0, 400, 0, 2, 1)?], [sound("s", "mp3", 0, 900, 0, 1, 1, 0.5f32, false)?])?
+        let halves = cut_all(whole, "c", ms(300))?
+        defer { Media.mix_close(); Media.decode_close(); Media.sound_close() }
+        let cue: u64 = 0
+        for (p, like) in [(mixed.clone(), mixed), (halves, whole)] {
+            let .Some(want) = mix.mix_audio_plan(dir, like, zonda.doc.eval_audio_plan(like, "c", .Playback)?)? else { assert false; return }
+            let (duration, _, _, sounds, _) = read_film(p, dir, "c", false)?
+            assert sounds.len() < zonda.doc.eval_audio_plan(p, "c", .Playback)?.spans.len()
+            cue += 1
+            Media.mix_plan(duration)
+            for s in sounds { Media.mix_add(s.path, s.start, s.end, s.src, s.src_end, s.num, s.den, s.gain, 0, if s.only_sound { 0 } else { 1 }) }
+            Media.mix_cue(cue, 0)
+            assert sound_is_ready(cue)
+            let part = Vec.filled(4096, 0.0f32)
+            let (at, loud) = (0u64, 0.0f32)
+            while at < want.samples.len() {
+                let n = Media.sound_take(mut part.items.slice_mut(0, 4096))
+                if n == 0 { a_moment(); continue }
+                for i in 0..n * 2 {
+                    if at + i >= want.samples.len() { break }
+                    loud = std.num.max(loud, want.samples[at + i])
+                    if part[i] != want.samples[at + i] { std.sys.Stdio.eprintln("sample ${(at + i) / 2}: ${part[i]}, but ${want.samples[at + i]}"); assert false }
+                }
+                at += n * 2
+            }
+            assert loud > 0.01f32
+        }
+    }
+}
+
+/// 1.5 s: a video, another one that comes on later, a photo over them, and a tone all through it.
+fn busy_scene(dir: str) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
+    let p = zonda.doc.Project.new("Live", "2026-12-28T10:00:00Z")?
+    add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+    add_media(mut p, dir, "later", "media_quads_1fps.mp4", .Video, 128, 96)?
+    add_media(mut p, dir, "picture", "a2_sample_quad.png", .Image, 64, 64)?
+    add_file(mut p, dir, "good", "good.wav", tone(30), .Audio)?
+    let photo = clip("i", "picture", 0, 1500, 0, 1, 1)?
+    photo.transform = zonda.doc.Transform2D { x: 30.0f32, y: 30.0f32, scale_x: 0.5f32, scale_y: 0.5f32, rotation_deg: 0.0f32 }
+    add_timed(mut p, "c", 128, 96, 1500, [
+        track("v", .Video, [clip("q", "quads", 0, 800, 100, 1, 1)?, clip("l", "later", 1000, 400, 0, 1, 1)?]), track("w", .Video, [photo])
+    ])?
+    add_sound(mut p, "g", "good", 0, 1500)?
+    p.validate()?
+    p
+}
+
+/// A film that plays, what is heard of it and what it should look like.
+struct Live { f: Film, sh: ui.Window, reference: Reference, dir: str, i: u64 = 0, heard: Vec<f32> = [] }
+
+fn Live.open(dir: str, p: zonda.doc.Project) -> Live
+    needs { Media, ui.WindowHost, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError, render.RenderError } {
+    Live { sh: window(), reference: Reference.open(dir, p)?, f: Film.open(p, dir, "c", SLOT, .Unplayed, true)?, dir: dir.clone() }
+}
+
+fn Live.close(mut l: Live) needs { Media, ui.WindowHost, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } {
+    l.f.close(mut l.sh)
+    l.reference.close()
+    l.sh.close()
+}
+
+/// Goes on for `refreshes`, each with the picture of `render-frame`, and takes the samples that a speaker would.
+fn Live.go_on(mut l: Live, p: zonda.doc.Project, refreshes: u64)
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { render.RenderError } {
+    let view = FilmView.whole(128, 96)
+    let part = Vec.filled(1600, 0.0f32)
+    for _ in 0..refreshes {
+        l.i += 1
+        l.f.pump(p, view, mut l.sh, START + l.i * HZ120, HZ120)
+        assert l.f.fault() is .None
+        let want = l.reference.at(l.dir, p, "c", l.f.position(), view)?
+        let delta = render.compare_rgba_images(on_screen(mut l.f, l.sh)?, want)?.max_channel_delta
+        if delta > 0 { std.sys.Stdio.eprintln("at ${l.f.position()}: $delta") }
+        assert delta == 0
+        if !l.f.playing { continue }
+        // 400 a refresh. The mixer may still be at work on them: there is nothing else to wait for it with.
+        let left: u64 = 400
+        for _ in 0..5000 {
+            let n = Media.sound_take(mut part.items.slice_mut(0, left * 2))
+            for k in 0..n * 2 { l.heard.push(part[k]) }
+            left -= n
+            if left == 0 { break }
+            a_moment()
+        }
+        assert left == 0
+    }
+}
+
+test "a cut and its undo while a film plays are neither seen nor heard" {
+    provide {
+        Media, mix.MixFfi, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_live_cut")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = busy_scene(dir)?
+        let .Some(want) = mix.mix_audio_plan(dir, p, zonda.doc.eval_audio_plan(p, "c", .Playback)?)? else { assert false; return }
+        let l = Live.open(dir, p)?
+        l.f.pump(p, FilmView.whole(128, 96), mut l.sh, START, HZ120)
+        l.f.play()
+        l.go_on(p, 20)?
+        let (cue, started) = (l.f.cue, l.f.started_ns)
+        assert started is .Some(_)
+        // At the playhead, then a little ahead of it, so that the seam is played over.
+        for ahead in [0i64, 50] {
+            let cut = cut_all(p, "c", zonda.time.Ticks.new(l.f.position().value + ms(ahead).value))?
+            assert zonda.doc.eval_audio_plan(cut, "c", .Playback)?.spans.len() > zonda.doc.eval_audio_plan(p, "c", .Playback)?.spans.len()
+            for now in [cut, p.clone()] {
+                l.f.edit(now)?
+                assert l.f.cue == cue && l.f.started_ns == started && l.f.is_settled()
+                l.go_on(now, 15)?
+                assert l.f.cue == cue && l.f.started_ns == started
+            }
+        }
+        assert l.f.stats().late == 0
+        assert l.heard.len() == 80 * 800
+        for i in 0..l.heard.len() { assert l.heard[i] == want.samples[i] }
+        l.close()
+    }
+}
+
+fn peak(samples: Vec<f32>) -> f32 {
+    let most = 0.0f32
+    for s in samples { most = std.num.max(most, std.f32.abs(s)) }
+    most
+}
+
+test "an edit that is heard or moves what is on halts the film for it, and takes effect" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_live_recue")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = busy_scene(dir)?
+        let (loud, mute, slipped, longer) = (p.clone(), p.clone(), p.clone(), p.clone())
+        let lanes = p.audio_tracks_for("c").clone()
+        lanes[0].gain = 0.5f32
+        loud.audio_tracks.insert("c", lanes.clone())
+        lanes[0].muted = true
+        mute.audio_tracks.insert("c", lanes)
+        let .Some(c) = p.compositions.get_view("c") else { assert false; return }
+        let .Timed { timeline } = c.body else { assert false; return }
+        let (slip, long) = (timeline.clone(), timeline.clone())
+        slip.tracks[0].clips[0].source_in = ms(150)
+        long.duration = ms(1700)
+        with_timeline(mut slipped, "c", slip)
+        with_timeline(mut longer, "c", long)
+        for (edited, length, share) in [(loud, 1500i64, 0.5f32), (mute, 1500, 0.0), (slipped, 1500, 1.0), (longer, 1700, 1.0)] {
+            let l = Live.open(dir, p)?
+            l.f.pump(p, FilmView.whole(128, 96), mut l.sh, START, HZ120)
+            l.f.play()
+            l.go_on(p, 20)?
+            let (cue, at) = (l.f.cue, l.f.position())
+            let before = peak(l.heard)
+            assert before > 0.05f32
+            l.heard = []
+            l.f.edit(edited)?
+            assert l.f.cue > cue && l.f.started_ns is .None && l.f.position() == at && l.f.is_playing()
+            assert l.f.duration() == ms(length)
+            assert sound_is_ready(l.f.cue)
+            l.go_on(edited, 20)?
+            assert l.f.started_ns is .Some(_) && l.f.position() > at
+            // And it is heard: half as loud, not at all, or as before.
+            let after = peak(l.heard)
+            assert l.heard.len() == 20 * 800 && std.f32.abs(after - before * share) <= before * 0.05f32 * share
+            l.close()
+        }
+    }
+}
+
+test "an edit of what comes later leaves what is on alone, and is there in time" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_live_later")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = busy_scene(dir)?
+        let .Some(c) = p.compositions.get_view("c") else { assert false; return }
+        let .Timed { timeline } = c.body else { assert false; return }
+        // The later clip only cuts out the photo: its track is hidden, and so not heard.
+        let base = timeline.clone()
+        let later = base.tracks[0].clips[1].clone()
+        base.tracks[0].clips = [timeline.tracks[0].clips[0].clone()]
+        base.tracks[1].clips[0].track_matte = .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "cutter" })
+        let cutter = track("cutter", .Video, [later])
+        cutter.visible = false
+        // It is the lowest track, so that the clip that is on gets another number when this one goes or comes back.
+        base.tracks = [cutter, base.tracks[0].clone(), base.tracks[1].clone()]
+        with_timeline(mut p, "c", base)
+        p.validate()?
+        let (moved, without, seen) = (base.clone(), base.clone(), base.clone())
+        moved.tracks[0].clips[0].timeline_in = ms(900)
+        without.tracks[0].clips = []
+        seen.tracks[0].visible = true
+        let l = Live.open(dir, p)?
+        l.f.pump(p, FilmView.whole(128, 96), mut l.sh, START, HZ120)
+        l.f.play()
+        l.go_on(p, 20)?
+        let (cue, started) = (l.f.cue, l.f.started_ns)
+        let now = p.clone()
+        for (next, heard) in [(without, false), (moved, false), (seen, true)] {
+            if heard {
+                // On to where it is on now, and into the next round.
+                l.go_on(now, 200)?
+                assert l.f.cue == cue && l.f.started_ns == started && l.f.stats().late == 0
+            }
+            with_timeline(mut now, "c", next)
+            let .Some(i) = l.f.lane_for("v", l.f.at) else { assert false; return }
+            let (taken, at, number) = (l.f.lanes[i].at, l.f.at, l.f.lanes[i].clip)
+            l.f.edit(now)?
+            // Also when the sound has to start over for it.
+            assert l.f.lane_for("v", l.f.at) == .Some(i) && l.f.lanes[i].at == taken && l.f.lanes[i].uploaded && l.f.at == at
+            assert (l.f.lanes[i].clip == number) == heard
+            assert (l.f.cue == cue) != heard && (l.f.started_ns == started) != heard
+            l.go_on(now, 5)?
+        }
+        l.close()
+    }
+}
+
+test "a photo that comes later can be replaced while the film plays on, and one that is on halts it" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_live_photo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = busy_scene(dir)?
+        let grey = render.encode_png_rgba8_bytes(render.RgbaImageBuffer.new(48, 48, Vec.filled(48 * 48 * 4, 200u8))?)?
+        add_media_bytes(mut p, dir, "other", "other.png", grey, .Image, 48, 48)?
+        let .Some(c) = p.compositions.get_view("c") else { assert false; return }
+        let .Timed { timeline } = c.body else { assert false; return }
+        // The photo ends early and another clip of it comes on later.
+        let base = timeline.clone()
+        let (now, then) = (timeline.tracks[1].clips[0].clone(), timeline.tracks[1].clips[0].clone())
+        now.duration = ms(500)
+        then.id = "j"
+        then.timeline_in = ms(600)
+        then.duration = ms(900)
+        base.tracks[1].clips = [now, then]
+        with_timeline(mut p, "c", base)
+        p.validate()?
+        let (later, shown) = (p.clone(), p.clone())
+        base.tracks[1].clips[1].media_id = "other"
+        with_timeline(mut later, "c", base)
+        base.tracks[1].clips[0].media_id = "other"
+        with_timeline(mut shown, "c", base)
+        let l = Live.open(dir, p)?
+        l.f.pump(p, FilmView.whole(128, 96), mut l.sh, START, HZ120)
+        l.f.play()
+        l.go_on(p, 20)?
+        let (cue, started) = (l.f.cue, l.f.started_ns)
+        l.f.edit(later)?
+        assert l.f.cue == cue && l.f.started_ns == started
+        // Until the new one is on.
+        l.go_on(later, 80)?
+        assert l.f.position() > ms(600) && l.f.cue == cue && l.f.started_ns == started
+        l.f.seek(ms(100))
+        l.go_on(later, 5)?
+        let again = l.f.cue
+        l.f.edit(shown)?
+        assert l.f.cue > again && l.f.started_ns is .None && l.f.is_playing()
+        l.go_on(shown, 10)?
+        assert l.f.started_ns is .Some(_)
+        l.close()
+    }
+}
+
+test "an overlay does not wait for its file as a photo of the film that comes much later" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_shared_photo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Shared", "2026-12-28T10:00:00Z")?
+        add_media(mut p, dir, "picture", "a2_sample_quad.png", .Image, 64, 64)?
+        // Further off than a photo is asked for.
+        add_timed(mut p, "c", 128, 96, 6000, [track("v", .Video, [clip("late", "picture", 3000, 500, 0, 1, 1)?]), track("o", .Overlay, [clip("over", "picture", 0, 1000, 0, 1, 1)?])])?
+        p.validate()?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        let f = Film.open(p, dir, "c", SLOT, .Off, false)?
+        f.expect_photos()
+        // No worker answers here: what is on must not depend on one.
+        assert f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        assert f.is_settled() && f.fault() is .None && f.photos.asked.is_empty()
+        f.close(mut sh)
+        // Where it is the film's own photo, the film does wait.
+        let g = Film.open(p, dir, "c", SLOT, .Off, false)?
+        g.expect_photos()
+        g.seek(ms(3100))
+        assert !g.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        assert !g.is_settled() && g.photos.asked.len() == 1
+        g.close(mut sh)
+        sh.close()
+    }
+}
