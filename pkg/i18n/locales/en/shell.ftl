@@ -2052,6 +2052,7 @@ export-song-from-guide = Starts at { $time }, where the guide song is trimmed to
 export-song-add = Add this song when you post: { $title }, { $artist }.
 export-song-add-title = Add this song when you post: { $title }.
 export-song-add-yours = Add your song.
+export-song-add-by = Add your song by { $artist }.
 export-song-start-at = Starts at
 export-song-comes-in = It comes in at { $time } of the video.
 export-song-copy = Copy the name

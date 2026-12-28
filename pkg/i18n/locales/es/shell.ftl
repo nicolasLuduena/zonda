@@ -2055,6 +2055,7 @@ export-song-from-guide = Empieza en { $time }, donde está recortada la canción
 export-song-add = Añade esta canción al publicar: { $title }, { $artist }.
 export-song-add-title = Añade esta canción al publicar: { $title }.
 export-song-add-yours = Añade tu canción.
+export-song-add-by = Añade tu canción de { $artist }.
 export-song-start-at = Empieza en
 export-song-comes-in = Entra en { $time } del vídeo.
 export-song-copy = Copiar el nombre

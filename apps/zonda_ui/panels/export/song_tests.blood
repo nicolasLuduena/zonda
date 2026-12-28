@@ -88,6 +88,12 @@ priv fn SongBench.kept(mut b: SongBench) -> Vec<zonda.doc.Song> fails { zonda.pr
     out
 }
 
+priv fn SongBench.answer(mut b: SongBench, seq: u64, move result: Result<str, str>) {
+    b.s.app.tell(.Some(.Export), .Answer { tag: "export-song-$seq", result: move result })
+    b.s.app.settle()
+    b.rest()
+}
+
 priv fn known() -> zonda.doc.Song { zonda.doc.Song { title: "Canción de Agua", artist: "Río" } }
 
 test "a finished export says which song to add and where it starts, and copies its name" {
@@ -159,6 +165,7 @@ test "what is typed about the song is one edit, and is in the project before the
 
     // Once the project has it, it says what the field says, after an undo too.
     b.s.app.take_in(.Synced { ours: true, picture: song_picture(song_project(all)?, 4)? })
+    b.answer(3, .Ok("{}"))
     assert b.s.app.panels.export.song_draft is .None
     b.s.app.take_in(.Synced { ours: true, picture: song_picture(song_project(known())?, 5)? })
     b.rest()
@@ -192,4 +199,74 @@ test "with a guide track the start is said and follows how that is trimmed" {
 test "a picture has no song" {
     let b = SongBench.open(song_project(known())?, "d-still")?
     assert !b.has("export-song-section")
+}
+
+test "a song of which only the artist is known is called by that" {
+    let b = SongBench.open(song_project(zonda.doc.Song { artist: "Río" })?)?
+    assert b.s.get("btn-export-song")?.label == .Some("Song: Río")
+    b.finish("one", "{\"artist\":\"Río\",\"name\":\"Río\",\"start_ticks\":${seconds(42).value}}")
+    assert b.words("export-song-words-0") == "Add your song by Río. Start it at 0:42."
+    b.press("btn-copy-export-song-0")?
+    assert b.s.app.errands.any(|e| e.ask == .WriteClipboard { tag: zonda_ui.TAG_COPY_TEXT, text: "Río" })
+}
+
+test "what is typed is kept when the window closes and when another output takes the fields away" {
+    let b = SongBench.open(song_project(zonda.doc.Song {})?)?
+    b.press("btn-export-song")?
+    b.write("export-song-title", "Agua")?
+    b.s.app.finish_writing()
+    b.s.app.settle()
+    assert b.kept()? == [zonda.doc.Song { title: "Agua" }]
+
+    let other = SongBench.open(song_project(zonda.doc.Song {})?)?
+    other.press("btn-export-song")?
+    other.write("export-song-title", "Agua")?
+    other.press("export-deliverable-item-d-still")?
+    assert !other.has("export-song-section") && other.kept()? == [zonda.doc.Song { title: "Agua" }]
+}
+
+test "after the answer somebody else's newer song stands, and an edit that did not work can be tried again" {
+    let b = SongBench.open(song_project(zonda.doc.Song {})?)?
+    b.press("btn-export-song")?
+    b.write("export-song-title", "Agua")?
+    b.s.app.finish_writing()
+    b.s.app.settle()
+    assert b.kept()?.len() == 1
+    b.answer(1, .Err("no"))
+    b.s.app.finish_writing()
+    b.s.app.settle()
+    assert b.kept()? == [zonda.doc.Song { title: "Agua" }]
+    // Another edit was made before the answer came: only its project was ever seen here.
+    b.s.app.take_in(.Synced { ours: false, picture: song_picture(song_project(known())?, 5)? })
+    b.answer(1, .Ok("{}"))
+    assert b.s.app.panels.export.song_draft is .Some(_)
+    b.answer(2, .Ok("{}"))
+    assert b.s.app.panels.export.song_draft is .None
+    b.press("btn-start-export")?
+    assert b.kept()?.is_empty() && b.s.get("btn-export-song")?.label == .Some("Song: Canción de Agua - Río")
+}
+
+test "what couldn't be used is given up with the drawer, and what was typed about another guide song with that" {
+    let b = SongBench.open(song_project(known())?)?
+    b.press("btn-export-song")?
+    b.write("export-song-page", "http://a.b")?
+    b.s.app.on(zonda_ui.Msg.Escape, mut ui.Cmds.new<zonda_ui.Msg>())
+    assert b.s.app.panels.export.song_draft is .None
+
+    let guided = SongBench.open(song_project(known(), .Some(seconds(42)))?)?
+    guided.press("btn-export-song")?
+    guided.write("export-song-title", "Agua")?
+    // Trimmed, it is the same song.
+    guided.s.app.take_in(.Synced { ours: false, picture: song_picture(song_project(known(), .Some(seconds(50)))?, 4)? })
+    assert guided.s.app.panels.export.song_draft is .Some(_)
+    let next = song_project(known(), .Some(seconds(0)))?
+    let file = next.media.lookup("m-song")
+    if file is .Some(one) { next.media.insert("m-next", zonda.doc.SmartMedia { id: "m-next", asset_path: "assets/next.mp3", ..one }) }
+    if next.audio_tracks.lookup("comp-reel") is .Some(tracks) {
+        let changed: Vec<zonda.doc.AudioTrack> = []
+        for track in tracks { changed.push(zonda.doc.AudioTrack { clips: [zonda.doc.AudioClip { media_id: "m-next", ..c.clone() } for c in track.clips], ..track.clone() }) }
+        next.audio_tracks.insert("comp-reel", changed)
+    }
+    guided.s.app.take_in(.Synced { ours: false, picture: song_picture(next, 5)? })
+    assert guided.s.app.panels.export.song_draft is .None
 }
