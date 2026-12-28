@@ -695,43 +695,114 @@ pub fn is_matte_segment_job_active(in_flight: bool, jobs: zonda_ui.panels.provid
 
 // --- What a drawer started ---
 
+/// A request to start a job. Once it is in doubt, nobody knows whether the daemon started one.
+@derive(Show)
+priv struct GenAsk {
+    dir: str
+    /// The jobs of this kind that were there before it.
+    known: Vec<str>
+    /// In doubt since this many lists of jobs were asked for.
+    in_doubt: Option<u64> = .None
+}
+
+/// A job that a drawer started, as it was last heard of, and how many lists had been asked for when it was.
+@derive(Show)
+priv struct GenJob { job: zonda_ui.panels.providers.MediaJobRecord, since: u64 }
+
 /// The generation that a drawer asked for in each project. One runs at a time in a project, for each can cost money.
-/// It outlives the list of jobs, which a lost connection and another project clear.
+/// It keeps its job itself: the list of all jobs has an end, and a lost connection and another project clear it.
 @derive(Show)
 pub struct GenRun {
-    /// The projects whose request has no answer yet.
-    waiting: Vec<str> = []
-    /// The job that was started last, by project.
-    started: Vec<(str, str)> = []
+    asks: Vec<GenAsk> = []
+    started: Vec<GenJob> = []
+    /// Why the last start failed, by project, while nobody has read it.
+    faults: Vec<(str, str)> = []
 }
 
-pub fn GenRun.sent(mut r: GenRun, dir: str) { r.waiting.push(dir.clone()) }
+pub fn GenRun.ask(mut r: GenRun, dir: str, move known: Vec<str>) { r.asks.push(GenAsk { dir: dir.clone(), known: move known }) }
 
-pub fn GenRun.answered(mut r: GenRun, dir: str) { r.waiting.retain(|d| d != dir) }
+/// The request came to nothing.
+pub fn GenRun.failed(mut r: GenRun, dir: str) { r.asks.retain(|a| a.dir != dir) }
 
-pub fn GenRun.follow(mut r: GenRun, dir: str, job_id: str) {
-    r.started.retain(|one| one.0 != dir)
-    r.started.push((dir.clone(), job_id.clone()))
+/// The next list of jobs has to say what became of the request.
+pub fn GenRun.doubt(mut r: GenRun, dir: str, lists: u64) {
+    for i in 0u64..r.asks.len() { if r.asks[i].dir == dir { r.asks[i].in_doubt = .Some(lists) } }
 }
 
-pub fn GenRun.forget(mut r: GenRun, desk: zonda_ui.Desk) { r.started.retain(|one| !desk.is_open(one.0)) }
+pub fn GenRun.doubt_all(mut r: GenRun, lists: u64) {
+    for i in 0u64..r.asks.len() { if r.asks[i].in_doubt is .None { r.asks[i].in_doubt = .Some(lists) } }
+}
+
+pub fn GenRun.is_in_doubt(r: GenRun, dir: str) -> bool { r.asks.any(|a| a.dir == dir && a.in_doubt is .Some(_)) }
+
+/// The request started this job.
+pub fn GenRun.follow(mut r: GenRun, job: zonda_ui.panels.providers.MediaJobRecord, lists: u64) {
+    let dir = job.project_dir.clone()
+    r.failed(dir)
+    r.started.retain(|one| one.job.project_dir != dir)
+    r.started.push(GenJob { job: job.clone(), since: lists })
+}
+
+/// News of a job. Says whether it is the one that was started here.
+pub fn GenRun.hear(mut r: GenRun, job: zonda_ui.panels.providers.MediaJobRecord) -> bool {
+    for i in 0u64..r.started.len() {
+        if r.started[i].job.project_dir != job.project_dir || r.started[i].job.job_id != job.job_id { continue }
+        if r.started[i].job.state.may_become(job.state) { r.started[i].job = job.clone() }
+        return true
+    }
+    false
+}
+
+/// Takes the daemon's list number `n` of the jobs in the open project. A job that isn't in it is gone, and a request in
+/// doubt started the newest one of its kind that runs and wasn't there before, or none. A list that was asked for
+/// before the job was started, or before the doubt, can say neither.
+pub fn GenRun.settle(mut r: GenRun, jobs: Vec<zonda_ui.panels.providers.MediaJobRecord>, kind: str, n: u64, desk: zonda_ui.Desk) {
+    for job in jobs { let _ = r.hear(job) }
+    r.started.retain(|one| !desk.is_open(one.job.project_dir) || one.job.state.is_terminal() || n <= one.since || jobs.any(|j| j.job_id == one.job.job_id))
+    let found: Option<zonda_ui.panels.providers.MediaJobRecord> = .None
+    let is_settled = false
+    for a in r.asks {
+        let .Some(since) = a.in_doubt else { continue }
+        if !desk.is_open(a.dir) || n <= since { continue }
+        is_settled = true
+        for job in jobs {
+            if job.tool_kind != kind || job.state.is_terminal() || a.known.any(|id| id == job.job_id) { continue }
+            if found is .Some(best) && best.created_at >= job.created_at { continue }
+            found = .Some(job.clone())
+        }
+    }
+    if !is_settled { return }
+    r.asks.retain(|a| !desk.is_open(a.dir))
+    if found is .Some(job) { r.follow(job, n) }
+}
+
+pub fn GenRun.forget(mut r: GenRun, desk: zonda_ui.Desk) {
+    r.started.retain(|one| !desk.is_open(one.job.project_dir))
+    r.faults.retain(|one| !desk.is_open(one.0))
+}
 
 /// The job that was started last in the open project.
-pub fn GenRun.job_id(r: GenRun, desk: zonda_ui.Desk) -> Option<str> {
-    for (dir, id) in r.started { if desk.is_open(dir) { return .Some(id.clone()) } }
+pub fn GenRun.job(r: GenRun, desk: zonda_ui.Desk) -> Option<zonda_ui.panels.providers.MediaJobRecord> {
+    for one in r.started { if desk.is_open(one.job.project_dir) { return .Some(one.job.clone()) } }
     .None
 }
 
-pub fn GenRun.job(r: GenRun, jobs: zonda_ui.panels.providers.MediaJobsState, desk: zonda_ui.Desk) -> Option<zonda_ui.panels.providers.MediaJobRecord> {
-    let .Some(id) = r.job_id(desk) else { return .None }
-    jobs.job(id)
+/// Whether another one must wait.
+pub fn GenRun.is_busy(r: GenRun, desk: zonda_ui.Desk) -> bool {
+    r.asks.any(|a| desk.is_open(a.dir)) || r.started.any(|one| desk.is_open(one.job.project_dir) && !one.job.state.is_terminal())
 }
 
-/// Whether another one must wait. A job that the list doesn't have yet counts as running.
-pub fn GenRun.is_busy(r: GenRun, jobs: zonda_ui.panels.providers.MediaJobsState, desk: zonda_ui.Desk) -> bool {
-    for dir in r.waiting { if desk.is_open(dir) { return true } }
-    if r.job_id(desk) is .None { return false }
-    match r.job(jobs, desk) { .Some(job) => !job.state.is_terminal(), .None => true }
+pub fn GenRun.keep_fault(mut r: GenRun, dir: str, reason: str) {
+    r.faults.retain(|one| one.0 != dir)
+    r.faults.push((dir.clone(), reason.clone()))
+}
+
+/// Why the last start in the open project failed, once.
+pub fn GenRun.take_fault(mut r: GenRun, desk: zonda_ui.Desk) -> Option<str> {
+    let found: Option<str> = .None
+    for (dir, reason) in r.faults { if desk.is_open(dir) { found = .Some(reason.clone()) } }
+    r.faults.retain(|one| !desk.is_open(one.0))
+    found
 }
 
 // --- Daemon Route / Body Builders & Strict JSON Decoders ---

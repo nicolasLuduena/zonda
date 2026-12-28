@@ -923,6 +923,7 @@ media-job-progress-percent = { $percent }%
 media-job-active-indicator = Media Jobs ({ $count })
 media-jobs-action-failed = Media job action failed: { $reason }
 media-gen-busy-button = Generating…
+media-gen-no-reason = the generator gave no reason
 
 # AI Background Removal & Cutout (matte_segment)
 cmd-category-layer = Layer
