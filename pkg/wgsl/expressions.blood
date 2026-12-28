@@ -1,0 +1,280 @@
+/// Reads the expressions of a shader, counts what they cost and follows the numbers that loops depend on.
+namespace zonda.wgsl
+
+/// What is known of an expression from the text.
+struct Value {
+    /// Only given for what may be large or be looked into: arrays, structures and pointers, and what is declared.
+    ty: Option<u64> = .None
+    value: Option<Number> = .None
+    /// It is never above this.
+    top: Option<f64> = .None
+    /// How many operators depend on each other in it.
+    chain: u64 = 1
+    /// The name in this function that it is a part of.
+    root: Option<u64> = .None
+    is_call: bool = false
+}
+
+/// How tightly operators bind. A sum binds tighter than any comparison.
+const SUMS: u64 = 8
+
+priv fn strength(op: str) -> Option<u64> {
+    match op {
+        "||" => .Some(0), "&&" => .Some(1), "|" => .Some(2), "^" => .Some(3), "&" => .Some(4)
+        "==" | "!=" => .Some(5)
+        "<" | ">" | "<=" | ">=" => .Some(6)
+        "<<" | ">>" => .Some(7)
+        "+" | "-" => .Some(8)
+        "*" | "/" | "%" => .Some(9)
+        _ => .None
+    }
+}
+
+/// The operator that stands here and how many tokens it has: those that begin with `>` come in pieces.
+fn Parser.operator(p: Parser) -> (str, u64) {
+    let t = p.tok()
+    if !(t.kind is .Sign) { return ("", 0) }
+    if p.text(t) != ">" { return ("${p.text(t)}", 1) }
+    let next = p.tok_after()
+    if next.start != t.end { return (">", 1) }
+    match p.text(next) { "=" => (">=", 2), ">" => (">>", 2), _ => (">", 1) }
+}
+
+/// Counts one operation, or what a look at a texture costs.
+fn Parser.count(mut p: Parser, work: u64 = 1) fails { Refusal } {
+    p.operations += 1
+    if p.operations > MAX_EXPRESSIONS { fail p.no("the shader has more than ${MAX_EXPRESSIONS} operations") }
+    if p.now is .Some(k) { p.decls[k].work = capped(p.decls[k].work + work) }
+}
+
+/// Large enough to be refused, and small enough to go on adding and multiplying.
+fn capped(n: u64) -> u64 { std.num.min(n, 1000000) }
+
+priv fn Parser.longer(p: Parser, chain: u64) -> u64 fails { Refusal } {
+    if chain >= MAX_CHAIN { fail p.no("an expression has more than $MAX_CHAIN operators in a row") }
+    chain + 1
+}
+
+fn Parser.expression(mut p: Parser) -> Value fails { Refusal } { p.binary(0)? }
+
+/// Operators that bind at least as tightly as `least`.
+fn Parser.binary(mut p: Parser, least: u64) -> Value fails { Refusal } {
+    p.enter()?
+    let left = p.unary()?
+    while true {
+        let (op, long) = p.operator()
+        let .Some(binds) = strength(op) else { break }
+        if binds < least { break }
+        for _ in 0..long { p.step() }
+        let right = p.binary(binds + 1)?
+        p.count()?
+        let value: Option<Number> = .None
+        if left.value is .Some(a) && right.value is .Some(b) { value = calculate(op, a, b) }
+        left = Value { value, chain: p.longer(std.num.max(left.chain, right.chain))? }
+    }
+    p.leave()
+    left
+}
+
+fn Parser.unary(mut p: Parser) -> Value fails { Refusal } {
+    let t = p.tok()
+    let sign = if t.kind is .Sign { "${p.text(t)}" } else { "" }
+    if !(sign == "-" || sign == "!" || sign == "~" || sign == "*" || sign == "&") {
+        // `--x` is no operator here, and nothing else begins with a sign but a bracket.
+        return p.postfix()?
+    }
+    p.step()
+    p.enter()?
+    let v = p.unary()?
+    p.leave()
+    p.count()?
+    let chain = p.longer(v.chain)?
+    match sign {
+        "-" => {
+            let value: Option<Number> = .None
+            if v.value is .Some(n) && !(n.kind is .U32) { value = .Some(Number { v: -n.v, ..n }) }
+            Value { value, chain }
+        }
+        "&" => {
+            if v.root is .Some(at) && p.locals[at].kind is .Counter { fail p.no("the counter `${p.locals[at].name}` of a loop can't be changed within the loop") }
+            Value { ty: if v.ty is .Some(to) { .Some(p.add_type(Ty.Pointer { to })) } else { .None }, chain, root: v.root }
+        }
+        "*" => {
+            let ty: Option<u64> = .None
+            if v.ty is .Some(at) && p.real_type(at) is .Pointer { to } { ty = .Some(to) }
+            Value { ty, chain, root: v.root }
+        }
+        _ => Value { chain }
+    }
+}
+
+priv fn Parser.postfix(mut p: Parser) -> Value fails { Refusal } {
+    let v = p.primary()?
+    while true {
+        if p.took(".") {
+            let t = p.tok()
+            if !(t.kind is .Name) { fail p.no("expected a name after `.`, but found ${p.shown()}") }
+            let name = "${p.text(t)}"
+            p.step()
+            v = Value { ty: p.member_type(v.ty, name), chain: v.chain, root: v.root }
+        } else if p.took("[") {
+            let at = p.expression()?
+            p.want("]")?
+            v = Value { ty: p.element_type(v.ty), chain: std.num.max(v.chain, at.chain), root: v.root }
+        } else { break }
+        v.chain = p.longer(v.chain)?
+        p.count()?
+    }
+    v
+}
+
+/// What `ty` or what it points to is.
+priv fn Parser.seen_through(p: Parser, ty: Option<u64>) -> Option<Ty> {
+    let .Some(at) = ty else { return .None }
+    let real = p.real_type(at)
+    if real is .Pointer { to } { .Some(p.real_type(to)) } else { .Some(real) }
+}
+
+priv fn Parser.member_type(p: Parser, ty: Option<u64>, name: str) -> Option<u64> {
+    if p.seen_through(ty) is .Some(.Declared(k)) {
+        for m in p.decls[k].members { if m.name == name { return .Some(m.ty) } }
+    }
+    .None
+}
+
+priv fn Parser.element_type(p: Parser, ty: Option<u64>) -> Option<u64> {
+    if p.seen_through(ty) is .Some(.Array { of, .. }) { .Some(of) } else { .None }
+}
+
+priv fn Parser.primary(mut p: Parser) -> Value fails { Refusal } {
+    let t = p.tok()
+    match t.kind {
+        .Whole | .Fraction => {
+            let value = number_of(p.text(t), t.kind is .Whole)
+            p.step()
+            p.count()?
+            return Value { value }
+        }
+        .Sign => {
+            if !p.took("(") { fail p.no("expected an expression, but found ${p.shown()}") }
+            let v = p.expression()?
+            p.want(")")?
+            v.is_call = false
+            return v
+        }
+        .End => fail p.no("expected an expression, but found ${p.shown()}")
+        .Name => {}
+    }
+    let word = "${p.text(t)}"
+    if word == "true" || word == "false" { p.step(); p.count()?; return Value {} }
+    if p.find_local(word) is .Some(at) {
+        p.step()
+        p.count()?
+        if p.is_at("(") { fail p.no("`$word` isn't a function here") }
+        let one = p.locals[at]
+        return Value { ty: one.ty, value: one.value, top: one.top, root: .Some(at) }
+    }
+    if p.names.lookup(word) is .Some(k) { return p.declared(k)? }
+    if word == "bitcast" {
+        p.step()
+        p.want("<")?
+        let _ = p.read_type()?
+        p.want(">")?
+        let (args, chain) = p.arguments()?
+        if args.len() != 1 { fail p.no("`bitcast` takes one value") }
+        p.count()?
+        return Value { chain }
+    }
+    if is_type_word(word) { return p.made_of(p.read_type(true)?)? }
+    if is_keyword(word) { fail p.no("expected an expression, but found `$word`") }
+    p.step()
+    if !p.is_at("(") { fail Refusal { line: t.line, reason: "there is nothing called `$word`" } }
+    if !is_builtin_function(word) { fail Refusal { line: t.line, reason: "there is no function `$word` that custom shaders can use" } }
+    let (args, chain) = p.arguments()?
+    p.count(if word.starts_with("texture") { TEXTURE_COST } else { 1 })?
+    Value { value: p.settled_choice(word, args), top: top_of(word, args), chain, is_call: true }
+}
+
+/// Something that the shader declares itself: a constant, a variable, a function or a type.
+priv fn Parser.declared(mut p: Parser, k: u64) -> Value fails { Refusal } {
+    match p.decls[k].kind {
+        .Const | .Var => {
+            p.step()
+            p.count()?
+            Value { ty: p.decls[k].ty, value: if p.decls[k].kind is .Const { p.decls[k].value } else { .None } }
+        }
+        .Struct | .Alias => p.made_of(p.read_type()?)?
+        .Function => {
+            let name = p.decls[k].name.clone()
+            if p.decls[k].marks.stage is .Some(_) { fail p.no("the entry point `$name` can't be called") }
+            p.step()
+            let (args, chain) = p.arguments()?
+            if args.len() != p.decls[k].params.len() { fail p.no("`$name` takes ${p.decls[k].params.len()} values, but got ${args.len()}") }
+            p.count()?
+            let .Some(now) = p.now else { fail p.no("a constant can't call `$name`") }
+            p.decls[now].calls.push(Call { callee: k, times: 1 })
+            Value { ty: p.decls[k].ty, chain, is_call: true }
+        }
+    }
+}
+
+/// A value of type `ty`, made from what stands in the brackets.
+priv fn Parser.made_of(mut p: Parser, ty: u64) -> Value fails { Refusal } {
+    let (args, chain) = p.arguments()?
+    p.count()?
+    let value: Option<Number> = .None
+    if p.kind_of(ty) is .Some(kind) && args.len() == 1 && args[0].value is .Some(n) { value = n.to_kind(kind) }
+    Value { ty: .Some(ty), value, chain }
+}
+
+/// The values in the brackets, and the longest chain of operators in them.
+priv fn Parser.arguments(mut p: Parser) -> (Vec<Value>, u64) fails { Refusal } {
+    p.want("(")?
+    let args: Vec<Value> = []
+    let chain: u64 = 0
+    while !p.is_at(")") {
+        let v = p.expression()?
+        chain = std.num.max(chain, v.chain)
+        args.push(v)
+        if !p.took(",") { break }
+    }
+    p.want(")")?
+    (move args, p.longer(chain)?)
+}
+
+/// `min` or `max` of two whole numbers that are known.
+priv fn Parser.settled_choice(p: Parser, word: str, args: Vec<Value>) -> Option<Number> {
+    if !(word == "min" || word == "max") || args.len() != 2 { return .None }
+    let (.Some(a), .Some(b)) = (args[0].value, args[1].value) else { return .None }
+    if !a.kind.is_whole() || a.kind != b.kind { return .None }
+    .Some(if (a.v < b.v) == (word == "min") { a } else { b })
+}
+
+/// What a value cut off by `min` or `clamp` is never above.
+priv fn top_of(word: str, args: Vec<Value>) -> Option<f64> {
+    if word == "min" && args.len() == 2 {
+        if args[0].value is .Some(a) { return .Some(a.v) }
+        if args[1].value is .Some(b) { return .Some(b.v) }
+    }
+    if word == "clamp" && args.len() == 3 {
+        // The other way round a clamp may give anything.
+        if args[1].value is .Some(low) && args[2].value is .Some(high) && low.v <= high.v { return .Some(high.v) }
+    }
+    .None
+}
+
+fn is_builtin_function(word: str) -> bool {
+    match word {
+        "all" | "any" | "select" | "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "atan2" | "ceil" | "clamp" | "cos" | "cosh"
+        | "countLeadingZeros" | "countOneBits" | "countTrailingZeros" | "cross" | "degrees" | "determinant" | "distance" | "dot" | "exp" | "exp2"
+        | "extractBits" | "faceForward" | "firstLeadingBit" | "firstTrailingBit" | "floor" | "fma" | "fract" | "insertBits" | "inverseSqrt" | "ldexp"
+        | "length" | "log" | "log2" | "max" | "min" | "mix" | "normalize" | "pow" | "radians" | "reflect" | "refract" | "reverseBits" | "round"
+        | "saturate" | "sign" | "sin" | "sinh" | "smoothstep" | "sqrt" | "step" | "tan" | "tanh" | "transpose" | "trunc"
+        | "dpdx" | "dpdxCoarse" | "dpdxFine" | "dpdy" | "dpdyCoarse" | "dpdyFine" | "fwidth" | "fwidthCoarse" | "fwidthFine"
+        | "pack4x8snorm" | "pack4x8unorm" | "pack2x16snorm" | "pack2x16unorm" | "pack2x16float"
+        | "unpack4x8snorm" | "unpack4x8unorm" | "unpack2x16snorm" | "unpack2x16unorm" | "unpack2x16float"
+        | "textureSample" | "textureSampleLevel" | "textureSampleBias" | "textureSampleGrad" | "textureLoad" | "textureDimensions"
+        | "textureGather" | "textureNumLevels" => true
+        _ => false
+    }
+}

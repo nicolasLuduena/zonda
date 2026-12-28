@@ -1,0 +1,66 @@
+/// Shader packs (#209) in exports and frames without a daemon.
+namespace zonda_cli
+
+const SC_HEAD: str = r##"struct EffectUniforms { control: vec4<f32>, resolution: vec4<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>, p3: vec4<f32>, }
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { let px = textureSample(input_tex, input_sampler, uv);
+"##
+/// Turns red into green.
+const SC_SWAP: str = "$SC_HEAD return vec4<f32>(px.b, px.r, px.g, 1.0) * px.a * params.control.y; }\n"
+/// Right to read, but its types are wrong. Only the GPU's compiler says so.
+const SC_MISTYPED: str = "$SC_HEAD let c: f32 = px; return vec4<f32>(c); }\n"
+
+test "export and render-frame draw with the packs of the config folder and of the project" {
+    provide {
+        export.NoopExportControl(), export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.test.TempDir.with_prefix("zonda_cli_packs_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (cfg, project_dir) = (std.path.join(root, "cfg"), std.path.join(root, "proj"))
+        for (at, id) in [(cfg.clone(), "swap"), (project_dir.clone(), "mistyped")] {
+            let pack = std.path.join(at, "plugins/looks")
+            std.sys.Fs.make_dir_all(pack)?
+            std.sys.write_text(std.path.join(pack, "$id.wgsl"), if id == "swap" { SC_SWAP } else { SC_MISTYPED })?
+            std.sys.write_text(std.path.join(pack, "shaders.json"), "{\"schema_version\":1,\"id\":\"looks-$id\",\"name\":\"Looks\",\"version\":\"1.0.0\",\"shaders\":[{\"id\":\"$id\",\"name\":\"$id\",\"kind\":\"filter\",\"wgsl_file\":\"$id.wgsl\"}]}")?
+        }
+        let project = zonda.doc.Project.new("Packs", "2026-12-28T00:00:00Z")?
+        project.compositions.insert("c", zonda.doc.Composition { id: "c", name: "C", body: .Static { pages: [zonda.doc.Page {
+            id: "p", name: "P", width: 64, height: 64, background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+            layers: [zonda.doc.Layer {
+                id: "box", name: "Box", visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D { x: 32.0f32, y: 32.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+                content: .Shape(zonda.doc.ShapeLayer { geometry: .Rect { width: 64.0f32, height: 64.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(200u8, 40u8, 40u8, 255u8)), stroke: .None })
+            }]
+        }] } })
+        project.deliverables.insert("d", zonda.doc.Deliverable { id: "d", name: "D", composition_id: "c", format: .Png, width: 64, height: 64 })
+        let fx = zonda.doc.AppliedShaderEffectsExt.default()
+        for (id, wgsl) in [("swap", SC_SWAP), ("mistyped", SC_MISTYPED)] {
+            fx.shaders.insert(id.clone(), zonda.doc.ShaderAsset { id: id.clone(), name: id.clone(), kind: .Filter, source: .Inline { wgsl: wgsl.clone() } })
+        }
+        let layers: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+        layers.insert("box", [zonda.doc.ShaderFilterBinding { id: "one", shader_id: "swap" }, zonda.doc.ShaderFilterBinding { id: "two", shader_id: "mistyped" }])
+        let pages: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+        pages.insert("p", layers)
+        fx.layer_filters.insert("c", pages)
+        zonda.doc.write_shader_effects_ext(mut project, fx)?
+        let _ = zonda.doc.save_project_dir(project_dir, project)?
+
+        let packs = pack_shaders(GlobalOpts { config_dir: .Some(cfg.clone()) }, project_dir)
+        assert packs.warnings.is_empty()
+        run_export(true, false, false, false, false, project_dir, .Some("d"), .None, .Some("exported.png"), .None, true, packs)?
+        run_render_frame(0, project_dir, .Some("c"), .None, .Some("exports/framed.png"), packs)?
+        run_export(true, false, false, false, false, project_dir, .Some("d"), .None, .Some("bare.png"), .None, true)?
+        for (name, color) in [("exported.png", [40u8, 200u8, 40u8, 255u8]), ("framed.png", [40u8, 200u8, 40u8, 255u8]), ("bare.png", [200u8, 40u8, 40u8, 255u8])] {
+            let picture = zonda.picture.decode_image_bytes_bounded(std.sys.Fs.read(std.path.join(project_dir, "exports/$name"))?.view_of())?
+            let at = (32 * 64 + 32) * 4
+            assert picture.pixels[at..at + 4] == color
+        }
+
+        // A folder of plugins that can't be used leaves the built-in effects.
+        assert pack_shaders(GlobalOpts { config_dir: .Some(std.path.join(root, "none")) }, std.path.join(root, "none")).policy is .Installed(all) && all.shaders.is_empty()
+    }
+}

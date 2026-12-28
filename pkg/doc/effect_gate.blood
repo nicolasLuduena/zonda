@@ -101,27 +101,40 @@ pub fn BuiltinEffect.follows_time(e: BuiltinEffect) -> bool {
 /// - `.Built_in`: app policy — admits only the exact built-in inline WGSL digests + kinds,
 ///   skips unknown/custom/file-stored shader bindings as if absent, records them in
 ///   `skipped_effects`, and never forwards raw project WGSL text to the renderer.
-@derive(Copy, Eq, Show)
+/// - `.Installed`: as `.Built_in`, and also draws the custom shaders of installed plugin packs, with
+///   the text that the pack has.
+@derive(Eq, Show)
 pub enum EffectPolicy {
     All
     Built_in
+    Installed(InstalledShaders)
 }
 
 /// Where a skipped custom/unknown shader binding was attached.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum SkippedEffectRole {
     LayerFilter
     ClipFilter
     Transition
 }
 
-/// Record of a shader binding skipped under `EffectPolicy.Built_in`.
-@derive(Eq, Show)
+/// Record of a shader binding skipped under `EffectPolicy.Built_in` or `.Installed`, or by the GPU.
+@derive(Eq, Show, std.Json)
 pub struct SkippedEffect {
     pub role: SkippedEffectRole
     pub binding_id: str
     pub shader_id: str
     pub kind: ShaderKind
+    /// What the renderer has against an installed shader. None when no built-in or installed shader is this one.
+    @std.Json(omit_empty)
+    pub reason: Option<str> = .None
+}
+
+/// What to tell somebody whose picture lacks it.
+pub fn SkippedEffect.message(e: SkippedEffect) -> str {
+    let why = e.reason.clone() ?? "no built-in effect and no loaded shader pack has it"
+    "the ${e.kind.as_str()} `${e.shader_id}` wasn't drawn: $why"
 }
 
 /// Renderer-safe built-in effect descriptor carrying ONLY the verified built-in effect name and
@@ -244,7 +257,7 @@ pub fn EvaluatedShaderPass.to_builtin_pass(
 }
 
 /// Evaluates enabled filter passes for a static Page layer under `policy`, appending any skipped
-/// custom/file-stored bindings to `skipped` when `policy is .Built_in`.
+/// bindings that `policy` leaves out to `skipped`.
 priv fn evaluate_layer_filters_with_policy(
     ext: AppliedShaderEffectsExt,
     composition_id: str,
@@ -266,7 +279,7 @@ priv fn evaluate_layer_filters_with_policy(
 }
 
 /// Evaluates enabled filter passes for a timed Track clip under `policy`, appending any skipped
-/// custom/file-stored bindings to `skipped` when `policy is .Built_in`.
+/// bindings that `policy` leaves out to `skipped`.
 priv fn evaluate_clip_filters_with_policy(
     ext: AppliedShaderEffectsExt,
     composition_id: str,
@@ -289,9 +302,8 @@ priv fn evaluate_clip_filters_with_policy(
 
 /// Evaluates a single `ClipTransitionBinding` shader pass under `policy`.
 ///
-/// Under `EffectPolicy.Built_in`, the caller must already have verified `classify_builtin_shader`
-/// so custom transitions are skipped as if absent before entering transition emission; this
-/// function also enforces the gate defensively so raw WGSL text is never emitted.
+/// The caller leaves out a transition that `policy` doesn't draw before it comes here; asking again
+/// here makes sure that raw WGSL text of a project is never emitted.
 priv fn evaluate_transition_pass_with_policy(
     ext: AppliedShaderEffectsExt,
     binding: ClipTransitionBinding,
@@ -307,33 +319,27 @@ priv fn evaluate_transition_pass_with_policy(
         }
     }
     let uniform_params = asset.resolve_uniform_params(binding.params)?
-    match policy {
-        .All => EvaluatedShaderPass {
-            binding_id: binding.id.clone(),
-            shader_id: asset.id.clone(),
-            kind: asset.kind,
-            source: asset.source.clone(),
-            expected_sha256: asset.sha256.clone(),
-            uniform_params,
-            builtin_effect: .None,
-        },
-        .Built_in => {
-            let .Some((effect, digest)) = classify_builtin_shader_with_digest(asset) else {
-                fail .InvalidField {
-                    field: "shader_transition.shader_id",
-                    reason: "custom transition shader cannot be emitted under built-in effect policy",
-                }
-            }
-            EvaluatedShaderPass {
-                binding_id: binding.id.clone(),
-                shader_id: asset.id.clone(),
-                kind: asset.kind,
-                source: .Inline { wgsl: "" },
-                expected_sha256: .Some(move digest),
-                uniform_params,
-                builtin_effect: .Some(effect),
-            }
-        },
+    let .Some(admitted) = policy.admit(asset) else {
+        fail .InvalidField {
+            field: "shader_transition.shader_id",
+            reason: "custom transition shader cannot be emitted under built-in effect policy",
+        }
+    }
+    admitted_pass(binding.id, asset, move admitted, uniform_params, .None)
+}
+
+priv fn admitted_pass(binding_id: str, asset: ShaderAsset, move admitted: AdmittedShader, uniform_params: [[f32; 4]; 4], lut: Option<str>) -> EvaluatedShaderPass {
+    let AdmittedShader { source, sha256, builtin_effect, installed } = move admitted
+    EvaluatedShaderPass {
+        binding_id: binding_id.clone(),
+        shader_id: asset.id.clone(),
+        kind: asset.kind,
+        source: move source,
+        expected_sha256: move sha256,
+        uniform_params,
+        builtin_effect,
+        lut: lut.clone(),
+        installed,
     }
 }
 
@@ -370,37 +376,15 @@ priv fn evaluate_filter_bindings_with_policy(
             }
         }
         let uniform_params = asset.resolve_uniform_params(binding.params)?
-        match policy {
-            .All => out.push(EvaluatedShaderPass {
+        if policy.admit(asset) is .Some(admitted) {
+            out.push(admitted_pass(binding.id, asset, admitted, uniform_params, binding.lut))
+        } else {
+            skipped.push(SkippedEffect {
+                role,
                 binding_id: binding.id.clone(),
                 shader_id: asset.id.clone(),
                 kind: asset.kind,
-                source: asset.source.clone(),
-                expected_sha256: asset.sha256.clone(),
-                uniform_params,
-                builtin_effect: .None,
-                lut: binding.lut.clone(),
-            }),
-            .Built_in => {
-                match classify_builtin_shader_with_digest(asset) {
-                    .Some((effect, digest)) => out.push(EvaluatedShaderPass {
-                        binding_id: binding.id.clone(),
-                        shader_id: asset.id.clone(),
-                        kind: asset.kind,
-                        source: .Inline { wgsl: "" },
-                        expected_sha256: .Some(move digest),
-                        uniform_params,
-                        builtin_effect: .Some(effect),
-                        lut: binding.lut.clone(),
-                    }),
-                    .None => skipped.push(SkippedEffect {
-                        role,
-                        binding_id: binding.id.clone(),
-                        shader_id: asset.id.clone(),
-                        kind: asset.kind,
-                    }),
-                }
-            },
+            })
         }
     }
     out

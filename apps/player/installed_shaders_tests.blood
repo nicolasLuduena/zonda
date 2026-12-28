@@ -1,0 +1,80 @@
+/// Custom shaders of installed plugin packs (#209) in a film that plays.
+namespace player
+
+const IP_HEAD: str = r##"struct EffectUniforms { control: vec4<f32>, resolution: vec4<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>, p3: vec4<f32>, }
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { let px = textureSample(input_tex, input_sampler, uv);
+"##
+/// Turns red into green.
+const IP_SWAP: str = "$IP_HEAD return vec4<f32>(px.b, px.r, px.g, 1.0) * px.a * params.control.y; }\n"
+/// Right to read, but its types are wrong. Only the GPU's compiler says so.
+const IP_MISTYPED: str = "$IP_HEAD let c: f32 = px; return vec4<f32>(c); }\n"
+
+fn ip_installed(shaders: Vec<(str, str)>) -> zonda.doc.EffectPolicy {
+    let all = zonda.doc.InstalledShaders {}
+    for (id, wgsl) in shaders { all.shaders.push(zonda.doc.InstalledShader { id: id.clone(), name: id.clone(), kind: .Filter, sha256: zonda.doc.sha256_bytes(wgsl), wgsl: wgsl.clone() }) }
+    .Installed(all)
+}
+
+test "a film is played with the shaders of installed packs as render-frame draws it, and with others from the next frame" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_installed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Installed", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        add_timed(mut p, "show", 128, 96, 1000, [track("v", .Video, [clip("q", "quads", 0, 1000, 0, 1, 1)?])])?
+        let fx = zonda.doc.AppliedShaderEffectsExt.default()
+        for (id, wgsl) in [("swap", IP_SWAP), ("mistyped", IP_MISTYPED)] {
+            fx.shaders.insert(id.clone(), zonda.doc.ShaderAsset { id: id.clone(), name: id.clone(), kind: .Filter, source: .Inline { wgsl: wgsl.clone() } })
+        }
+        let clips: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+        clips.insert("q", [filter("one", "swap"), filter("two", "mistyped")])
+        let tracks: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+        tracks.insert("v", clips)
+        fx.clip_filters.insert("show", tracks)
+        zonda.doc.write_shader_effects_ext(mut p, fx)?
+        p.validate()?
+
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(128, 96)
+        let one = ip_installed([("swap", IP_SWAP)])
+        let both = ip_installed([("swap", IP_SWAP), ("mistyped", IP_MISTYPED)])
+        let f = Film.open(p, dir, "show", SLOT, .Off, true, one)?
+        f.pump(p, view, mut sh, START, HZ120)
+        let bare = reference.at(dir, p, "show", ms(0), view)?
+        let want = reference.at(dir, p, "show", ms(0), view, one)?
+        assert render.compare_rgba_images(bare, want)?.max_channel_delta > 50
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta == 0
+        assert f.effect_faults().is_empty()
+
+        f.play()
+        for i in 0u64..60 {
+            f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            assert render.compare_rgba_images(on_screen(mut f, sh)?, reference.at(dir, p, "show", f.position(), view, one)?)?.max_channel_delta == 0
+        }
+        f.pause()
+
+        // The bad one is named and takes nothing with it.
+        f.draw_with(both)
+        f.seek(ms(0))
+        f.pump(p, view, mut sh, START, HZ120)
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta == 0
+        assert f.fault() is .None
+        assert [e.shader_id.clone() for e in f.effect_faults()] == ["mistyped"]
+        // The pack is gone.
+        f.draw_with(.Built_in)
+        f.pump(p, view, mut sh, START, HZ120)
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, bare)?.max_channel_delta == 0
+        assert f.effect_faults().is_empty()
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}

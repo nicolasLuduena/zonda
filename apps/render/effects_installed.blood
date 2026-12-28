@@ -1,0 +1,86 @@
+/// Shaders of installed plugin packs on the GPU (#209): each is compiled under error scopes, and one that is refused is
+/// named and replaced by a stand-in, so that it takes nothing else of the frame with it.
+namespace render
+
+/// What wgpu said as the end of a line, or nothing.
+priv fn ScopeMessage.told(m: ScopeMessage) -> str needs { std.Unsafe } {
+    if m.buf == 0 || m.len == 0 { return "" }
+    let from = std.ffi.Ptr.from_raw<u8>(m.buf)
+    let bytes: Vec<u8> = []
+    for i in 0..m.len {
+        let b = from.add(i).read()
+        bytes.push(if b < 32 { 32 } else { b })
+    }
+    let words = [w.clone() for w in std.text.from_utf8_lossy(bytes).split(" ") if !w.is_empty()]
+    if words.is_empty() { "" } else { ": ${std.text.join(words, " ")}" }
+}
+
+/// Pops the two pushed error scopes (`OutOfMemory` + `Validation`).
+/// Note: `wgpu-native` v29 panics on `WGPUErrorFilter_Internal = 3`, so only these two scopes
+/// are pushed/popped. Both callbacks must complete cleanly; incomplete pops (e.g. device lost
+/// mid-compile) fail rather than silently passing.
+fn pop_two_error_scopes(device: u64, mut scratch: Scratch, label: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let expected = 2u32
+    let cell = scratch.put(ScopeResult {})
+    let text_buf = scratch.reserve(512)
+    let words = scratch.put(ScopeMessage { buf: text_buf, cap: 512, len: 0 })
+    let cb = WgpuCallbacks.on_scope().raw()
+    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell, user2: words })
+    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell, user2: words })
+    let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
+    if res.done < expected {
+        let _ = Wgpu.poll(device, 1u32, 0u64)
+        res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
+    }
+    let said = std.ffi.Ptr.from_raw<ScopeMessage>(words).read().told()
+    scratch.reset()
+    if res.done != expected || res.had_error != 0u32 {
+        fail RenderError.ShaderCompile {
+            reason: "wgpu rejected ${label} (done ${res.done}/${expected}, error type ${res.err_type})${said}",
+        }
+    }
+}
+
+/// Compiles the installed shader of `pass`, unless that is done, and gives the pass a stand-in when it can't be drawn.
+/// Fails only when the device is lost, so a bad shader never takes the frame with it.
+fn EffectsSlotState.vet_installed(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    mut pass: EvaluatedShaderPass,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let .Installed { wgsl, sha256 } = pass.source else { return }
+    let key = runtime_module_key(sha256, pass.kind)
+    if s.runtime_modules.contains(key) { return }
+    if !s.refused.contains(key) {
+        let made = try s.compile_installed(mut gpu, wgsl, sha256, pass.kind)
+        let .Err(err) = made else { return }
+        gpu.check_alive(queue)?
+        if s.refused.len() >= MAX_CACHED_RUNTIME_MODULES { s.refused = Map.new() }
+        s.refused.insert(key.clone(), err.message())
+    }
+    s.faults.push(EffectFault {
+        binding_id: pass.binding_id.clone(), shader_id: pass.shader_id.clone(), kind: pass.kind,
+        reason: s.refused.lookup(key) ?? "",
+    })
+    pass.stand_in()
+}
+
+/// Leaves a module in the cache only when a pipeline with it works too: a wrong type of a binding shows no sooner.
+priv fn EffectsSlotState.compile_installed(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    wgsl: str,
+    sha256: str,
+    kind: ShaderKind,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let actual = sha256_str(wgsl)
+    if actual != sha256 { fail RenderError.ShaderHashMismatch { expected: sha256.clone(), actual } }
+    let doc_kind: zonda.doc.ShaderKind = match kind { .Filter => .Filter, .Transition => .Transition }
+    try { zonda.wgsl.check_shader(wgsl, doc_kind)? } catch { e => fail RenderError.InvalidShaderSyntax { message: e.message() } }
+    s.ensure_runtime_module(mut gpu, sha256, kind, wgsl)?
+    if (try s.ensure_runtime_pipeline(mut gpu, sha256, kind, PREMULTIPLIED_FORMAT)) is .Err(err) {
+        if s.runtime_modules.remove(runtime_module_key(sha256, kind)) is .Some(h) { Wgpu.drop_shader(h) }
+        fail err
+    }
+}

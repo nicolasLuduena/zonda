@@ -3,8 +3,7 @@
 // (`<config_dir>/plugins/`, `<config_dir>/caption-styles.json`, `<config_dir>/skills/`), and
 // project-local (`<project>/plugins/`, `<project>/plugins/skills/`) tiers.
 //
-// Custom shader packs (#209) remain left out and emit one clear warning while loading all other
-// valid brand kits, presets, caption styles, social copy packs, skills, and media tools.
+// Custom shader packs are read in `shader_packs.blood`.
 namespace zonda.plugins
 
 /// Standard plugins directory name under `<config_dir>/plugins/` and `<project>/plugins/`.
@@ -31,7 +30,7 @@ pub const BRAND_KIT_MANIFEST_FILE_NAME: str = "brand-kit.json"
 /// Standard manifest filename inside a Social Copy Helpers pack subdirectory (`<plugins>/<pack>/social-copy.json`).
 pub const SOCIAL_COPY_MANIFEST_FILE_NAME: str = "social-copy.json"
 
-/// Left-out custom Shader Pack manifest filename (#209) — emits a warning when encountered on disk.
+/// Standard manifest filename inside a WGSL Shader Pack subdirectory (`<plugins>/<pack>/shaders.json`).
 pub const SHADER_PACK_MANIFEST_FILE_NAME: str = zonda.presets.SHADER_PACK_MANIFEST_FILE_NAME
 
 /// Default maximum byte size allowed when loading untrusted plugin manifests (256 KiB).
@@ -83,7 +82,7 @@ pub fn PluginParseLimits.default() -> PluginParseLimits {
     }
 }
 
-priv fn PluginParseLimits.to_presets(l: PluginParseLimits) -> zonda.presets.PluginParseLimits {
+fn PluginParseLimits.to_presets(l: PluginParseLimits) -> zonda.presets.PluginParseLimits {
     zonda.presets.PluginParseLimits {
         max_bytes: l.max_bytes,
         max_depth: l.max_depth,
@@ -228,7 +227,7 @@ pub struct ResolvedCaptionStyle {
     pub manifest_path: Option<str> = .None
 }
 
-/// Resolved built-in WGSL runtime shader effect paired with its owning plugin ID, winning tier,
+/// Resolved WGSL runtime shader effect paired with its owning plugin ID, winning tier,
 /// validated WGSL source, and lowercase SHA-256 hex digest.
 @derive(Eq, Show)
 pub struct ResolvedShaderEffect {
@@ -251,6 +250,9 @@ pub struct PluginRegistry {
     priv skills_map: Map<str, zonda.skills.ResolvedSkill>
     priv caption_styles_map: Map<str, ResolvedCaptionStyle>
     priv shader_effects_map: Map<str, ResolvedShaderEffect>
+    /// See `shader_packs.blood`.
+    priv installed_list: Vec<zonda.doc.InstalledShader> = []
+    priv shader_tally: ShaderPackTally = ShaderPackTally {}
     priv copy_guides_map: Map<str, ResolvedCopyGuide>
     priv copy_templates_map: Map<str, ResolvedCopyTemplate>
     priv warnings_list: Vec<PluginWarning>
@@ -570,7 +572,7 @@ pub fn PluginRegistry.caption_style(
     reg.caption_styles_map.lookup(preset_id)
 }
 
-/// Returns all resolved built-in WGSL runtime shader effects sorted deterministically by ID.
+/// Returns all resolved WGSL runtime shader effects sorted deterministically by ID.
 pub fn PluginRegistry.shader_effects(reg: PluginRegistry) -> Vec<ResolvedShaderEffect> {
     let out: Vec<ResolvedShaderEffect> = []
     for key in zonda.doc.sorted_keys(reg.shader_effects_map) {
@@ -580,7 +582,7 @@ pub fn PluginRegistry.shader_effects(reg: PluginRegistry) -> Vec<ResolvedShaderE
     out
 }
 
-/// Looks up a resolved built-in WGSL runtime shader effect by ID.
+/// Looks up a resolved WGSL runtime shader effect by ID.
 pub fn PluginRegistry.shader_effect(
     reg: PluginRegistry,
     shader_id: str,
@@ -851,7 +853,7 @@ pub fn PluginRegistry.build_apply_caption_style_transaction(
     }
 }
 
-/// Emits typed `zonda.proto.Command`s applying a built-in `.wgsl` filter shader onto a static
+/// Emits typed `zonda.proto.Command`s applying a `.wgsl` filter shader onto a static
 /// Page Layer or timed Track Clip without mutating `project` directly (ADR-0001).
 pub fn PluginRegistry.apply_shader_filter_commands(
     reg: PluginRegistry,
@@ -875,7 +877,7 @@ pub fn PluginRegistry.apply_shader_filter_commands(
     }
 }
 
-/// Builds a validated atomic `zonda.proto.Transaction` applying a built-in `.wgsl` filter shader.
+/// Builds a validated atomic `zonda.proto.Transaction` applying a `.wgsl` filter shader.
 pub fn PluginRegistry.build_apply_shader_filter_transaction(
     reg: PluginRegistry,
     shader_id: str,
@@ -890,7 +892,7 @@ pub fn PluginRegistry.build_apply_shader_filter_transaction(
     }
 }
 
-/// Emits typed `zonda.proto.Command`s applying a built-in `.wgsl` clip-to-clip transition shader.
+/// Emits typed `zonda.proto.Command`s applying a `.wgsl` clip-to-clip transition shader.
 pub fn PluginRegistry.apply_clip_transition_commands(
     reg: PluginRegistry,
     shader_id: str,
@@ -913,7 +915,7 @@ pub fn PluginRegistry.apply_clip_transition_commands(
     }
 }
 
-/// Builds a validated atomic `zonda.proto.Transaction` applying a built-in `.wgsl` clip transition.
+/// Builds a validated atomic `zonda.proto.Transaction` applying a `.wgsl` clip transition.
 pub fn PluginRegistry.build_apply_clip_transition_transaction(
     reg: PluginRegistry,
     shader_id: str,
@@ -1359,12 +1361,9 @@ priv fn PluginRegistry.scan_parent_plugins_dir(
                             } else if manifest_file_name == CAPTION_STYLE_MANIFEST_FILE_NAME {
                                 reg.load_caption_style_file(manifest_path, source, limits)
                             } else if manifest_file_name == SHADER_PACK_MANIFEST_FILE_NAME {
-                                reg.warn_left_out_manifest_file(
-                                    manifest_path,
-                                    source,
-                                    "shader pack",
-                                    SHADER_PACK_MANIFEST_FILE_NAME,
-                                )
+                                if reg.read_manifest_bytes_or_warn(manifest_path, source, limits, "shader pack") is .Some(bytes) {
+                                    reg.register_shader_pack(manifest_path, bytes.view_of(), project_root, source, limits)
+                                }
                             } else {
                                 reg.load_manifest_file(manifest_path, project_root, source, limits, http_policy)
                             }
@@ -1408,28 +1407,6 @@ priv fn PluginRegistry.scan_parent_plugins_dir(
             code: .TooManyFiles,
             message: "plugins directory exceeded maximum scanned entry limit (${limits.max_files})",
         })
-    }
-}
-
-/// Safely verifies a left-out manifest file (`shaders.json`)
-/// with `.ReadNonBlockNoFollow` + `stat_fd` and emits one clear warning naming the dropped feature.
-priv fn PluginRegistry.warn_left_out_manifest_file(
-    mut reg: PluginRegistry,
-    manifest_path: str,
-    source: PluginSource,
-    feature_name: str,
-    file_name: str,
-) needs { std.sys.Fs } {
-    match (try verify_regular_file_safe(manifest_path)) {
-        .Ok(_) => {
-            reg.warnings_list.push(PluginWarning {
-                source,
-                path: manifest_path.clone(),
-                code: .InvalidManifest,
-                message: "$feature_name manifest `$file_name` is not supported and was skipped",
-            })
-        },
-        .Err(err) => reg.push_manifest_warning(manifest_path, source, err),
     }
 }
 
@@ -1477,12 +1454,7 @@ priv fn PluginRegistry.load_manifest_file(
     }
 
     if looks_like_shader_pack_manifest(bytes.view_of(), limits) {
-        reg.warnings_list.push(PluginWarning {
-            source,
-            path: manifest_path.clone(),
-            code: .InvalidManifest,
-            message: "shader pack manifest is not supported and was skipped",
-        })
+        reg.register_shader_pack(manifest_path, bytes.view_of(), project_root, source, limits)
         return ()
     }
 
@@ -1533,7 +1505,7 @@ priv fn collect_sorted_dir_entries(
     (move entries, dir_truncated)
 }
 
-priv fn PluginRegistry.read_manifest_bytes_or_warn(
+fn PluginRegistry.read_manifest_bytes_or_warn(
     mut reg: PluginRegistry,
     manifest_path: str,
     source: PluginSource,
@@ -1642,7 +1614,7 @@ priv fn PluginRegistry.register_brand_kit(
     }
 }
 
-priv fn parent_dir_of(path: str) -> Option<str> {
+fn parent_dir_of(path: str) -> Option<str> {
     try { .Some(std.path.parent_in(std.path.host_flavor(), path)?) } catch {
         std.NotFound { .. } => .None,
     }
@@ -1724,7 +1696,7 @@ priv fn PluginRegistry.parse_and_register_social_copy(
     }
 }
 
-priv fn PluginRegistry.push_manifest_warning(
+fn PluginRegistry.push_manifest_warning(
     mut reg: PluginRegistry,
     manifest_path: str,
     source: PluginSource,

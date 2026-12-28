@@ -3,7 +3,7 @@
 namespace zondad
 
 pub enum ExportWorkerOutcome {
-    Completed { output_paths: Vec<str> }
+    Completed { output_paths: Vec<str>, skipped_effects: Vec<zonda.doc.SkippedEffect> = [] }
     Cancelled { current_frame: u64 }
     Failed { current_frame: u64, error: str }
 }
@@ -69,6 +69,8 @@ pub fn work_exports(
     done: std.sync.Channel<Done>,
     waker: std.sys.Waker,
     cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+    plugins: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    config_dir: str,
 ) needs {
     export.ExportFastFfi,
     render.Wgpu,
@@ -84,6 +86,7 @@ pub fn work_exports(
 } {
     loop {
         let job = jobs.recv() ?? return
+        job.shaders = installed_shaders_of(plugins, job.project_dir, config_dir)
         run_export_job(move job, done, waker, cancel)
     }
 }
@@ -139,7 +142,9 @@ fn run_export_job(
         beside,
         out_dir,
         quality,
+        shaders,
     } = move job
+    let effect_policy: zonda.doc.EffectPolicy = .Installed(move shaders)
 
     if export_cancel_requested(cancel) {
         send_export_finished(
@@ -202,7 +207,7 @@ fn run_export_job(
                 base_rel_out: .Some(base_rel_out),
                 out_dir,
                 guides: .None,
-                effect_policy: .Built_in,
+                effect_policy,
                 jpg_quality: quality.jpg(),
             }
             let res = provide {
@@ -213,6 +218,7 @@ fn run_export_job(
             match res {
                 .Ok(.Completed(report)) => ExportWorkerOutcome.Completed {
                     output_paths: report.output_paths,
+                    skipped_effects: report.skipped_effects,
                 },
                 .Ok(.Cancelled { current_page, total_pages: _ }) => ExportWorkerOutcome.Cancelled {
                     current_frame: current_page,
@@ -234,7 +240,7 @@ fn run_export_job(
                 rel_out,
                 out_dir,
                 guides: .None,
-                effect_policy: .Built_in,
+                effect_policy,
                 crf: quality.crf(),
             }
             let res = provide {
@@ -246,7 +252,7 @@ fn run_export_job(
                 .Ok(.Completed(report)) => {
                     let raw = report.encode_report.output_path.clone()
                     let canonical = std.sys.Fs.resolve(raw) ?? raw
-                    ExportWorkerOutcome.Completed { output_paths: [canonical] }
+                    ExportWorkerOutcome.Completed { output_paths: [canonical], skipped_effects: report.skipped_effects }
                 },
                 .Ok(.Cancelled { current_frame, total_frames: _ }) => ExportWorkerOutcome.Cancelled {
                     current_frame,

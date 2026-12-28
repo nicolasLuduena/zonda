@@ -2,14 +2,17 @@
 /// `ShapeLayer.painted_size`, and F7 JSON decoding for `Filtered` and `Transition` layers (Phase 2 R6).
 ///
 /// Security invariant (#209): production rendering resolves shaders ONLY to one of the exact
-/// built-in WGSL texts compiled from `zonda.data` (those of today + 2 legacy v0.2.0/v0.3.0). Untrusted
-/// project WGSL never reaches the GPU shader compiler.
+/// built-in WGSL texts compiled from `zonda.data` (those of today + 2 legacy v0.2.0/v0.3.0), or to the
+/// text of an installed plugin pack that `zonda.wgsl` has checked. WGSL that only a project holds
+/// never reaches the GPU shader compiler.
 namespace render
 
 pub const SHADER_EFFECT_UNIFORM_BYTES: u32 = 96u32
 pub const EFFECT_UNIFORM_FLOATS: u64 = 24u64
-pub const MAX_CACHED_RUNTIME_MODULES: u64 = 128u64
-pub const MAX_CACHED_RUNTIME_PIPELINES: u64 = 256u64
+/// Room for every custom shader that may be installed at once and all built-in ones, for one frame may use them all.
+pub const MAX_CACHED_RUNTIME_MODULES: u64 = 160u64
+/// The same, with a pipeline for the steps between and one for the target.
+pub const MAX_CACHED_RUNTIME_PIPELINES: u64 = 320u64
 pub const MAX_WGSL_SHADER_BYTES: u64 = 64u64 * 1024u64
 pub const SHAPE_AA_MARGIN: u32 = 6u32
 
@@ -179,8 +182,13 @@ pub fn sha256_str(text: str) -> str {
 ///   length-checked, SHA-256 hashed, and matched against the built-in digests, then substituted
 ///   from `zonda.data`.
 /// - `.AssetFile { path }`: always rejected in production (file-stored shaders are never built-in).
+/// - `.Installed { wgsl, sha256 }`: the text of an installed plugin pack, which only
+///   `zonda.doc.EffectPolicy.Installed` gives and JSON never does. It is checked again before it is compiled.
+/// - `.PassThrough`: a filter that changes nothing, in place of an installed one that can't be drawn.
 pub enum ShaderPassSource {
     Builtin(BuiltinEffect),
+    Installed { wgsl: str, sha256: str },
+    PassThrough,
     UnverifiedInline { wgsl: str },
     AssetFile { path: str },
 }
@@ -302,6 +310,7 @@ pub fn zero_effect_params() -> [[f32; 4]; 4] {
 ///   `expected_sha256` if set, matches `(digest, kind)` against the built-ins, and returns the
 ///   static `zonda.data` WGSL. Unrecognized shaders are rejected and NEVER reach wgpu's compiler.
 /// - `.AssetFile { path }` -> always rejected with `UnsupportedBuiltinEffect`.
+/// - `.Installed` -> its text, which `EffectsSlotState.vet_installed` has compiled or replaced before.
 /// - Package-private `test_only_wgsl_src` -> test-only path (unreachable from external packages
 ///   and never constructed from project/JSON data).
 pub fn resolve_shader_pass(pass: EvaluatedShaderPass) -> (str, str) fails { RenderError } {
@@ -351,7 +360,25 @@ pub fn resolve_shader_pass(pass: EvaluatedShaderPass) -> (str, str) fails { Rend
         .AssetFile { path } => {
             fail RenderError.UnsupportedBuiltinEffect { key: path.clone() }
         },
+        .Installed { wgsl, sha256 } => (wgsl.clone(), sha256.clone()),
+        .PassThrough => (PASS_THROUGH_WGSL, sha256_str(PASS_THROUGH_WGSL)),
     }
+}
+
+/// An installed shader that a frame uses and the renderer can't draw. The rest of the frame is drawn without it.
+@derive(Eq, Show)
+pub struct EffectFault {
+    binding_id: str
+    shader_id: str
+    kind: ShaderKind
+    reason: str
+}
+
+/// What takes the place of an installed shader that can't be drawn: the picture as it was, or a plain crossfade.
+fn EvaluatedShaderPass.stand_in(mut pass: EvaluatedShaderPass) {
+    pass.source = match pass.kind { .Filter => .PassThrough, .Transition => .Builtin(.Crossfade) }
+    pass.expected_sha256 = .None
+    pass.uniform_params = zero_effect_params()
 }
 
 pub enum EvaluatedVisualSource {
@@ -412,6 +439,8 @@ fn clone_shader_source(src: ShaderPassSource) -> ShaderPassSource {
         .Builtin(eff) => .Builtin(eff),
         .UnverifiedInline { wgsl } => .UnverifiedInline { wgsl: wgsl.clone() },
         .AssetFile { path } => .AssetFile { path: path.clone() },
+        .Installed { wgsl, sha256 } => .Installed { wgsl: wgsl.clone(), sha256: sha256.clone() },
+        .PassThrough => .PassThrough,
     }
 }
 

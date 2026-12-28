@@ -1,0 +1,45 @@
+/// What the bridge's worker tells the window of the daemon's side: the commands, and the shaders of plugin packs (#209).
+namespace zonda_ui
+
+/// Asks which custom shaders the open project may be drawn with, and says whether they are others now. Without an answer
+/// the last ones stay.
+fn Worker.look_for_shaders(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(m) = w.mirror else { let had = !(w.effects is .Built_in); w.effects = .Built_in; return had }
+    try {
+        let route = zonda.client.build_query_route("/v1/plugins/installed-shaders", [("project", m.project_dir.clone()), ("config_dir", w.paths.config_dir.clone())])?
+        let text = w.the_client()?.call(route)?
+        let found: zonda.doc.EffectPolicy = .Installed(try { std.json.decode<zonda.doc.InstalledShaders>(text)? } catch { std.json.Bad { .. } => fail unreadable("list of shaders") })
+        let others = found != w.effects
+        w.effects = move found
+        others
+    } catch {
+        err => { log("no list of shaders", err); false }
+    }
+}
+
+/// The plugins changed, or may have. The project is drawn anew when its shaders did.
+fn Worker.mind_shaders(mut w: Worker, news: std.sync.Channel<News>, ws_live: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if w.look_for_shaders() { tell(news, News.Synced { ours: false, picture: w.picture(ws_live) }) }
+}
+
+/// The list of commands, as text and as the ids of those that can run. Nothing without a daemon.
+priv fn Worker.commands(w: Worker) -> (str, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let config = w.paths.config_dir.clone()
+        let route = if w.mirror is .Some(m) {
+            zonda.client.build_query_route("/v1/commands", [("project", m.project_dir.clone()), ("config_dir", config)])?
+        } else {
+            zonda.client.build_query_route("/v1/commands", [("config_dir", config)])?
+        }
+        let text = w.the_client()?.call(route)?
+        let list = try { std.json.decode<CommandList>(text)? } catch { std.json.Bad { .. } => fail unreadable("list of commands") }
+        (text, [c.id.clone() for c in list.commands if c.enabled])
+    } catch {
+        err => { log("no list of commands", err); ("", []) }
+    }
+}
+
+fn Worker.picture(w: Worker, ws_live: bool) -> Picture needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let (commands_json, enabled_commands) = w.commands()
+    Picture { recent: w.recent.clone(), mirror: if w.mirror is .Some(m) { shown(m) } else { .None }, ws_live, commands_json, enabled_commands, effects: w.effects.clone() }
+}

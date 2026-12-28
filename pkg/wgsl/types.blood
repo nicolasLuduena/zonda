@@ -1,0 +1,197 @@
+/// The types of a shader, and how much room they take.
+namespace zonda.wgsl
+
+/// Types name each other by their place in `Parser.types`, and declared ones by their place in `Parser.decls`.
+@derive(Copy)
+enum Ty {
+    Bool
+    Number(NumberKind)
+    Vector { n: u64, of: Scalar }
+    Matrix { columns: u64, rows: u64 }
+    Array { of: u64, len: u64 }
+    Declared(u64)
+    Pointer { to: u64 }
+    Texture
+    Sampler
+}
+
+@derive(Copy, Eq, Show)
+enum Scalar { Bool, I32, U32, F32 }
+
+/// `Busy` while it is being worked out: a structure that holds itself comes by here again.
+@derive(Copy)
+enum Layout { Unknown, Busy, Done { size: u64, align: u64 } }
+
+priv const KEYWORDS: [str; 27] = [
+    "alias", "break", "case", "const", "const_assert", "continue", "continuing", "default", "diagnostic", "discard", "else", "enable",
+    "false", "fn", "for", "if", "let", "loop", "override", "requires", "return", "struct", "switch", "true", "var", "while", "ptr",
+]
+
+fn is_keyword(word: str) -> bool { for one in KEYWORDS { if one == word { return true } }; false }
+
+/// Whether the language has a type of this name, also one that custom shaders can't use.
+fn is_type_word(word: str) -> bool {
+    match word {
+        "bool" | "i32" | "u32" | "f32" | "f16" | "array" | "atomic" | "sampler" | "sampler_comparison" | "bitcast" => true
+        _ => vector_word(word) is .Some(_) || matrix_word(word) is .Some(_) || word.starts_with("texture_")
+    }
+}
+
+/// `vec3` gives 3 and nothing, `vec3f` gives 3 and its numbers.
+priv fn vector_word(word: str) -> Option<(u64, Option<Scalar>)> {
+    if !(word.len() == 4 || word.len() == 5) || !word.starts_with("vec") { return .None }
+    let n = word.byte(3)
+    if n < '2' || n > '4' { return .None }
+    let count = (n - '0').to_u64()
+    if word.len() == 4 { return .Some((count, .None)) }
+    match word.byte(4) { 'f' => .Some((count, .Some(.F32))), 'i' => .Some((count, .Some(.I32))), 'u' => .Some((count, .Some(.U32))), _ => .None }
+}
+
+priv fn matrix_word(word: str) -> Option<(u64, u64, bool)> {
+    if !(word.len() == 6 || word.len() == 7 && word.byte(6) == 'f') || !word.starts_with("mat") || word.byte(4) != 'x' { return .None }
+    let (c, r) = (word.byte(3), word.byte(5))
+    if c < '2' || c > '4' || r < '2' || r > '4' { return .None }
+    .Some(((c - '0').to_u64(), (r - '0').to_u64(), word.len() == 7))
+}
+
+priv fn scalar_word(word: str) -> Option<Scalar> { match word { "bool" => .Some(.Bool), "i32" => .Some(.I32), "u32" => .Some(.U32), "f32" => .Some(.F32), _ => .None } }
+
+fn Parser.add_type(mut p: Parser, ty: Ty) -> u64 { p.types.push(ty); p.types.len() - 1 }
+
+/// Reads a type. Before a `(`, as in `vec3(1.0)`, a vector or matrix may leave out what it is made of.
+fn Parser.read_type(mut p: Parser, may_leave_out: bool = false) -> u64 fails { Refusal } {
+    p.enter()?
+    let t = p.tok()
+    if !(t.kind is .Name) { fail p.no("expected a type, but found ${p.shown()}") }
+    let word = "${p.text(t)}"
+    p.step()
+    let ty: Ty = if scalar_word(word) is .Some(s) {
+        match s { .Bool => .Bool, .I32 => .Number(.I32), .U32 => .Number(.U32), .F32 => .Number(.F32) }
+    } else if vector_word(word) is .Some((n, given)) {
+        if given is .Some(of) { Ty.Vector { n, of } } else if may_leave_out && !p.is_at("<") { Ty.Vector { n, of: .F32 } } else {
+            p.want("<")?
+            let .Some(of) = scalar_word(p.text(p.tok())) else { fail p.no("a vector can't be made of ${p.shown()}") }
+            p.step()
+            let _ = p.took(",")
+            p.want(">")?
+            Ty.Vector { n, of }
+        }
+    } else if matrix_word(word) is .Some((columns, rows, given)) {
+        if !(given || may_leave_out && !p.is_at("<")) {
+            p.want("<")?
+            if !p.took("f32") { fail p.no("a matrix can't be made of ${p.shown()}") }
+            let _ = p.took(",")
+            p.want(">")?
+        }
+        Ty.Matrix { columns, rows }
+    } else {
+        match word {
+            "array" => {
+                if !p.is_at("<") { fail p.no("an array has to say what it is made of and how long it is, as in `array<f32, 4>`") }
+                p.step()
+                let of = p.read_type()?
+                if !p.took(",") || p.is_at(">") { fail p.no("an array has to say how long it is") }
+                let len = p.binary(SUMS)?
+                let .Some(n) = len.value else { fail p.no("how long an array is has to be a number that is known above it") }
+                if !n.kind.is_whole() || n.v < 1.0 { fail p.no("an array can't be this long") }
+                let _ = p.took(",")
+                p.want(">")?
+                Ty.Array { of, len: n.v.to_u64() }
+            }
+            "ptr" => {
+                p.want("<")?
+                if !p.took("function") && !p.took("private") { fail p.no("a pointer can't point to ${p.shown()} memory in custom shaders") }
+                p.want(",")?
+                let to = p.read_type()?
+                let _ = p.took(",")
+                p.want(">")?
+                Ty.Pointer { to }
+            }
+            "sampler" => .Sampler
+            "texture_2d" => {
+                p.want("<")?
+                if !p.took("f32") { fail p.no("a texture has to be a `texture_2d<f32>`") }
+                p.want(">")?
+                .Texture
+            }
+            _ => {
+                if is_type_word(word) { p.i -= 1; fail p.no("the type `$word` can't be used in custom shaders") }
+                let known = p.names.lookup(word)
+                if known is .Some(k) && p.decls[k].kind is .Struct | .Alias { Ty.Declared(k) } else {
+                    p.i -= 1
+                    fail p.no("there is no type `$word`")
+                }
+            }
+        }
+    }
+    p.leave()
+    p.add_type(ty)
+}
+
+/// What an alias stands for in the end. One that stands for itself was refused with the layouts.
+fn Parser.real_type(p: Parser, ty: u64) -> Ty {
+    let at = ty
+    for _ in 0..=MAX_TYPES {
+        if p.types[at] is .Declared(k) && p.decls[k].kind is .Alias && p.decls[k].ty is .Some(next) { at = next } else { break }
+    }
+    p.types[at]
+}
+
+fn Parser.kind_of(p: Parser, ty: u64) -> Option<NumberKind> { if p.real_type(ty) is .Number(kind) { .Some(kind) } else { .None } }
+
+/// `value` in a variable that was declared as `ty`.
+fn Parser.as_type(p: Parser, value: Option<Number>, ty: Option<u64>) -> Option<Number> {
+    let .Some(n) = value else { return .None }
+    let .Some(t) = ty else { return value }
+    let .Some(kind) = p.kind_of(t) else { return .None }
+    // The driver refuses it.
+    if kind.is_whole() && !n.kind.is_whole() { return .None }
+    n.to_kind(kind)
+}
+
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// How many bytes a type takes, and to a multiple of how many it is moved.
+fn Parser.layout_of(mut p: Parser, ty: u64, deep: u64) -> (u64, u64) fails { Refusal } {
+    if deep > MAX_DEPTH { fail Refusal { line: 1, reason: "types lie deeper in each other than $MAX_DEPTH levels" } }
+    match p.types[ty] {
+        .Bool | .Number(_) | .Pointer { .. } | .Texture | .Sampler => (4, 4)
+        .Vector { n, .. } => (n * 4, if n == 2 { 8 } else { 16 })
+        .Matrix { columns, rows } => if rows == 2 { (columns * 8, 8) } else { (columns * 16, 16) }
+        .Array { of, len } => {
+            let (size, align) = p.layout_of(of, deep + 1)?
+            let step = round_up(size, align)
+            if len > MAX_VALUE_BYTES || step * len > MAX_VALUE_BYTES { fail Refusal { line: 1, reason: "an array is larger than $MAX_VALUE_BYTES bytes" } }
+            (step * len, align)
+        }
+        .Declared(k) => {
+            match p.decls[k].layout {
+                .Done { size, align } => return (size, align)
+                .Busy => fail Refusal { line: p.decls[k].line, reason: "the type `${p.decls[k].name}` holds itself" }
+                .Unknown => {}
+            }
+            p.decls[k].layout = .Busy
+            let size: u64 = 0
+            let align: u64 = 4
+            if p.decls[k].ty is .Some(other) {
+                let found = p.layout_of(other, deep + 1)?
+                size = found.0
+                align = found.1
+            } else {
+                for m in 0..p.decls[k].members.len() {
+                    let (of, marks) = (p.decls[k].members[m].ty, p.decls[k].members[m].marks)
+                    let found = p.layout_of(of, deep + 1)?
+                    let own = std.num.max(found.0, (marks.size ?? 0u32).to_u64())
+                    let to = std.num.max(found.1, (marks.align ?? 1u32).to_u64())
+                    if own > MAX_VALUE_BYTES || to > MAX_VALUE_BYTES { fail Refusal { line: p.decls[k].line, reason: "the structure `${p.decls[k].name}` is larger than $MAX_VALUE_BYTES bytes" } }
+                    size = round_up(size, to) + own
+                    align = std.num.max(align, to)
+                    if size > MAX_VALUE_BYTES { fail Refusal { line: p.decls[k].line, reason: "the structure `${p.decls[k].name}` is larger than $MAX_VALUE_BYTES bytes" } }
+                }
+                size = round_up(size, align)
+            }
+            p.decls[k].layout = .Done { size, align }
+            (size, align)
+        }
+    }
+}

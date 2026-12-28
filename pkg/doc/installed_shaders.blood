@@ -1,0 +1,75 @@
+/// Custom shaders that an installed plugin pack vouches for (#209), and which of a project's shaders they are.
+namespace zonda.doc
+
+/// One shader of a pack in a `plugins/` folder. Whoever makes one has checked `wgsl` with `zonda.wgsl`.
+@derive(Eq, Show, std.Json)
+pub struct InstalledShader {
+    id: str
+    name: str
+    kind: ShaderKind
+    /// Of `wgsl`, worked out and not read from anywhere.
+    sha256: str
+    wgsl: str
+    /// Where the file is within the project, as `plugins/<pack>/<file>.wgsl`, if the pack belongs to one.
+    project_path: Option<str> = .None
+}
+
+/// All custom shaders that may be drawn.
+@derive(Eq, Show, std.Json)
+pub struct InstalledShaders { shaders: Vec<InstalledShader> = [] }
+
+/// The installed shader that `asset` is: one with the same text, or for a file the very one that it names or one with the
+/// digest that it states. Only the text of the pack is ever drawn, so what a project says can choose among installed
+/// shaders and never bring its own.
+pub fn InstalledShaders.find(all: InstalledShaders, asset: ShaderAsset) -> Option<InstalledShader> {
+    if all.shaders.is_empty() { return .None }
+    match asset.source {
+        .Inline { wgsl } => {
+            let digest = sha256_bytes(wgsl)
+            all.with_digest(digest, asset.kind)
+        }
+        .AssetFile { path } => {
+            for one in all.shaders {
+                if one.kind != asset.kind || one.project_path != .Some(path.clone()) { continue }
+                // The project says which text it was made with, and the file is another one by now.
+                if asset.sha256 is .Some(stated) && stated != one.sha256 { continue }
+                return .Some(one.clone())
+            }
+            if asset.sha256 is .Some(stated) { all.with_digest(stated, asset.kind) } else { .None }
+        }
+    }
+}
+
+priv fn InstalledShaders.with_digest(all: InstalledShaders, digest: str, kind: ShaderKind) -> Option<InstalledShader> {
+    for one in all.shaders { if one.kind == kind && one.sha256 == digest { return .Some(one.clone()) } }
+    .None
+}
+
+/// What the renderer gets of a shader that `EffectPolicy` lets through.
+struct AdmittedShader {
+    source: ShaderSource
+    sha256: Option<str>
+    builtin_effect: Option<BuiltinEffect> = .None
+    installed: bool = false
+}
+
+/// `.None` when `policy` leaves `asset` out.
+fn EffectPolicy.admit(policy: EffectPolicy, asset: ShaderAsset) -> Option<AdmittedShader> {
+    if policy is .All { return .Some(AdmittedShader { source: asset.source.clone(), sha256: asset.sha256.clone() }) }
+    if classify_builtin_shader_with_digest(asset) is .Some((effect, digest)) {
+        return .Some(AdmittedShader { source: .Inline { wgsl: "" }, sha256: .Some(digest), builtin_effect: .Some(effect) })
+    }
+    let .Installed(all) = policy else { return .None }
+    let .Some(one) = all.find(asset) else { return .None }
+    let InstalledShader { sha256, wgsl, .. } = move one
+    .Some(AdmittedShader { source: .Inline { wgsl }, sha256: .Some(sha256), installed: true })
+}
+
+/// Whether `policy` draws `asset`.
+pub fn EffectPolicy.draws(policy: EffectPolicy, asset: ShaderAsset) -> bool {
+    match policy {
+        .All => true
+        .Built_in => classify_builtin_shader(asset) is .Some(_)
+        .Installed(all) => classify_builtin_shader(asset) is .Some(_) || all.find(asset) is .Some(_)
+    }
+}

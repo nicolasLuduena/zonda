@@ -1,6 +1,5 @@
-// Built-in WGSL shader effect options, pack entry schema, and pure `zonda.proto.Command` builders,
-// ported from `crates/zonda-plugin/src/shader_pack.rs` (built-in effects only; custom shader packs
-// dropped per #209).
+// WGSL shader effect options, the schema of shader packs (`shaders.json`), and pure `zonda.proto.Command`
+// builders, ported from `crates/zonda-plugin/src/shader_pack.rs`. `zonda.plugins` reads the files (#209).
 namespace zonda.presets
 
 /// Standard manifest filename inside a WGSL Shader Pack subdirectory (`<plugins>/<pack>/shaders.json`).
@@ -106,6 +105,8 @@ pub struct ShaderPackEntry {
     pub name: str
     pub description: Option<str> = .None
     pub kind: zonda.doc.ShaderKind
+    /// The shader's file, relative to the folder of the manifest. Either this or `wgsl_inline`.
+    pub wgsl_file: Option<str> = .None
     pub wgsl_inline: Option<str> = .None
     pub params: Vec<zonda.doc.ShaderParamSpec> = []
 }
@@ -127,11 +128,17 @@ pub fn ShaderPackEntry.validate(entry: ShaderPackEntry) fails { PluginError } {
             }
         }
     }
-    if entry.wgsl_inline is .None {
-        fail .InvalidField {
+    match (entry.wgsl_file, entry.wgsl_inline) {
+        (.Some(_), .Some(_)) => fail .InvalidField {
             field: "shader_pack.shader",
-            reason: "shader entry must specify `wgsl_inline`",
+            reason: "specify either `wgsl_file` or `wgsl_inline`, not both",
         }
+        (.None, .None) => fail .InvalidField {
+            field: "shader_pack.shader",
+            reason: "shader entry must specify `wgsl_file` or `wgsl_inline`",
+        }
+        (.Some(rel), _) => validate_pack_wgsl_path(rel)?
+        _ => {}
     }
     if entry.params.len() > zonda.doc.MAX_SHADER_PARAMS {
         fail .InvalidField {
@@ -221,35 +228,7 @@ pub fn ShaderPackManifest.validate(m: ShaderPackManifest) fails { PluginError } 
     }
 }
 
-/// Validates that `source` obeys pre-parse WGSL bounds and matches one of the exact built-in
-/// `(sha256, kind)` entries (10 current + 2 Zonda 0.2.0/0.3.0 legacy transitions).
-/// Returns the lowercase 64-character SHA-256 hex digest on success.
-pub fn validate_builtin_wgsl_source(
-    source: str,
-    expected_kind: zonda.doc.ShaderKind,
-    max_bytes: u64,
-) -> str fails { PluginError } {
-    let effective_max = if max_bytes < zonda.doc.MAX_WGSL_SHADER_BYTES {
-        max_bytes
-    } else {
-        zonda.doc.MAX_WGSL_SHADER_BYTES
-    }
-    try {
-        zonda.doc.validate_wgsl_text_bounds(source, effective_max)?
-    } catch {
-        zonda.doc.DocError.FileTooLarge { actual, max } => fail .ShaderTooLarge { actual, max },
-        other => fail .InvalidShader { reason: other.message() },
-    }
-    let digest = zonda.doc.sha256_bytes(source)
-    match zonda.doc.classify_builtin_digest(digest, expected_kind) {
-        .Some(_) => digest,
-        .None => fail .InvalidShader {
-            reason: "WGSL source does not match a built-in ${expected_kind.as_str()} shader digest",
-        },
-    }
-}
-
-/// Builds pure `zonda.proto.Command`s applying a validated built-in `.wgsl` filter shader onto a
+/// Builds pure `zonda.proto.Command`s applying a validated `.wgsl` filter shader onto a
 /// static Page Layer or timed Track Clip without mutating `project` directly.
 pub fn build_apply_shader_filter_commands(
     entry: ShaderPackEntry,
@@ -265,7 +244,7 @@ pub fn build_apply_shader_filter_commands(
             reason: "apply filter requires a shader with kind `filter`",
         }
     }
-    let _ = validate_builtin_wgsl_source(wgsl_source, .Filter, zonda.doc.MAX_WGSL_SHADER_BYTES)?
+    let _ = validate_wgsl_source(wgsl_source, .Filter, zonda.doc.MAX_WGSL_SHADER_BYTES)?
 
     let existing_ext = try { zonda.doc.read_shader_effects_ext(project)? } catch { e => fail .Doc(e) }
     let ext_state = match existing_ext {
@@ -378,7 +357,7 @@ pub fn build_apply_shader_filter_commands(
     build_set_shader_effects_command(ext_state)?
 }
 
-/// Builds pure `zonda.proto.Command`s applying a validated built-in `.wgsl` clip-to-clip transition
+/// Builds pure `zonda.proto.Command`s applying a validated `.wgsl` clip-to-clip transition
 /// between two overlapping visual clips without mutating `project` directly.
 pub fn build_apply_clip_transition_commands(
     entry: ShaderPackEntry,
@@ -394,7 +373,7 @@ pub fn build_apply_clip_transition_commands(
             reason: "apply transition requires a shader with kind `transition`",
         }
     }
-    let _ = validate_builtin_wgsl_source(wgsl_source, .Transition, zonda.doc.MAX_WGSL_SHADER_BYTES)?
+    let _ = validate_wgsl_source(wgsl_source, .Transition, zonda.doc.MAX_WGSL_SHADER_BYTES)?
 
     let .Some(comp) = project.compositions.get_view(options.composition_id) else {
         fail .Doc(.MissingReference { kind: "composition", id: options.composition_id.clone() })
@@ -603,6 +582,8 @@ pub fn decode_shader_pack_entry(mut r: zonda.doc.JsonReader) -> ShaderPackEntry 
     let seen_desc = false
     let description: Option<str> = .None
     let kind: Option<zonda.doc.ShaderKind> = .None
+    let seen_file = false
+    let wgsl_file: Option<str> = .None
     let seen_inline = false
     let wgsl_inline: Option<str> = .None
     let seen_params = false
@@ -629,6 +610,11 @@ pub fn decode_shader_pack_entry(mut r: zonda.doc.JsonReader) -> ShaderPackEntry 
             "kind" => {
                 if kind is .Some(_) { fail plugin_malformed(.Data, "duplicate field `kind`") }
                 kind = .Some(try { zonda.doc.decode_shader_kind(mut r)? } catch { e => fail map_reader_err(e) })
+            },
+            "wgsl_file" => {
+                if seen_file { fail plugin_malformed(.Data, "duplicate field `wgsl_file`") }
+                seen_file = true
+                wgsl_file = read_opt_str_plugin(mut r)?
             },
             "wgsl_inline" => {
                 if seen_inline { fail plugin_malformed(.Data, "duplicate field `wgsl_inline`") }
@@ -658,6 +644,7 @@ pub fn decode_shader_pack_entry(mut r: zonda.doc.JsonReader) -> ShaderPackEntry 
         name: move nv,
         description: move description,
         kind: kv,
+        wgsl_file: move wgsl_file,
         wgsl_inline: move wgsl_inline,
         params: move params,
     }

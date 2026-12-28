@@ -1,0 +1,149 @@
+/// Shader packs in the daemon (#209): what a window is told, and what an export draws.
+namespace zondad
+
+const SP_HEAD: str = r##"struct EffectUniforms { control: vec4<f32>, resolution: vec4<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>, p3: vec4<f32>, }
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { let px = textureSample(input_tex, input_sampler, uv);
+"##
+/// Turns red into green.
+const SP_SWAP: str = "$SP_HEAD return vec4<f32>(px.b, px.r, px.g, 1.0) * px.a * params.control.y; }\n"
+/// Right to read, but its types are wrong. Only the GPU's compiler says so.
+const SP_MISTYPED: str = "$SP_HEAD let c: f32 = px; return vec4<f32>(c); }\n"
+
+fn sp_put(root: str, file: str, wgsl: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(root, "plugins/looks")
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(std.path.join(folder, "$file.wgsl"), wgsl)?
+}
+fn sp_manifest(root: str, id: str, files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<str> = [ "{\"id\":\"$f\",\"name\":\"$f\",\"kind\":\"filter\",\"wgsl_file\":\"$f.wgsl\"}" for f in files]
+    std.sys.write_text(std.path.join(root, "plugins/looks/shaders.json"), "{\"schema_version\":1,\"id\":\"$id\",\"name\":\"Looks\",\"version\":\"1.0.0\",\"shaders\":[${std.text.join(entries, ",")}]}")?
+}
+
+fn sp_ask(folder: str, facts: Facts, cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>) -> zonda.doc.InstalledShaders needs { std.sys.Fs } fails { std.json.Bad } {
+    let reply = answer_plugins(asked_with_query(.Get, "/v1/plugins/installed-shaders", "project=$folder"), facts, cache)
+    assert reply.status == 200
+    std.json.decode<zonda.doc.InstalledShaders>(reply.body)?
+}
+
+test "a window is told which custom shaders a project may be drawn with, and which after a reload" {
+    provide { Machine } {
+        let td = zondad_test_temp_dir("zondad_shader_packs_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        let folder = timed_project(td.path(), "proj")?
+        let other = timed_project(td.path(), "other")?
+        sp_put(cfg, "everywhere", SP_SWAP)?
+        sp_manifest(cfg, "global-looks", ["everywhere"])?
+        sp_put(folder, "own", "$SP_SWAP// one\n")?
+        sp_put(folder, "endless", SP_SWAP.replace("let px", "loop {} let px"))?
+        sp_manifest(folder, "looks", ["own", "endless"])?
+        let facts = Facts { pid: 78, stopping: false, default_config_dir: .Some(cfg.clone()), config_dir: cfg.clone() }
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+
+        let told = sp_ask(folder, facts, cache)?
+        assert told.shaders.len() == 2
+        assert told.shaders.any(|s| s.id == "everywhere" && s.wgsl == SP_SWAP && s.project_path is .None)
+        assert told.shaders.any(|s| s.id == "own" && s.wgsl.ends_with("// one\n") && s.project_path == .Some("plugins/looks/own.wgsl"))
+        // A pack of one project isn't there for another one.
+        assert sp_ask(other, facts, cache)?.shaders.len() == 1
+        // What is wrong with the third is told where all of the plugins are.
+        let all = answer_plugins(asked_with_query(.Get, "/v1/plugins", "project=$folder"), facts, cache)
+        assert all.body.contains("endless.wgsl") && all.body.contains("invalid_shader")
+
+        sp_put(folder, "own", "$SP_SWAP// two\n")?
+        let again = answer_plugins(posted("/v1/plugins/reload", "{\"project_dir\":${quoted(folder)}}"), facts, cache)
+        assert again.status == 200
+        assert sp_ask(folder, facts, cache)?.shaders.any(|s| s.id == "own" && s.wgsl.ends_with("// two\n"))
+        assert answer_plugins(asked_with_query(.Get, "/v1/plugins/installed-shaders", "project=../x"), facts, cache).status == 400
+        assert answer_plugins(posted("/v1/plugins/installed-shaders", "{}"), facts, cache).status == 405
+    }
+}
+
+/// A page of 64 x 64 that a red box covers, with these filters on the box.
+fn sp_page(root: str, filters: Vec<(str, str)>) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let folder = exp_save_project(root, "still", .Png, 1, false)?
+    let project = zonda.doc.load_project_dir(folder)?
+    let red = zonda.doc.ColorRgba.from_u8(200u8, 40u8, 40u8, 255u8)
+    project.compositions.insert("comp", zonda.doc.Composition { id: "comp", name: "Comp", body: .Static { pages: [zonda.doc.Page {
+        id: "p", name: "P", width: 64, height: 64, background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+        layers: [zonda.doc.Layer {
+            id: "box", name: "Box", visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D { x: 32.0f32, y: 32.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+            content: .Shape(zonda.doc.ShapeLayer { geometry: .Rect { width: 64.0f32, height: 64.0f32, corner_radius: 0.0f32 }, fill: .Solid(red), stroke: .None })
+        }]
+    }] } })
+    let fx = zonda.doc.AppliedShaderEffectsExt.default()
+    let bindings: Vec<zonda.doc.ShaderFilterBinding> = []
+    for (id, wgsl) in filters {
+        fx.shaders.insert(id.clone(), zonda.doc.ShaderAsset { id: id.clone(), name: id.clone(), kind: .Filter, source: .Inline { wgsl: wgsl.clone() } })
+        bindings.push(zonda.doc.ShaderFilterBinding { id: "on-$id", shader_id: id.clone() })
+    }
+    let layers: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    layers.insert("box", bindings)
+    let pages: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    pages.insert("p", layers)
+    fx.layer_filters.insert("comp", pages)
+    zonda.doc.write_shader_effects_ext(mut project, fx)?
+    let _ = zonda.doc.save_project_dir(folder, project)?
+    folder
+}
+
+test "an export is drawn with the packs there are when it begins, and its record names what it lacks" {
+    provide {
+        Machine, std.tasks.PoolTasks, export.ExportFastFfi, render.Wgpu, render.Memory, render.WgpuCallbacks
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_pack_export_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let folder = sp_page(td.path(), [("swap", SP_SWAP), ("mistyped", SP_MISTYPED), ("gone", "$SP_SWAP// no pack has it\n")])?
+        sp_put(folder, "swap", SP_SWAP)?
+        sp_put(folder, "mistyped", SP_MISTYPED)?
+        sp_manifest(folder, "looks", ["swap", "mistyped"])?
+        let before = std.sys.Fs.read_text(std.path.join(folder, "zonda.json"))?
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let jobs = std.sync.Channel.new<ExportRun>(1)
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.new<Done>(16)
+        defer std.sync.Channel.release(move done)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+        defer std.sync.Shared.release_atomic<u8>(move cancel)
+        let plan = export_start_tool(folder, "deliv", .Some("png"), .Some("still.png"))?
+        let _ = jobs.send(ExportRun {
+            job_id: "export-1", project_dir: plan.project_dir, deliverable_id: plan.deliverable_id, composition_id: plan.composition_id, format: plan.format
+            total_frames: plan.total_frames, project: plan.project, plan: plan.plan, beside: plan.beside, out_dir: plan.out_dir, quality: plan.quality
+        })
+        std.sync.Channel.close(jobs)
+        work_exports(jobs, done, waker, cancel, cache, cfg)
+
+        let finished: Option<(Vec<str>, Vec<zonda.doc.SkippedEffect>)> = .None
+        while done.try_recv() is .Ok(msg) {
+            if msg is .ExportFinished { outcome: .Completed { output_paths, skipped_effects }, .. } { finished = .Some((output_paths, skipped_effects)) }
+        }
+        let .Some((paths, skipped)) = finished else { assert false; return }
+        let picture = zonda.picture.decode_image_bytes_bounded(std.sys.Fs.read(paths[0])?.view_of())?
+        let at = (32 * 64 + 32) * 4
+        assert picture.pixels[at..at + 4] == [40u8, 200u8, 40u8, 255u8]
+
+        let record = changed_record(exp_record("export-1", folder, 1), .Completed { total_frames: 1, output_paths: paths, skipped_effects: skipped }, EXP_NOW).to_json()
+        let .Ok(shown) = try std.json.decode<SpRecord>(record) else { assert false; return }
+        assert shown.skipped_effects.len() == 2
+        assert shown.skipped_effects.any(|s| s.shader_id == "gone" && s.reason is .None)
+        assert shown.skipped_effects.any(|s| s.shader_id == "mistyped" && (s.reason.clone() ?? "").contains("f32"))
+        assert !exp_record("export-2", folder, 1).to_json().contains("skipped_effects")
+        assert std.sys.Fs.read_text(std.path.join(folder, "zonda.json"))? == before
+    }
+}
+
+@derive(std.Json)
+struct SpRecord { skipped_effects: Vec<zonda.doc.SkippedEffect> }

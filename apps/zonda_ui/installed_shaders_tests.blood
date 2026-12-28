@@ -1,0 +1,154 @@
+/// Shader packs (#209) in the window: the canvas draws with them, names what it can't draw, and hears of a pack that changed.
+namespace zonda_ui
+
+const IU_HEAD: str = r##"struct EffectUniforms { control: vec4<f32>, resolution: vec4<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>, p3: vec4<f32>, }
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { let px = textureSample(input_tex, input_sampler, uv);
+"##
+/// Turns red into green.
+const IU_SWAP: str = "$IU_HEAD return vec4<f32>(px.b, px.r, px.g, 1.0) * px.a * params.control.y; }\n"
+/// Right to read, but its types are wrong. Only the GPU's compiler says so.
+const IU_MISTYPED: str = "$IU_HEAD let c: f32 = px; return vec4<f32>(c); }\n"
+
+
+/// A page that a red box covers, with both filters on the box.
+fn iu_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Packs", "2026-12-28T00:00:00Z")?
+    project.compositions.insert("c", zonda.doc.Composition { id: "c", name: "C", body: .Static { pages: [zonda.doc.Page {
+        id: "p", name: "P", width: 320, height: 240, background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+        layers: [zonda.doc.Layer {
+            id: "box", name: "Box", visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D { x: 160.0f32, y: 120.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+            content: .Shape(zonda.doc.ShapeLayer { geometry: .Rect { width: 320.0f32, height: 240.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(200u8, 40u8, 40u8, 255u8)), stroke: .None })
+        }]
+    }] } })
+    project.deliverables.insert("d", zonda.doc.Deliverable { id: "d", name: "D", composition_id: "c", format: .Png, width: 320, height: 240 })
+    let fx = zonda.doc.AppliedShaderEffectsExt.default()
+    for (id, wgsl) in [("swap", IU_SWAP), ("mistyped", IU_MISTYPED)] {
+        fx.shaders.insert(id.clone(), zonda.doc.ShaderAsset { id: id.clone(), name: "The $id", kind: .Filter, source: .Inline { wgsl: wgsl.clone() } })
+    }
+    let layers: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    layers.insert("box", [zonda.doc.ShaderFilterBinding { id: "one", shader_id: "swap" }, zonda.doc.ShaderFilterBinding { id: "two", shader_id: "mistyped" }])
+    let pages: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    pages.insert("p", layers)
+    fx.layer_filters.insert("c", pages)
+    zonda.doc.write_shader_effects_ext(mut project, fx)?
+    project
+}
+
+fn iu_installed(shaders: Vec<(str, str)>) -> zonda.doc.EffectPolicy {
+    let all = zonda.doc.InstalledShaders {}
+    for (id, wgsl) in shaders { all.shaders.push(zonda.doc.InstalledShader { id: id.clone(), name: id.clone(), kind: .Filter, sha256: zonda.doc.sha256_bytes(wgsl), wgsl: wgsl.clone() }) }
+    .Installed(all)
+}
+
+fn iu_picture(dir: str, project: zonda.doc.Project, effects: zonda.doc.EffectPolicy) -> Picture fails { zonda.doc.DocError } {
+    Picture { recent: [], mirror: .Some(Mirror { project_dir: dir.clone(), revision: 1, project: project.clone(), project_json: project.to_json_pretty()? }), ws_live: true, commands_json: "[]", enabled_commands: [], effects: effects.clone() }
+}
+
+/// How many pixels of the file have about this color.
+fn iu_count(path: str, color: [i64; 3]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError } {
+    let shot = zonda.picture.decode_image_bytes_bounded(std.sys.Fs.read(path)?.view_of())?
+    let (found, i) = (0u64, 0u64)
+    while i + 3 < shot.pixels.len() {
+        let near = true
+        for c in 0u64..3 { let off = shot.pixels[i + c].to_i64() - color[c]; if off > 6 || off < -6 { near = false } }
+        if near { found += 1 }
+        i += 4
+    }
+    found
+}
+
+test "the canvas draws with installed packs, and says which effects it can't draw" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let dir = own_folder("zonda-ui-packs")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let project = iu_project()?
+        let shell = Shell.new(LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst) }, false)?
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "packs", .Dark, .Headless { scale: .Scale1x })
+        shell.dress(mut sh)
+        defer {
+            shell.panels.canvas.close_live(mut sh)
+            shell.panels.canvas.release_image(mut sh)
+            sh.close()
+        }
+        let scene = ui.Scene.open<Msg>(256, WINDOW_W, WINDOW_H)
+        let orders = std.sync.Channel.new<Request>(64)
+        defer std.sync.Channel.release(move orders)
+        let news = std.sync.Channel.new<News>(64)
+        defer std.sync.Channel.release(move news)
+        let (red, green) = ([200i64, 40, 40], [40i64, 200, 40])
+        let steps: Vec<(zonda.doc.EffectPolicy, [i64; 3], str)> = [
+            (.Built_in, red, "Effects not drawn: The swap, The mistyped")
+            (iu_installed([("swap", IU_SWAP)]), green, "Effects not drawn: The mistyped")
+            // The GPU refuses it. The box stays, with the other filter.
+            (iu_installed([("swap", IU_SWAP), ("mistyped", IU_MISTYPED)]), green, "Effects not drawn: The mistyped")
+            (.Built_in, red, "Effects not drawn: The swap, The mistyped")
+        ]
+        for i in 0..steps.len() {
+            let (effects, color, line) = steps[i]
+            let picture = iu_picture(dir, project, effects)?
+            let _ = news.send(if i == 0 { News.Connected { pid: 1, port: 2, picture } } else { News.Synced { ours: false, picture } })
+            let _ = shell.pump(orders, news, mut sh)
+            assert shell.panels.canvas.tend_live(shell.desk, mut sh) && shell.panels.canvas.live.on
+            assert !shell.panels.canvas.tend_live(shell.desk, mut sh)
+            assert zonda_ui.panels.canvas.format_skipped_effects_line(shell.panels.canvas.skipped_effects.view_of(), "en") == line
+            scene.invalidate()
+            let kind = scene.step_host(shell, mut sh)
+            let _ = sh.present(mut scene, kind, false)
+            let shot = std.path.join(dir, "shot-$i.png")
+            assert sh.screenshot(shot)
+            assert iu_count(shot, color)? > 5000
+        }
+    }
+}
+
+/// The custom shaders of the next picture of a project, within ten seconds.
+fn iu_next(news: std.sync.Channel<News>) -> Option<zonda.doc.InstalledShaders> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < until {
+        let got = news.recv_timeout(100_000_000)
+        let picture: Option<Picture> = match move got { .Ok(.Opened(p)) => .Some(move p), .Ok(.Synced { picture, .. }) => .Some(move picture), _ => .None }
+        if move picture is .Some(p) && p.effects is .Installed(all) { return .Some(all) }
+    }
+    .None
+}
+
+test "a project is opened with the shaders of its packs, and gets others when a pack is read again" {
+    provide {
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("packs")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/packed")
+        let pack = std.path.join(dir, "plugins/looks")
+        std.sys.Fs.make_dir_all(pack)?
+        std.sys.write_text(std.path.join(dir, "zonda.json"), iu_project()?.to_json_pretty()?)?
+        std.sys.write_text(std.path.join(pack, "swap.wgsl"), IU_SWAP)?
+        std.sys.write_text(std.path.join(pack, "shaders.json"), "{\"schema_version\":1,\"id\":\"looks\",\"name\":\"Looks\",\"version\":\"1.0.0\",\"shaders\":[{\"id\":\"swap\",\"name\":\"Swap\",\"kind\":\"filter\",\"wgsl_file\":\"swap.wgsl\"}]}")?
+        let orders = std.sync.Channel.new<Request>(0)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<News>(0)
+        defer { std.sync.Channel.release(move news) }
+        let paths = lab.paths()
+        scope {
+            let side = fork { work(orders, news, paths, LaunchConfig {}) }
+            let connected = next_connected(news, 20_000_000_000) != 0
+            let _ = orders.send(Request { id: 1, order: .OpenProject { path: dir.clone() } })
+            let opened = iu_next(news)
+            let wrote = try std.sys.write_text(std.path.join(pack, "swap.wgsl"), "$IU_SWAP// again\n")
+            let _ = orders.send(Request { id: 2, order: .Call { route: "/v1/plugins/reload", body: .Some("{\"project_dir\":${json_text(dir)}}") } })
+            let again = iu_next(news)
+            std.sync.Channel.close(orders)
+            std.tasks.Task.join_ok(move side)
+            assert connected && wrote is .Ok(_)
+            assert opened is .Some(a) && a.shaders.len() == 1 && a.shaders[0].wgsl == IU_SWAP
+            assert again is .Some(b) && b.shaders.len() == 1 && b.shaders[0].wgsl.ends_with("// again\n")
+        }
+    }
+}

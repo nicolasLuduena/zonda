@@ -1,0 +1,129 @@
+/// Shader packs from a project's `plugins/` folder (#209), from the file on disk to the picture, the document and the MP4.
+namespace export
+
+const IS_HEAD: str = r##"struct EffectUniforms { control: vec4<f32>, resolution: vec4<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>, p3: vec4<f32>, }
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+"##
+const IS_FILTER: str = r##"@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+"##
+const IS_SWAP: str = "let px = textureSample(input_tex, input_sampler, uv); return vec4<f32>(px.b, px.r, px.g, 1.0) * px.a * params.control.y; }\n"
+/// Right to read, but its types are wrong. Only the GPU's compiler says so.
+const IS_MISTYPED: str = "let px: f32 = textureSample(input_tex, input_sampler, uv); return vec4<f32>(px); }\n"
+const IS_ENDLESS: str = "loop { } return vec4<f32>(1.0); }\n"
+const IS_WIPE: str = r##"@group(1) @binding(0) var from_tex: texture_2d<f32>;
+@group(1) @binding(1) var to_tex: texture_2d<f32>;
+@group(1) @binding(2) var input_sampler: sampler;
+@fragment fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let a = textureSample(from_tex, input_sampler, uv);
+    let b = textureSample(to_tex, input_sampler, uv);
+    let c = select(a, b, uv.y < params.control.x);
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
+"##
+
+fn is_entry(id: str, kind: str) -> str { "{\"id\":\"$id\",\"name\":\"$id\",\"kind\":\"$kind\",\"wgsl_file\":\"$id.wgsl\"}" }
+
+/// The pack `looks` in the project, and what `zonda.plugins` makes of it.
+fn is_pack(canon: str) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { std.sys.IoError, zonda.plugins.PluginError } {
+    let folder = std.path.join(canon, "plugins/looks")
+    std.sys.Fs.make_dir_all(folder)?
+    for file in [("swap", "$IS_HEAD$IS_FILTER$IS_SWAP"), ("mistyped", "$IS_HEAD$IS_FILTER$IS_MISTYPED"), ("endless", "$IS_HEAD$IS_FILTER$IS_ENDLESS"), ("wipe", "$IS_HEAD$IS_WIPE")] {
+        std.sys.write_text(std.path.join(folder, "${file.0}.wgsl"), file.1)?
+    }
+    let entries = "${is_entry("swap", "filter")},${is_entry("mistyped", "filter")},${is_entry("endless", "filter")},${is_entry("wipe", "transition")}"
+    std.sys.write_text(std.path.join(folder, "shaders.json"), "{\"schema_version\":1,\"id\":\"looks\",\"name\":\"Looks\",\"version\":\"1.0.0\",\"shaders\":[$entries]}")?
+    zonda.plugins.PluginRegistry.discover(.None, .Some(canon.clone()))?
+}
+
+fn is_asset(id: str, kind: zonda.doc.ShaderKind, wgsl: str) -> zonda.doc.ShaderAsset {
+    zonda.doc.ShaderAsset { id: id.clone(), name: id.clone(), kind, source: .Inline { wgsl: wgsl.clone() } }
+}
+
+fn is_clip(id: str, start: i64, x: f32) -> zonda.doc.Clip fails { zonda.time.TimeError } {
+    zonda.doc.Clip {
+        id: id.clone(), name: id.clone(), media_id: "photo", timeline_in: zonda.time.Ticks.new(start * IS_FRAME), duration: zonda.time.Ticks.new(20 * IS_FRAME), source_in: zonda.time.ZERO
+        playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32, transform: zonda.doc.Transform2D { x, y: 72.0f32, scale_x: 5.0f32, scale_y: 4.0f32, rotation_deg: 0.0f32 }
+    }
+}
+const IS_FRAME: i64 = 23_520_000
+
+/// `a` with `filters`, and from the tenth frame to the twentieth a wipe to `b`.
+fn is_film(mut proj: zonda.doc.Project, filters: Vec<str>) fails { zonda.time.TimeError, zonda.doc.DocError } {
+    proj.compositions.insert("film", zonda.doc.Composition { id: "film", name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 256, height: 144, background: zonda.doc.ColorRgba.from_u8(20, 40, 60, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: zonda.time.Ticks.from_seconds(1)?
+        tracks: [
+            zonda.doc.Track { id: "v", name: "V", kind: .Video, visible: true, clips: [is_clip("a", 0, 90.0f32)?] }
+            zonda.doc.Track { id: "w", name: "W", kind: .Video, visible: true, clips: [is_clip("b", 10, 160.0f32)?] }
+        ]
+    } } })
+    let fx = zonda.doc.AppliedShaderEffectsExt.default()
+    fx.shaders.insert("swap", is_asset("swap", .Filter, "$IS_HEAD$IS_FILTER$IS_SWAP"))
+    fx.shaders.insert("mistyped", is_asset("mistyped", .Filter, "$IS_HEAD$IS_FILTER$IS_MISTYPED"))
+    fx.shaders.insert("endless", is_asset("endless", .Filter, "$IS_HEAD$IS_FILTER$IS_ENDLESS"))
+    fx.shaders.insert("wipe", is_asset("wipe", .Transition, "$IS_HEAD$IS_WIPE"))
+    let bindings: Vec<zonda.doc.ShaderFilterBinding> = []
+    for id in filters { bindings.push(zonda.doc.ShaderFilterBinding { id: "on-$id", shader_id: id.clone() }) }
+    let clips: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    clips.insert("a", bindings)
+    let tracks: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    tracks.insert("v", clips)
+    fx.clip_filters.insert("film", tracks)
+    fx.transitions.insert("film", [zonda.doc.ClipTransitionBinding { id: "ab", from_track_id: "v", from_clip_id: "a", to_track_id: "w", to_clip_id: "b", shader_id: "wipe" }])
+    zonda.doc.write_shader_effects_ext(mut proj, fx)?
+}
+
+test "a pack's filter and transition are in an MP4 as render-frame draws them, and a bad one takes nothing with it" {
+    provide {
+        NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_installed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Installed")?
+        insert_quad_photo_media(canon, mut proj)?
+        let good = proj.clone()
+        is_film(mut good, ["swap"])?
+        is_film(mut proj, ["mistyped", "swap", "endless"])?
+        let packs = is_pack(canon)?
+        assert packs.warnings().len() == 1
+        assert packs.warnings()[0].path.ends_with("endless.wgsl")
+        let policy = zonda.doc.EffectPolicy.Installed(packs.installed_shaders())
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let .Completed(done) = run_timed_mp4_export(mut gpu, TimedMp4ExportRequest {
+            project_dir: canon.clone(), project: proj.clone(), composition_id: "film", output_width: 256, output_height: 144, rel_out: "film.mp4", effect_policy: policy.clone()
+        })? else { assert false; return }
+        // Each once, however many frames it is missing from.
+        assert done.skipped_effects.len() == 2
+        for one in done.skipped_effects {
+            match one.shader_id {
+                "endless" => { assert one.reason == .None }
+                "mistyped" => { assert (one.reason.clone() ?? "").contains("f32") }
+                _ => { assert false }
+            }
+        }
+
+        for n in [0i64, 5, 12, 15, 18, 25] {
+            let at = zonda.time.Ticks.new(n * IS_FRAME)
+            let want = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: .Some("film"), time: at, effect_policy: policy.clone() })?
+            // As if the two bad ones weren't there.
+            let whole = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: good.clone(), composition_id: .Some("film"), time: at, effect_policy: policy.clone() })?
+            assert whole.skipped_effects.is_empty()
+            assert render.compare_rgba_images(want.image, whole.image)?.max_channel_delta == 0
+            let got = frames.decode_frame_at(done.encode_report.output_path, at)?
+            let picture = render.RgbaImageBuffer.new(got.width, got.height, got.to_rgba8()?)?
+            let same = render.compare_rgba_images(want.image, picture)?.psnr_db
+            assert same > 28.0
+            if n < 20 {
+                // Without the pack the clips are still there, and it looks different.
+                let bare = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: .Some("film"), time: at })?
+                assert !bare.skipped_effects.is_empty()
+                assert same > render.compare_rgba_images(bare.image, picture)?.psnr_db + 3.0
+            }
+        }
+    }
+}

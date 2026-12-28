@@ -1,0 +1,101 @@
+/// Custom shader packs (`shaders.json` and the `.wgsl` files that it names) in `plugins/` folders (#209).
+///
+/// `zonda.wgsl` checks every shader here, before anything else gets to see it. One that is refused becomes a warning
+/// that names its file, and the others of its pack still load.
+namespace zonda.plugins
+
+/// How many custom shaders are read, whether they turn out good or not, and how many bytes they have together. The
+/// lists of plugins, which hold the texts too, stay small enough to be sent with this.
+pub const MAX_CUSTOM_SHADERS: u64 = 128
+pub const MAX_CUSTOM_SHADER_BYTES: u64 = 393216
+
+/// What was read so far while looking through the folders.
+@derive(Copy)
+struct ShaderPackTally { shaders: u64 = 0, bytes: u64 = 0, told: bool = false }
+
+priv fn entry_file(folder: str, manifest_path: str, wgsl_file: Option<str>) -> str {
+    if wgsl_file is .Some(rel) { join_path(folder, rel) } else { manifest_path.clone() }
+}
+
+/// The custom shaders that may be drawn, also those that another one with the same id hides from the lists: a project
+/// may still use them.
+pub fn PluginRegistry.installed_shaders(reg: PluginRegistry) -> zonda.doc.InstalledShaders { zonda.doc.InstalledShaders { shaders: reg.installed_list.clone() } }
+
+/// Reads the pack in `bytes`. Its files lie in the folder of the manifest.
+fn PluginRegistry.register_shader_pack(mut reg: PluginRegistry, manifest_path: str, bytes: [u8], project_root: Option<str>, source: PluginSource, limits: PluginParseLimits) needs { std.sys.Fs } {
+    let pack = match (try zonda.presets.ShaderPackManifest.from_json_bytes_with_limits(bytes, limits.to_presets())) {
+        .Ok(p) => p
+        .Err(e) => { reg.push_manifest_warning(manifest_path, source, from_presets_error(e)); return }
+    }
+    let .Some(folder) = parent_dir_of(manifest_path) else { return }
+    for entry in pack.shaders {
+        if reg.shader_tally.shaders >= MAX_CUSTOM_SHADERS || reg.shader_tally.bytes >= MAX_CUSTOM_SHADER_BYTES {
+            if !reg.shader_tally.told {
+                reg.shader_tally.told = true
+                reg.push_manifest_warning(entry_file(folder, manifest_path, entry.wgsl_file), source, .InvalidShader { reason: "there are too many custom shaders, so this one and those after it were skipped (at most $MAX_CUSTOM_SHADERS, with $MAX_CUSTOM_SHADER_BYTES bytes in all)" })
+            }
+            return
+        }
+        match (try reg.load_shader(entry, folder, project_root, source)) {
+            .Ok(one) => {
+                let hidden = reg.shader_effects_map.get_view(entry.id) is .Some(old) && source.rank() < old.source.rank()
+                if !hidden {
+                    reg.shader_effects_map.insert(entry.id.clone(), ResolvedShaderEffect {
+                        shader: entry.clone(), plugin_id: pack.id.clone(), source, manifest_path: .Some(manifest_path.clone())
+                        wgsl_source: one.wgsl.clone(), sha256: one.sha256.clone()
+                    })
+                }
+                reg.installed_list.push(move one)
+            }
+            .Err(e) => reg.push_manifest_warning(entry_file(folder, manifest_path, entry.wgsl_file), source, e)
+        }
+    }
+}
+
+priv fn PluginRegistry.load_shader(mut reg: PluginRegistry, entry: zonda.presets.ShaderPackEntry, folder: str, project_root: Option<str>, source: PluginSource) -> zonda.doc.InstalledShader needs { std.sys.Fs } fails { PluginError } {
+    reg.shader_tally.shaders += 1
+    let left = std.num.min(zonda.doc.MAX_WGSL_SHADER_BYTES, MAX_CUSTOM_SHADER_BYTES - reg.shader_tally.bytes)
+    let project_path: Option<str> = .None
+    let text = if entry.wgsl_file is .Some(rel) {
+        let path = shader_file_in(folder, rel)?
+        if source == .ProjectLocal && project_root is .Some(root) { project_path = path_in_project(root, path) }
+        let bytes = try { read_bounded_regular_file(path, left)? } catch {
+            PluginError.ManifestTooLarge { actual, max } => fail .ShaderTooLarge { actual, max }
+            _ => ?
+        }
+        reg.shader_tally.bytes += bytes.len()
+        try { std.text.from_utf8(bytes)? } catch { _ => fail .InvalidShader { reason: "the file isn't UTF-8 text" } }
+    } else {
+        let inline = entry.wgsl_inline.clone() ?? ""
+        if inline.len() > left { fail .ShaderTooLarge { actual: inline.len(), max: left } }
+        reg.shader_tally.bytes += inline.len()
+        inline
+    }
+    let sha256 = try { zonda.presets.validate_wgsl_source(text, entry.kind, zonda.doc.MAX_WGSL_SHADER_BYTES)? } catch { e => fail from_presets_error(e) }
+    zonda.doc.InstalledShader { id: entry.id.clone(), name: entry.name.clone(), kind: entry.kind, sha256, wgsl: text, project_path }
+}
+
+/// The file `rel` of the pack in `folder`, with every folder on the way checked: no link leads out of the pack.
+priv fn shader_file_in(folder: str, rel: str) -> str needs { std.sys.Fs } fails { PluginError } {
+    let at = folder.clone()
+    for name in rel.split("/") {
+        let next = try { zonda.doc.verify_existing_child_within_root(at, name)? } catch {
+            zonda.doc.DocError.PathTraversal { path } => fail .PathTraversal { path }
+            e => fail .Doc(e)
+        }
+        let .Some(found) = next else { fail .Io { path: join_path(at, name), kind: "NotFound", detail: "WGSL shader file not found in plugin pack" } }
+        at = found
+    }
+    // One of the folders may link to another place in the pack, and nowhere else.
+    if !path_within(at, folder) { fail .PathTraversal { path: at } }
+    at
+}
+
+/// As a project names one of its files: `plugins/<pack>/<file>.wgsl`.
+priv fn path_in_project(root: str, path: str) -> Option<str> {
+    if !path_within(path, root) || path.len() <= root.len() + 1 { return .None }
+    let inside = path[root.len()..path.len()].clone().replace("\\", "/")
+    let from: u64 = if inside.starts_with("/") { 1 } else { 0 }
+    let shown = "${inside[from..inside.len()]}"
+    if (try zonda.doc.validate_relative_shader_path(shown)) is .Ok(_) { .Some(shown) } else { .None }
+}

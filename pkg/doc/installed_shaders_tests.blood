@@ -1,0 +1,74 @@
+/// `EffectPolicy.Installed` (#209): a project's custom shader is drawn when an installed pack holds it, and with the text of the pack.
+namespace zonda.doc
+
+const IN_TEXT: str = "@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+const IN_OTHER: str = "@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }"
+
+fn in_shader(id: str, wgsl: str, path: Option<str>) -> InstalledShader {
+    InstalledShader { id: id.clone(), name: id.clone(), kind: .Filter, sha256: sha256_bytes(wgsl), wgsl: wgsl.clone(), project_path: path.clone() }
+}
+
+fn in_asset(source: ShaderSource, sha256: Option<str>) -> ShaderAsset {
+    ShaderAsset { id: "mine", name: "Mine", kind: .Filter, source: source.clone(), sha256: sha256.clone(), params: [] }
+}
+
+fn in_file(path: str, sha256: Option<str>) -> ShaderAsset { in_asset(.AssetFile { path: path.clone() }, sha256) }
+
+test "a shader of a project is an installed one by its text, its file or its digest, and never by what it says it is" {
+    let policy: EffectPolicy = .Installed(InstalledShaders { shaders: [in_shader("a", IN_TEXT, .Some("plugins/p/a.wgsl")), in_shader("b", IN_OTHER, .None)] })
+    let digest = sha256_bytes(IN_TEXT)
+    let cases: Vec<(ShaderAsset, bool)> = [
+        (in_asset(.Inline { wgsl: IN_TEXT }, .None), true)
+        (in_asset(.Inline { wgsl: IN_OTHER }, .None), true)
+        (in_asset(.Inline { wgsl: "$IN_TEXT " }, .None), false)
+        // It states the digest of an installed one and holds another text.
+        (in_asset(.Inline { wgsl: "$IN_TEXT " }, .Some(digest.clone())), false)
+        (in_file("plugins/p/a.wgsl", .None), true)
+        (in_file("plugins/p/a.wgsl", .Some(digest.clone())), true)
+        // The file is another one by now.
+        (in_file("plugins/p/a.wgsl", .Some("a".repeat(64))), false)
+        (in_file("assets/copy.wgsl", .Some(digest.clone())), true)
+        (in_file("assets/copy.wgsl", .None), false)
+    ]
+    for (asset, wanted) in cases {
+        assert policy.draws(asset) == wanted
+        assert !EffectPolicy.Built_in.draws(asset)
+    }
+    let transition = in_asset(.Inline { wgsl: IN_TEXT }, .None)
+    transition.kind = .Transition
+    assert !policy.draws(transition)
+}
+
+test "an evaluated frame gets the text of the pack, and names what no pack holds" {
+    let project = Project.new("Installed", "2026-12-23T00:00:00Z")?
+    project.media.insert("img", eg_media("img", .Image, "assets/a.png"))
+    project.compositions.insert("c1", Composition {
+        id: "c1", name: "C", body: .Static { pages: [Page {
+            id: "p1", name: "P", width: 64, height: 64, background: ColorRgba.from_u8(0, 0, 0, 255)
+            layers: [Layer { id: "l1", name: "L", visible: true, opacity: 1.0, transform: Transform2D.identity(), content: .Image { media_id: "img" } }]
+        }] }
+    })
+    let ext = AppliedShaderEffectsExt {}
+    ext.shaders.insert("mine", in_file("plugins/p/a.wgsl", .None))
+    ext.shaders.insert("lost", ShaderAsset { id: "lost", ..in_asset(.Inline { wgsl: "$IN_TEXT " }, .None) })
+    let layers: Map<str, Vec<ShaderFilterBinding>> = Map.new()
+    layers.insert("l1", [
+        ShaderFilterBinding { id: "on-lost", shader_id: "lost", enabled: true, params: Map.new() }
+        ShaderFilterBinding { id: "on-mine", shader_id: "mine", enabled: true, params: Map.new() }
+    ])
+    let pages: Map<str, Map<str, Vec<ShaderFilterBinding>>> = Map.new()
+    pages.insert("p1", move layers)
+    ext.layer_filters.insert("c1", move pages)
+    write_shader_effects_ext(mut project, ext)?
+
+    let seen = eval_static_composition_pages_with_policy(project, "c1", .Installed(InstalledShaders { shaders: [in_shader("a", IN_TEXT, .Some("plugins/p/a.wgsl"))] }))?
+    assert [s.shader_id.clone() for s in seen.skipped_effects] == ["lost"]
+    let .Filtered(f) = seen.scenes[0].layers[0] else { assert false; return }
+    assert f.filters.len() == 1
+    assert f.filters[0].installed && f.filters[0].source == .Inline { wgsl: IN_TEXT } && f.filters[0].expected_sha256 == .Some(sha256_bytes(IN_TEXT)) && f.filters[0].builtin_effect == .None
+
+    // Without the pack the project keeps it and the picture is drawn as it is.
+    let without = eval_static_composition_pages_with_policy(project, "c1", .Installed(InstalledShaders {}))?
+    assert without.skipped_effects.len() == 2 && without.scenes[0].layers[0] is .Image(_)
+    assert project.to_json_pretty()?.contains("plugins/p/a.wgsl")
+}

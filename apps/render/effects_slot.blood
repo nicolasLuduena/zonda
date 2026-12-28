@@ -91,6 +91,11 @@ pub struct EffectsSlotState {
     prepared_filtered: Map<u64, PreparedFilteredDraw>
     prepared_transitions: Map<u64, PreparedTransitionDraw>
 
+    /// Why the installed shaders that can't be drawn on this device can't, by the key of their module.
+    refused: Map<str, str>
+    /// Those that the frame prepared last uses.
+    faults: Vec<EffectFault> = []
+
     effect_floats: Vec<f32>
 }
 
@@ -102,11 +107,12 @@ pub fn EffectsSlotState.new() -> EffectsSlotState {
         premultiplied_targets: Map.new(),
         prepared_filtered: Map.new(),
         prepared_transitions: Map.new(),
+        refused: Map.new(),
         effect_floats: Vec.with_capacity(EFFECT_UNIFORM_FLOATS),
     }
 }
 
-priv fn runtime_module_key(shader_hash: str, kind: ShaderKind) -> str {
+fn runtime_module_key(shader_hash: str, kind: ShaderKind) -> str {
     "${kind.as_str()}:${shader_hash}"
 }
 
@@ -242,6 +248,8 @@ pub fn EffectsSlotState.release(mut s: EffectsSlotState) needs { Wgpu, Memory } 
     for k in mkeys {
         if s.runtime_modules.remove(k) is .Some(h) { Wgpu.drop_shader(h) }
     }
+    s.refused = Map.new()
+    s.faults.clear()
 
     if s.straight_alpha_pipeline != 0u64 { Wgpu.drop_pipeline(s.straight_alpha_pipeline); s.straight_alpha_pipeline = 0u64 }
     if s.straight_alpha_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.straight_alpha_pipeline_layout); s.straight_alpha_pipeline_layout = 0u64 }
@@ -340,29 +348,6 @@ priv fn EffectsSlotState.write_effect_uniform(
 }
 
 // --- Checked runtime shader module & pipeline compilation + bounded caches ---
-
-/// Pops the two pushed error scopes (`OutOfMemory` + `Validation`).
-/// Note: `wgpu-native` v29 panics on `WGPUErrorFilter_Internal = 3`, so only these two scopes
-/// are pushed/popped. Both callbacks must complete cleanly; incomplete pops (e.g. device lost
-/// mid-compile) fail rather than silently passing.
-priv fn pop_two_error_scopes(device: u64, mut scratch: Scratch, label: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    let expected = 2u32
-    let cell = scratch.put(ScopeResult {})
-    let cb = WgpuCallbacks.on_scope().raw()
-    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
-    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
-    let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
-    if res.done < expected {
-        let _ = Wgpu.poll(device, 1u32, 0u64)
-        res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
-    }
-    scratch.reset()
-    if res.done != expected || res.had_error != 0u32 {
-        fail RenderError.ShaderCompile {
-            reason: "wgpu rejected ${label} (done ${res.done}/${expected}, error type ${res.err_type})",
-        }
-    }
-}
 
 priv fn compile_runtime_module_checked(
     device: u64,
@@ -486,7 +471,7 @@ priv fn EffectsSlotState.reserve_runtime_pipelines(
     }
 }
 
-priv fn EffectsSlotState.ensure_runtime_module(
+fn EffectsSlotState.ensure_runtime_module(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
     shader_hash: str,
@@ -499,7 +484,7 @@ priv fn EffectsSlotState.ensure_runtime_module(
     s.runtime_modules.insert(key, module)
 }
 
-priv fn EffectsSlotState.ensure_runtime_pipeline(
+fn EffectsSlotState.ensure_runtime_pipeline(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
     shader_hash: str,
@@ -1140,6 +1125,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     s.clear_prepared()
     s.clear_premultiplied_targets()
+    s.faults.clear()
 
     let has_effects = false
     for l in frame.layers {
@@ -1172,6 +1158,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
         match layer {
             .Filtered(fl) => {
                 let (src, filters) = resolve_filtered_layer_data(fl)?
+                for f in mut filters { s.vet_installed(mut gpu, queue, mut f)? }
                 if filters.is_empty() {
                     fail RenderError.InvalidShaderSyntax { message: "filtered layer must declare at least one filter pass" }
                 }
@@ -1218,6 +1205,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
             },
             .Transition(tr) => {
                 let (from_in, to_in, shader, progress) = resolve_transition_layer_data(tr)?
+                s.vet_installed(mut gpu, queue, mut shader)?
+                for f in mut from_in.filters { s.vet_installed(mut gpu, queue, mut f)? }
+                for f in mut to_in.filters { s.vet_installed(mut gpu, queue, mut f)? }
                 s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(from_in.source), flags)?
                 s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(to_in.source), flags)?
 
