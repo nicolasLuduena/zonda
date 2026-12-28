@@ -7,7 +7,7 @@ priv const TAG_SET_SECRET: str = "providers-set-secret"
 priv const TAG_DELETE_SECRET: str = "providers-delete-secret"
 priv const TAG_LIST_JOBS: str = "providers-list-media-jobs"
 priv const TAG_CANCEL_JOB: str = "providers-cancel-media-job"
-priv const TAG_PASTE_SECRET: str = "providers-paste-secret"
+priv const TAG_PASTE_SECRET: str = "providers-paste-secret:"
 
 pub struct State {
     drawer: ProvidersDrawerState = ProvidersDrawerState.new()
@@ -20,6 +20,9 @@ pub struct State {
     pending_set_keys: Vec<str> = []
     /// Pending secret keys queued for DeleteSecret (FIFO).
     pending_delete_keys: Vec<str> = []
+    /// Monotonic paste request nonce, invalidated when leaving, covering, closing, or saving.
+    paste_seq: u64 = 0
+    pending_paste: Option<str> = .None
 }
 
 impl std.Show for State {
@@ -33,7 +36,6 @@ pub fn State.has_secret(s: State, key: str) -> bool { s.drawer.has_secret(key) }
 pub enum Msg {
     Close
     ToggleDrawer
-    SwitchOverlay(zonda_ui.Overlay)
     KeyInput(str)
     Secret(zonda_ui.SecretEdit)
     SaveSecret
@@ -49,7 +51,10 @@ fn text_msg(move act: kit.TextAct) -> Msg { .Text(move act) }
 /// Hears whether the search of the settings covers its section. What was typed there isn't kept unseen.
 pub fn State.cover(mut s: State, is_covered: bool) {
     s.is_covered = is_covered
-    if is_covered { s.drawer.clear_value_input() }
+    if is_covered {
+        s.drawer.clear_value_input()
+        s.pending_paste = .None
+    }
 }
 
 /// Whether the section of the settings that has the keys and the jobs is on screen.
@@ -59,31 +64,33 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
     match msg {
         .Text(act) => out.answer_text(act)
         .Close => {
+            s.pending_paste = .None
             s.drawer.close()
             out.ask(.Close)
         }
         .ToggleDrawer => {
             let currently_open = is_shown(desk)
             if s.drawer.is_open() != currently_open {
-                if currently_open { s.drawer.open() } else { s.drawer.close() }
+                if currently_open { s.drawer.open() } else { s.pending_paste = .None; s.drawer.close() }
             }
             if s.drawer.toggle() {
                 out.ask(.Show(.Settings(.Advanced)))
             } else {
+                s.pending_paste = .None
                 out.ask(.Close)
             }
-        }
-        .SwitchOverlay(target) => {
-            if target is .TimeTravel | .VideoGen && desk.mirror is .None { return }
-            s.drawer.close()
-            out.ask(.Show(target))
         }
         .KeyInput(text) => s.drawer.key_input = text.clone()
         .Secret(edit) => {
             // The button that was pressed gives the keyboard back.
             if edit is .Paste | .Clear { cmds.focus(zonda_ui.panels.settings.saved_key_id()) }
             match edit {
-                .Paste => out.ask(.ReadClipboard { tag: TAG_PASTE_SECRET })
+                .Paste => {
+                    s.paste_seq += 1
+                    let tag = "$TAG_PASTE_SECRET${s.paste_seq}"
+                    s.pending_paste = .Some(tag.clone())
+                    out.ask(.ReadClipboard { tag })
+                }
                 .Save => trigger_save_secret(mut s, desk, mut out)
                 _ => s.drawer.value_input.change(edit)
             }
@@ -100,8 +107,13 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .OverlayChanged { was, now } => {
             // The search ends with it.
             s.is_covered = false
-            if was == .Some(.Settings(.Advanced)) && now != .Some(.Settings(.Advanced)) {
+            // A key that isn't saved outlives a change to another drawer, but not the last one that closes.
+            if now is .None {
+                s.pending_paste = .None
                 s.drawer.close()
+            } else if was == .Some(.Settings(.Advanced)) && now != .Some(.Settings(.Advanced)) {
+                s.pending_paste = .None
+                s.drawer.set_aside()
             } else if now == .Some(.Settings(.Advanced)) && was != .Some(.Settings(.Advanced)) {
                 s.drawer.open()
                 s.drawer.status_message = .None
@@ -119,6 +131,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Disconnected => {
+            s.pending_paste = .None
             s.drawer.clear_value_input()
             s.jobs.clear_for_project_switch()
             s.jobs_list_in_flight = false
@@ -126,6 +139,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.pending_delete_keys.clear()
         }
         .ProjectChanged => {
+            s.pending_paste = .None
             s.drawer.clear_value_input()
             s.jobs.clear_for_project_switch()
             s.jobs_list_in_flight = false
@@ -140,7 +154,8 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Clipboard { tag, text } => {
-            if tag == TAG_PASTE_SECRET && is_shown(desk) && !s.is_covered {
+            if s.pending_paste == .Some(tag.clone()) && is_shown(desk) && !s.is_covered {
+                s.pending_paste = .None
                 s.drawer.value_input.paste(text)
             }
         }
@@ -185,6 +200,7 @@ priv fn set_drawer_error_about(mut s: State, desk: zonda_ui.Desk, key: str, reas
 }
 
 priv fn trigger_save_secret(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.pending_paste = .None
     match s.drawer.take_pending_secret() {
         .Ok((key, value)) => {
             s.drawer.error_message = .None
