@@ -294,10 +294,11 @@ static bool sniff_image_dims_buf(const uint8_t *b, size_t n, uint32_t *out_w, ui
     return false;
 }
 
-// An SVG, or other XML. FFmpeg would draw one with a library that isn't bounded, so it never gets it.
+// An SVG, or other XML. media_open refuses one too, but this says so before anything is opened. `first_letter`
+// in pkg/picture/svg.blood skips the same.
 static bool begins_like_svg(const uint8_t *b, size_t n) {
     size_t i = n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf ? 3 : 0;
-    while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r')) i++;
+    while (i < n && (b[i] == ' ' || (b[i] >= '\t' && b[i] <= '\r'))) i++; // \t \n \v \f \r
     return n > 0 && (i == n || b[i] == '<');
 }
 
