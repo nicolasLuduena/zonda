@@ -1,0 +1,43 @@
+/// SVG files as media. What they may hold is for `zonda.picture` to say. FFmpeg never gets one.
+namespace media_import
+
+/// The size of the picture, that of the file, and its SHA-256.
+priv fn probe_svg_bytes(bytes: [u8], path: str) -> (u32, u32, u64, str) fails { MediaError } {
+    let info = inspect_svg(bytes, path)?
+    (info.width, info.height, bytes.len(), zonda.doc.sha256_bytes(bytes))
+}
+
+priv fn inspect_svg(bytes: [u8], path: str) -> zonda.picture.SvgInfo fails { MediaError } {
+    try { zonda.picture.inspect_svg(bytes)? } catch {
+        zonda.picture.PictureError.Doc(zonda.picture.DocError.AssetTooLarge { actual, max }) => fail MediaError.Doc(.AssetTooLarge { actual, max })
+        // It only looked like one, as a playlist in XML does.
+        zonda.picture.PictureError.ImageDecode { message } if message == zonda.picture.NOT_SVG && !zonda.picture.is_svg_file(path, b"-") => fail MediaError.OpenFailed { path: path.clone(), message: "not a video or audio file that Zonda can open" }
+        zonda.picture.PictureError.ImageDecode { message } => fail MediaError.Doc(.InvalidImage { path: path.clone(), reason: message.clone() })
+        e => fail MediaError.Doc(.InvalidImage { path: path.clone(), reason: e.message() })
+    }
+}
+
+/// What the file of `media` holds and Zonda doesn't draw, by its names in SVG. Other media has nothing of the kind.
+pub fn unsupported_features(project_dir: str, media: zonda.doc.SmartMedia) -> Vec<str> needs { MediaImportFfi, std.sys.Fs } fails { MediaError } {
+    if !(media.kind is .Image) || media.size_bytes > zonda.picture.MAX_SVG_BYTES { return [] }
+    let path = try { zonda.doc.resolve_smart_media_path(project_dir, media)? } catch { e => fail MediaError.Doc(e) }
+    let (leading, _) = inspect_media_file(path)?
+    if !zonda.picture.is_svg_file(path, leading) { return [] }
+    inspect_svg(read_picture_bytes(path, media.size_bytes, zonda.picture.MAX_SVG_BYTES)?, path)?.unsupported
+}
+
+/// All of a regular file that had `size_bytes` when it was looked at.
+priv fn read_picture_bytes(path: str, size_bytes: u64, most: u64) -> Vec<u8> needs { MediaImportFfi } fails { MediaError } {
+    if size_bytes > most { fail MediaError.Doc(.AssetTooLarge { actual: size_bytes, max: most }) }
+    let bytes = alloc_zero_bytes(size_bytes)
+    let len: u64 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
+    let err_no: i32 = 0
+    let rc = MediaImportFfi.read_regular_bounded(
+        std.bytes.of_str(path), most, mut bytes.items.slice_mut(0, size_bytes), mut len
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES), mut err_no,
+    )
+    if rc == M2_ERR_AUDIO_LIMIT_EXCEEDED { fail MediaError.Doc(.AssetTooLarge { actual: len, max: most }) }
+    if rc != M2_OK { fail map_c_error(rc, path, err_buf.view_of(), err_no, 0, 0, "", "") }
+    bytes.slice(0, len)
+}

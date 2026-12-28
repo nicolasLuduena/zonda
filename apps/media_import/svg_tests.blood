@@ -1,0 +1,93 @@
+/// An SVG is imported as a picture, and FFmpeg never sees it.
+namespace media_import
+
+const LOGO: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect width=\"9\" height=\"9\" fill=\"red\"/></svg>"
+
+test "an SVG is imported, moved and gathered as a picture, and its file stays as it is" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_svg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "project")?
+        // By its name, or by how it begins.
+        for (name, text) in [("logo.svg", LOGO), ("ICON.SVG", "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n$LOGO"), ("bare", "<?xml version=\"1.0\"?>$LOGO")] {
+            let path = td.join(name)?
+            std.sys.write_text(path, text)?
+            let (sha256, before) = (zonda.doc.sha256_bytes(text), stat_info(path))
+            let media = smart_media_import(project_dir, path, "logo", ImportOptions.default())?
+            assert media.kind is .Image && media.storage is .CopiedAsset && media.asset_path == "assets/$name"
+            assert media.width == 20 && media.height == 10 && media.sha256 == sha256 && media.size_bytes == text.len()
+            assert std.sys.Fs.read_text("$project_dir/${media.asset_path}")? == text
+            assert read_media_again(project_dir, media)? == media
+            assert unsupported_features(project_dir, media)?.is_empty()
+            assert_untouched(path, sha256, before)?
+        }
+
+        // Only referred to, moved elsewhere, and then gathered in the project.
+        let path = std.sys.Fs.resolve(td.join("logo.svg")?)?
+        let there = smart_media_import(project_dir, path, "there", ImportOptions { copy: .Never })?
+        assert there.storage is .PathReference && there.asset_path == path
+        let moved = td.join("moved.svg")?
+        std.sys.Fs.rename(path, moved)?
+        let found = relink_smart_media(project_dir, there, moved, RelinkOptions { require_checksum_match: true })?.media
+        assert found.kind is .Image && found.width == 20 && found.sha256 == there.sha256
+        let project = zonda.doc.load_project_dir(project_dir)?
+        project.media.insert("there", found)
+        let before = stat_info(moved)
+        let report = consolidate_project_media(project_dir, project, [])?
+        assert report.consolidated.len() == 1
+        assert_own_copy(project_dir, report.consolidated[0])?
+        assert_untouched(moved, there.sha256, before)?
+    }
+}
+
+test "what isn't drawn of an SVG is told" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_svg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "project")?
+        let path = td.join("logo.svg")?
+        std.sys.write_text(path, "<svg><text>Zonda</text><g filter=\"url(#blur)\"/></svg>")?
+        let media = smart_media_import(project_dir, path, "logo", ImportOptions.default())?
+        assert unsupported_features(project_dir, media)? == ["text", "filter"]
+        // Other media has nothing to tell.
+        let clip = smart_media_import(project_dir, fixture_path("p5_av_sample.mp4")?, "clip", ImportOptions.default())?
+        assert unsupported_features(project_dir, clip)?.is_empty()
+    }
+}
+
+test "a hostile SVG is refused, leaves nothing behind, and opens no other file" {
+    provide { MediaImportFfi, media_open.Watch, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_svg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "project")?
+        // These name a clip that would be noticed if anyone opened it.
+        let lists = media_open.playlists(std.sys.Fs.resolve(td.path())?, fixture_path("p5_av_sample.mp4")?)?
+        let path = td.join("hostile.svg")?
+        let lost = video_reference("lost", "/gone/logo.svg", zonda.doc.sha256_bytes([]), 1)
+        let docs: Vec<(str, str)> = [
+            ("<svg><image href=\"file://${lists.film}\"/></svg>", "the SVG refers to something outside itself"),
+            ("<svg><script>alert(1)</script></svg>", "the SVG holds a script"),
+            ("<!DOCTYPE svg [<!ENTITY x SYSTEM \"file://${lists.film}\">]><svg><text>&x;</text></svg>", "the SVG declares entities of its own"),
+            ("<svg width=\"99999\" height=\"9\"/>", "the SVG is larger than 16384 pixels on one side"),
+        ]
+        for list in lists.paths { docs.push((std.sys.Fs.read_text(list)?, "not a complete SVG")) }
+        for (text, reason) in docs {
+            std.sys.write_text(path, text)?
+            let watch = lists.watch()
+            let imported = try smart_media_import(project_dir, path, "logo", ImportOptions.default())
+            let relinked = try relink_smart_media(project_dir, lost, path, ANY_CONTENT)
+            assert !media_open.opened(watch)
+            assert relinked is .Err(.Doc(.InvalidImage { .. }))
+            let .Err(.Doc(.InvalidImage { reason: told, .. })) = imported else { assert false; return }
+            assert told == reason
+        }
+        // A sparse file, larger than any SVG.
+        assert MediaImportFfi.truncate(std.bytes.of_str(path), zonda.picture.MAX_SVG_BYTES + 1) == 0
+        assert (try smart_media_import(project_dir, path, "logo", ImportOptions.default())) is .Err(.Doc(.AssetTooLarge { .. }))
+        assert asset_count(project_dir)? == 0
+        // What has another name and only begins like one is no media at all.
+        let page = td.join("page.mp4")?
+        std.sys.write_text(page, "<html></html>")?
+        assert (try smart_media_import(project_dir, page, "page", ImportOptions.default())) is .Err(.OpenFailed { .. })
+    }
+}
