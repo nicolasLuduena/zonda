@@ -772,3 +772,26 @@ test "active Brand Kit colors and fonts apply where the template allows it, leav
     assert shapes[0].fill_variable == .Some("color.primary")
     assert shapes[0].shape.fill == .Solid(brand_primary)
 }
+
+test "RippleDelete removing 10 template text slots batches into 1 ProjectExtUpdated op within MAX_OPS_PER_COMMAND" {
+    let proj = zonda.doc.Project.new("Batch Prune", "2026-12-28T10:00:00Z")?
+    let tpl = ta_text_motion_template()?
+    let lbl: Map<str, str> = Map.new()
+    lbl.insert("en", "Caption"); lbl.insert("es", "Texto")
+    for i in 0u64..10 {
+        let tid = "extra-txt-$i"
+        tpl.timed_texts.push(zonda.doc.TimedTextLayer { id: tid.clone(), name: "T$i", timeline_in: ta_ms(500), duration: ta_ms(1_500), visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D { x: 540.0f32, y: 400.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }, text: "Ex $i", language: "en", style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 36.0f32, font_weight: 400u16, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center } })
+        tpl.slots.push(zonda.doc.TemplateSlot { id: "extra-slot-$i", name: "T$i", kind: .Text, text_id: tid, labels: lbl.clone(), example_text: "Ex $i", max_length: 20u32, still_example: true })
+    }
+    let bus = CommandBus.new(move proj)?
+    let plan = zonda.proto.plan_apply_template(bus.project(), zonda.proto.TemplateApplyInput { template: tpl, picked: [zonda.proto.TemplatePickedMedia { media: ta_media("u-p", .Image, 1080, 1920), display_name: "P" }], runtime_assets: ta_runtime_assets() })?
+    let _ = bus.commit(plan.transaction, "2026-12-28T10:01:00Z")?
+    assert zonda.doc.example_text_slots_for_composition(bus.project(), plan.composition_id).len() == 12
+    let diff = bus.commit(zonda.proto.Transaction.new("Ripple 10+", [.RippleDelete { composition_id: plan.composition_id.clone(), target: .Range { range: zonda.time.TimeRange.from_start_duration(ta_ms(500), ta_ms(2_000))? } }])?, "2026-12-28T10:02:00Z")?
+    diff.validate_with_limits(zonda.proto.ProtoParseLimits { max_commands: 1u64 })?
+    let ext_ops = 0u64
+    for op in diff.ops { if op is .ProjectExtUpdated { r#namespace, .. } && r#namespace == zonda.doc.TEMPLATE_SLOTS_EXT_NAMESPACE { ext_ops += 1 } }
+    assert ext_ops == 1 && zonda.doc.example_text_slots_for_composition(bus.project(), plan.composition_id).len() == 1
+    let _ = bus.undo()?; assert zonda.doc.example_text_slots_for_composition(bus.project(), plan.composition_id).len() == 12
+    let _ = bus.redo()?; assert zonda.doc.example_text_slots_for_composition(bus.project(), plan.composition_id).len() == 1
+}
