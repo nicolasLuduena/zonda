@@ -122,6 +122,24 @@ test "pointing at a file and going to it with Tab only light it up, and a press 
     assert sent(t).len() == 1
 }
 
+test "an SVG dropped on the page, or pressed, becomes a picture on it" {
+    let project = std.text.replace(std.text.replace(POSTER_AND_REEL, "assets/badge.png", "assets/badge.svg"), "\"id\":\"layer-m-badge\"", "\"id\":\"other\"")
+    for is_dropped in [true, false] {
+        let s = media_window("a-poster", "[]", project)?
+        if is_dropped {
+            let (cx, cy) = middle(mut s, "canvas-gpu-viewport")?
+            drag_to(mut s, "media-item-m-badge", cx, cy)?
+            assert laid(mut s) is .Some(_)
+            s.scene.input(mut s.app, .Up { x: cx, y: cy })
+            s.pass(0.05)
+        } else { s.play("[{\"key\": \"media-item-m-badge\"}]")? }
+        let all = sent(s)
+        assert all.len() == 1
+        let .AddLayer { layer, page_id, .. } = commands_of(all[0])?[0] else { assert false; return }
+        assert page_id == "page-1" && layer.content is .Image { media_id: "m-badge" }
+    }
+}
+
 test "a file dropped on the page lands there, and one dropped elsewhere nowhere" {
     let s = media_window("a-poster")?
     let (x, y) = middle(mut s, "media-item-m-badge")?
@@ -535,22 +553,37 @@ test "a picked path that can't be one is named with its reason, also when it is 
     assert s.app.panels.media.model.error is .Some(said) && said.contains("bad.png")
 }
 
+/// The same for an SVG of which these parts aren't drawn.
+priv fn undrawn(n: u64, parts: str) -> str {
+    let all = brought_in(n)
+    "${all[..all.len() - 1]},\"unsupported_features\":[$parts]}"
+}
+
 test "what of an SVG isn't drawn is said, also when more files come after it" {
     let s = media_window("a-poster")?
     let out = zonda_ui.Out.new()
-    let without = brought_in(1)
-    let paths: Vec<str> = ["/a/n0.svg", "/a/n1.svg", "/a/n2.svg"]
+    let paths: Vec<str> = ["/a/n0.svg", "/a/n1.svg", "/a/n2.svg", "/b/n1.svg"]
     hear(mut s.app.panels.media, .Picked { tag: TAG_BROWSE_IMPORT, paths }, s.app.desk, mut out)
-    for answer in ["${without[..without.len() - 1]},\"unsupported_features\":[\"text\",\"filter\"]}", brought_in(2), "${without[..without.len() - 1]},\"unsupported_features\":[\"mask\",\"text\"]}"] {
+    for answer in [undrawn(1, "\"text\",\"filter\""), brought_in(2), undrawn(3, "\"mask\",\"text\""), undrawn(1, "\"text\"")] {
         let .Some(tag) = called(mut out) else { assert false; return }
         hear(mut s.app.panels.media, .Answer { tag, result: .Ok(answer.clone()) }, s.app.desk, mut out)
     }
-    assert s.app.panels.media.model.notice == .Some("Imported n1.png, n1.png, but these parts of it are not drawn: text, filter, mask")
+    assert s.app.panels.media.model.notice == .Some("Imported n1.png, n3.png. Not drawn: text, filter, mask")
     // It is over with the next file.
     hear(mut s.app.panels.media, .Picked { tag: TAG_BROWSE_IMPORT, paths: ["/a/n3.png"] }, s.app.desk, mut out)
     let .Some(tag) = called(mut out) else { assert false; return }
     hear(mut s.app.panels.media, .Answer { tag, result: .Ok(brought_in(3)) }, s.app.desk, mut out)
     assert s.app.panels.media.model.notice == .Some("Imported n3.png")
+    // Nor is it known any more once the daemon is gone, or another project is open.
+    for gone in [zonda_ui.Event.Disconnected, .ProjectChanged] {
+        hear(mut s.app.panels.media, .Picked { tag: TAG_BROWSE_IMPORT, paths: ["/a/n1.svg", "/a/n2.svg"] }, s.app.desk, mut out)
+        let .Some(tag) = called(mut out) else { assert false; return }
+        hear(mut s.app.panels.media, .Answer { tag, result: .Ok(undrawn(1, "\"text\"")) }, s.app.desk, mut out)
+        assert s.app.panels.media.undrawn_names == ["n1.png"] && s.app.panels.media.undrawn_parts == ["text"]
+        hear(mut s.app.panels.media, gone, s.app.desk, mut out)
+        assert s.app.panels.media.undrawn_names.is_empty() && s.app.panels.media.undrawn_parts.is_empty()
+        let _ = take_out(mut out)
+    }
 }
 
 test "disconnect clears queued imports, import errors, imported count, finding, and adding across same-project reconnect" {
