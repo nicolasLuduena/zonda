@@ -1,0 +1,136 @@
+/// What an SVG may hold, how large it is drawn, and what it is refused for.
+namespace zonda.picture
+
+const HEAD: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 20 10\">"
+
+priv fn told(doc: str) -> str {
+    match (try inspect_svg(doc)) {
+        .Ok(info) => "${info.width}x${info.height} [${std.text.join(info.unsupported, ", ")}]"
+        .Err(e) => e.message()
+    }
+}
+
+priv fn inside(body: str) -> str { told("$HEAD$body</svg>") }
+
+priv fn at(img: RgbaImageBuffer, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let i = (y * img.width.to_u64() + x) * 4
+    (img.pixels[i], img.pixels[i + 1], img.pixels[i + 2], img.pixels[i + 3])
+}
+
+test "an SVG is as large as it says, or as its viewBox" {
+    for (attrs, size) in [
+        ("width=\"40\" height=\"30\"", "40x30"), ("width=\"40\" viewBox=\"0 0 20 10\"", "40x20"), ("height=\"40\" viewBox=\"0 0 20 10\"", "80x40"),
+        ("viewBox=\"0 0 20 10\"", "20x10"), ("width=\"100%\" height=\"1em\" viewBox=\"0 0 24 24\"", "24x24"), ("width=\"1in\" height=\"72pt\"", "96x96"), ("", "300x150"),
+    ] {
+        assert told("<svg xmlns=\"http://www.w3.org/2000/svg\" $attrs/>") == "$size []"
+    }
+}
+
+test "what other programs write around a picture is accepted" {
+    let doctype = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">"
+    assert told("\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- Generator -->\n$doctype\n$HEAD<title>Tom &amp; &#74;</title><g id=\"a\"><path d=\"M0 0h9v9z\" style=\"stroke-dasharray:none\"/></g><use xlink:href=\"#a\"/></svg>\n") == "20x10 []"
+}
+
+test "what isn't drawn is named once" {
+    assert inside("<style>.a{fill:red}</style><radialGradient id=\"r\"/><radialGradient id=\"s\"/><g filter=\"url(#f)\"><text>Hi</text></g><circle r=\"3\"><animate attributeName=\"r\"/></circle>")
+        == "20x10 [<style>, radialGradient, filter, text, animation]"
+    assert inside("<rect stroke-dasharray=\"2 1\"/><image href=\"data:image/png;base64,AAAA\"/><rect style=\"mix-blend-mode: screen; fill: HSL(1,2%,3%)\"/><clipPath id=\"c\"/><mask id=\"m\"/><pattern id=\"p\"/><foreignObject/>")
+        == "20x10 [stroke-dasharray, image, mix-blend-mode, hsl(), clipPath, mask, pattern, foreignObject]"
+    assert inside("<style>  </style>") == "20x10 []"
+}
+
+test "an SVG that names something outside itself is refused" {
+    for body in [
+        "<image href=\"file:///etc/passwd\"/>", "<image xlink:href=\"other.png\"/>", "<use href=\"https://example.com/a.svg#b\"/>", "<use href=\"&#104;ttp://x/#a\"/>", "<a href=\"https://example.com\"/>",
+        "<rect fill=\"url(file:///a.svg#b)\"/>", "<rect style=\"fill:URL( 'http://x/#b' )\"/>", "<style>@import 'a.css';</style>", "<style><![CDATA[a{fill:url(//x/y)}]]></style>",
+        "<xi:include xmlns:xi=\"http://www.w3.org/2001/XInclude\" href=\"file:///etc/passwd\"/>", "<g xml:base=\"file:///\"/>", "<use href=\"data:image/svg+xml,x\"/>",
+    ] { assert inside(body) == "failed to decode image: the SVG refers to something outside itself" }
+    assert told("<?xml-stylesheet href=\"a.css\"?>$HEAD</svg>") == "failed to decode image: the SVG refers to something outside itself"
+}
+
+test "an SVG with scripts or entities of its own is refused" {
+    for body in ["<script>alert(1)</script>", "<script href=\"#a\"/>", "<g onload=\"a()\"/>", "<svg:script/>", "<g onClick=\"a()\"/>"] { assert inside(body) == "failed to decode image: the SVG holds a script" }
+    for declared in ["<!ENTITY x SYSTEM \"file:///etc/passwd\">", "<!ENTITY a \"aaaa\"><!ENTITY b \"&a;&a;&a;\">", "<!ELEMENT svg ANY>"] {
+        assert told("<!DOCTYPE svg [$declared]>$HEAD<text>&x;</text></svg>") == "failed to decode image: the SVG declares entities of its own"
+    }
+    for body in ["<text>&x;</text>", "<path d=\"&x;\"/>", "<rect id=\"a & b\"/>"] { assert inside(body) == "failed to decode image: the SVG uses an entity that isn't declared" }
+}
+
+test "a broken file, or one that is something else, is refused" {
+    for doc in ["", "  ", "<svg", "$HEAD<g></svg>", "$HEAD", "$HEAD</svg><svg/>", "<html/>", "<!-- -->", "{$HEAD</svg>", "$HEAD</g>", "#EXTM3U\nfile:///a.mp4", "$HEAD<rect x=\"1\" x=\"2\"/></svg>", "$HEAD\0</svg>"] {
+        assert told(doc) == "failed to decode image: not a complete SVG"
+    }
+    assert (try inspect_svg([0xffu8, 0xfe, '<', 0, 's', 0])) is .Err(.ImageDecode { .. })
+}
+
+priv fn repeated(part: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_str(part) }
+    out.to_str() ?? ""
+}
+
+/// `levels` groups that each show the one before ten times.
+priv fn laughs(levels: u64) -> str {
+    let body = "<g id=\"g0\"><rect width=\"1\" height=\"1\"/></g>"
+    for i in 1..levels + 1 { body = "$body<g id=\"g$i\">${repeated("<use href=\"#g${i - 1}\"/>", 10)}</g>" }
+    body
+}
+
+test "a bomb is refused before anything is drawn" {
+    let much = "failed to decode image: the SVG has too much to draw"
+    assert inside(repeated("<g>", MAX_SVG_DEPTH - 1)) != much
+    assert inside("${repeated("<g>", MAX_SVG_DEPTH - 1)}${repeated("</g>", MAX_SVG_DEPTH - 1)}") == "20x10 []"
+    assert inside("${repeated("<g>", MAX_SVG_DEPTH)}${repeated("</g>", MAX_SVG_DEPTH)}") == much
+    assert inside(repeated("<g/>", MAX_SVG_ELEMENTS + 1)) == much
+    assert inside(laughs(2)) == "20x10 []" && inside(laughs(9)) == much
+    // One long path, shown over and over.
+    assert inside("<defs><path id=\"p\" d=\"M0 0${repeated("h1", 100_000)}\"/></defs>${repeated("<use href=\"#p\"/>", 90)}") == much
+    // 17 deep, though each step shows one thing.
+    let chain = "<rect id=\"u0\"/>"
+    for i in 1..18 { chain = "$chain<use id=\"u$i\" href=\"#u${i - 1}\"/>" }
+    assert inside(chain) == much
+    for around in ["<g id=\"a\"><use href=\"#a\"/></g>", "<use id=\"a\" href=\"#a\"/>", "<g id=\"a\"><use href=\"#b\"/></g><g id=\"b\"><use href=\"#a\"/></g>"] { assert inside(around) == "failed to decode image: the SVG shows itself inside itself" }
+    for size in ["viewBox=\"0 0 99999 10\"", "viewBox=\"0 0 16385 10\"", "width=\"1e300\" height=\"10\""] { assert told("<svg $size/>") == "failed to decode image: the SVG is larger than 16384 pixels on one side" }
+    let large: Vec<u8> = Vec.filled(MAX_SVG_BYTES + 1, ' ')
+    assert (try inspect_svg(large)) is .Err(.Doc(.AssetTooLarge { .. }))
+}
+
+test "a picture is drawn for the size it is asked for" {
+    // The left half is red, the right one is half see-through blue, and the last row is empty.
+    let doc = "$HEAD<rect width=\"10\" height=\"9\" fill=\"red\"/><rect x=\"10\" width=\"10\" height=\"9\" fill=\"#00f\" fill-opacity=\".5\"/></svg>"
+    for n in [1u64, 7, 40] {
+        let img = render_svg(doc, (20 * n).to_u32(), (10 * n).to_u32())?
+        assert img.width.to_u64() == 20 * n && img.height.to_u64() == 10 * n
+        // The edges are where they belong, without anything in between.
+        assert at(img, 10 * n - 1, 0) == (255, 0, 0, 255) && at(img, 10 * n, 0) == (0, 0, 255, 128)
+        assert at(img, 0, 9 * n - 1) == (255, 0, 0, 255) && at(img, 0, 9 * n).3 == 0
+        // A see-through pixel next to a color has that color, so that mixing the two doesn't darken it.
+        assert at(img, 0, 9 * n) == (255, 0, 0, 0)
+    }
+    // Stretched one way only.
+    let wide = render_svg(doc, 200, 10)?
+    assert at(wide, 99, 0) == (255, 0, 0, 255) && at(wide, 100, 0) == (0, 0, 255, 128)
+    assert (try render_svg(doc, 0, 10)) is .Err(.InvalidDimensions { .. })
+    assert (try render_svg("$HEAD<script/></svg>", 20, 10)) is .Err(.ImageDecode { .. })
+}
+
+test "a picture that would take too much is drawn smaller" {
+    let img = render_svg("$HEAD<rect width=\"20\" height=\"10\"/></svg>", 16_384, 8_192)?
+    assert img.width.to_u64() * img.height.to_u64() * 4 <= MAX_IMAGE_DECODE_ALLOC_BYTES && img.width >= 11_000 && img.width / 2 == img.height
+    let busy = render_svg("$HEAD${repeated("<rect width=\"20\" height=\"10\"/>", 9_000)}</svg>", 4_000, 2_000)?
+    assert busy.width < 4_000 && busy.width >= 500 && at(busy, 0, 0) == (0, 0, 0, 255)
+    // Large files of short lines are as sharp as any, and those whose lines may cross everything aren't.
+    let traced = "$HEAD<path d=\"M5 5${repeated("c.12 .34 .56-.78-.15 .25", 45_000)}\"/></svg>"
+    let sharp = render_svg(traced, 1_920, 960)?
+    assert sharp.width == 1_920
+    let crossed = render_svg("$HEAD<path d=\"M0 0${repeated("L9 0 0 9", 200_000)}\"/></svg>", 1_920, 960)?
+    assert crossed.width < 1_000 && crossed.width / 2 == crossed.height
+}
+
+test "whoever decodes a picture can decode an SVG" {
+    let small = decode_image_bytes_bounded("$HEAD<rect width=\"20\" height=\"10\"/></svg>")?
+    // Large enough for a thumbnail.
+    assert small.width == 520 && small.height == 260 && at(small, 519, 259) == (0, 0, 0, 255)
+    let large = decode_image_bytes_bounded("<svg width=\"600\" height=\"30\"><rect width=\"600\" height=\"30\"/></svg>")?
+    assert large.width == 600 && large.height == 30
+}
