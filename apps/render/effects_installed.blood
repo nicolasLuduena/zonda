@@ -2,6 +2,9 @@
 /// named and replaced by a stand-in, so that it takes nothing else of the frame with it.
 namespace render
 
+fn runtime_module_key(shader_hash: str, kind: ShaderKind) -> str { "${kind.as_str()}:${shader_hash}" }
+fn runtime_pipeline_key(shader_hash: str, kind: ShaderKind, format: u32) -> str { "${kind.as_str()}:${format}:${shader_hash}" }
+
 /// What wgpu said as the end of a line, or nothing.
 priv fn ScopeMessage.told(m: ScopeMessage) -> str needs { std.Unsafe } {
     if m.buf == 0 || m.len == 0 { return "" }
@@ -49,6 +52,19 @@ fn pop_two_error_scopes(device: u64, label: str) needs { Wgpu, Memory, WgpuCallb
     }
 }
 
+/// Drops module `mk` and any cached pipelines backed by it.
+priv fn EffectsSlotState.drop_module_and_pipelines(mut s: EffectsSlotState, mk: str) needs { Wgpu } {
+    if s.runtime_modules.remove(mk) is .Some(h) { Wgpu.drop_shader(h) }
+    let drop_pipes: Vec<str> = []
+    for pk in s.runtime_pipelines.keys_view() {
+        let parts = pk.split(":")
+        if parts.len() >= 3u64 && "${parts[0]}:${parts[2]}" == mk { drop_pipes.push(pk.clone()) }
+    }
+    for pk in drop_pipes {
+        if s.runtime_pipelines.remove(pk) is .Some(h) { Wgpu.drop_pipeline(h) }
+    }
+}
+
 /// Evicts one cached module not in `keep` (and any pipelines backed by it) so `runtime_modules` stays within cap.
 priv fn EffectsSlotState.evict_one_module(mut s: EffectsSlotState, keep: Map<str, bool>) needs { Wgpu } fails { RenderError } {
     let victim: Option<str> = .None
@@ -60,15 +76,7 @@ priv fn EffectsSlotState.evict_one_module(mut s: EffectsSlotState, keep: Map<str
             reason: "frame requires more than ${MAX_CACHED_RUNTIME_MODULES} distinct runtime shader modules",
         }
     }
-    if s.runtime_modules.remove(mk) is .Some(h) { Wgpu.drop_shader(h) }
-    let drop_pipes: Vec<str> = []
-    for pk in s.runtime_pipelines.keys_view() {
-        let parts = pk.split(":")
-        if parts.len() >= 3u64 && "${parts[0]}:${parts[2]}" == mk { drop_pipes.push(pk.clone()) }
-    }
-    for pk in drop_pipes {
-        if s.runtime_pipelines.remove(pk) is .Some(h) { Wgpu.drop_pipeline(h) }
-    }
+    s.drop_module_and_pipelines(mk)
 }
 
 /// Evicts one cached pipeline not in `keep` so `runtime_pipelines` stays within cap.
@@ -107,12 +115,12 @@ fn EffectsSlotState.vet_installed(
     }
     let key = runtime_module_key(sha256, pass.kind)
     let pkey = runtime_pipeline_key(sha256, pass.kind, PREMULTIPLIED_FORMAT)
-    if s.runtime_modules.contains(key) {
-        keep_modules.insert(key, true)
-        if s.runtime_pipelines.contains(pkey) { keep_pipelines.insert(pkey, true) }
-        return
-    }
     if !s.refused.contains(key) {
+        if s.runtime_modules.contains(key) {
+            keep_modules.insert(key, true)
+            if s.runtime_pipelines.contains(pkey) { keep_pipelines.insert(pkey, true) }
+            return
+        }
         let made = try s.compile_installed(mut gpu, wgsl, sha256, pass.kind, mut keep_modules, mut keep_pipelines)
         let .Err(err) = made else { return }
         gpu.check_alive(queue)?
@@ -156,13 +164,15 @@ priv fn EffectsSlotState.compile_installed(
     keep_pipelines.insert(pkey, true)
 }
 
-/// Ensures the stand-in module and target-format pipeline (`PassThrough` for filter, `Crossfade` for transition) exist.
+/// Ensures the stand-in module and target-format pipeline (`PassThrough` for filter, `Crossfade` for transition) exist,
+/// pinning both into `keep_modules`/`keep_pipes` so a second failing shader in the same pass cannot evict them.
 priv fn EffectsSlotState.ensure_stand_in(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
     kind: ShaderKind,
     format: u32,
-    keep_pipes: Map<str, bool>,
+    mut keep_modules: Map<str, bool>,
+    mut keep_pipes: Map<str, bool>,
 ) -> str needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let (wgsl, hash) = match kind {
         .Filter => (PASS_THROUGH_WGSL, sha256_str(PASS_THROUGH_WGSL))
@@ -171,13 +181,15 @@ priv fn EffectsSlotState.ensure_stand_in(
     let mkey = runtime_module_key(hash, kind)
     let pkey = runtime_pipeline_key(hash, kind, format)
     if !s.runtime_modules.contains(mkey) && s.runtime_modules.len() >= MAX_CACHED_RUNTIME_MODULES {
-        s.evict_one_module(Map.new())?
+        s.evict_one_module(keep_modules)?
     }
     s.ensure_runtime_module(mut gpu, hash, kind, wgsl)?
+    keep_modules.insert(mkey, true)
     if !s.runtime_pipelines.contains(pkey) && s.runtime_pipelines.len() >= MAX_CACHED_RUNTIME_PIPELINES {
         s.evict_one_pipeline(keep_pipes)?
     }
     s.ensure_runtime_pipeline(mut gpu, hash, kind, format)?
+    keep_pipes.insert(pkey, true)
     hash
 }
 
@@ -210,23 +222,36 @@ priv fn EffectsSlotState.swap_failed_transition(mut s: EffectsSlotState, idx: u6
 }
 
 /// Compiles target-format pipelines for `needed_pipes`; if an installed shader fails for `format`,
-/// records an `EffectFault` and swaps its prepared draw(s) to the stand-in instead of aborting the frame.
+/// checks device liveness, drops the broken module from cache, records an `EffectFault`, and swaps its
+/// prepared draw(s) to the stand-in instead of aborting the frame.
 fn EffectsSlotState.compile_pass_pipelines(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
+    queue: u64,
     needed_pipes: Map<str, NeededPipeSpec>,
     needed_pipe_keys: Map<str, bool>,
 ) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let keep_modules: Map<str, bool> = Map.new()
+    for k in needed_pipes.keys_view() {
+        if needed_pipes.get_view(k) is .Some(p) {
+            keep_modules.insert(runtime_module_key(p.hash, p.kind), true)
+        }
+    }
+    let keep_pipes = needed_pipe_keys.clone()
     for k in needed_pipes.keys_view() {
         let .Some(p) = needed_pipes.get_view(k) else { continue }
         let built = try s.ensure_runtime_pipeline(mut gpu, p.hash, p.kind, p.format)
         let .Err(err) = built else { continue }
-        if !p.installed || gpu.lost { fail err }
+        if !p.installed { fail err }
+        gpu.check_alive(queue)?
         let mkey = runtime_module_key(p.hash, p.kind)
         let msg = err.message()
+        s.drop_module_and_pipelines(mkey)
+        let _ = keep_modules.remove(mkey)
+        let _ = keep_pipes.remove(k)
         if s.refused.len() >= MAX_CACHED_RUNTIME_MODULES { s.refused = Map.new() }
         s.refused.insert(mkey, msg.clone())
-        let stand_hash = s.ensure_stand_in(mut gpu, p.kind, p.format, needed_pipe_keys)?
+        let stand_hash = s.ensure_stand_in(mut gpu, p.kind, p.format, mut keep_modules, mut keep_pipes)?
         match p.kind {
             .Filter => {
                 let ids: Vec<u64> = []
