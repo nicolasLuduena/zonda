@@ -2,6 +2,18 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.11.0] - 2026-12-28
+
+### Features
+
+- Your own filters and transitions are drawn again: put a shader pack (`shaders.json` and its `.wgsl` files) in the `plugins` folder of a project or of Zonda's settings. Every shader is checked before it is used, and one that can't be drawn is named while the rest of the picture stays.
+- The Library now comes with 20 sounds and 20 stickers that work without internet. They are public domain or CC0, so you can use them anywhere and don't have to credit anybody.
+- After you export a reel made to a song, a card in the Export panel says which song to add when you post and where to start it. Title and artist come from the audio file and can be changed.
+
+### Fixes & Improvements
+
+- Ctrl+Shift+V now pastes in text fields instead of opening the video drawer. A key that isn't saved yet is still there after switching to another drawer and back. Error messages in the right pane stay in sight while you scroll.
+
 ## [0.10.0] - 2026-12-28
 
 ### Features
