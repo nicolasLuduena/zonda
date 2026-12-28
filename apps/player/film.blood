@@ -55,11 +55,11 @@ pub struct FilmStats {
     late: u64 = 0
 }
 
-/// A video clip of the composition, on its timeline.
+/// A stretch of one video file on a track: one clip, or several that carry straight on. It names no clip, so
+/// that a cut which changes nothing that is decoded is no other stretch.
 @derive(Eq)
 struct FilmClip {
     track: str
-    clip: str
     /// Empty: its file can't be played.
     path: str
     /// The checksum of what the file holds: another content of the same file is another clip.
@@ -79,7 +79,34 @@ struct Pass { clip: u64, round: i64 }
 @derive(Copy)
 struct FilmLane { pass: Option<Pass> = .None, whole: bool = false, at: Option<i64> = .None, uploaded: bool = false, clip: Option<u64> = .None }
 
-/// A sound on the timeline, in samples: see `Clip` in mixer.c.
+/// Whether what plays `length` of the timeline from `from` in its file on, `num`/`den` as fast, is at `next`
+/// after that: to the unit, with nothing rounded away.
+fn arrives_at(from: i64, length: i64, num: u64, den: u64, next: i64) -> bool {
+    if from < 0 || length < 0 || next < from { return false }
+    let run: Option<(u64, u64)> = try std.u64.div_rem_wide(length.to_u64().mul_wide(num), den)
+    run is .Some(r) && r.0 == (next - from).to_u64() && r.1 == 0
+}
+
+/// Takes in the clip that carries straight on after this one, on the same track. False: it doesn't.
+/// `Track.video_spans` does so at the plain speed only.
+fn FilmClip.take_in(mut c: FilmClip, next: FilmClip) -> bool {
+    if c.end != next.start || c.track != next.track || c.path != next.path || c.sha != next.sha || c.rate != next.rate { return false }
+    if !arrives_at(c.source_in.value, c.end - c.start, c.rate.num().to_u64(), c.rate.den().to_u64(), next.source_in.value) { return false }
+    c.end = next.end
+    true
+}
+
+/// The same for two sounds of one track. Where the second one would begin on another sample, or between two,
+/// it stays by itself, as it does in an export.
+fn FilmSound.take_in(mut s: FilmSound, next: FilmSound) -> bool {
+    if s.end != next.start || s.path != next.path || s.sha != next.sha || s.only_sound != next.only_sound { return false }
+    if s.num != next.num || s.den != next.den || s.gain != next.gain || !arrives_at(s.src, s.end - s.start, s.num, s.den, next.src) { return false }
+    s.end = next.end
+    s.src_end = next.src_end
+    true
+}
+
+/// A sound on the timeline, in samples: see `Clip` in mixer.c. One clip, or several that carry straight on.
 @derive(Eq)
 struct FilmSound {
     path: str, sha: str
@@ -250,21 +277,55 @@ pub fn Film.close(mut f: Film, mut sh: ui.Window) needs { Media, ui.WindowHost, 
 pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
     let (duration, clips, stills, sounds, lacks) = read_film(project, f.project_dir, f.composition, false)?
     f.edited = true
-    let moved = duration != f.duration || clips != f.clips || stills != f.stills
-    let heard = duration != f.duration || sounds != f.sounds
+    let as_long = duration == f.duration
+    let moved = !as_long || clips != f.clips || stills != f.stills
+    let heard = !as_long || sounds != f.sounds
     let at = f.position()
+    // While it plays, what comes later may change without a halt: the lanes for that start with the next refresh.
+    let now = f.at % f.duration
+    let goes_on = as_long && f.playing && f.wish is .None && same_clips_on(f.clips, clips, now) && same_photos_on(f.stills, stills, now)
+    if !as_long { f.stop_lanes() } else if clips != f.clips { f.keep_lanes(clips) }
     f.duration = duration
     f.lacks = lacks
     f.clips = clips
     f.stills = stills
     f.photos.start_over(Media.film_round())
     if heard { f.send_sounds(move sounds) }
-    if moved {
-        for lane in mut f.lanes { lane = FilmLane {} }
-        for i in 0..f.lanes.len() { Media.film_lane_start(i, "", 0, 0) }
-    }
-    if moved { f.wish = .None; f.goto(at) } else if heard || f.unheard > 0 && !f.playing { f.cue_at(f.at) }
+    if moved && !goes_on { f.wish = .None; f.goto(at) } else if heard || f.unheard > 0 && !f.playing { f.cue_at(f.at) }
     f.forget_failed()
+}
+
+fn Film.stop_lanes(mut f: Film) needs { Media } {
+    for i in 0..f.lanes.len() { f.lanes[i] = FilmLane {}; Media.film_lane_start(i, "", 0, 0) }
+}
+
+/// Numbers the lanes' clips as in `clips`, which come next. Lanes whose clip is not among them stop.
+fn Film.keep_lanes(mut f: Film, clips: Vec<FilmClip>) needs { Media } {
+    for i in 0..f.lanes.len() {
+        let .Some(old) = f.lanes[i].clip else { continue }
+        let new: Option<u64> = .None
+        for c in 0..clips.len() { if clips[c] == f.clips[old] { new = .Some(c); break } }
+        if new is .Some(c) {
+            f.lanes[i].clip = new
+            if f.lanes[i].pass is .Some(p) { f.lanes[i].pass = .Some(Pass { clip: c, round: p.round }) }
+        } else {
+            f.lanes[i] = FilmLane {}
+            Media.film_lane_start(i, "", 0, 0)
+        }
+    }
+}
+
+/// Whether the same clips are on at `at` in both.
+fn same_clips_on(a: Vec<FilmClip>, b: Vec<FilmClip>, at: i64) -> bool {
+    for c in a { if c.start <= at && at < c.end && !b.contains(c) { return false } }
+    for c in b { if c.start <= at && at < c.end && !a.contains(c) { return false } }
+    true
+}
+
+fn same_photos_on(a: Vec<FilmPhoto>, b: Vec<FilmPhoto>, at: i64) -> bool {
+    for p in a { if p.start <= at && at < p.end && !b.contains(p) { return false } }
+    for p in b { if p.start <= at && at < p.end && !a.contains(p) { return false } }
+    true
 }
 
 /// Lanes that got no picture out of their file start over with it.
@@ -286,7 +347,7 @@ fn Film.look_again(mut f: Film, project: zonda.doc.Project) needs { Media, std.s
     f.lacks = lacks
     if clips != f.clips {
         f.clips = clips
-        for i in 0..f.lanes.len() { f.lanes[i] = FilmLane {}; Media.film_lane_start(i, "", 0, 0) }
+        f.stop_lanes()
     }
     if sounds != f.sounds {
         f.send_sounds(move sounds)
@@ -294,8 +355,8 @@ fn Film.look_again(mut f: Film, project: zonda.doc.Project) needs { Media, std.s
     }
 }
 
-/// The clips, photos and sounds of the composition, in ticks and samples. The last is whether
-/// a file is missing; unless `quiet`, it says which.
+/// The clips, photos and sounds of the composition, in ticks and samples. Those of a track that carry straight
+/// on are one, so that a cut alone changes nothing here. The last is whether a file is missing; unless `quiet`, it says which.
 fn read_film(project: zonda.doc.Project, project_dir: str, composition: str, quiet: bool) -> (i64, Vec<FilmClip>, Vec<FilmPhoto>, Vec<FilmSound>, bool) needs { std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
     let plan = zonda.doc.eval_audio_plan(project, composition, .Playback)?
     let duration = plan.duration
@@ -307,36 +368,55 @@ fn read_film(project: zonda.doc.Project, project_dir: str, composition: str, qui
         for track in timeline.tracks {
             // A hidden track is still seen through the clips that it cuts out.
             if !(track.visible || timeline.is_matte_source(track.id)) || !(track.kind is .Video) { continue }
-            for clip in track.clips {
+            // The file lists clips in the order they were added.
+            let in_turn: Vec<(i64, u64)> = []
+            for i in 0..track.clips.len() { in_turn.push((track.clips[i].timeline_in.value, i)) }
+            in_turn.sort_by(|a, b| a.0.cmp(b.0))
+            let (first_clip, first_still) = (clips.len(), stills.len())
+            for one in in_turn {
+                let clip = track.clips[one.1]
                 // A photo has no lane: no decoder may open its file.
                 if project.media.get_view(clip.media_id) is .Some(m) && m.kind is .Image {
-                    stills.push(FilmPhoto { clip: clip.id.clone(), media: m.id.clone(), file: m.asset_path.clone(), sha: m.sha256.clone(), bytes: m.width.to_u64() * m.height.to_u64() * 4, start: clip.timeline_in.value, end: clip.timeline_in.value + clip.duration.value })
+                    let photo = FilmPhoto { media: m.id.clone(), file: m.asset_path.clone(), sha: m.sha256.clone(), bytes: m.width.to_u64() * m.height.to_u64() * 4, start: clip.timeline_in.value, end: clip.timeline_in.value + clip.duration.value }
+                    if stills.len() == first_still || !stills[stills.len() - 1].take_in(photo) { stills.push(photo) }
                     continue
                 }
-                clips.push(FilmClip {
-                    track: track.id.clone(), clip: clip.id.clone()
+                let video = FilmClip {
+                    track: track.id.clone()
                     path: file_of(project, project_dir, clip.media_id, mut paths, quiet), sha: sha_of(project, clip.media_id)
                     start: clip.timeline_in.value, end: clip.timeline_in.value + clip.duration.value
                     source_in: clip.source_in, rate: clip.playback_rate
-                })
+                }
+                if clips.len() == first_clip || !clips[clips.len() - 1].take_in(video) { clips.push(video) }
             }
         }
     }
-    let sounds: Vec<FilmSound> = []
+    // By track, in the order of the plan, which is the one they are added up in.
+    let heard: Vec<(u64, FilmSound)> = []
+    let track: u64 = 0
     let total = try { mix.ticks_to_sample_ceil(duration, mix.TARGET_AUDIO_SAMPLE_RATE)? } catch { e => fail .InvalidField { field: "timeline.duration", reason: e.message() } }
-    for s in plan.spans {
+    for i in 0..plan.spans.len() {
+        let s = plan.spans[i]
+        if i > 0 && (s.track_id != plan.spans[i - 1].track_id || s.optional_video_audio != plan.spans[i - 1].optional_video_audio) { track += 1 }
         let path = file_of(project, project_dir, s.media_id, mut paths, quiet)
         if path.is_empty() || s.effective_gain == 0.0f32 { continue }
         // One that doesn't fit the numbers would not export either.
         let window = try { mix.compute_span_source_window(total, s.timeline_in, s.duration, s.source_in, s.playback_rate)? } catch { e => fail .InvalidField { field: "audio.clips", reason: e.message() } }
         let .Some((src, src_end)) = window else { continue }
         let start = s.timeline_in.value / SAMPLE
-        sounds.push(FilmSound {
+        heard.push((track, FilmSound {
             path, sha: sha_of(project, s.media_id), only_sound: if project.media.get_view(s.media_id) is .Some(m) { m.kind is .Audio } else { false }
             start, end: std.num.min((s.timeline_in.value + s.duration.value) / SAMPLE, total.to_i64())
             src: src.to_i64(), src_end: src_end.to_i64()
             num: s.playback_rate.num().to_u64(), den: s.playback_rate.den().to_u64(), gain: s.effective_gain
-        })
+        }))
+    }
+    // No two of a track are on at once.
+    heard.sort_by(|a, b| if a.0 == b.0 { a.1.start.cmp(b.1.start) } else { a.0.cmp(b.0) })
+    let sounds: Vec<FilmSound> = []
+    for i in 0..heard.len() {
+        let alone = i == 0 || heard[i].0 != heard[i - 1].0
+        if alone || !sounds[sounds.len() - 1].take_in(heard[i].1) { sounds.push(heard[i].1.clone()) }
     }
     let lacks = false
     for path in paths.values() { if path.is_empty() { lacks = true } }
@@ -715,7 +795,7 @@ fn Film.find_layer(mut f: Film, mut layer: zonda.doc.EvaluatedLayer, t: i64, mut
     match layer.clone() {
         .Audio(_) => false,
         .Video(v) => { let found = f.find_picture(mut v, t, mut r); layer = .Video(move v); found },
-        .Image(img) => if f.awaits_photo(img) { r.ready = false; r.missing = true; false } else { true },
+        .Image(img) => if f.awaits_photo(img, t) { r.ready = false; r.missing = true; false } else { true },
         .Filtered(l) => { let found = f.find_source(mut l.source, t, mut r); layer = .Filtered(move l); found },
         .Transition(l) => {
             let from = f.find_source(mut l.from.source, t, mut r)
@@ -728,7 +808,7 @@ fn Film.find_layer(mut f: Film, mut layer: zonda.doc.EvaluatedLayer, t: i64, mut
 }
 
 fn Film.find_source(mut f: Film, mut s: zonda.doc.EvaluatedVisualSource, t: i64, mut r: FilmFrame) -> bool needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
-    if s is .Image(img) && f.awaits_photo(img) { r.ready = false; r.missing = true; return false }
+    if s is .Image(img) && f.awaits_photo(img, t) { r.ready = false; r.missing = true; return false }
     let .Video(v) = s.clone() else { return true }
     let found = f.find_picture(mut v, t, mut r)
     s = .Video(move v)
@@ -739,7 +819,7 @@ fn Film.find_source(mut f: Film, mut s: zonda.doc.EvaluatedVisualSource, t: i64,
 /// and puts the lane's name on the layer. False: there is none to draw.
 fn Film.find_picture(mut f: Film, mut v: zonda.doc.EvaluatedVideoLayer, t: i64, mut r: FilmFrame) -> bool needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
     let due = v.source_time.value
-    let .Some(i) = f.lane_for(v.track_id, v.clip_id, t / f.duration) else { r.ready = false; r.missing = true; return false }
+    let .Some(i) = f.lane_for(v.track_id, t) else { r.ready = false; r.missing = true; return false }
     let state: u64 = 0
     loop {
         let at: i64 = 0
@@ -774,10 +854,13 @@ fn Film.find_picture(mut f: Film, mut v: zonda.doc.EvaluatedVideoLayer, t: i64, 
     f.lanes[i].uploaded
 }
 
-/// The lane that decodes the clip in that round.
-fn Film.lane_for(f: Film, track: str, clip: str, round: i64) -> Option<u64> {
+/// The lane that decodes what is on at `t` on the track.
+fn Film.lane_for(f: Film, track: str, t: i64) -> Option<u64> {
+    let (round, at) = (t / f.duration, t % f.duration)
     for i in 0..f.lanes.len() {
-        if f.lanes[i].pass is .Some(p) && p.round == round && f.clips[p.clip].clip == clip && f.clips[p.clip].track == track { return .Some(i) }
+        let .Some(p) = f.lanes[i].pass else { continue }
+        let c = f.clips[p.clip]
+        if p.round == round && c.start <= at && at < c.end && c.track == track { return .Some(i) }
     }
     .None
 }
