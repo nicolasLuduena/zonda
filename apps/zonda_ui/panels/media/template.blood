@@ -151,19 +151,23 @@ fn on_template_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_u
 /// Handles a `POST /v1/library/template/apply` daemon response.
 fn handle_template_apply_answer(
     mut s: State,
+    tag: str,
     project_dir: str,
     title: str,
     result: Result<str, str>,
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
+    // Drop stale answers from another project before mutating any active template prompt.
+    if !desk.is_open(project_dir) { return }
+    let matches_prompt = s.library.template_prompt is .Some(p) && p.applying_tag == .Some(tag.clone())
     match result {
         .Ok(body) => {
             let decoded = try decode_template_apply_reply(body)
             match move decoded {
                 .Ok(reply) => {
-                    s.library.template_prompt = .None
-                    if !desk.is_open(project_dir) || !desk.is_open(reply.project_dir) { return }
+                    if !desk.is_open(reply.project_dir) { return }
+                    if matches_prompt { s.library.template_prompt = .None }
                     dismiss_turn_compare_if_active(desk, mut out)
                     out.ask(.Say(""))
                     s.model.error = .None
@@ -172,27 +176,27 @@ fn handle_template_apply_answer(
                     out.ask(.SelectDeliverable(.Some(reply.deliverable_id.clone())))
                     out.ask(.SelectComposition { id: .Some(reply.composition_id.clone()), page_id: .None })
                 }
-                .Err(_) => set_template_prompt_error(mut s, desk.say("media-library-err-unavailable")),
+                .Err(_) => {
+                    if matches_prompt { set_template_prompt_error(mut s, desk.say("media-library-err-unavailable")) }
+                }
             }
         }
         .Err(reason) => {
-            if desk.is_open(project_dir) {
-                let msg = desk.say_about("media-template-err-apply", "reason", reason)
-                out.ask(.Say(msg.clone()))
-                if s.library.template_prompt is .Some(_) {
-                    set_template_prompt_error(mut s, msg)
-                } else {
-                    s.model.notice = .None
-                    s.model.error = .Some(move msg)
-                }
+            let msg = desk.say_about("media-template-err-apply", "reason", reason)
+            out.ask(.Say(msg.clone()))
+            if matches_prompt {
+                set_template_prompt_error(mut s, msg)
+            } else if s.library.template_prompt is .None {
+                s.model.notice = .None
+                s.model.error = .Some(move msg)
             }
         }
     }
 }
 
 /// Clears the in-flight tag when a template apply request is refused by the shell.
-fn clear_template_applying(mut s: State) {
-    if s.library.template_prompt is .Some(held) {
+fn clear_template_applying(mut s: State, tag: str) {
+    if s.library.template_prompt is .Some(held) && held.applying_tag == .Some(tag.clone()) {
         let p = held.clone()
         p.applying_tag = .None
         s.library.template_prompt = .Some(move p)

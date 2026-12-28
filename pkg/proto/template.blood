@@ -14,6 +14,9 @@ namespace zonda.proto
 /// Maximum number of user files accepted in a single template apply request.
 pub const MAX_TEMPLATE_PICKED_FILES: u64 = 128
 
+/// Maximum total generated video/overlay clips across all tracks and slots in an applied template.
+pub const MAX_TEMPLATE_APPLIED_CLIPS: u64 = 2_048
+
 /// One user-picked photo or video ready to fill template media places (and/or be added to Media).
 @derive(Eq, Show)
 pub struct TemplatePickedMedia {
@@ -57,12 +60,14 @@ pub struct TemplateApplyPlan {
 /// Computes a `Transform2D` that centres `media` inside `width`x`height` and scales it uniformly
 /// so it fills the entire frame, cropping any excess symmetrically around the centre ("cover").
 pub fn cover_transform(media: zonda.doc.SmartMedia, width: u32, height: u32) -> zonda.doc.Transform2D {
+    let cw = std.num.max(width, 1u32).to_f32()
+    let ch = std.num.max(height, 1u32).to_f32()
     let mw = std.num.max(media.width, 1u32).to_f32()
     let mh = std.num.max(media.height, 1u32).to_f32()
-    let scale = std.num.max(width.to_f32() / mw, height.to_f32() / mh)
+    let scale = std.num.max(cw / mw, ch / mh)
     zonda.doc.Transform2D {
-        x: width.to_f32() / 2.0f32,
-        y: height.to_f32() / 2.0f32,
+        x: cw / 2.0f32,
+        y: ch / 2.0f32,
         scale_x: scale,
         scale_y: scale,
         rotation_deg: 0.0f32,
@@ -159,6 +164,7 @@ pub fn plan_apply_template(
 
     let one_rate = try { zonda.time.Rational.new(1, 1)? } catch { te => fail .Doc(.Time(te)) }
     let new_tracks: Vec<zonda.doc.Track> = []
+    let total_applied_clips: u64 = 0
     for t in timeline.tracks {
         let new_tid = track_id_map.lookup(t.id) ?? "tpl-track"
         let new_clips: Vec<zonda.doc.Clip> = []
@@ -171,6 +177,9 @@ pub fn plan_apply_template(
                 .None => .None,
             }
             if clip_to_slot.lookup(clip.id) is .Some(slot_idx) {
+                let slot_remaining = zonda.doc.MAX_TEMPLATE_SLOT_CLIPS.saturating_sub(slot_generated_clips[slot_idx].len())
+                let total_remaining = MAX_TEMPLATE_APPLIED_CLIPS.saturating_sub(total_applied_clips)
+                let clip_budget = std.num.min(slot_remaining, total_remaining)
                 let picked = input.picked[slot_idx % input.picked.len()]
                 let built = build_slot_clips(
                     picked,
@@ -179,13 +188,22 @@ pub fn plan_apply_template(
                     timeline.width,
                     timeline.height,
                     one_rate,
+                    clip_budget,
                     mut taken_clips,
                 )?
+                total_applied_clips += built.len()
                 for c in move built {
                     slot_generated_clips[slot_idx].push(c.id.clone())
                     new_clips.push(move c)
                 }
             } else {
+                if total_applied_clips >= MAX_TEMPLATE_APPLIED_CLIPS {
+                    fail .InvalidField {
+                        field: "template.composition",
+                        reason: "template application exceeds maximum allowed clip count",
+                    }
+                }
+                total_applied_clips += 1
                 let new_cid = free_doc_id("tpl-clip", taken_clips)
                 let _ = taken_clips.insert(new_cid.clone())
                 let mapped_media = runtime_media_id_map.lookup(clip.media_id) ?? clip.media_id.clone()
@@ -390,8 +408,15 @@ priv fn build_slot_clips(
     canvas_w: u32,
     canvas_h: u32,
     one_rate: zonda.time.Rational,
+    clip_budget: u64,
     mut taken_clips: Set<str>,
 ) -> Vec<zonda.doc.Clip> fails { ProtoError } {
+    if clip_budget == 0 {
+        fail .InvalidField {
+            field: "template.picked",
+            reason: "template application exceeds maximum allowed clip count",
+        }
+    }
     let transform = cover_transform(picked.media, canvas_w, canvas_h)
     let clip_name = if zonda.doc.is_blank(picked.display_name) { slot_clip.name.clone() } else { picked.display_name.clone() }
 
@@ -418,10 +443,16 @@ priv fn build_slot_clips(
         .Some(md) if md > zonda.time.ZERO && md < slot_dur => md,
         _ => slot_dur,
     }
+    if slot_dur.value <= 0i64 || piece_limit.value <= 0i64 {
+        fail .InvalidField {
+            field: "template.picked",
+            reason: "template place duration must be strictly positive",
+        }
+    }
 
-    // Guard against pathological sub-millisecond media repeating past `MAX_TEMPLATE_SLOT_CLIPS`.
-    let repeats_needed = (slot_dur.value + piece_limit.value - 1i64) / piece_limit.value
-    if repeats_needed <= 0i64 || repeats_needed.cast_unsigned() > zonda.doc.MAX_TEMPLATE_SLOT_CLIPS {
+    // Overflow-safe ceiling division: `(slot_dur - 1) / piece_limit + 1` never overflows even at `i64::MAX`.
+    let repeats_needed = (slot_dur.value - 1i64) / piece_limit.value + 1i64
+    if repeats_needed <= 0i64 || repeats_needed.cast_unsigned() > clip_budget {
         fail .InvalidField {
             field: "template.picked",
             reason: "video is too short to repeat across this template place",

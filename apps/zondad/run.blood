@@ -114,7 +114,7 @@ fn run(
                 }
             })
         }
-        for n in 0..5u64 + SERVICE_READERS {
+        for n in 0..5u64 + SERVICE_READERS + EDIT_WORKERS {
             workers.push_linear(fork {
                 let op = options.share()
                 defer { std.sync.Shared.release_mutex<OptionsCache>(move op) }
@@ -122,25 +122,23 @@ fn run(
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
                 let lk = secrets_lock.share()
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
-                match n {
-                    0 => work_secrets(secret_jobs, done, waker),
-                    1 => follow_media(live_media, done, waker),
-                    2 => work_services(service_jobs, done, lk, pc, op, waker),
-                    3 => follow_plugins(live_plugins, done, waker, pc, config_dir),
-                    4 => work_exports(export_jobs, done, waker, export_cancel, pc, config_dir),
-                    _ => read_services(service_reads, done, op, agent_cells, waker),
+                if n < 5u64 {
+                    match n {
+                        0 => work_secrets(secret_jobs, done, waker),
+                        1 => follow_media(live_media, done, waker),
+                        2 => work_services(service_jobs, done, lk, pc, op, waker),
+                        3 => follow_plugins(live_plugins, done, waker, pc, config_dir),
+                        _ => work_exports(export_jobs, done, waker, export_cancel, pc, config_dir),
+                    }
+                } else if n < 5u64 + SERVICE_READERS {
+                    read_services(service_reads, done, op, agent_cells, waker)
+                } else {
+                    let rl = registry_lock.share()
+                    defer { std.sync.Shared.release_mutex<u8>(move rl) }
+                    let sk = skills_state_lock.share()
+                    defer { std.sync.Shared.release_mutex<u8>(move sk) }
+                    work_edits(edit_jobs, done, rl, sk, pc, chats, agent_cells, waker)
                 }
-            })
-        }
-        for _ in 0..EDIT_WORKERS {
-            workers.push_linear(fork {
-                let lk = registry_lock.share()
-                defer { std.sync.Shared.release_mutex<u8>(move lk) }
-                let sk = skills_state_lock.share()
-                defer { std.sync.Shared.release_mutex<u8>(move sk) }
-                let pc = plugin_cache.share()
-                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-                work_edits(edit_jobs, done, lk, sk, pc, chats, waker)
             })
         }
         workers.push_linear(fork { host_transcripts(transcript_jobs, done, transcript_stop, waker) })
@@ -298,8 +296,16 @@ fn read_services(
                 let _ = done.send(Done.Library_prepared { who, result: move prepared })
                 waker.wake()
             }
-            .Library_template_prepare { who, request, facts } => {
-                let prepared = prepare_template_apply(request.body.view_of(), facts, endpoint_policy(), || -> bool { agent_cell(cells, STOP_CELL) != 0 })
+            .Library_template_prepare { who, request, facts, cell, ticket } => {
+                let prepared = prepare_template_apply(
+                    request.body.view_of(),
+                    facts,
+                    endpoint_policy(),
+                    || -> bool { agent_cell(cells, cell) != ticket || agent_cell(cells, STOP_CELL) != 0 },
+                    .None,
+                    cell,
+                    ticket,
+                )
                 let _ = done.send(Done.Library_template_prepared { who, result: move prepared })
                 waker.wake()
             }
@@ -389,6 +395,9 @@ fn Front.turn(
         if std.os.target() is .Windows {
             while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { f.stopping = true }
         }
+        // Flush atomic cancel/ticket marks before dispatching edits or service reads so workers
+        // always observe freshly granted tickets and client disconnects immediately.
+        mark_agent_cells(agent_cells, std.mem.take(mut f.sign_ins.marks))
         f.give_edits(edit_jobs)
         f.give_live(live_media, live_plugins)
         drain_to(mut f.transcript_jobs, transcript_jobs)
@@ -399,7 +408,6 @@ fn Front.turn(
         drain_to(mut f.agent_status_jobs, agent_status_jobs)
         drain_to(mut f.agent_install_jobs, agent_install_jobs)
         drain_to(mut f.agent_update_jobs, agent_update_jobs)
-        mark_agent_cells(agent_cells, std.mem.take(mut f.sign_ins.marks))
         drain_to(mut f.agent_sign_in_jobs, agent_sign_in_jobs)
         drain_to(mut f.service_jobs, service_jobs)
         drain_to(mut f.service_reads, service_reads)

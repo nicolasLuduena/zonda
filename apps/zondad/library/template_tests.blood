@@ -177,7 +177,7 @@ test "template apply creates beat-cut reel in one transaction, applies twice ind
         let prep_fail = prepare_template_apply(body_fail.view_of(), facts, policy, || -> bool { false })
         let .Ok(pf) = move prep_fail else { assert false; return () }
         let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
-        let (fail_reply, fail_change) = desk.commit_prepared_template_apply(pf)?
+        let (fail_reply, fail_change) = desk.commit_prepared_template_apply(pf, || -> bool { false })?
         assert fail_reply.status == 422u16 && fail_change is .None
         assert std.sys.Fs.read_text(std.path.join_in(flavor, proj_dir, "zonda.json"))? == before_json
         assert asset_files(proj_dir).is_empty()
@@ -186,7 +186,7 @@ test "template apply creates beat-cut reel in one transaction, applies twice ind
         let body_ok = make_apply_body(proj_dir, "beat-cut-reel", [u1.clone(), u2.clone(), u3.clone()])
         let prep1 = prepare_template_apply(body_ok.view_of(), facts, policy, || -> bool { false })
         let .Ok(p1) = move prep1 else { assert false; return () }
-        let (reply1, change1) = desk.commit_prepared_template_apply(p1)?
+        let (reply1, change1) = desk.commit_prepared_template_apply(p1, || -> bool { false })?
         assert reply1.status == 200u16 && change1 is .Some(_)
 
         let after1 = zonda.doc.load_project_dir(proj_dir)?
@@ -201,7 +201,7 @@ test "template apply creates beat-cut reel in one transaction, applies twice ind
         let body_ok2 = make_apply_body(proj_dir, "beat-cut-reel", [u1.clone()])
         let prep2 = prepare_template_apply(body_ok2.view_of(), facts, policy, || -> bool { false })
         let .Ok(p2) = move prep2 else { assert false; return () }
-        let (reply2, _) = desk.commit_prepared_template_apply(p2)?
+        let (reply2, _) = desk.commit_prepared_template_apply(p2, || -> bool { false })?
         assert reply2.status == 200u16
         let after2 = zonda.doc.load_project_dir(proj_dir)?
         assert after2.deliverables.len() == 2
@@ -234,7 +234,7 @@ test "template apply handles 10 4K files cleanly without corrupting state" {
         let prep = prepare_template_apply(body.view_of(), facts, policy, || -> bool { false })
         let .Ok(p) = move prep else { assert false; return () }
         let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
-        let (reply, _) = desk.commit_prepared_template_apply(p)?
+        let (reply, _) = desk.commit_prepared_template_apply(p, || -> bool { false })?
         assert reply.status == 200u16
         let saved = zonda.doc.load_project_dir(proj_dir)?
         // 10 4K user files + 1 runtime overlay = 11 media items, all 3840x2160 verified.
@@ -270,7 +270,7 @@ test "applied template with photo and short video exports a valid H.264 MP4 reel
         let prep = prepare_template_apply(body.view_of(), facts, policy, || -> bool { false })
         let .Ok(p) = move prep else { assert false; return () }
         let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
-        let (reply, _) = desk.commit_prepared_template_apply(p)?
+        let (reply, _) = desk.commit_prepared_template_apply(p, || -> bool { false })?
         assert reply.status == 200u16
 
         let saved = zonda.doc.load_project_dir(proj_dir)?
@@ -295,5 +295,142 @@ test "applied template with photo and short video exports a valid H.264 MP4 reel
         let out_mp4 = std.path.join_in(flavor, std.path.join_in(flavor, proj_dir, "exports"), "template-reel.mp4")
         let first_frame = frames.decode_frame_at(out_mp4, zonda.time.ZERO)?
         assert (first_frame.width, first_frame.height) == (270u32, 480u32)
+    }
+}
+
+priv fn td_try_symlink(target: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.symlink(target, link) {
+        .Ok(_) => true,
+        .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+    }
+}
+
+test "template apply regression: duplicate PathReference reuse preserves earlier copied assets and runtime overlay" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_dup_ref_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _) = write_starter_template_set(root)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj_dir = std.path.join_in(flavor, root, "proj-dup")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let _ = zonda.doc.save_project_dir(proj_dir, zonda.doc.Project.new("Dup Ref", "2026-12-28T10:00:00Z")?)?
+
+        // Pick two copies of the same file under `CopyPolicy.Never` (forces PathReference so
+        // `detect_newly_created_asset` returns `.None`) while the template's runtime overlay WAS copied into `assets/`.
+        let vid = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+        let body = make_apply_body(proj_dir, "beat-cut-reel", [vid.clone(), vid.clone()])
+        let prep = prepare_template_apply(body.view_of(), facts, policy, || -> bool { false })
+        let .Ok(p) = move prep else { assert false; return () }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (reply, _) = desk.commit_prepared_template_apply(p, || -> bool { false }, .Never)?
+        assert reply.status == 200u16
+
+        let saved = zonda.doc.load_project_dir(proj_dir)?
+        // Both the runtime overlay AND the deduplicated video must resolve to live files on disk!
+        assert saved.media.len() == 2
+        for mid in zonda.doc.sorted_keys(saved.media) {
+            let .Some(m) = saved.media.get_view(mid) else { continue }
+            let abs = zonda.doc.resolve_smart_media_path(proj_dir, m.to_owned())?
+            assert std.sys.Fs.exists(abs)?
+        }
+        // The runtime overlay file in `assets/` was NOT deleted by the duplicate PathReference reuse!
+        assert !asset_files(proj_dir).is_empty()
+    }
+}
+
+test "template apply regression: rejects relative and symlinked user file_paths without dereferencing" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_symlink_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _) = write_starter_template_set(root)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj_dir = std.path.join_in(flavor, root, "proj-sym")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let _ = zonda.doc.save_project_dir(proj_dir, zonda.doc.Project.new("Sym", "2026-12-28T10:00:00Z")?)?
+
+        // 1. Relative path must be refused.
+        let rel_body = make_apply_body(proj_dir, "beat-cut-reel", ["tests/fixtures/media_quads.mp4"])
+        let rel_res = prepare_template_apply(rel_body.view_of(), facts, policy, || -> bool { false })
+        assert rel_res is .Err(r) && r.status == 400u16
+
+        // 2. Symlink to a real PNG must be refused by lstat without dereferencing.
+        let real_png = std.path.join_in(flavor, root, "real.png")
+        std.sys.Fs.write(real_png, td_png(42u8, 320u32, 320u32)?)?
+        let link_png = std.path.join_in(flavor, root, "link.png")
+        if td_try_symlink(real_png, link_png)? {
+            let sym_body = make_apply_body(proj_dir, "beat-cut-reel", [link_png])
+            let sym_res = prepare_template_apply(sym_body.view_of(), facts, policy, || -> bool { false })
+            assert sym_res is .Err(r) && r.status == 400u16
+        }
+    }
+}
+
+test "template apply regression: Stage-2 cancellation rolls back assets and leaves zonda.json unchanged" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_cancel2_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _) = write_starter_template_set(root)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj_dir = std.path.join_in(flavor, root, "proj-cancel2")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let _ = zonda.doc.save_project_dir(proj_dir, zonda.doc.Project.new("Cancel2", "2026-12-28T10:00:00Z")?)?
+        let before_json = std.sys.Fs.read_text(std.path.join_in(flavor, proj_dir, "zonda.json"))?
+
+        let u1 = std.path.join_in(flavor, root, "u1.png")
+        let u2 = std.path.join_in(flavor, root, "u2.png")
+        std.sys.Fs.write(u1, td_png(10u8, 320u32, 320u32)?)?
+        std.sys.Fs.write(u2, td_png(20u8, 320u32, 320u32)?)?
+
+        // Wire real SignIns + atomic agent_cells cancellation: drop ticket mid-Stage-2!
+        let sign_ins = SignIns {}
+        let cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
+        let .Some((cell, ticket)) = sign_ins.begin_template() else { assert false; return () }
+        mark_agent_cells(cells, std.mem.take(mut sign_ins.marks))
+        assert agent_cell(cells, cell) == ticket
+
+        let body = make_apply_body(proj_dir, "beat-cut-reel", [u1, u2])
+        let prep = prepare_template_apply(
+            body.view_of(), facts, policy,
+            || -> bool { agent_cell(cells, cell) != ticket },
+            .None, cell, ticket,
+        )
+        let .Ok(p) = move prep else { assert false; return () }
+
+        // Simulate client disconnect right after Stage 2 imports the runtime overlay + first user file
+        // (by dropping the ticket on the 3rd `stopped()` check, before committing).
+        let checks = std.Vec.zeroed_atomic_u64(1u64)
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (reply, change) = desk.commit_prepared_template_apply(
+            p,
+            || -> bool {
+                let n = agent_cell(checks, 0u64)
+                mark_agent_cells(checks, [(0u64, n + 1u64)])
+                if n >= 3u64 {
+                    mark_agent_cells(cells, [(cell, 0u64)])
+                }
+                agent_cell(cells, cell) != ticket
+            },
+        )?
+        assert reply.status == 409u16 && change is .None
+        assert std.sys.Fs.read_text(std.path.join_in(flavor, proj_dir, "zonda.json"))? == before_json
+        assert asset_files(proj_dir).is_empty()
+
+        // Drop ticket cleans up slot for reuse.
+        sign_ins.drop_ticket(ticket)
+        mark_agent_cells(cells, std.mem.take(mut sign_ins.marks))
+        assert agent_cell(cells, cell) == 0
+        assert sign_ins.begin_template() is .Some((c2, _)) && c2 == cell
     }
 }

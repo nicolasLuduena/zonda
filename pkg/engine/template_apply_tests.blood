@@ -148,7 +148,48 @@ test "template apply handles 1 file, exact, too many, only photos, vertical/hori
     let _ = bus.undo()?
     assert bus.project().to_json_pretty()? == before
 
-    // 2. Too many files (5 files for 3 places: 3 vertical/horizontal photos+videos + 2 extras go to Media).
+    // 2. Too few with >1 files (2 files into 3 places -> wraps [u-a, u-b, u-a]).
+    let plan_wrap = zonda.proto.plan_apply_template(bus.project(), zonda.proto.TemplateApplyInput {
+        template: tpl.clone(),
+        picked: [
+            zonda.proto.TemplatePickedMedia { media: ta_media("u-a", .Image, 1080, 1920), display_name: "A" },
+            zonda.proto.TemplatePickedMedia { media: ta_media("u-b", .Image, 1920, 1080), display_name: "B" },
+        ],
+        runtime_assets: ta_runtime_assets(),
+    })?
+    let _ = bus.commit(plan_wrap.transaction, "2026-12-28T10:01:30Z")?
+    let .Some(comp_wrap) = bus.project().compositions.get_view(plan_wrap.composition_id) else { assert false; return () }
+    let .Timed { timeline: tl_wrap } = comp_wrap.body else { assert false; return () }
+    assert tl_wrap.tracks[0].clips.len() == 3
+    assert tl_wrap.tracks[0].clips[0].media_id == "u-a"
+    assert tl_wrap.tracks[0].clips[1].media_id == "u-b"
+    assert tl_wrap.tracks[0].clips[2].media_id == "u-a"
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+
+    // 3. Exact file count (3 files into 3 places -> [u-x, u-y, u-z], no extra media).
+    let plan_exact = zonda.proto.plan_apply_template(bus.project(), zonda.proto.TemplateApplyInput {
+        template: tpl.clone(),
+        picked: [
+            zonda.proto.TemplatePickedMedia { media: ta_media("u-x", .Image, 1080, 1920), display_name: "X" },
+            zonda.proto.TemplatePickedMedia { media: ta_media("u-y", .Video, 1080, 1920, .Some(2_000)), display_name: "Y" },
+            zonda.proto.TemplatePickedMedia { media: ta_media("u-z", .Image, 1920, 1080), display_name: "Z" },
+        ],
+        runtime_assets: ta_runtime_assets(),
+    })?
+    let _ = bus.commit(plan_exact.transaction, "2026-12-28T10:01:45Z")?
+    let p_exact = bus.project()
+    assert p_exact.media.len() == 4 // 3 picked + 1 runtime overlay
+    let .Some(comp_exact) = p_exact.compositions.get_view(plan_exact.composition_id) else { assert false; return () }
+    let .Timed { timeline: tl_exact } = comp_exact.body else { assert false; return () }
+    assert tl_exact.tracks[0].clips.len() == 3
+    assert tl_exact.tracks[0].clips[0].media_id == "u-x"
+    assert tl_exact.tracks[0].clips[1].media_id == "u-y"
+    assert tl_exact.tracks[0].clips[2].media_id == "u-z"
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == before
+
+    // 4. Too many files (5 files for 3 places: 3 vertical/horizontal photos+videos + 2 extras go to Media).
     let picked5: Vec<zonda.proto.TemplatePickedMedia> = [
         zonda.proto.TemplatePickedMedia { media: ta_media("u-1", .Video, 1080, 1920, .Some(5_000)), display_name: "V1" },
         zonda.proto.TemplatePickedMedia { media: ta_media("u-2", .Image, 1920, 1080), display_name: "P2" },
@@ -241,4 +282,124 @@ test "short video of a few frames repeats from its start across its place, and a
     assert slots_ext.slots(plan_a.composition_id).is_empty()
     assert slots_ext.slots(plan_b.composition_id).len() == 3
     assert zonda.doc.song_to_add(bus.project(), plan_b.composition_id)? is .Some(_)
+}
+
+test "template apply guards i64::MAX repeat overflow, cumulative per-slot cap, cross-slot total clip cap, and zero-dim cover_transform" {
+    // 0. cover_transform clamps 0 width/height to 1 so scale stays finite & strictly positive.
+    let ct = zonda.proto.cover_transform(ta_media("u-zero", .Image, 1920, 1080), 0u32, 0u32)
+    assert ct.scale_x > 0.0f32 && ct.scale_y > 0.0f32 && ct.x == 0.5f32 && ct.y == 0.5f32
+
+    let proj = zonda.doc.Project.new("Caps", "2026-12-28T10:00:00Z")?
+    let one = zonda.time.Rational.new(1, 1)?
+    let tr = zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+
+    // 1. i64::MAX slot duration with short video does not overflow i64 and returns a clean error.
+    let max_ticks = zonda.time.Ticks.new(9_223_372_036_854_775_807i64)
+    let media_max: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media_max.insert("ph-1", ta_media("ph-1", .Image, 1080, 1920))
+    let tpl_max = zonda.doc.TemplateDocument {
+        schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots"],
+        name: "MaxTicks",
+        composition: zonda.doc.Composition {
+            id: "c-max", name: "MaxTicks",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1080, height: 1920,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: max_ticks,
+                    tracks: [zonda.doc.Track {
+                        id: "v1", name: "V", kind: .Video, visible: true,
+                        clips: [zonda.doc.Clip {
+                            id: "clip-max", name: "Max", media_id: "ph-1",
+                            timeline_in: zonda.time.ZERO, duration: max_ticks,
+                            source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr,
+                        }],
+                    }],
+                },
+            },
+        },
+        media: media_max,
+        slots: [zonda.doc.TemplateSlot { id: "s1", name: "S1", kind: .Media, track_id: "v1", clip_ids: ["clip-max"] }],
+    }
+    let short_vid = zonda.proto.TemplatePickedMedia {
+        media: ta_media("u-short", .Video, 1080, 1920, .Some(1_000)),
+        display_name: "Short",
+    }
+    assert (try zonda.proto.plan_apply_template(proj, zonda.proto.TemplateApplyInput {
+        template: tpl_max,
+        picked: [short_vid.clone()],
+    })) is .Err(.InvalidField { .. })
+
+    // 2. Multi-clip single slot exceeding MAX_TEMPLATE_SLOT_CLIPS cumulatively (2 clips × 1,500 repeats = 3,000 > 2,048).
+    let media_multi: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media_multi.insert("ph-1", ta_media("ph-1", .Image, 1080, 1920))
+    let tpl_multi = zonda.doc.TemplateDocument {
+        schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots"],
+        name: "MultiClipSlot",
+        composition: zonda.doc.Composition {
+            id: "c-multi", name: "MultiClipSlot",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1080, height: 1920,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: ta_ms(30_000),
+                    tracks: [zonda.doc.Track {
+                        id: "v1", name: "V", kind: .Video, visible: true,
+                        clips: [
+                            ta_clip("mc-1", "ph-1", 0, 15_000)?,
+                            ta_clip("mc-2", "ph-1", 15_000, 15_000)?,
+                        ],
+                    }],
+                },
+            },
+        },
+        media: media_multi,
+        slots: [zonda.doc.TemplateSlot { id: "s1", name: "S1", kind: .Media, track_id: "v1", clip_ids: ["mc-1", "mc-2"] }],
+    }
+    let tiny_10ms = zonda.proto.TemplatePickedMedia {
+        media: ta_media("u-10ms", .Video, 1080, 1920, .Some(10)),
+        display_name: "Tiny10ms",
+    }
+    assert (try zonda.proto.plan_apply_template(proj, zonda.proto.TemplateApplyInput {
+        template: tpl_multi,
+        picked: [tiny_10ms.clone()],
+    })) is .Err(.InvalidField { .. })
+
+    // 3. 64 slots × 100 repeats = 6,400 total clips exceeds MAX_TEMPLATE_APPLIED_CLIPS (2,048).
+    let media_64: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media_64.insert("ph-1", ta_media("ph-1", .Image, 1080, 1920))
+    let clips_64: Vec<zonda.doc.Clip> = []
+    let slots_64: Vec<zonda.doc.TemplateSlot> = []
+    for i in 0u64..64 {
+        let cid = "c-$i"
+        clips_64.push(ta_clip(cid, "ph-1", (i * 1_000).cast_signed(), 1_000)?)
+        slots_64.push(zonda.doc.TemplateSlot { id: "s-$i", name: "Slot $i", kind: .Media, track_id: "v1", clip_ids: [cid] })
+    }
+    let tpl_64 = zonda.doc.TemplateDocument {
+        schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots"],
+        name: "SixtyFour",
+        composition: zonda.doc.Composition {
+            id: "c-64", name: "SixtyFour",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1080, height: 1920,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: ta_ms(64_000),
+                    tracks: [zonda.doc.Track { id: "v1", name: "V", kind: .Video, visible: true, clips: move clips_64 }],
+                },
+            },
+        },
+        media: media_64,
+        slots: move slots_64,
+    }
+    assert (try zonda.proto.plan_apply_template(proj, zonda.proto.TemplateApplyInput {
+        template: tpl_64,
+        picked: [tiny_10ms],
+    })) is .Err(.InvalidField { .. })
 }

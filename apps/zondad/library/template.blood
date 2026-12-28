@@ -30,6 +30,8 @@ pub struct PreparedTemplateApply {
     pub output_name: Option<str> = .None,
     pub tx_label: Option<str> = .None,
     pub runtime_assets: Vec<PreparedTemplateAsset> = [],
+    pub cancel_cell: u64 = 0,
+    pub cancel_ticket: u64 = 0,
 }
 
 /// Removes any staged temp files left on `prepared` (e.g. if the HTTP client disconnected/cancelled
@@ -80,6 +82,24 @@ fn Front.finish_library_prepared(
     }
 }
 
+/// Queues a `/v1/library/template/apply` request on `service_reads` with a per-request
+/// cancellation ticket cleared automatically if the client disconnects during Stage 1 or Stage 2.
+fn Front.apply_library_template(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+    if !(request.method is .Post) { f.answer(i, Reply.error(405, "method not allowed")); return }
+    let .Some((cell, ticket)) = f.sign_ins.begin_template() else {
+        f.answer(i, Reply.error(429, "too many template apply requests in progress"))
+        return
+    }
+    f.clients[i].sign_in = ticket
+    f.service_reads.push(Job.Library_template_prepare {
+        who: f.name(i),
+        request: move request,
+        facts: f.facts(),
+        cell,
+        ticket,
+    })
+}
+
 /// Hands a finished Stage-1 `/v1/library/template/apply` result to the project's edit queue (or
 /// discards staged files if the client already cancelled/disconnected).
 fn Front.finish_library_template_prepared(
@@ -90,6 +110,7 @@ fn Front.finish_library_template_prepared(
     match move result {
         .Err(reply) => {
             let .Some(i) = f.find(who) else { return }
+            f.sign_ins.drop_ticket(f.clients[i].sign_in)
             f.answer(i, reply)
             f.settle(i)
         }
@@ -126,6 +147,8 @@ pub fn prepare_template_apply(
     policy: zonda.tools.HttpEndpointPolicy,
     stopped: || -> bool,
     base_override: Option<str> = .None,
+    cancel_cell: u64 = 0,
+    cancel_ticket: u64 = 0,
 ) -> Result<PreparedTemplateApply, Reply> needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi
 } {
@@ -145,22 +168,20 @@ pub fn prepare_template_apply(
         .Err(e) => return .Err(EditError.Doc(e).to_reply()),
     }
 
-    // Pre-validate every user file path exists as an ordinary file (without mutating anything).
-    let canonical_user_files: Vec<str> = Vec.with_capacity(req.file_paths.len())
+    // Pre-validate every user file path via the canonical source-path firewall (no relative paths,
+    // no traversal, no symlinks via `lstat`, regular file only) while forwarding the original path
+    // unchanged to Stage 2 so `smart_media_import`'s `O_NOFOLLOW` firewall stays intact.
+    let validated_user_files: Vec<str> = Vec.with_capacity(req.file_paths.len())
     for raw_path in req.file_paths {
         if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
-        let canon = match (try zonda.doc.canonicalize_existing(raw_path)) {
-            .Ok(p) => p,
-            .Err(_) => return .Err(LibraryError.InvalidRequest { reason: "One of the picked files could not be opened." }.to_reply()),
+        let check = try {
+            validate_regular_source_path(raw_path, "file_paths")?
+            check_regular_source_lstat(raw_path, "file_paths")?
         }
-        let st = match (try std.sys.Fs.stat(canon)) {
-            .Ok(s) => s,
-            .Err(_) => return .Err(LibraryError.InvalidRequest { reason: "One of the picked files could not be opened." }.to_reply()),
+        if check is .Err(err) {
+            return .Err(err.to_reply())
         }
-        if !(st.kind is .File) {
-            return .Err(LibraryError.InvalidRequest { reason: "Only video and photo files can be used with a template." }.to_reply())
-        }
-        canonical_user_files.push(move canon)
+        validated_user_files.push(raw_path.clone())
     }
 
     let cache_dir = match resolve_library_cache_dir(facts) {
@@ -275,23 +296,29 @@ pub fn prepare_template_apply(
         project_dir: canon_proj,
         item,
         template: move tpl,
-        file_paths: move canonical_user_files,
+        file_paths: move validated_user_files,
         output_name: req.output_name,
         tx_label: req.tx_label,
         runtime_assets: move runtime_assets,
+        cancel_cell,
+        cancel_ticket,
     })
 }
 
 /// Stage 2 (runs serialized on the project's edit worker, strictly local I/O):
 /// imports runtime assets and user clips, builds one atomic `Transaction` via
-/// `zonda.proto.plan_apply_template`, and rolls back EVERY created file in `assets/` on failure.
+/// `zonda.proto.plan_apply_template`, and rolls back EVERY created file in `assets/` on failure
+/// or cancellation.
 pub fn Desk.commit_prepared_template_apply(
     mut d: Desk,
     prepared: PreparedTemplateApply,
+    stopped: || -> bool,
+    copy_policy: media_import.CopyPolicy = .UpTo { bytes: media_import.MAX_COPY_IMPORT_BYTES },
 ) -> (Reply, Option<Change>) needs {
     media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs
 } fails { EditError } {
     defer prepared.discard_staged()
+    if stopped() { return (LibraryError.Cancelled.to_reply(), .None) }
     d.open(prepared.project_dir)?
     let project_before = d.open_project()?
 
@@ -301,6 +328,10 @@ pub fn Desk.commit_prepared_template_apply(
     // 1. Import template runtime assets (non-slot overlays/audio).
     let runtime_map: Map<str, zonda.proto.TemplateRuntimeAsset> = Map.new()
     for asset in prepared.runtime_assets {
+        if stopped() {
+            rollback_all_assets(d.project, newly_created_assets)
+            return (LibraryError.Cancelled.to_reply(), .None)
+        }
         if find_reusable_media_in_map(d.project, taken_media, asset.kind, asset.sha256) is .Some(existing) {
             let already = project_before.media.contains(existing.id)
             runtime_map.insert(asset.orig_media_id.clone(), zonda.proto.TemplateRuntimeAsset {
@@ -344,9 +375,13 @@ pub fn Desk.commit_prepared_template_apply(
         })
     }
 
-    // 2. Import user-picked photos and videos in picked order (non-destructive: copy/reflink/path-ref).
+    // 2. Import user-picked photos and videos in picked order respecting the user's `copy_policy`.
     let picked_list: Vec<zonda.proto.TemplatePickedMedia> = Vec.with_capacity(prepared.file_paths.len())
     for user_path in prepared.file_paths {
+        if stopped() {
+            rollback_all_assets(d.project, newly_created_assets)
+            return (LibraryError.Cancelled.to_reply(), .None)
+        }
         let base_name = path_base_name(user_path)
         let display_name = file_display_stem(base_name)
         let chosen_id = derive_media_id(base_name, taken_media)
@@ -355,7 +390,7 @@ pub fn Desk.commit_prepared_template_apply(
             d.project,
             user_path,
             chosen_id,
-            media_import.ImportOptions {},
+            media_import.ImportOptions { copy: copy_policy },
         )
         let imported = match imported_res {
             .Ok(m) => m,
@@ -364,20 +399,17 @@ pub fn Desk.commit_prepared_template_apply(
                 return (Reply.error(422u16, "Could not import `${base_name}`: ${err.message()}"), .None)
             },
         }
-        if detect_newly_created_asset(d.project, imported, before_files) is .Some(created) {
-            newly_created_assets.push(created)
-        }
+        let created_this = detect_newly_created_asset(d.project, imported, before_files)
         if !(imported.kind is .Image | .Video) {
+            if created_this is .Some(extra) { rollback_imported_asset_file(d.project, extra) }
             rollback_all_assets(d.project, newly_created_assets)
             return (LibraryError.InvalidRequest { reason: "Only videos and photos can be used with a template." }.to_reply(), .None)
         }
         // If an identical SmartMedia (same sha256 + kind) was already in the project or earlier in this pick,
-        // reuse its record so we don't duplicate entries unnecessarily while rolling back the duplicate copy.
+        // reuse its record and unlink ONLY the duplicate file created by this iteration (if any).
         if find_reusable_media_in_map(d.project, taken_media, imported.kind, imported.sha256) is .Some(existing) {
-            if !newly_created_assets.is_empty() && imported.asset_path != existing.asset_path {
-                if newly_created_assets.try_remove(newly_created_assets.len() - 1) is .Some(extra) {
-                    rollback_imported_asset_file(d.project, extra)
-                }
+            if created_this is .Some(extra) && extra != existing.asset_path {
+                rollback_imported_asset_file(d.project, extra)
             }
             let already = project_before.media.contains(existing.id)
             picked_list.push(zonda.proto.TemplatePickedMedia {
@@ -387,12 +419,20 @@ pub fn Desk.commit_prepared_template_apply(
             })
             continue
         }
+        if created_this is .Some(created) {
+            newly_created_assets.push(created)
+        }
         taken_media.insert(imported.id.clone(), imported.clone())
         picked_list.push(zonda.proto.TemplatePickedMedia {
             media: imported,
             display_name,
             already_in_project: false,
         })
+    }
+
+    if stopped() {
+        rollback_all_assets(d.project, newly_created_assets)
+        return (LibraryError.Cancelled.to_reply(), .None)
     }
 
     // 3. Plan single atomic Transaction via canonical `zonda.proto.plan_apply_template`.
@@ -414,6 +454,11 @@ pub fn Desk.commit_prepared_template_apply(
             rollback_all_assets(d.project, newly_created_assets)
             fail EditError.Proto(err)
         },
+    }
+
+    if stopped() {
+        rollback_all_assets(d.project, newly_created_assets)
+        return (LibraryError.Cancelled.to_reply(), .None)
     }
 
     // 4. Commit atomically; roll back every created asset on failure.

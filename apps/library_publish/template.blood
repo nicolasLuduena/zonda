@@ -210,27 +210,28 @@ priv fn resolve_template_asset_path(root_dir: str, rel_path: str) -> str needs {
         fail Refusal { message: "$rel_path: ${plain(e)}" }
     }
     let flavor = std.path.host_flavor()
-    let cur = root_dir.clone()
+    let canon_root = try { zonda.doc.canonicalize_existing(root_dir)? } catch {
+        e => fail Refusal { message: "template folder can't be read: ${plain(e)}" },
+    }
+    let cur = canon_root.clone()
     for seg in rel_path.split("/") {
         if seg.is_empty() { continue }
-        cur = std.path.join_in(flavor, cur, seg)
-        let st = try { std.sys.Fs.lstat(cur)? } catch {
+        let candidate = std.path.join_in(flavor, cur, seg)
+        let st = try { std.sys.Fs.lstat(candidate)? } catch {
             e => fail Refusal { message: "$rel_path can't be read: ${e.kind.message()}" },
         }
         if st.kind is .Symlink {
             fail Refusal { message: "$rel_path is a link, which a template cannot contain" }
         }
+        let verified = try { zonda.doc.verify_existing_child_within_root(cur, seg)? } catch {
+            e => fail Refusal { message: "$rel_path escapes the template folder: ${plain(e)}" },
+        }
+        let .Some(next) = verified else {
+            fail Refusal { message: "$rel_path is missing from the template folder" }
+        }
+        cur = move next
     }
-    let canon_root = try { zonda.doc.canonicalize_existing(root_dir)? } catch {
-        e => fail Refusal { message: "template folder can't be read: ${plain(e)}" },
-    }
-    let verified = try { zonda.doc.verify_existing_child_within_root(canon_root, rel_path)? } catch {
-        e => fail Refusal { message: "$rel_path escapes the template folder: ${plain(e)}" },
-    }
-    let .Some(abs) = verified else {
-        fail Refusal { message: "$rel_path is missing from the template folder" }
-    }
-    abs
+    cur
 }
 
 priv fn verify_template_media_asset(
@@ -275,6 +276,12 @@ priv fn verify_template_media_asset(
             let .Some(length) = dur else {
                 fail Refusal { message: "${m.asset_path}: video has no duration" }
             }
+            let .Some(declared) = m.duration else {
+                fail Refusal { message: "${m.asset_path}: video in template.json must declare its duration" }
+            }
+            if declared != length {
+                fail Refusal { message: "${m.asset_path}: video duration (${declared.value}) does not match probed duration (${length.value})" }
+            }
             let near_end = zonda.time.Ticks.new(std.num.max(length.value - NEAR_END_TICKS, 0i64))
             let _ = try {
                 let _ = frames.decode_frame_at(abs, zonda.time.ZERO)?
@@ -291,8 +298,17 @@ priv fn verify_template_media_asset(
             let (found, _, _, dur) = try { media_import.probe_container(abs)? } catch {
                 _ => fail Refusal { message: "${m.asset_path} can't be opened" },
             }
-            if found != .Audio || dur is .None {
+            let .Some(length) = dur else {
                 fail Refusal { message: "${m.asset_path} is not a readable audio file" }
+            }
+            if found != .Audio {
+                fail Refusal { message: "${m.asset_path} is not a readable audio file" }
+            }
+            let .Some(declared) = m.duration else {
+                fail Refusal { message: "${m.asset_path}: audio in template.json must declare its duration" }
+            }
+            if declared != length {
+                fail Refusal { message: "${m.asset_path}: audio duration (${declared.value}) does not match probed duration (${length.value})" }
             }
             format.mime_type
         },
@@ -381,8 +397,7 @@ priv fn render_template_preview_frame(
             },
             .Shape(sh) => {
                 if sh.shape.fill is .Solid(color) {
-                    let dims = sh.shape.painted_size()
-                    composite_solid_rect(mut pixels, out_w, out_h, dims[0], dims[1], sh.transform, color, sh.opacity, sx, sy)
+                    composite_solid_shape(mut pixels, out_w, out_h, sh.shape.geometry, sh.transform, color, sh.opacity, sx, sy)
                 }
             },
             .Audio(_) => {},
@@ -459,12 +474,11 @@ priv fn composite_raster(
     }
 }
 
-priv fn composite_solid_rect(
+priv fn composite_solid_shape(
     mut dst: Vec<u8>,
     out_w: u32,
     out_h: u32,
-    w: f32,
-    h: f32,
+    geometry: zonda.doc.ShapeGeometry,
     tr: zonda.doc.Transform2D,
     color: zonda.doc.ColorRgba,
     opacity: f32,
@@ -476,19 +490,50 @@ priv fn composite_solid_rect(
     let r = f32_to_u8(color.r)
     let g = f32_to_u8(color.g)
     let b = f32_to_u8(color.b)
-    let half_w = w.to_f64() * 0.5
-    let half_h = h.to_f64() * 0.5
+    let rad = tr.rotation_deg.to_f64() * 3.141592653589793 / 180.0
+    let cos_r = std.f64.cos(-rad)
+    let sin_r = std.f64.sin(-rad)
     let inv_sx = 1.0 / tr.scale_x.to_f64()
     let inv_sy = 1.0 / tr.scale_y.to_f64()
     let cx = tr.x.to_f64()
     let cy = tr.y.to_f64()
 
     for py in 0u64..out_h.to_u64() {
-        let dy = ((py.to_f64() + 0.5) / sy - cy) * inv_sy
-        if dy < -half_h || dy > half_h { continue }
+        let dy = (py.to_f64() + 0.5) / sy - cy
         for px in 0u64..out_w.to_u64() {
-            let dx = ((px.to_f64() + 0.5) / sx - cx) * inv_sx
-            if dx < -half_w || dx > half_w { continue }
+            let dx = (px.to_f64() + 0.5) / sx - cx
+            let lx = (dx * cos_r - dy * sin_r) * inv_sx
+            let ly = (dx * sin_r + dy * cos_r) * inv_sy
+            let inside = match geometry {
+                .Rect { width, height, corner_radius } => {
+                    let hw = width.to_f64() * 0.5
+                    let hh = height.to_f64() * 0.5
+                    let ax = std.f64.abs(lx)
+                    let ay = std.f64.abs(ly)
+                    if ax > hw || ay > hh {
+                        false
+                    } else {
+                        let min_h = if hw < hh { hw } else { hh }
+                        let cr = std.f64.clamp(corner_radius.to_f64(), 0.0, min_h)
+                        let qx = ax - (hw - cr)
+                        let qy = ay - (hh - cr)
+                        !(qx > 0.0 && qy > 0.0) || (qx * qx + qy * qy <= cr * cr)
+                    }
+                },
+                .Ellipse { width, height } => {
+                    let rx = width.to_f64() * 0.5
+                    let ry = height.to_f64() * 0.5
+                    if rx <= 0.0 || ry <= 0.0 {
+                        false
+                    } else {
+                        let nx = lx / rx
+                        let ny = ly / ry
+                        nx * nx + ny * ny <= 1.0
+                    }
+                },
+                .Line { .. } => false,
+            }
+            if !inside { continue }
             let di = (py * out_w.to_u64() + px) * 4u64
             blend_over_pixel(mut dst, di, r, g, b, sa)
         }

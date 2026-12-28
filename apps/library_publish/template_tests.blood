@@ -172,3 +172,62 @@ test "check refuses broken, symlinked, tampered, or unreferenced template assets
         }
     }
 }
+
+test "check refuses video template asset whose declared duration does not match probed duration" {
+    provide { std.sys.Host, frames.FramesFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("library_tpl_dur_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let src_mp4 = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+        let mp4_bytes = std.sys.Fs.read(src_mp4)?
+        let (_, vw, vh, probed_dur) = media_import.probe_container(src_mp4)?
+        let .Some(actual_dur) = probed_dur else { assert false; return () }
+
+        let dir = std.path.join_in(flavor, td.path(), "bad-dur")
+        let assets_dir = std.path.join_in(flavor, dir, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        std.sys.write_text(std.path.join_in(flavor, dir, "item.json"), GOOD_TEMPLATE_ITEM.replace("beat-cut-reel", "tpl-bad-dur"))?
+        std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "clip.mp4"), mp4_bytes)?
+
+        let wrong_dur = zonda.time.Ticks.new(actual_dur.value + 705_600_000i64)
+        let media: Map<str, zonda.doc.SmartMedia> = Map.new()
+        media.insert("ph-v", zonda.doc.SmartMedia {
+            id: "ph-v", kind: .Video, storage: .CopiedAsset, asset_path: "assets/clip.mp4",
+            sha256: zonda.doc.sha256_bytes(mp4_bytes.view_of()), size_bytes: mp4_bytes.len(),
+            width: vw, height: vh, duration: .Some(wrong_dur),
+        })
+        let one = zonda.time.Rational.new(1, 1)?
+        let tr = zonda.doc.Transform2D { x: vw.to_f32() * 0.5f32, y: vh.to_f32() * 0.5f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        let tpl = zonda.doc.TemplateDocument {
+            schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+            required_features: ["media_slots"],
+            name: "Bad Dur",
+            composition: zonda.doc.Composition {
+                id: "comp-v", name: "Bad Dur",
+                body: .Timed {
+                    timeline: zonda.doc.Timeline {
+                        width: vw, height: vh,
+                        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                        frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                        duration: actual_dur,
+                        tracks: [zonda.doc.Track {
+                            id: "v1", name: "Video", kind: .Video, visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "c1", name: "Place 1", media_id: "ph-v",
+                                timeline_in: zonda.time.ZERO, duration: actual_dur,
+                                source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr,
+                            }],
+                        }],
+                    },
+                },
+            },
+            media,
+            slots: [zonda.doc.TemplateSlot { id: "s1", name: "Clip 1", kind: .Media, track_id: "v1", clip_ids: ["c1"] }],
+        }
+        std.sys.write_text(std.path.join_in(flavor, dir, "template.json"), tpl.to_json_str()?)?
+
+        let problems = check_content(td.path())?.problems
+        assert problems.any(|p| p.starts_with("bad-dur:") && p.contains("duration"))
+    }
+}
