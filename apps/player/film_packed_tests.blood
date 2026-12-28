@@ -1,0 +1,181 @@
+/// Four videos at once across cuts, as tracks over each other. What a film shows then is still what `render-frame`
+/// gives, though its pictures reach the GPU ahead of time.
+namespace player
+
+/// Four tracks that are cut at the same moments, every `length` ms. Each has a file of its own, so that no
+/// two of them ever look the same.
+fn four_tracks(dir: str, length: i64) -> zonda.doc.Project needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError } {
+    let p = zonda.doc.Project.new("Four", "2026-12-28T10:00:00Z")?
+    let files = ["quads", "turned", "av", "upside"]
+    add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+    add_media(mut p, dir, "turned", "media_rot90.mp4", .Video, 48, 64)?
+    add_media(mut p, dir, "av", "p5_av_sample.mp4", .Video, 64, 64)?
+    add_media(mut p, dir, "upside", "media_rot180.mp4", .Video, 64, 48)?
+    let tracks: Vec<zonda.doc.Track> = []
+    for n in 0i64..4 {
+        let clips: Vec<zonda.doc.Clip> = []
+        for i in 0i64..3 {
+            let c = clip("c$n-$i", files[n.to_u64()], i * length, length, 40 * n + 170 * i, 1, 1)?
+            c.transform = zonda.doc.Transform2D { x: 70.0f32 + 50.0f32 * n.to_f32(), y: 60.0f32 + 20.0f32 * n.to_f32(), scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+            if n > 0 { c.opacity = 0.5f32 }
+            clips.push(c)
+        }
+        tracks.push(track("t$n", .Video, clips))
+    }
+    add_timed(mut p, "four", 320, 180, 3 * length, tracks)?
+    p.validate()?
+    p
+}
+
+/// The refresh number `i` of the film's own clock. The lanes get the time before it that a display gives them.
+fn refresh(mut f: Film, p: zonda.doc.Project, view: FilmView, mut sh: ui.Window, i: u64)
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(HZ120))
+    let _ = f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+}
+
+@tag("gpu")
+test "four videos at once, packed ahead, are drawn as render-frame draws them, and a cut makes no textures" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_packed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = four_tracks(dir, 200)?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "four", SLOT, .Off, true)?
+        assert f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        let worst: u8 = 0
+        // Two rounds of three cuts.
+        for i in 0u64..150 {
+            refresh(mut f, p, view, mut sh, i)
+            assert f.fault() is .None
+            let want = reference.at(dir, p, "four", f.position(), view)?
+            worst = std.num.max(worst, render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta)
+            assert f.renderer.gpu.yuv_textures.len() == 4
+        }
+        assert worst == 0
+        assert f.stats().uploads > 100
+        // Nearly all of them were there in time. The first ones after `open` can't be.
+        assert f.packed * 10 > f.stats().uploads * 8
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+/// How many lanes have a clip that starts at `start`, and how many of those have a picture to show.
+fn lanes_from(f: Film, start: zonda.time.Ticks) -> (u64, u64) needs { Media } {
+    let (all, ready): (u64, u64) = (0, 0)
+    for i in 0..f.lanes.len() {
+        let at: i64 = 0
+        if f.lanes[i].pass is .Some(p) && f.clips[p.clip].start == start.value {
+            all += 1
+            if Media.lane_next(i, mut at) == 1 { ready += 1 }
+        }
+    }
+    (all, ready)
+}
+
+test "the files of the next cut are opened one after another while there is time, and all are there for it" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_packed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = four_tracks(dir, 1500)?
+        let sh = window()
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "four", SLOT, .Off, true)?
+        assert f.pump(p, view, mut sh, START, HZ120)
+        // Those that are on were just opened, and the cut at 1.5 s is not near.
+        assert lanes_from(f, ms(1500)) == (0, 0)
+        f.play()
+        // One more at every refresh, as soon as the one before has its picture.
+        for i in 0u64..4 {
+            for l in 0..f.lanes.len() { if f.lanes[l].pass is .Some(_) { Media.lane_wait(l, PATIENCE_NS) } }
+            f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+            assert lanes_from(f, ms(1500)).0 == i + 1
+        }
+        for l in 0..f.lanes.len() { if f.lanes[l].pass is .Some(_) { Media.lane_wait(l, PATIENCE_NS) } }
+        assert lanes_from(f, ms(1500)) == (4, 4)
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "an edit that gives the clips other numbers leaves every picture with its track" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_packed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = four_tracks(dir, 1500)?
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(320, 180)
+        let f = Film.open(p, dir, "four", SLOT, .Off, true)?
+        assert f.pump(p, view, mut sh, START, HZ120)
+        f.play()
+        for i in 0u64..10 { refresh(mut f, p, view, mut sh, i) }
+        // Without the last clip of the lowest track, those of all others move up by one.
+        let q = p.clone()
+        let .Some(c) = p.compositions.get_view("four") else { assert false; return }
+        if c.body is .Timed { timeline } {
+            let tl = timeline.clone()
+            let _ = try tl.tracks[0].clips.pop()
+            with_timeline(mut q, "four", tl)
+        }
+        let uploads = f.stats().uploads
+        f.edit(q)?
+        assert f.is_playing()
+        // The very next refresh too, which uploads nothing where the picture is still the same.
+        for i in 10u64..40 {
+            refresh(mut f, q, view, mut sh, i)
+            let want = reference.at(dir, q, "four", f.position(), view)?
+            assert render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta == 0
+        }
+        assert f.stats().uploads > uploads
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}
+
+test "a canvas without a size takes no buffers from the lanes" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_packed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = four_tracks(dir, 200)?
+        let sh = window()
+        let f = Film.open(p, dir, "four", SLOT, .Off, true)?
+        assert f.pump(p, FilmView.whole(320, 180), mut sh, START, HZ120)
+        f.play()
+        // More pictures than there are buffers.
+        let i: u64 = 0
+        while f.stats().uploads < 100 {
+            assert i < 2_000
+            refresh(mut f, p, FilmView.whole(0, 0), mut sh, i)
+            assert f.renderer.waiting_copies() == 0
+            i += 1
+        }
+        let (packed, uploads) = (f.packed, f.stats().uploads)
+        while f.stats().uploads < uploads + 40 { refresh(mut f, p, FilmView.whole(320, 180), mut sh, i); i += 1 }
+        assert f.packed > packed
+        f.close(mut sh)
+        sh.close()
+    }
+}

@@ -1,7 +1,9 @@
 // The pictures of the player, and the sound of `Player`. Each lane is a thread that decodes the
 // pictures of one clip into a small queue; one more thread decodes sound, window after window, into
 // the ring sound.c plays. Pictures are AVFrame references: the decoder's own planes wherever they can
-// be shown as they are.
+// be shown as they are. A film's lane also packs the pictures that come next into buffers on the GPU, so
+// that all the UI thread has to do for them is to ask for a copy.
+#include "pack.h"
 #include "source.h"
 
 #include <limits.h>
@@ -19,11 +21,14 @@ uint64_t blood_ui_upload_external_yuv420(
 #define MAX_LANES 32  // that `Film` may use: a lane has no thread until it is started
 #define QUEUE 6
 #define WINDOWS 16
-#define FILM_THREADS 4 // per decoder: a film has several at work at once
+#define FILM_THREADS_MIN 2 // per decoder: a film has several at work at once, which share the processors
+#define FILM_THREADS_MAX 4
+#define TRASH (2 * QUEUE + 2)
 
 // ---- Pictures
 
-typedef struct { AVFrame *f; int64_t at; uint64_t hash; } Picture;
+// `pack`: the number of the use of a buffer that has it packed. 0: none has.
+typedef struct { AVFrame *f; int64_t at; uint64_t hash, pack; } Picture;
 
 typedef struct {
     zonda_thread_t thread;
@@ -38,20 +43,28 @@ typedef struct {
     bool film;                  // for `Film`: pictures as they are displayed, in their own colours
     Picture q[QUEUE];
     int head, count;
-    Picture trash[QUEUE + 1];   // for the thread to free: the last one takes megabytes with it, 1 to 7 ms
+    AVFrame *trash[TRASH];      // for the thread to free: the last one takes megabytes with it, 1 to 7 ms
     int trashed;
+    bool starved;               // a picture was not packed: there was no buffer for it
+    uint64_t held;              // or it was too early for it: the time to try again
     // The UI thread's own:
     Picture shown;
 } Lane;
 
 static Lane lanes[MAX_LANES];
 static _Atomic bool hashing;
+static _Atomic uint64_t film_decoders = 1; // that are at work at the same time
+
+// ---- A lane's queue
 
 static void drop(Picture *p) { av_frame_free(&p->f); }
 
+// Leaves the picture to the thread to free.
 static void discard(Lane *l, Picture *p) {
-    if (p->f && l->trashed < QUEUE + 1) { l->trash[l->trashed++] = *p; p->f = NULL; }
+    pack_let_go(p->pack);
+    if (p->f && l->trashed < TRASH) { l->trash[l->trashed++] = p->f; p->f = NULL; }
     drop(p);
+    *p = (Picture){ 0 };
 }
 
 static void empty(Lane *l) {
@@ -231,8 +244,62 @@ static AVFrame *to_displayed(Converter *c, AVFrame *in) {
     return in;
 }
 
+// Packs the first picture in the queue that isn't yet, among those that are shown next: two while the lane is
+// on, one before. The lock is let go meanwhile. False: there was nothing to do, or no buffer for it.
+static bool pack_next(Lane *l, Room *room) {
+    if (!l->film) return false;
+    int ahead = l->shown.f ? 2 : 1;
+    for (int i = 0; i < ahead && i < l->count; i++) {
+        Picture *p = &l->q[(l->head + i) % QUEUE];
+        if (!valid_yuv420_planes(p->f)) continue;
+        if (pack_holds(p->pack)) continue;
+        PackJob job;
+        PackAnswer answer = pack_begin(p->f, &job, &l->held);
+        if (answer != PACK_GO) { l->starved |= answer == PACK_NONE; return false; }
+        AVFrame *f = av_frame_clone(p->f); // the UI thread may take the picture meanwhile
+        if (!f) { pack_end(&job, false); return false; }
+        p->pack = job.use;
+        zonda_mutex_unlock(&l->mu);
+        bool ok = pack_write(&job, f, room);
+        zonda_mutex_lock(&l->mu);
+        // It may be gone from the queue by now. Only the number tells: a file can show one frame twice, and both
+        // pictures have the same planes then.
+        Picture *its = NULL;
+        for (int n = 0; n < l->count && !its; n++) {
+            Picture *q = &l->q[(l->head + n) % QUEUE];
+            if (q->pack == job.use) its = q;
+        }
+        if (its && !ok) its->pack = 0;
+        pack_end(&job, its && ok);
+        if (l->trashed < TRASH) l->trash[l->trashed++] = f; else av_frame_free(&f);
+        return ok;
+    }
+    return false;
+}
+
+// What the thread does while it holds the lock and has nothing to decode. It lets go of the lock for it.
+// False: nothing is left to do.
+static bool chores(Lane *l, Room *room) {
+    if (l->trashed == 0) return pack_next(l, room);
+    AVFrame *trash[TRASH];
+    int n = l->trashed;
+    memcpy(trash, l->trash, sizeof(trash));
+    l->trashed = 0;
+    zonda_mutex_unlock(&l->mu);
+    for (int i = 0; i < n; i++) av_frame_free(&trash[i]);
+    zonda_mutex_lock(&l->mu);
+    return true;
+}
+
+// Waits for news, or until the time to pack has come.
+static void idle(Lane *l) {
+    uint64_t until = l->held;
+    l->held = 0;
+    if (until) zonda_cond_timedwait_until_ns(&l->cv, &l->mu, until); else zonda_cond_wait(&l->cv, &l->mu);
+}
+
 // Waits for room in the queue. False: the lane has other work now. Takes ownership of the picture.
-static bool offer(Lane *l, uint64_t job, Converter *c, Picture p) {
+static bool offer(Lane *l, uint64_t job, Converter *c, Room *room, Picture p) {
     if (!valid_coded_dims(p.f)) { drop(&p); return true; }
     if (atomic_load_explicit(&hashing, memory_order_acquire)) {
         bool ok420 = (p.f->format == AV_PIX_FMT_YUV420P || p.f->format == AV_PIX_FMT_YUVJ420P) && valid_yuv420_planes(p.f);
@@ -241,7 +308,11 @@ static bool offer(Lane *l, uint64_t job, Converter *c, Picture p) {
     p.f = c->film ? to_displayed(c, p.f) : to_yuv420(&c->sws, p.f);
     if (!p.f || !valid_dims(p.f)) { drop(&p); return true; }
     zonda_mutex_lock(&l->mu);
-    while (l->count == QUEUE && atomic_load_explicit(&l->job, memory_order_relaxed) == job) zonda_cond_wait(&l->cv, &l->mu);
+    while (atomic_load_explicit(&l->job, memory_order_relaxed) == job) {
+        if (chores(l, room)) continue;
+        if (l->count < QUEUE) break;
+        idle(l);
+    }
     bool ok = atomic_load_explicit(&l->job, memory_order_relaxed) == job;
     if (ok) l->q[(l->head + l->count++) % QUEUE] = p;
     zonda_mutex_unlock(&l->mu);
@@ -254,14 +325,19 @@ static bool lane_gone(const void *who, uint64_t job) {
     return atomic_load_explicit(&((const Lane *)who)->job, memory_order_acquire) != job;
 }
 
+static int film_threads(void) {
+    uint64_t each = (uint64_t)zonda_cpu_count() / atomic_load_explicit(&film_decoders, memory_order_relaxed);
+    return each < FILM_THREADS_MIN ? FILM_THREADS_MIN : each > FILM_THREADS_MAX ? FILM_THREADS_MAX : (int)each;
+}
+
 // Queues the picture due at `from` and all after it that start before `until`. Those before `from`
 // go no further: the picture that follows them is due already. `s` may still have the file open from
 // the last time, up to its picture at `*last`, and keeps it.
-static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, int64_t until, Converter *c, Source *s, int64_t *last) {
+static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, int64_t until, Converter *c, Room *room, Source *s, int64_t *last) {
     s->gone = lane_gone;
     s->who = l;
     s->job = job;
-    int threads = c->film ? FILM_THREADS : 0;
+    int threads = c->film ? film_threads() : 0;
     bool opened = !s->fmt;
     if (opened) {
         if (!source_open(s, path, AVMEDIA_TYPE_VIDEO, threads)) return;
@@ -300,17 +376,21 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
         }
         *last = p.at;
         if (!any || (due.f && p.at <= from)) { drop(&due); due = p; any = true; continue; }
-        if (due.f) { ok = offer(l, job, c, due); due.f = NULL; }
-        if (ok && p.at < until) ok = offer(l, job, c, p);
+        if (due.f) { ok = offer(l, job, c, room, due); due.f = NULL; }
+        if (ok && p.at < until) ok = offer(l, job, c, room, p);
         else { drop(&p); break; }
     }
-    if (due.f && ok) offer(l, job, c, due); else drop(&due);
+    if (due.f && ok) offer(l, job, c, room, due); else drop(&due);
     if (!any && !lane_gone(l, job)) source_close(s); // another try opens it anew
 }
 
 static void *lane_main(void *arg) {
+    // After a cut the decoders keep every processor busy, and the UI thread would wait for one in the middle of
+    // a frame. FFmpeg's threads start here and are like this one.
+    zonda_thread_yield_to_others();
     Lane *l = arg;
     Converter c = { 0 };
+    Room room = { 0 };
     Source kept = { 0 };        // the last file of a film's lane, open for the next job
     char kept_path[PATH_MAX] = "";
     zonda_file_id kept_stat = { 0 };
@@ -319,28 +399,26 @@ static void *lane_main(void *arg) {
     zonda_mutex_lock(&l->mu);
     while (!l->quit) {
         uint64_t cur = atomic_load_explicit(&l->job, memory_order_relaxed);
-        if (cur == job) { zonda_cond_wait(&l->cv, &l->mu); continue; }
+        if (cur == job) { if (!chores(l, &room)) idle(l); continue; }
         job = cur;
         char path[PATH_MAX];
         memcpy(path, l->path, sizeof(path));
         int64_t from = l->from, until = l->until;
         bool film = l->film;
-        Picture trash[QUEUE + 1];
-        int trashed = l->trashed;
-        memcpy(trash, l->trash, sizeof(trash));
-        l->trashed = 0;
         zonda_mutex_unlock(&l->mu);
-        for (int i = 0; i < trashed; i++) drop(&trash[i]);
         // Somebody may have put another file in its place.
         zonda_file_id now = { 0 };
         if (path[0] && zonda_stat_utf8(path, &now) != 0) now = (zonda_file_id){ 0 };
         if (kept.fmt && (!film || strcmp(path, kept_path) != 0 || !same_file(&now, &kept_stat))) source_close(&kept);
         c.film = film;
         if (path[0]) {
-            decode_clip(l, job, path, from, until, &c, &kept, &kept_last);
+            decode_clip(l, job, path, from, until, &c, &room, &kept, &kept_last);
             if (!film) source_close(&kept);
             memcpy(kept_path, path, sizeof(path));
             kept_stat = now;
+        } else {
+            free(room.bytes);
+            room = (Room){ 0 };
         }
         zonda_mutex_lock(&l->mu);
         if (atomic_load_explicit(&l->job, memory_order_relaxed) == job) l->done = true;
@@ -348,6 +426,7 @@ static void *lane_main(void *arg) {
     zonda_mutex_unlock(&l->mu);
     source_close(&kept);
     sws_free_context(&c.sws);
+    free(room.bytes);
     return NULL;
 }
 
@@ -358,6 +437,11 @@ uint64_t player_film_lanes(void) { return MAX_LANES; }
 uint64_t player_film_round(void) {
     static _Atomic uint64_t last;
     return ++last;
+}
+
+// How many lanes of a film decode at the same time. Files opened from now on get as many threads as that leaves.
+void player_film_share(uint64_t decoders) {
+    atomic_store_explicit(&film_decoders, decoders ? decoders : 1, memory_order_relaxed);
 }
 
 static void start(uint64_t i, const uint8_t *path, uint64_t len, int64_t from, int64_t until, bool film) {
@@ -426,10 +510,13 @@ void player_lane_take(uint64_t i) {
     if (i >= MAX_LANES) return;
     Lane *l = &lanes[i];
     if (!l->init) return;
-    drop(&l->shown);
     zonda_mutex_lock(&l->mu);
+    discard(l, &l->shown);
     if (l->count > 0) {
         l->shown = l->q[l->head];
+        l->q[l->head] = (Picture){ 0 };
+        // One that is still being written is no use any more, and goes back when that is done.
+        if (!pack_ready(l->shown.pack)) l->shown.pack = 0;
         l->head = (l->head + 1) % QUEUE;
         l->count--;
         zonda_cond_signal(&l->cv);
@@ -496,6 +583,23 @@ uint64_t player_film_write(uint64_t i, void *queue, void *y, void *u, void *v) {
                               &(BufferLayout){ .bytes_per_row = stride, .rows = h }, &(Extent){ w, h, 1 });
     }
     return 1;
+}
+
+// The lanes that found no buffer for a picture try again.
+void lanes_wake_starved(void) {
+    for (int i = 0; i < MAX_LANES; i++) {
+        Lane *l = &lanes[i];
+        if (!l->started) continue;
+        zonda_mutex_lock(&l->mu);
+        if (l->starved) { l->starved = false; zonda_cond_signal(&l->cv); }
+        zonda_mutex_unlock(&l->mu);
+    }
+}
+
+// Takes the buffer that has the picture taken last, for a copy in the next frame: rows of Y at `*y_stride`, right after them U and then V at
+// `*uv_stride`. It stays as it is until `player_film_submitted`. 0: that picture has to be written.
+uint64_t player_film_packed(uint64_t i, uint64_t *buffer, uint64_t *y_stride, uint64_t *uv_stride) {
+    return i < MAX_LANES && lanes[i].shown.f && pack_take(lanes[i].shown.pack, lanes[i].shown.f, buffer, y_stride, uv_stride);
 }
 
 void player_hash_pictures(void) { atomic_store_explicit(&hashing, true, memory_order_release); }
@@ -661,7 +765,7 @@ void player_decode_close(void) {
         if (l->started) zonda_thread_join(l->thread);
         empty(l);
         drop(&l->shown);
-        for (int j = 0; j < l->trashed; j++) drop(&l->trash[j]);
+        for (int j = 0; j < l->trashed; j++) av_frame_free(&l->trash[j]);
         if (l->init) {
             zonda_cond_destroy(&l->cv);
             zonda_mutex_destroy(&l->mu);

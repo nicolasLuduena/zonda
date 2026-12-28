@@ -5,8 +5,11 @@ namespace player
 
 /// A clip that starts within this of the time shown gets a lane, so that its first picture is there in time.
 const AHEAD: i64 = 1_411_200_000 // 2 s
-/// How many such clips, beside those that are on.
+/// How many such clips, beside those that are on. Those that the next cut goes to all count, however many.
 const COMING: u64 = 6
+/// A clip that starts later than this gets its lane only when no other is still on the way to its first picture:
+/// after a cut, all of them at once would keep every processor busy.
+const SOON: i64 = 705_600_000 // 1 s
 /// How long a scrub waits for the pictures of one place before it goes to the next.
 const SCRUB_WAIT_NS: u64 = 400_000_000
 /// How long a film without a real clock waits for a picture.
@@ -173,8 +176,13 @@ pub struct Film {
     /// the frame was to be on the screen.
     base: Option<(u64, i64)> = .None
     shown_ns: u64 = 0
-    planes: render.Yuv420pPlaneData
     stats: FilmStats = FilmStats {}
+    /// Whose pictures the textures hold, by their number. As many as there are lanes.
+    held: Vec<Option<Pass>>
+    /// How many of the uploads only asked for a copy: their lane had packed the picture.
+    packed: u64 = 0
+    /// The project given last, once it was found valid.
+    checked: Option<zonda.doc.ValidatedProject> = .None
     /// Why the last frame could not be drawn as it is.
     fault: Option<Fault> = .None
     /// What was wrong with that frame before it was drawn.
@@ -187,14 +195,14 @@ pub fn Film.open(project: zonda.doc.Project, project_dir: str, composition: str,
     let (duration, clips, stills, sounds, lacks) = read_film(project, project_dir, composition, false)?
     let on = open_sound(sound)
     let lanes: Vec<FilmLane> = []
-    for _ in 0..Media.film_lanes() { lanes.push(FilmLane {}) }
+    let held: Vec<Option<Pass>> = []
+    for _ in 0..Media.film_lanes() { lanes.push(FilmLane {}); held.push(.None) }
     let f = Film {
         composition: composition.clone()
         project_dir: project_dir.clone()
-        slot, exact, duration, clips, stills, lacks, lanes, sound: on
+        slot, exact, duration, clips, stills, lacks, lanes, held, sound: on
         photos: PhotoDesk { round: Media.film_round() }
         renderer: render.SceneRenderer.new()
-        planes: no_planes()
     }
     f.send_sounds(move sounds)
     f.go(0)
@@ -224,6 +232,7 @@ pub fn Film.close(mut f: Film, mut sh: ui.Window) needs { Media, ui.WindowHost, 
 /// Takes the project after an edit. What the edit did not touch goes on: lanes and sound start over only
 /// when their own clips changed.
 pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys.Fs, std.sys.Stdio } fails { zonda.doc.DocError } {
+    f.checked = .None
     let (duration, clips, stills, sounds, lacks) = read_film(project, f.project_dir, f.composition, false)?
     f.edited = true
     let as_long = duration == f.duration
@@ -245,11 +254,14 @@ pub fn Film.edit(mut f: Film, project: zonda.doc.Project) needs { Media, std.sys
 }
 
 fn Film.stop_lanes(mut f: Film) needs { Media } {
+    f.hold_nothing()
     for i in 0..f.lanes.len() { f.lanes[i] = FilmLane {}; Media.film_lane_start(i, "", 0, 0) }
 }
 
-/// Numbers the lanes' clips as in `clips`, which come next. Lanes whose clip is not among them stop.
+/// Numbers the clips of the lanes and of the textures as in `clips`, which come next. Lanes whose clip is not among
+/// them stop.
 fn Film.keep_lanes(mut f: Film, clips: Vec<FilmClip>) needs { Media } {
+    f.renumber_held(clips)
     for i in 0..f.lanes.len() {
         let .Some(old) = f.lanes[i].clip else { continue }
         let new: Option<u64> = .None
@@ -447,6 +459,13 @@ pub fn Film.is_busy(f: Film) -> bool { f.playing || !f.is_settled() || f.listens
 /// `refresh_ns`. Returns whether the texture shows something else now.
 pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh: ui.Window, shown_ns: u64, refresh_ns: u64) -> bool
     needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let drew = f.show_next(project, view, mut sh, shown_ns, refresh_ns)
+    f.give_back_buffers()
+    drew
+}
+
+fn Film.show_next(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh: ui.Window, shown_ns: u64, refresh_ns: u64) -> bool
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     f.hear_mixer(shown_ns)
     let same_view = f.view.width == view.width && f.view.height == view.height && f.view.rect == view.rect && same_guides(f.view.guides, view.guides)
     let same_gpu = f.meet_gpu(project, sh)
@@ -474,11 +493,13 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
         f.rests = true
         f.settled = false // until its last picture is there
     }
+    Media.film_hold(refresh / 2)
     f.fill_lanes(t)
+    f.make_pack_buffer()
     f.fill_photos(t)
     let on = zonda.time.Ticks.new(t % f.duration)
     let why: Option<Fault> = .None
-    let seen = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)?.frame } catch { e => { why = .Some(.Frame(e.message())); empty_frame(project, f.composition) } }
+    let seen = try { f.eval(project, on)? } catch { e => { why = .Some(.Frame(e.message())); empty_frame(project, f.composition) } }
     if f.laid is .Some(l) { lay_in(mut seen, l) }
     let frame = f.take_pictures(move seen, t)
     if why is .None && frame.unread is .Some(path) { why = .Some(.Video { path: path.clone() }) }
@@ -507,6 +528,13 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     drew
 }
 
+/// Validates the project once after `open` or `edit`, not at every refresh, and stays with what it validated.
+fn Film.eval(mut f: Film, project: zonda.doc.Project, at: zonda.time.Ticks) -> zonda.doc.EvaluatedFrame fails { zonda.doc.DocError } {
+    if f.checked is .None { f.checked = .Some(zonda.doc.ValidatedProject.check(project)?) }
+    let .Some(valid) = f.checked else { return empty_frame(project, f.composition) }
+    valid.eval_with_policy(f.composition, at, .Built_in)?.frame
+}
+
 /// Starts the clock, as `Player.start` does.
 fn Film.start(mut f: Film, on: i64, shown: u64, refresh: u64) needs { Media, ui.WindowHost } {
     if f.exact { f.started_ns = .Some(shown); return }
@@ -525,7 +553,7 @@ fn Film.clock(f: Film, at_ns: u64) -> i64 needs { Media } { time_at(at_ns, f.sta
 
 /// A frame on its way to the renderer.
 struct FilmFrame {
-    /// Video layers name the lane that has their picture. Those whose file has none are left out.
+    /// Video layers name the textures that have their picture. Those whose file has none are left out.
     seen: zonda.doc.EvaluatedFrame
     uploaded: u64
     /// Every picture is the one that belongs there.
@@ -671,7 +699,7 @@ fn Film.find_source(mut f: Film, mut s: zonda.doc.EvaluatedVisualSource, t: i64,
 }
 
 /// Takes the picture that is due, the last one that starts at or before the source time, else the first,
-/// and puts the lane's name on the layer. False: there is none to draw.
+/// and puts the name of its textures on the layer. False: there is none to draw.
 fn Film.find_picture(mut f: Film, mut v: zonda.doc.EvaluatedVideoLayer, t: i64, mut r: FilmFrame) -> bool needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
     let due = v.source_time.value
     let .Some(i) = f.lane_for(v.track_id, t) else { r.ready = false; r.missing = true; return false }
@@ -705,7 +733,7 @@ fn Film.find_picture(mut f: Film, mut v: zonda.doc.EvaluatedVideoLayer, t: i64, 
     }
     v.source_time = zonda.time.ZERO
     v.track_id = "film"
-    v.clip_id = "$i"
+    v.clip_id = "${f.held_for(i) ?? 0}"
     f.lanes[i].uploaded
 }
 
@@ -732,14 +760,26 @@ fn Film.fill_lanes(mut f: Film, t: i64) needs { Media } {
         }
     }
     wanted.sort_by(|a, b| a.0.cmp(b.0))
+    // Of those to come, all that start together or none: the cut waits for the last one.
     let coming: u64 = 0
+    let busy: u64 = 0 // the clips that are on, and the first ones to come
     let kept: Vec<Pass> = []
-    for w in wanted {
-        if w.0 > t { coming += 1 }
-        if coming <= COMING && kept.len() < f.lanes.len() { kept.push(w.1) }
+    for i in 0..wanted.len() {
+        let start = wanted[i].0
+        if start > t && (i == 0 || wanted[i - 1].0 != start) {
+            let together: u64 = 0
+            for w in wanted { if w.0 == start { together += 1 } }
+            if coming > 0 && coming + together > COMING { break }
+            if coming == 0 { busy += together }
+            coming += together
+        } else if start <= t { busy += 1 }
+        if kept.len() < f.lanes.len() { kept.push(wanted[i].1) }
     }
+    Media.film_share(busy)
     for i in 0..f.lanes.len() { if f.lanes[i].pass is .Some(p) && !kept.contains(p) { f.lanes[i] = FilmLane { clip: .Some(p.clip) } } }
+    let waits = false
     for p in kept {
+        let start = p.round * f.duration + f.clips[p.clip].start
         let free: Option<u64> = .None
         let has = false
         for i in 0..f.lanes.len() {
@@ -748,18 +788,29 @@ fn Film.fill_lanes(mut f: Film, t: i64) needs { Media } {
         }
         if has { continue }
         let .Some(i) = free else { break }
-        let start = p.round * f.duration + f.clips[p.clip].start
+        if start > t + SOON && f.is_opening() {
+            waits = true
+            break
+        }
         let skipped = std.num.max(t - start, 0)
         let c = f.clips[p.clip]
         Media.film_lane_start(i, c.path, source_at(c, skipped), source_at(c, c.end - c.start))
         f.lanes[i] = FilmLane { pass: .Some(p), whole: skipped == 0, clip: .Some(p.clip) }
     }
     for i in 0..f.lanes.len() {
-        if f.lanes[i].pass is .None && f.lanes[i].clip is .Some(_) {
+        // One that waits may go on with a file that is open.
+        if !waits && f.lanes[i].pass is .None && f.lanes[i].clip is .Some(_) {
             f.lanes[i] = FilmLane {}
             Media.film_lane_start(i, "", 0, 0) // closes the file
         }
     }
+}
+
+/// Whether a lane has no picture yet and nothing has been shown from it.
+fn Film.is_opening(f: Film) -> bool needs { Media } {
+    let at: i64 = 0
+    for i in 0..f.lanes.len() { if f.lanes[i].pass is .Some(_) && f.lanes[i].at is .None && Media.lane_next(i, mut at) == 0 { return true } }
+    false
 }
 
 /// The clip's source time, `on` after its start. Past what counts, it is past the end of any file.
@@ -770,70 +821,35 @@ fn source_at(c: FilmClip, on: i64) -> i64 {
 
 // ---- The GPU
 
-fn no_planes() -> render.Yuv420pPlaneData {
-    render.Yuv420pPlaneData { width: 0, height: 0, y_plane: [], u_plane: [], v_plane: [], y_stride: 0, uv_stride: 0, color_space: .Bt709, color_range: .Limited }
-}
-
-/// Uploads the picture that lane `i` took last.
-fn Film.upload(mut f: Film, i: u64) -> bool needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
-    let .Some(gpu) = f.gpu else { return false }
-    let w: u64 = 0
-    let h: u64 = 0
-    let bt601: u64 = 0
-    let full: u64 = 0
-    if Media.film_facts(i, mut w, mut h, mut bt601, mut full) == 0 { return false }
-    let space = if bt601 == 1 { render.YuvColorSpace.Bt601 } else { render.YuvColorSpace.Bt709 }
-    let range = if full == 1 { render.YuvColorRange.Full } else { render.YuvColorRange.Limited }
-    // Into the textures that the renderer made for the one before. It has a look at the GPU when it draws.
-    let key = render.yuv_layer_cache_key("film", "$i")
-    if f.renderer.gpu.yuv_textures.get_view(key) is .Some(t) && t.width.to_u64() == w && t.height.to_u64() == h && t.color_space == space && t.color_range == range {
-        return Media.film_write(i, gpu.queue, t.y_texture, t.u_texture, t.v_texture) == 1
-    }
-    let cw = (w + 1) / 2
-    let ch = (h + 1) / 2
-    if f.planes.width.to_u64() != w || f.planes.height.to_u64() != h {
-        f.planes = render.Yuv420pPlaneData {
-            width: w.to_u32(), height: h.to_u32(), y_stride: w.to_u32(), uv_stride: cw.to_u32()
-            y_plane: Vec.filled(w * h, 0u8), u_plane: Vec.filled(cw * ch, 0u8), v_plane: Vec.filled(cw * ch, 0u8)
-            color_space: .Bt709, color_range: .Limited
-        }
-    }
-    f.planes.color_space = space
-    f.planes.color_range = range
-    if Media.film_copy(i, mut f.planes.y_plane.items.slice_mut(0, w * h), mut f.planes.u_plane.items.slice_mut(0, cw * ch), mut f.planes.v_plane.items.slice_mut(0, cw * ch)) == 0 { return false }
-    let done = try f.renderer.upload_yuv420p(gpu.queue, key, f.planes)
-    match done {
-        .Ok(_) => true,
-        .Err(e) => { if e is .DeviceLost { .. } { f.leave_gpu() }; false },
-    }
-}
-
 /// Makes everything again when the window's GPU is another one. False: it was, or there is none.
-fn Film.meet_gpu(mut f: Film, project: zonda.doc.Project, sh: ui.Window) -> bool needs { ui.LinuxGpu, render.Wgpu, render.Memory, text.TextFfi, std.Unsafe, std.sys.Fs } {
+fn Film.meet_gpu(mut f: Film, project: zonda.doc.Project, sh: ui.Window) -> bool needs { Media, ui.LinuxGpu, render.Wgpu, render.Memory, text.TextFfi, std.Unsafe, std.sys.Fs } {
     let lent = sh.lend_gpu()
     if lent == f.gpu { return true }
     f.leave_gpu()
     if lent is .Some(gpu) {
         let _ = f.renderer.ensure_device(render.DeviceKey { id: gpu.id }, gpu.device)
         let _ = f.renderer.load_project_fonts(f.project_dir, project)
+        Media.film_gpu(gpu.queue)
         f.gpu = lent
     }
     false
 }
 
-fn Film.leave_gpu(mut f: Film) needs { render.Wgpu, render.Memory } {
+fn Film.leave_gpu(mut f: Film) needs { Media, render.Wgpu, render.Memory } {
+    Media.film_gpu(0) // first: the lanes write to its buffers
     if std.mem.replace(mut f.target, .None) is .Some(held) { let old = held; old.close() }
     f.drop_photos()
     f.renderer.release_gpu()
     f.gpu = .None
     f.shown = .None
+    f.hold_nothing()
     for lane in mut f.lanes { lane.uploaded = false }
 }
 
 /// Draws the frame into the slot's texture, or the empty canvas when it can't be drawn: then `fault` says
 /// why. It says `why` when that is known before. False: the texture is as it was.
 fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.EvaluatedFrame, move why: Option<Fault>, view: FilmView, mut sh: ui.Window) -> bool
-    needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     if f.gpu is .None || view.width == 0 || view.height == 0 { return false }
     if f.edited { let _ = f.renderer.load_project_fonts(f.project_dir, project) }
     f.known = why.clone()
@@ -866,7 +882,7 @@ fn cut_to(rect: [f32; 4], width: u32, height: u32) -> [u32; 4] {
 
 /// False: it could not, `fault` says why, and the texture on the screen is still the last one.
 fn Film.paint(mut f: Film, frame: render.EvaluatedFrame, view: FilmView, mut sh: ui.Window) -> bool
-    needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     let .Some(gpu) = f.gpu else { return false }
     let fits = if f.target is .Some(t) { t.width == view.width && t.height == view.height } else { false }
     let made: Option<render.RenderTarget> = .None

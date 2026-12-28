@@ -45,30 +45,6 @@ fn CachedTexture.drop(t: CachedTexture) needs { Wgpu } {
     if t.texture != 0u64 { Wgpu.drop_texture(t.texture) }
 }
 
-struct CachedYuvTexture {
-    width: u32
-    height: u32
-    color_space: YuvColorSpace
-    color_range: YuvColorRange
-    y_texture: u64
-    u_texture: u64
-    v_texture: u64
-    y_view: u64
-    u_view: u64
-    v_view: u64
-    bind_group: u64
-}
-
-fn CachedYuvTexture.drop(t: CachedYuvTexture) needs { Wgpu } {
-    if t.bind_group != 0u64 { Wgpu.drop_bind_group(t.bind_group) }
-    if t.y_view != 0u64 { Wgpu.drop_view(t.y_view) }
-    if t.u_view != 0u64 { Wgpu.drop_view(t.u_view) }
-    if t.v_view != 0u64 { Wgpu.drop_view(t.v_view) }
-    if t.y_texture != 0u64 { Wgpu.drop_texture(t.y_texture) }
-    if t.u_texture != 0u64 { Wgpu.drop_texture(t.u_texture) }
-    if t.v_texture != 0u64 { Wgpu.drop_texture(t.v_texture) }
-}
-
 pub struct GpuState {
     device: u64 = 0u64
     max_texture_dimension_2d: u32 = 8192u32
@@ -122,6 +98,7 @@ pub struct GpuState {
     /// For a renderer that keeps the first state of every file: that state, by path.
     first_stamps: Map<str, Option<FileStamp>>
     yuv_textures: Map<str, CachedYuvTexture>
+    yuv_copies: Vec<YuvCopy> = []
 
     layer_floats: Vec<f32>
     shape_floats: Vec<f32>
@@ -475,25 +452,6 @@ priv fn required_strided_plane_bytes(width: u32, height: u32, stride: u32) -> u6
         fail RenderError.InvalidDimensions { width, height }
     }
     (height.to_u64() - 1u64) * stride.to_u64() + width.to_u64()
-}
-
-priv fn create_r8_plane_texture(device: u64, width: u32, height: u32) -> u64 needs { Wgpu } {
-    Wgpu.texture(device, TextureDesc {
-        usage: TEX_BINDING | TEX_COPY_DST,
-        size: Extent3d { w: width, h: height },
-        format: FORMAT_R8_UNORM,
-    })
-}
-
-priv fn write_r8_plane(queue: u64, texture: u64, data: [u8], width: u32, height: u32, stride: u32) needs { Wgpu } {
-    Wgpu.write_texture(
-        queue,
-        TextureCopy { texture },
-        data,
-        data.len(),
-        BufferDataLayout { offset: 0u64, bytes_per_row: stride, rows_per_image: height },
-        Extent3d { w: width, h: height },
-    )
 }
 
 /// Pure-wgpu scene renderer supporting per-format pipeline caching, dynamic uniform offsets,
@@ -890,90 +848,8 @@ pub fn SceneRenderer.upload_image_part(mut r: SceneRenderer, queue: u64, mut up:
     true
 }
 
-/// Uploads (or updates in-place) planar `R8Unorm` Y/U/V textures keyed by `media_id`.
-/// Reuses existing GPU textures and bind groups with zero reallocation when dimensions match.
-pub fn SceneRenderer.upload_yuv420p(
-    mut r: SceneRenderer,
-    queue: u64,
-    media_id: str,
-    frame: Yuv420pPlaneData,
-) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
-    r.gpu.check_alive(queue)?
-    let max_d = r.gpu.max_dim()
-    let width = frame.width
-    let height = frame.height
-    if width == 0u32 || height == 0u32 || width > max_d || height > max_d {
-        fail RenderError.InvalidDimensions { width, height }
-    }
-    let uv_w = (width + 1u32) / 2u32
-    let uv_h = (height + 1u32) / 2u32
-
-    if frame.y_stride < width {
-        fail RenderError.InvalidBufferLength { expected: width.to_u64(), actual: frame.y_stride.to_u64() }
-    }
-    if frame.uv_stride < uv_w {
-        fail RenderError.InvalidBufferLength { expected: uv_w.to_u64(), actual: frame.uv_stride.to_u64() }
-    }
-    let min_y = required_strided_plane_bytes(width, height, frame.y_stride)?
-    if frame.y_plane.len() < min_y {
-        fail RenderError.InvalidBufferLength { expected: min_y, actual: frame.y_plane.len() }
-    }
-    let min_uv = required_strided_plane_bytes(uv_w, uv_h, frame.uv_stride)?
-    if frame.u_plane.len() < min_uv {
-        fail RenderError.InvalidBufferLength { expected: min_uv, actual: frame.u_plane.len() }
-    }
-    if frame.v_plane.len() < min_uv {
-        fail RenderError.InvalidBufferLength { expected: min_uv, actual: frame.v_plane.len() }
-    }
-
-    let needs_alloc = match r.gpu.yuv_textures.get_view(media_id) {
-        .Some(t) => t.width != width || t.height != height,
-        .None => true,
-    }
-
-    if needs_alloc {
-        let y_tex = create_r8_plane_texture(r.gpu.device, width, height)
-        let u_tex = create_r8_plane_texture(r.gpu.device, uv_w, uv_h)
-        let v_tex = create_r8_plane_texture(r.gpu.device, uv_w, uv_h)
-        let y_view = Wgpu.view(y_tex, 0u64)
-        let u_view = Wgpu.view(u_tex, 0u64)
-        let v_view = Wgpu.view(v_tex, 0u64)
-        let entries: [BindGroupEntry; 4] = [
-            BindGroupEntry { binding: 0u32, view: y_view },
-            BindGroupEntry { binding: 1u32, view: u_view },
-            BindGroupEntry { binding: 2u32, view: v_view },
-            BindGroupEntry { binding: 3u32, sampler: r.gpu.sampler },
-        ]
-        let bg = Wgpu.bind_group(r.gpu.device, BindGroupDesc {
-            layout: r.gpu.yuv_bgl, count: 4u64, entries: r.gpu.scratch.put_slice(entries),
-        })
-        r.gpu.scratch.reset()
-        if r.gpu.yuv_textures.remove(media_id) is .Some(old) { old.drop() }
-        r.gpu.yuv_textures.insert(media_id.clone(), CachedYuvTexture {
-            width, height,
-            color_space: frame.color_space, color_range: frame.color_range,
-            y_texture: y_tex, u_texture: u_tex, v_texture: v_tex,
-            y_view, u_view, v_view, bind_group: bg,
-        })
-    } else {
-        if r.gpu.yuv_textures.remove(media_id) is .Some(existing) {
-            let updated = CachedYuvTexture {
-                color_space: frame.color_space,
-                color_range: frame.color_range,
-                ..existing
-            }
-            r.gpu.yuv_textures.insert(media_id.clone(), move updated)
-        }
-    }
-
-    let .Some(cached) = r.gpu.yuv_textures.get_view(media_id) else {
-        fail RenderError.MissingUploadedTexture { media_id: media_id.clone() }
-    }
-    write_r8_plane(queue, cached.y_texture, frame.y_plane.view_of(), width, height, frame.y_stride)
-    write_r8_plane(queue, cached.u_texture, frame.u_plane.view_of(), uv_w, uv_h, frame.uv_stride)
-    write_r8_plane(queue, cached.v_texture, frame.v_plane.view_of(), uv_w, uv_h, frame.uv_stride)
-}
+/// Whether something of the frame is drawn and submitted before the frame itself: its effects, or what it blends.
+fn EvaluatedFrame.draws_ahead(f: EvaluatedFrame) -> bool { f.needs_compositing() || f.layers.any(|l| l is .Filtered(_) || l is .Transition(_)) }
 
 /// Returns `true` when the cached image file for `media_id` changed on disk since last prepared.
 fn GpuState.image_file_changed(g: GpuState, media_id: str) -> bool needs { std.sys.Fs } {
@@ -1424,6 +1300,7 @@ pub fn SceneRenderer.render_frame_to_target(
         }
     }
     if guides is .Some(cfg) { let _ = cfg.validate_active()? }
+    if frame.draws_ahead() { r.submit_copies(queue)? }
     r.begin_frame()
     r.prepare_frame_images_from_project(queue, project_dir, frame)?
 
@@ -1431,6 +1308,7 @@ pub fn SceneRenderer.render_frame_to_target(
     let device = r.gpu.device
     let color_att = r.gpu.scratch.put_color_attachment(ColorAttachment { view: target.view })
     let encoder = Wgpu.encoder(device, 0u64)
+    r.gpu.record_yuv_copies(encoder)
     let pass = Wgpu.begin_pass(encoder, RenderPassDesc { colors: color_att })
     r.gpu.scratch.reset()
 
@@ -1449,6 +1327,7 @@ pub fn SceneRenderer.render_frame_to_target(
     Wgpu.submit(queue, 1u64, cmds)
     Wgpu.drop_commands(cmds[0])
     Wgpu.drop_encoder(encoder)
+    r.gpu.yuv_copies.clear()
 }
 
 pub fn SceneRenderer.render_scene_to_target(

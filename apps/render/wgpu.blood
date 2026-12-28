@@ -20,6 +20,7 @@ pub const TEX_RENDER_ATTACHMENT: u64 = 0x10
 
 // Buffer usage flags (WGPUBufferUsage).
 pub const BUF_MAP_READ: u64 = 0x01
+pub const BUF_COPY_SRC: u64 = 0x04
 pub const BUF_COPY_DST: u64 = 0x08
 pub const BUF_UNIFORM: u64 = 0x40
 pub const BUF_STORAGE: u64 = 0x80
@@ -340,6 +341,7 @@ pub shareable extern service Wgpu {
     fn write_texture(queue: u64, dst: TextureCopy, @ptr data: [u8], size: u64, layout: BufferDataLayout, extent: Extent3d) = "wgpuQueueWriteTexture"
     fn poll(device: u64, wait: u32, index: u64) -> u32 = "wgpuDevicePoll"
     fn copy_out(encoder: u64, from: TextureCopy, to: BufferCopy, size: Extent3d) = "wgpuCommandEncoderCopyTextureToBuffer"
+    fn copy_in(encoder: u64, from: BufferCopy, to: TextureCopy, size: Extent3d) = "wgpuCommandEncoderCopyBufferToTexture"
     fn map(buffer: u64, mode: u64, offset: u64, size: u64, move done: CallbackInfo) -> u64 = "wgpuBufferMapAsync"
     fn mapped(buffer: u64, offset: u64, size: u64) -> u64 = "wgpuBufferGetConstMappedRange"
     fn unmap(buffer: u64) = "wgpuBufferUnmap"
@@ -553,6 +555,28 @@ pub fn Scratch.text(mut s: Scratch, text: str) -> StringView needs { Memory } {
     StringView { data, len: bytes.len() }
 }
 
+/// Makes a buffer of `bytes` for pictures that are written to it and then copied to textures. 0: there is no
+/// memory for it, or the device is lost. wgpu gives a handle in any case, and submitting a copy from one that
+/// is no buffer ends the program.
+pub fn make_copy_buffer(device: u64, bytes: u64, mut scratch: Scratch) -> u64 needs { Wgpu, WgpuCallbacks, std.Unsafe } {
+    if device == 0 || bytes == 0 { return 0 }
+    let cell = scratch.put(ScopeResult {})
+    Wgpu.push_error_scope(device, ERROR_FILTER_VALIDATION)
+    Wgpu.push_error_scope(device, ERROR_FILTER_OOM)
+    let buffer = Wgpu.buffer(device, BufferDesc { usage: BUF_COPY_SRC | BUF_COPY_DST, size: bytes })
+    if scope_failed(device, cell) && buffer != 0 { Wgpu.drop_buffer(buffer); return 0 }
+    buffer
+}
+
+/// Closes the two scopes that the caller opened. `cell` is a `ScopeResult` of its scratch.
+fn scope_failed(device: u64, cell: u64) -> bool needs { Wgpu, WgpuCallbacks, std.Unsafe } {
+    let cb = WgpuCallbacks.on_scope().raw()
+    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
+    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
+    let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
+    res.done != 2u32 || res.had_error != 0u32
+}
+
 /// Checks whether a device is still alive using wgpu error scopes + a zero-byte write probe,
 /// matching `gpu_alive` in `wgpu_linux.c`. Never aborts on a destroyed device.
 pub fn probe_device_alive(device: u64, queue: u64, probe_buf: u64, mut scratch: Scratch) -> bool needs { Wgpu, WgpuCallbacks, std.Unsafe } {
@@ -561,11 +585,7 @@ pub fn probe_device_alive(device: u64, queue: u64, probe_buf: u64, mut scratch: 
     Wgpu.push_error_scope(device, ERROR_FILTER_VALIDATION)
     Wgpu.push_error_scope(device, ERROR_FILTER_OOM)
     Wgpu.write_buffer_raw(queue, probe_buf, 0, 0, 0)
-    let cb = WgpuCallbacks.on_scope().raw()
-    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
-    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
-    let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
-    res.done == 2u32 && res.had_error == 0u32
+    !scope_failed(device, cell)
 }
 
 test "wgpu C struct sizes match webgpu.h (wgpu-native v29.0.1.1)" {

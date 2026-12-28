@@ -1,0 +1,209 @@
+/// The planar YUV420p textures of videos: made once per key and size, written from memory, or copied on the GPU
+/// from a buffer that somebody filled ahead of time.
+namespace render
+
+/// A YUV420p picture that is in a `WGPUBuffer` already: rows of Y at `y_stride`, right after them those of U and
+/// then of V at `uv_stride`. Both are multiples of 256.
+@derive(Copy)
+pub struct PackedYuv420p {
+    buffer: u64
+    width: u32
+    height: u32
+    y_stride: u32
+    uv_stride: u32
+    color_space: YuvColorSpace
+    color_range: YuvColorRange
+}
+
+struct CachedYuvTexture {
+    width: u32
+    height: u32
+    color_space: YuvColorSpace
+    color_range: YuvColorRange
+    y_texture: u64
+    u_texture: u64
+    v_texture: u64
+    y_view: u64
+    u_view: u64
+    v_view: u64
+    bind_group: u64
+}
+
+fn CachedYuvTexture.drop(t: CachedYuvTexture) needs { Wgpu } {
+    if t.bind_group != 0u64 { Wgpu.drop_bind_group(t.bind_group) }
+    if t.y_view != 0u64 { Wgpu.drop_view(t.y_view) }
+    if t.u_view != 0u64 { Wgpu.drop_view(t.u_view) }
+    if t.v_view != 0u64 { Wgpu.drop_view(t.v_view) }
+    if t.y_texture != 0u64 { Wgpu.drop_texture(t.y_texture) }
+    if t.u_texture != 0u64 { Wgpu.drop_texture(t.u_texture) }
+    if t.v_texture != 0u64 { Wgpu.drop_texture(t.v_texture) }
+}
+
+priv fn create_r8_plane_texture(device: u64, width: u32, height: u32) -> u64 needs { Wgpu } {
+    Wgpu.texture(device, TextureDesc {
+        usage: TEX_BINDING | TEX_COPY_DST,
+        size: Extent3d { w: width, h: height },
+        format: FORMAT_R8_UNORM,
+    })
+}
+
+priv fn write_r8_plane(queue: u64, texture: u64, data: [u8], width: u32, height: u32, stride: u32) needs { Wgpu } {
+    Wgpu.write_texture(
+        queue,
+        TextureCopy { texture },
+        data,
+        data.len(),
+        BufferDataLayout { offset: 0u64, bytes_per_row: stride, rows_per_image: height },
+        Extent3d { w: width, h: height },
+    )
+}
+
+/// Uploads (or updates in-place) planar `R8Unorm` Y/U/V textures keyed by `media_id`.
+/// Reuses existing GPU textures and bind groups with zero reallocation when dimensions match.
+pub fn SceneRenderer.upload_yuv420p(
+    mut r: SceneRenderer,
+    queue: u64,
+    media_id: str,
+    frame: Yuv420pPlaneData,
+) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    r.gpu.check_alive(queue)?
+    let max_d = r.gpu.max_dim()
+    let width = frame.width
+    let height = frame.height
+    if width == 0u32 || height == 0u32 || width > max_d || height > max_d {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    let uv_w = (width + 1u32) / 2u32
+    let uv_h = (height + 1u32) / 2u32
+
+    if frame.y_stride < width {
+        fail RenderError.InvalidBufferLength { expected: width.to_u64(), actual: frame.y_stride.to_u64() }
+    }
+    if frame.uv_stride < uv_w {
+        fail RenderError.InvalidBufferLength { expected: uv_w.to_u64(), actual: frame.uv_stride.to_u64() }
+    }
+    let min_y = required_strided_plane_bytes(width, height, frame.y_stride)?
+    if frame.y_plane.len() < min_y {
+        fail RenderError.InvalidBufferLength { expected: min_y, actual: frame.y_plane.len() }
+    }
+    let min_uv = required_strided_plane_bytes(uv_w, uv_h, frame.uv_stride)?
+    if frame.u_plane.len() < min_uv {
+        fail RenderError.InvalidBufferLength { expected: min_uv, actual: frame.u_plane.len() }
+    }
+    if frame.v_plane.len() < min_uv {
+        fail RenderError.InvalidBufferLength { expected: min_uv, actual: frame.v_plane.len() }
+    }
+
+    let t = r.gpu.ensure_yuv_textures(media_id, width, height, frame.color_space, frame.color_range)
+    write_r8_plane(queue, t.y, frame.y_plane.view_of(), width, height, frame.y_stride)
+    write_r8_plane(queue, t.u, frame.u_plane.view_of(), uv_w, uv_h, frame.uv_stride)
+    write_r8_plane(queue, t.v, frame.v_plane.view_of(), uv_w, uv_h, frame.uv_stride)
+}
+
+/// The three `R8Unorm` textures of a video picture: its luma, and its chroma at half the size.
+@derive(Copy)
+pub struct YuvTextures { y: u64, u: u64, v: u64 }
+
+/// The textures of `key` for a picture of that size, which the caller writes before the next frame is drawn.
+/// Those that are there and fit are kept, and a copy that still waits for them is not made.
+pub fn SceneRenderer.yuv_textures(mut r: SceneRenderer, key: str, width: u32, height: u32, color_space: YuvColorSpace, color_range: YuvColorRange) -> YuvTextures
+    needs { Wgpu, std.Unsafe } fails { RenderError } {
+    r.check_picture(width, height)?
+    r.gpu.ensure_yuv_textures(key, width, height, color_space, color_range)
+}
+
+/// Refuses a size that no texture can have.
+fn SceneRenderer.check_picture(r: SceneRenderer, width: u32, height: u32) fails { RenderError } {
+    if !r.has_gpu { fail RenderError.DeviceNotInitialized }
+    let max_d = r.gpu.max_dim()
+    if width == 0u32 || height == 0u32 || width > max_d || height > max_d { fail RenderError.InvalidDimensions { width, height } }
+}
+
+/// Whether `key` has textures, and whether they are of this size.
+pub fn SceneRenderer.has_yuv(r: SceneRenderer, key: str) -> bool { r.gpu.yuv_textures.contains(key) }
+pub fn SceneRenderer.has_yuv_of(r: SceneRenderer, key: str, width: u32, height: u32) -> bool {
+    r.gpu.yuv_textures.get_view(key) is .Some(t) && t.width == width && t.height == height
+}
+
+fn GpuState.ensure_yuv_textures(mut g: GpuState, key: str, width: u32, height: u32, color_space: YuvColorSpace, color_range: YuvColorRange) -> YuvTextures needs { Wgpu, std.Unsafe } {
+    g.yuv_copies.retain(|c| c.key != key)
+    if g.yuv_textures.get_view(key) is .Some(t) && t.width == width && t.height == height {
+        let have = YuvTextures { y: t.y_texture, u: t.u_texture, v: t.v_texture }
+        if t.color_space == color_space && t.color_range == color_range { return have }
+        if g.yuv_textures.remove(key) is .Some(existing) {
+            g.yuv_textures.insert(key.clone(), CachedYuvTexture { color_space, color_range, ..existing })
+        }
+        return have
+    }
+    let (uv_w, uv_h) = ((width + 1u32) / 2u32, (height + 1u32) / 2u32)
+    let y = create_r8_plane_texture(g.device, width, height)
+    let u = create_r8_plane_texture(g.device, uv_w, uv_h)
+    let v = create_r8_plane_texture(g.device, uv_w, uv_h)
+    let (y_view, u_view, v_view) = (Wgpu.view(y, 0u64), Wgpu.view(u, 0u64), Wgpu.view(v, 0u64))
+    let entries: [BindGroupEntry; 4] = [
+        BindGroupEntry { binding: 0u32, view: y_view },
+        BindGroupEntry { binding: 1u32, view: u_view },
+        BindGroupEntry { binding: 2u32, view: v_view },
+        BindGroupEntry { binding: 3u32, sampler: g.sampler },
+    ]
+    let bind_group = Wgpu.bind_group(g.device, BindGroupDesc { layout: g.yuv_bgl, count: 4u64, entries: g.scratch.put_slice(entries) })
+    g.scratch.reset()
+    if g.yuv_textures.remove(key) is .Some(old) { old.drop() }
+    g.yuv_textures.insert(key.clone(), CachedYuvTexture {
+        width, height, color_space, color_range, y_texture: y, u_texture: u, v_texture: v, y_view, u_view, v_view, bind_group
+    })
+    YuvTextures { y, u, v }
+}
+
+/// A picture on its way from a buffer to its textures.
+struct YuvCopy { key: str, from: PackedYuv420p, to: YuvTextures }
+
+/// Makes `from` the picture of `key` in the frames drawn from now on. The GPU reads the buffer when the next one is
+/// submitted: until `waiting_copies` is 0, nobody may write to it.
+pub fn SceneRenderer.copy_yuv420p(mut r: SceneRenderer, key: str, from: PackedYuv420p) needs { Wgpu, std.Unsafe } fails { RenderError } {
+    r.check_picture(from.width, from.height)?
+    let uv_w = (from.width + 1u32) / 2u32
+    if from.buffer == 0u64 { fail RenderError.InvalidField { field: "buffer", reason: "there is none" } }
+    for (stride, least) in [(from.y_stride, from.width), (from.uv_stride, uv_w)] {
+        if stride < least || stride % COPY_BYTES_PER_ROW_ALIGNMENT != 0u32 { fail RenderError.InvalidBufferLength { expected: align_up_u32(least, COPY_BYTES_PER_ROW_ALIGNMENT).to_u64(), actual: stride.to_u64() } }
+    }
+    let to = r.yuv_textures(key, from.width, from.height, from.color_space, from.color_range)?
+    r.gpu.yuv_copies.push(YuvCopy { key: key.clone(), from, to })
+}
+
+/// How many pictures of `copy_yuv420p` were not submitted yet.
+pub fn SceneRenderer.waiting_copies(r: SceneRenderer) -> u64 { r.gpu.yuv_copies.len() }
+
+/// Submits them without a frame, for a caller that has none to draw and wants its buffers back.
+pub fn SceneRenderer.submit_copies(mut r: SceneRenderer, queue: u64) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    if r.gpu.yuv_copies.is_empty() { return }
+    r.gpu.check_alive(queue)?
+    let encoder = Wgpu.encoder(r.gpu.device, 0u64)
+    r.gpu.record_yuv_copies(encoder)
+    let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
+    Wgpu.submit(queue, 1u64, cmds)
+    Wgpu.drop_commands(cmds[0])
+    Wgpu.drop_encoder(encoder)
+    r.gpu.yuv_copies.clear()
+}
+
+/// A buffer for `copy_yuv420p`, or 0. The caller lets go of it.
+pub fn SceneRenderer.make_yuv_buffer(mut r: SceneRenderer, bytes: u64) -> u64 needs { Wgpu, WgpuCallbacks, std.Unsafe } {
+    if !r.has_gpu || bytes > r.gpu.max_buffer_size { return 0u64 }
+    let buffer = make_copy_buffer(r.gpu.device, bytes, mut r.gpu.scratch)
+    r.gpu.scratch.reset()
+    buffer
+}
+
+fn GpuState.record_yuv_copies(g: GpuState, encoder: u64) needs { Wgpu } {
+    for c in g.yuv_copies {
+        let (w, h) = (c.from.width, c.from.height)
+        let (uv_w, uv_h) = ((w + 1u32) / 2u32, (h + 1u32) / 2u32)
+        let y_bytes = c.from.y_stride.to_u64() * h.to_u64()
+        let uv_bytes = c.from.uv_stride.to_u64() * uv_h.to_u64()
+        Wgpu.copy_in(encoder, BufferCopy { offset: 0u64, bytes_per_row: c.from.y_stride, rows: h, buffer: c.from.buffer }, TextureCopy { texture: c.to.y }, Extent3d { w, h })
+        Wgpu.copy_in(encoder, BufferCopy { offset: y_bytes, bytes_per_row: c.from.uv_stride, rows: uv_h, buffer: c.from.buffer }, TextureCopy { texture: c.to.u }, Extent3d { w: uv_w, h: uv_h })
+        Wgpu.copy_in(encoder, BufferCopy { offset: y_bytes + uv_bytes, bytes_per_row: c.from.uv_stride, rows: uv_h, buffer: c.from.buffer }, TextureCopy { texture: c.to.v }, Extent3d { w: uv_w, h: uv_h })
+    }
+}

@@ -22,7 +22,7 @@
     } \
 } while (0)
 
-// Forward declarations for FFI symbols implemented in decode.c, mixer.c, hover.c, sample.c.
+// Forward declarations for FFI symbols implemented in decode.c, pack.c, mixer.c, hover.c, sample.c.
 uint64_t player_lanes(void);
 uint64_t player_film_lanes(void);
 uint64_t player_film_round(void);
@@ -34,6 +34,12 @@ void player_lane_take(uint64_t i);
 void player_lane_facts(uint64_t i, uint64_t *width, uint64_t *height, uint64_t *hash);
 uint64_t player_film_facts(uint64_t i, uint64_t *width, uint64_t *height, uint64_t *bt601, uint64_t *full);
 uint64_t player_film_copy(uint64_t i, uint8_t *y, uint64_t y_len, uint8_t *u, uint64_t u_len, uint8_t *v, uint64_t v_len);
+uint64_t player_film_packed(uint64_t i, uint64_t *buffer, uint64_t *y_stride, uint64_t *uv_stride);
+void player_film_gpu(uint64_t queue);
+uint64_t player_film_pack_wants(void);
+void player_film_pack_add(uint64_t buffer, uint64_t bytes);
+void player_film_submitted(void);
+void player_film_hold(uint64_t ns);
 void player_hash_pictures(void);
 uint64_t player_lane_show(uint64_t i, uint64_t host, uint64_t slot);
 uint64_t player_show_black(uint64_t host, uint64_t slot);
@@ -108,6 +114,29 @@ uint64_t blood_ui_upload_external_pixels(
 void wgpuQueueWriteTexture(void *queue, const void *to, const void *data, size_t size, const void *layout, const void *extent) {
     (void)queue; (void)to; (void)data; (void)size; (void)layout; (void)extent;
 }
+
+// GPU buffers that a film's pictures are packed into: plain memory here, so that ASan sees every write that
+// comes after a buffer is gone, and TSan every one that nobody waited for.
+typedef struct { uint64_t size; uint8_t bytes[]; } FakeBuffer;
+static _Atomic int g_buffers = 0;
+static _Atomic uint64_t g_writes = 0;
+
+static uint64_t fake_buffer(uint64_t bytes) {
+    FakeBuffer *b = malloc(sizeof(FakeBuffer) + bytes);
+    if (!b) return 0;
+    b->size = bytes;
+    atomic_fetch_add(&g_buffers, 1);
+    return (uint64_t)(uintptr_t)b;
+}
+
+void wgpuQueueWriteBuffer(void *queue, void *buffer, uint64_t offset, const void *data, size_t size) {
+    FakeBuffer *b = buffer;
+    if (!queue || offset + size > b->size || size % 4 != 0) abort();
+    memcpy(b->bytes + offset, data, size);
+    atomic_fetch_add(&g_writes, 1);
+}
+
+void wgpuBufferRelease(void *buffer) { atomic_fetch_sub(&g_buffers, 1); free(buffer); }
 
 static void write_u16_le(FILE *f, uint16_t v) {
     uint8_t b[2] = { (uint8_t)(v & 0xffu), (uint8_t)((v >> 8) & 0xffu) };
@@ -262,6 +291,8 @@ static int test_decode_lanes(const char *fixtures_dir, const char *tmp_dir) {
     player_decode_close();
     return 0;
 }
+
+#include "player_c_test_packs.h"
 
 // Generates a minimal valid H.264 MP4 of dimensions `(w, h)` (e.g., 8448x64 > 8,192 px)
 // directly via FFmpeg C API so >8,192 px handling is tested hermetically without external tools.
@@ -592,6 +623,9 @@ int main(int argc, char **argv) {
     }
     int rc = 0;
     rc |= test_decode_lanes(argv[2], argv[1]);
+    rc |= test_packed_pictures(argv[2]);
+    rc |= test_one_frame_many_times(argv[2]);
+    rc |= test_pack_limits(argv[2]);
     rc |= test_over_8192px_video(argv[1]);
     rc |= test_sound_and_mixer_threads(argv[2], argv[1]);
     rc |= test_hover_and_sample_threads(argv[2], argv[1]);
