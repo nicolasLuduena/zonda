@@ -191,6 +191,41 @@ test "a preview that nobody waits for any more ends at once, and a file of the w
     }
 }
 
+test "a preview on the shelf is refused while the list calls it another kind or size" {
+    provide { Machine, media_import.MediaImportFfi, frames.FramesFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_relisted_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        put_library_item(root, "clip", "Street", [("street.mp4", std.sys.Fs.read("tests/fixtures/p5_av_sample.mp4")?), ("preview.mp4", std.sys.Fs.read("tests/fixtures/media_quads.mp4")?)])?
+        let store = library_publish.Store { url: "${srv.base_url}/library", key: library_publish.AccessKey { id: "id", secret: "secret" }, policy }
+        let _ = library_publish.publish(store, library_publish.check_content(std.path.join(root, "content"))?, store.published()?)?
+        let facts = lib_facts(root)
+        let base: Option<str> = .Some(srv.base_url.clone())
+        let body = std.bytes.of_str("{\"item_id\":\"one-clip\"}")
+        assert handle_library_preview(body.view_of(), facts, policy, || false, LIBRARY_PREVIEW_CACHE_MAX_BYTES, base).status == 200u16
+
+        let cache_dir = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
+        let .Some(honest) = load_cached_index(cache_dir) else { fail Failure { message: "no list" } }
+        let .Some(preview) = honest.items[0].preview else { fail Failure { message: "no preview" } }
+        let wider = honest.clone()
+        wider.items[0].preview = .Some(zonda.doc.LibraryMediaFile { width: preview.width + 2, ..preview.clone() })
+        let sound = honest.clone()
+        sound.items[0].kind = .Sound
+        sound.items[0].thumbnail = .None
+        sound.items[0].file = zonda.doc.LibraryMediaFile { width: 0u32, height: 0u32, ..honest.items[0].file.clone() }
+        sound.items[0].preview = .Some(zonda.doc.LibraryMediaFile { width: 0u32, height: 0u32, ..preview.clone() })
+        for (list, status) in [(wider, 422u16), (sound, 422), (honest, 200)] {
+            assert save_cached_index(cache_dir, list, std.sys.Clock.wall().ns / 1_000_000_000i64) is .Ok(_)
+            assert load_cached_index(cache_dir) == .Some(list.clone())
+            let again = handle_library_preview(body.view_of(), facts, policy, || false, LIBRARY_PREVIEW_CACHE_MAX_BYTES, base)
+            assert again.status == status && again.body.contains("\"cached\":true") == (status == 200u16)
+        }
+    }
+}
+
 test "a preview and an add that wait for the list end as soon as nobody waits for them" {
     provide { Machine, media_import.MediaImportFfi } {
         let td = std.test.TempDir.with_prefix("zondad_lib_list_")?
