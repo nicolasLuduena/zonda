@@ -608,12 +608,46 @@ test "template inspect returns text slots and motion offline, and apply handles 
         let app_pose = zonda.doc.motion_at(saved, comp_id, .text(texts[1].id), td_ms(500), .Built_in)?
         assert prev_pose == app_pose
 
-        // 4. Adversarial unknown text slot id is refused without touching project.
-        let bad_req = "{\"project_dir\":\"$proj_dir\",\"item_id\":\"beat-cut-reel\",\"file_paths\":[\"$photo\"],\"text_overrides\":{\"no-such-slot\":\"hi\"}}"
-        let prep_bad = match prepare_template_apply(std.bytes.of_str(bad_req).view_of(), facts, policy, || -> bool { false }) {
-            .Ok(p) => p,
-            .Err(_) => { assert false; return () },
+        // 4. Adversarial unknown text slot id is refused in Stage 1 (Windows-safe JSON encoding)
+        //    before downloading/staging any runtime assets or touching the project.
+        let bw = std.json.Writer.new()
+        bw.begin_object()
+        bw.field_str("project_dir", proj_dir)
+        bw.field_str("item_id", "beat-cut-reel")
+        bw.key("file_paths")
+        bw.begin_array()
+        bw.str(photo)
+        bw.end_array()
+        bw.key("text_overrides")
+        bw.begin_object()
+        bw.field_str("no-such-slot", "hi")
+        bw.end_object()
+        bw.end_object()
+        let bad_bytes = std.bytes.of_str(bw.finish())
+        match prepare_template_apply(bad_bytes.view_of(), facts.clone(), policy, || -> bool { false }) {
+            .Ok(p) => { p.discard_staged(); assert false },
+            .Err(err_reply) => assert err_reply.status == 400u16,
         }
-        assert (try desk.commit_prepared_template_apply(prep_bad, || -> bool { false })) is .Err(_)
+
+        // 5. Client disconnect / cancellation cell aborts `/v1/library/template/inspect` immediately
+        //    so disconnected callers never pin `SERVICE_READERS`.
+        let sign_ins = SignIns {}
+        let .Some((cell, ticket)) = sign_ins.begin_template() else { assert false; return () }
+        let cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
+        mark_agent_cells(cells, sign_ins.marks)
+        sign_ins.marks.clear()
+        assert agent_cell(cells, cell) == ticket
+        // Simulate Front.lost dropping the client's ticket before inspect finishes.
+        sign_ins.drop_ticket(ticket)
+        mark_agent_cells(cells, sign_ins.marks)
+        assert agent_cell(cells, cell) == 0u64
+        let inspect_body = std.bytes.of_str("{\"item_id\":\"beat-cut-reel\"}")
+        let cancelled = handle_library_template_inspect(
+            inspect_body.view_of(),
+            facts,
+            policy,
+            || -> bool { agent_cell(cells, cell) != ticket },
+        )
+        assert cancelled.status == 499u16 || cancelled.status == 408u16 || cancelled.status >= 400u16
     }
 }

@@ -574,7 +574,45 @@ test "template apply mints fresh IDs for timed texts/motion, shrinks long text, 
     let app_fade = zonda.doc.motion_at(applied, plan.composition_id, .text(new_title_id), ta_ms(1_850), .Built_in)?
     assert prev_fade == app_fade
 
-    // 4. Editing the skipped text later clears `still_example`, and undoing that edit restores it!
+    // 4a. Style-only edit (even with `text: .Some(unchanged_text)` as Inspector sends) MUST preserve `still_example = true`!
+    let next_style = texts[1].style.clone()
+    next_style.font_size = 56.0f32
+    let _ = bus.commit(
+        zonda.proto.Transaction.new("Style subtitle only", [
+            .UpdateTimedText {
+                composition_id: plan.composition_id.clone(),
+                text_id: new_sub_id.clone(),
+                text: .Some("Add your subtitle"),
+                style: .Some(next_style),
+            },
+        ])?,
+        "2026-12-28T10:01:30Z",
+    )?
+    assert zonda.doc.example_text_slots_for_composition(bus.project(), plan.composition_id).len() == 1
+
+    // 4b. Binding `text_variable` (without passing `text: .Some(_)`) MUST clear `still_example` and undo cleanly!
+    let _ = bus.commit(
+        zonda.proto.Transaction.new("Add copy variable", [
+            .DefineVariable {
+                variable: zonda.doc.Variable {
+                    id: zonda.doc.VariableId.new("copy.tagline")?,
+                    name: .Some("Tagline"),
+                    value: .String("Bound Tagline"),
+                },
+            },
+            .UpdateTimedText {
+                composition_id: plan.composition_id.clone(),
+                text_id: new_sub_id.clone(),
+                text_variable: .Some(.Set { variable_id: zonda.doc.VariableId.new("copy.tagline")? }),
+            },
+        ])?,
+        "2026-12-28T10:01:45Z",
+    )?
+    assert zonda.doc.example_text_slots_for_composition(bus.project(), plan.composition_id).is_empty()
+    let _ = bus.undo()?
+    assert zonda.doc.example_text_slots_for_composition(bus.project(), plan.composition_id).len() == 1
+
+    // 4c. Editing the skipped text later clears `still_example`, and undoing that edit restores it!
     let _ = bus.commit(
         zonda.proto.Transaction.new("Edit subtitle", [
             .UpdateTimedText { composition_id: plan.composition_id.clone(), text_id: new_sub_id.clone(), text: .Some("Real Subtitle") },
@@ -585,9 +623,70 @@ test "template apply mints fresh IDs for timed texts/motion, shrinks long text, 
     let _ = bus.undo()?
     assert zonda.doc.example_text_slots_for_composition(bus.project(), plan.composition_id).len() == 1
 
-    // 5. Single atomic undo removes the entire applied template including motion, timed texts, and slots.
+    // 5. Undo style-only edit, then single atomic undo removes the entire applied template.
+    let _ = bus.undo()?
     let _ = bus.undo()?
     assert bus.project().to_json_pretty()? == before
+}
+
+test "repeated short video and cover-cropped aspect mismatch preserve continuous motion parity with preview" {
+    let proj = zonda.doc.Project.new("Loop Motion Parity", "2026-12-28T10:00:00Z")?
+    let bus = CommandBus.new(move proj)?
+    let tpl = ta_text_motion_template()?
+    // Give slot 1 a combined enter (600ms > 350ms sub-clip!) + hold (ZoomIn) + leave (600ms).
+    tpl.motion.clips.insert("orig-c1", zonda.doc.ItemMotion {
+        enter: .Some(zonda.doc.EdgeMotion { kind: .Fade, length: ta_ms(600) }),
+        hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.16f32 }),
+        leave: .Some(zonda.doc.EdgeMotion { kind: .Fade, length: ta_ms(600) }),
+    })
+
+    // User picks a 350ms landscape 1920x1080 video -> repeats 3× across the 1000ms portrait 1080x1920 slot!
+    let short_vid = zonda.doc.SmartMedia {
+        id: "u-short-vid",
+        kind: .Video,
+        storage: .CopiedAsset,
+        asset_path: "assets/short.mp4",
+        sha256: ta_sha("f"),
+        size_bytes: 1234,
+        width: 1920,
+        height: 1080,
+        duration: .Some(ta_ms(350)),
+    }
+    let plan = zonda.proto.plan_apply_template(bus.project(), zonda.proto.TemplateApplyInput {
+        template: tpl.clone(),
+        picked: [zonda.proto.TemplatePickedMedia { media: short_vid, display_name: "Short" }],
+        runtime_assets: ta_runtime_assets(),
+    })?
+    assert plan.slot_clip_ids[0].len() == 3
+    let _ = bus.commit(plan.transaction, "2026-12-28T10:01:00Z")?
+    let applied = bus.project()
+    let preview_proj = tpl.to_project()?
+
+    // At ticks across all 3 looped sub-clips (inside enter, across sub-clip seams, and inside leave),
+    // the active sub-clip's MotionPose MUST match the preview's single clip pose identically!
+    let samples: [(i64, u64); 6] = [
+        (100i64, 0u64),
+        (300i64, 0u64),
+        (450i64, 1u64), // enter continues seamlessly into sub-clip 1 (past 350ms seam)!
+        (650i64, 1u64),
+        (750i64, 2u64), // hold continues seamlessly into sub-clip 2 (no zoom reset at 700ms)!
+        (900i64, 2u64), // leave plays smoothly at end of slot!
+    ]
+    for (ms, sub_idx) in samples {
+        let tick = ta_ms(ms)
+        let prev_pose = zonda.doc.motion_at(preview_proj, "orig-comp", .clip("orig-c1"), tick, .Built_in)?
+        let app_pose = zonda.doc.motion_at(applied, plan.composition_id, .clip(plan.slot_clip_ids[0][sub_idx]), tick, .Built_in)?
+        assert prev_pose == app_pose
+    }
+
+    // Also verify JSON round-trip of `ItemMotion.span` in `ext["zonda.motion"]`.
+    let roundtrip = zonda.doc.Project.from_json_str(applied.to_json_pretty()?)?
+    for (ms, sub_idx) in samples {
+        let tick = ta_ms(ms)
+        let prev_pose = zonda.doc.motion_at(preview_proj, "orig-comp", .clip("orig-c1"), tick, .Built_in)?
+        let rt_pose = zonda.doc.motion_at(roundtrip, plan.composition_id, .clip(plan.slot_clip_ids[0][sub_idx]), tick, .Built_in)?
+        assert prev_pose == rt_pose
+    }
 }
 
 test "active Brand Kit colors and fonts apply where the template allows it, leaving locked layers untouched" {

@@ -28,6 +28,8 @@ pub struct TemplatePrompt {
     pub inspect_tag: Option<str> = .None
     /// Editable drafts for the template's Text places, in template order.
     pub text_drafts: Vec<TemplateTextDraft> = []
+    /// Slot ID most recently edited, used to focus the live canvas preview on its time window.
+    pub focused_text_slot_id: Option<str> = .None
     /// Whether a text input in the sheet currently holds keyboard focus.
     pub typing_text: bool = false
     /// Tag of the in-flight `POST /v1/library/template/apply` request, if currently applying.
@@ -146,9 +148,7 @@ fn open_template_prompt(mut s: State, item_id: str, desk: zonda_ui.Desk, mut out
     let _ = s.dismiss_hover()
     s.menu = .None
     s.library.about = .None
-    if s.library.template_prompt is .Some(prev) && prev.inspect_tag is .Some(old_tag) {
-        out.ask(.CancelCall { tag: old_tag.clone() })
-    }
+    cancel_template_prompt(mut s, mut out)
     let .Some(entry) = s.find_library_entry(item_id) else { return }
     if !(entry.item.kind is .Template) { return }
     let prompt = TemplatePrompt { item: entry.item.clone() }
@@ -275,6 +275,7 @@ fn on_template_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_u
         .TemplateTextChanged { slot_id, value } => {
             if s.library.template_prompt is .Some(held) {
                 let p = held.clone()
+                p.focused_text_slot_id = .Some(slot_id.clone())
                 for i in 0u64..p.text_drafts.len() {
                     if p.text_drafts[i].slot.id == slot_id {
                         p.text_drafts[i].value = value.clone()
@@ -500,8 +501,9 @@ pub fn view_template_dialog(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) 
                                 kit.section_heading(mut v, "media-template-texts-heading", desk.say("media-template-texts-heading"), "", t) { mut _v => }
                                 v.text_box("media-template-texts-hint", desk.say("media-template-texts-hint"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
 
+                                let used_draft_segs: Map<str, bool> = Map.new()
                                 for draft in prompt.text_drafts {
-                                    let seg = zonda_ui.panels.presets.sanitize_key_segment(draft.slot.id)
+                                    let seg = allocate_unique_media_segment(mut used_draft_segs, draft.slot.id)
                                     let slot_id = draft.slot.id.clone()
                                     let lbl = draft.slot.label_for_locale(locale)
                                     let active_text = if zonda.doc.is_blank(draft.value) { draft.slot.example_text.clone() } else { draft.value.clone() }
@@ -581,6 +583,48 @@ pub fn view_template_dialog(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) 
     }
 }
 
+/// Picks a single representative preview tick so sequential timed texts and shapes do not stack
+/// on top of one another: prefers the focused text slot's midpoint, falling back to the first text
+/// slot or first visible timed text layer.
+priv fn preview_tick_for_template(prompt: TemplatePrompt, tpl: zonda.doc.TemplateDocument) -> zonda.time.Ticks {
+    let target_text_id: Option<str> = .None
+    if prompt.focused_text_slot_id is .Some(fid) {
+        for d in prompt.text_drafts {
+            if d.slot.id == fid { target_text_id = .Some(d.slot.text_id.clone()); break }
+        }
+    }
+    if target_text_id is .None && !prompt.text_drafts.is_empty() {
+        target_text_id = .Some(prompt.text_drafts[0].slot.text_id.clone())
+    }
+    if target_text_id is .Some(tid) {
+        for tt in tpl.timed_texts {
+            if tt.id == tid { return zonda.time.Ticks.new(tt.timeline_in.value + tt.duration.value / 2) }
+        }
+    }
+    if !tpl.timed_texts.is_empty() {
+        let first = tpl.timed_texts[0]
+        return zonda.time.Ticks.new(first.timeline_in.value + first.duration.value / 2)
+    }
+    zonda.time.ZERO
+}
+
+priv fn active_at_tick(start: zonda.time.Ticks, duration: zonda.time.Ticks, t: zonda.time.Ticks) -> bool {
+    duration.value > 0i64 && t.value >= start.value && t.value < start.value + duration.value
+}
+
+priv fn safe_preview_scale(raw: f32) -> f32 {
+    if !std.f32.is_finite(raw) { 1.0f32 } else { std.f32.clamp(std.f32.abs(raw), 0.01f32, 100.0f32) }
+}
+
+priv fn preview_font_face(family: str, weight: u16) -> u8 {
+    let folded = zonda.doc.fold_search_text(family)
+    if folded.contains("mono") || folded.contains("courier") || folded.contains("code") { return ui.FACE_MONO }
+    if weight >= 700u16 { kit.FACE_TEXT_BOLD }
+    else if weight >= 600u16 { kit.FACE_TEXT_SEMIBOLD }
+    else if weight >= 500u16 { kit.FACE_TEXT_MEDIUM }
+    else { kit.FACE_TEXT }
+}
+
 /// Renders the live interactive template canvas preview while "Add your clips" is open, showing
 /// every typed text immediately with live shrink-to-fit sizing and active Brand Kit colors/fonts.
 pub fn view_template_canvas_preview(
@@ -595,6 +639,7 @@ pub fn view_template_canvas_preview(
     let .Some(tpl) = prompt.template else { return }
     let .Timed { timeline } = tpl.composition.body else { return }
     let t = desk.theme
+    let preview_tick = preview_tick_for_template(prompt, tpl)
 
     let vars: Map<str, zonda.doc.Variable> = match desk.mirror {
         .Some(m) => m.project.variables.clone(),
@@ -619,7 +664,6 @@ pub fn view_template_canvas_preview(
 
     v.col("slot-canvas-viewport", ui.Box { w: .Fill, h: .Fill, min_h, style: v.style(ui.Style { bg: .Some(t.bg_canvas) }) }) { mut v =>
         probe.name(mut v, "slot-canvas-viewport")
-        probe.name(mut v, "canvas-template-preview-root")
 
         // Top preview bar (left-aligned so badge and dimensions stay clear of the right-anchored sheet)
         v.row("canvas-template-preview-bar", ui.Box {
@@ -661,35 +705,41 @@ pub fn view_template_canvas_preview(
                     v.image("backdrop", ui.Size { w: surf_w, h: surf_h }, thumb)
                 }
 
-                // Live timed shapes (with active Brand Kit fill color resolved where allowed)
+                // Live timed shapes active at `preview_tick` (Brand Kit fill resolved via canonical helper)
+                let used_shape_segs: Map<str, bool> = Map.new()
                 for sh in tpl.timed_shapes {
-                    if !sh.visible || sh.opacity <= 0.0f32 { continue }
-                    let fill_col: Option<zonda.doc.ColorRgba> = .None
-                    if sh.fill_variable is .Some(vid) && vars.get_view(vid) is .Some(var) && var.value is .Color(c) {
-                        fill_col = .Some(c)
-                    } else if sh.shape.fill is .Solid(c) {
-                        fill_col = .Some(c)
-                    }
-                    let .Some(fc) = fill_col else { continue }
+                    if !sh.visible || sh.opacity <= 0.0f32 || !active_at_tick(sh.timeline_in, sh.duration, preview_tick) { continue }
+                    let (resolved_fill, _) = zonda.proto.resolve_template_shape_fill(vars, sh)
+                    let .Solid(fc) = resolved_fill else { continue }
+                    let sx = safe_preview_scale(sh.transform.scale_x)
+                    let sy = safe_preview_scale(sh.transform.scale_y)
                     let (sw, sh_h, cr) = match sh.shape.geometry {
-                        .Rect { width, height, corner_radius } => (width * sh.transform.scale_x * scale, height * sh.transform.scale_y * scale, corner_radius * scale),
-                        .Ellipse { width, height } => (width * sh.transform.scale_x * scale, height * sh.transform.scale_y * scale, std.num.min(width, height) * 0.5f32 * scale),
+                        .Rect { width, height, corner_radius } => (width * sx * scale, height * sy * scale, std.num.max(corner_radius, 0.0f32) * scale),
+                        .Ellipse { width, height } => (width * sx * scale, height * sy * scale, std.num.min(width, height) * 0.5f32 * scale),
                         .Line { .. } => continue,
                     }
-                    let left = std.num.max(sh.transform.x * scale - sw * 0.5f32, 0.0f32)
-                    let top = std.num.max(sh.transform.y * scale - sh_h * 0.5f32, 0.0f32)
+                    if !std.f32.is_finite(sw) || !std.f32.is_finite(sh_h) || sw <= 0.0f32 || sh_h <= 0.0f32 { continue }
+                    let sw_c = std.num.min(sw, surf_w * 2.0f32)
+                    let sh_c = std.num.min(sh_h, surf_h * 2.0f32)
+                    let cr_c = if std.f32.is_finite(cr) { std.f32.clamp(cr, 0.0f32, std.num.min(sw_c, sh_c) * 0.5f32) } else { 0.0f32 }
+                    let tx = if std.f32.is_finite(sh.transform.x) { sh.transform.x } else { cw * 0.5f32 }
+                    let ty = if std.f32.is_finite(sh.transform.y) { sh.transform.y } else { ch * 0.5f32 }
+                    let left = std.f32.clamp(tx * scale - sw_c * 0.5f32, 0.0f32, surf_w)
+                    let top = std.f32.clamp(ty * scale - sh_c * 0.5f32, 0.0f32, surf_h)
                     let shape_st = v.style(ui.Style {
                         bg: .Some(ui.Color { r: fc.r, g: fc.g, b: fc.b, a: fc.a * sh.opacity }),
-                        radius: cr,
+                        radius: cr_c,
                     })
-                    v.col("shape-pos-${sh.id}", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left, top } }) }) { mut v =>
-                        v.rect("shape-${sh.id}", ui.Box { w: .Fixed { pt: sw }, h: .Fixed { pt: sh_h }, style: shape_st })
+                    let sseg = allocate_unique_media_segment(mut used_shape_segs, sh.id)
+                    v.col("shape-pos-$sseg", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left, top } }) }) { mut v =>
+                        v.rect("shape-$sseg", ui.Box { w: .Fixed { pt: sw_c }, h: .Fixed { pt: sh_c }, style: shape_st })
                     }
                 }
 
-                // Live timed texts (showing typed text, shrink-to-fit font size, and Brand Kit color/font)
+                // Live timed texts active at `preview_tick` (typed text, shrink-to-fit, Brand Kit color/font)
+                let used_text_segs: Map<str, bool> = Map.new()
                 for tt in tpl.timed_texts {
-                    if !tt.visible || tt.opacity <= 0.0f32 { continue }
+                    if !tt.visible || tt.opacity <= 0.0f32 || !active_at_tick(tt.timeline_in, tt.duration, preview_tick) { continue }
                     let (resolved_style, _, _) = zonda.proto.resolve_template_text_variables(vars, tt)
                     let live_text = tt.text.clone()
                     let max_len = 0u32
@@ -700,8 +750,10 @@ pub fn view_template_canvas_preview(
                         live_text = if zonda.doc.is_blank(draft.value) { draft.slot.example_text.clone() } else { draft.value.clone() }
                     }
                     let fit = zonda.doc.fit_template_text(resolved_style.font_size, live_text, max_len)
-                    let pt = std.f32.clamp(fit.font_size() * scale * tt.transform.scale_y, kit.TYPE_TINY_PT, surf_h)
-                    let face = if resolved_style.font_weight >= 600u16 { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+                    let sy = safe_preview_scale(tt.transform.scale_y)
+                    let raw_pt = fit.font_size() * scale * sy
+                    let pt = if std.f32.is_finite(raw_pt) { std.f32.clamp(raw_pt, kit.TYPE_TINY_PT, surf_h) } else { kit.TYPE_TINY_PT }
+                    let face = preview_font_face(resolved_style.font_family, resolved_style.font_weight)
                     let font = ui.Font.sized(pt, face)
                     let text_col = ui.Color {
                         r: resolved_style.color.r,
@@ -710,12 +762,14 @@ pub fn view_template_canvas_preview(
                         a: resolved_style.color.a * tt.opacity,
                     }
                     let box_w = match resolved_style.max_width {
-                        .Some(mw) => std.num.min(mw * scale, surf_w - kit.SPACE_SM),
-                        .None => surf_w - kit.SPACE_LG,
+                        .Some(mw) if std.f32.is_finite(mw) && mw > 0.0f32 => std.num.max(std.num.min(mw * scale, surf_w - kit.SPACE_SM), kit.ROW_TWO_LINES),
+                        _ => std.num.max(surf_w - kit.SPACE_LG, kit.ROW_TWO_LINES),
                     }
-                    let left = std.f32.clamp(tt.transform.x * scale - box_w * 0.5f32, kit.SPACE_XS, std.num.max(surf_w - box_w - kit.SPACE_XS, kit.SPACE_XS))
-                    let top = std.f32.clamp(tt.transform.y * scale - pt * 0.6f32, kit.SPACE_XS, std.num.max(surf_h - pt - kit.SPACE_XS, kit.SPACE_XS))
-                    let seg = zonda_ui.panels.presets.sanitize_key_segment(key_id)
+                    let tx = if std.f32.is_finite(tt.transform.x) { tt.transform.x } else { cw * 0.5f32 }
+                    let ty = if std.f32.is_finite(tt.transform.y) { tt.transform.y } else { ch * 0.5f32 }
+                    let left = std.f32.clamp(tx * scale - box_w * 0.5f32, kit.SPACE_XS, std.num.max(surf_w - box_w - kit.SPACE_XS, kit.SPACE_XS))
+                    let top = std.f32.clamp(ty * scale - pt * 0.6f32, kit.SPACE_XS, std.num.max(surf_h - pt - kit.SPACE_XS, kit.SPACE_XS))
+                    let seg = allocate_unique_media_segment(mut used_text_segs, key_id)
                     let align_mode: ui.Align = match resolved_style.alignment {
                         .Center => .Center,
                         .End | .Right => .End,

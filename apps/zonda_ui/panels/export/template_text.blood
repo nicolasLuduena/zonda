@@ -1,20 +1,59 @@
 /// Export drawer "Example text" detection, deliverable row badges, pre-export note, and warn-once
 /// non-blocking export notice for template-created outputs with skipped text places.
+/// Reads parsed `TemplateSlotsExt` from `desk.template_slots_of(project)` (`ProjectFacts`) so
+/// `view()` performs zero per-frame JSON decoding.
 namespace zonda_ui.panels.export
 
-/// Returns localized labels of still-example Text Template Slots for `deliverable_id`.
-pub fn example_text_labels_for_deliverable(project: zonda.doc.Project, deliverable_id: str, locale: str) -> Vec<str> {
+/// Returns localized labels of still-example Text Template Slots for `deliverable_id` using the
+/// cached `TemplateSlotsExt` on `desk.facts` (no per-frame JSON parsing).
+pub fn example_text_labels_for_deliverable(
+    project: zonda.doc.Project,
+    deliverable_id: str,
+    desk: zonda_ui.Desk,
+) -> Vec<str> {
     let .Some(deliv) = project.deliverables.get_view(deliverable_id) else { return [] }
-    let slots = zonda.doc.example_text_slots_for_composition(project, deliv.composition_id)
+    let ext = desk.template_slots_of(project)
+    let locale = desk.i18n.active_locale_tag()
     let out: Vec<str> = []
-    for slot in slots {
+    for slot in ext.example_text_slots(deliv.composition_id) {
         out.push(slot.label_for_locale(locale))
     }
     out
 }
 
-/// Records the one-time non-blocking warning when starting exports with example text left, and
-/// emits the corresponding status notice via `out`.
+/// Collects unique localized example-text labels across `planned` deliverables.
+priv fn planned_example_text_labels(
+    project: zonda.doc.Project,
+    planned: [(str, ExportProfile)],
+    desk: zonda_ui.Desk,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for (deliv_id, _) in planned {
+        for lbl in example_text_labels_for_deliverable(project, deliv_id, desk) {
+            if !out.contains(lbl) { out.push(lbl.clone()) }
+        }
+    }
+    out
+}
+
+/// Prunes `warned_example_deliverables` for deliverables that no longer have example text after a
+/// project sync, and clears `show_example_text_warning` when no planned deliverable has example text.
+fn sync_example_text_warning_state(mut s: State, project: zonda.doc.Project, desk: zonda_ui.Desk) {
+    let ext = desk.template_slots_of(project)
+    let kept: Set<str> = Set.new()
+    for deliv_id in s.warned_example_deliverables.items_view() {
+        if project.deliverables.get_view(deliv_id) is .Some(d) && !ext.example_text_slots(d.composition_id).is_empty() {
+            let _ = kept.insert(deliv_id.clone())
+        }
+    }
+    s.warned_example_deliverables = move kept
+    let planned = s.effective_planned_exports(project, desk.layout.selection.selected_deliverable_id)
+    if planned_example_text_labels(project, planned.view_of(), desk).is_empty() {
+        s.show_example_text_warning = false
+    }
+}
+
+/// Records the one-time non-blocking warning when starting exports with example text left.
 fn note_example_text_warning_once(
     mut s: State,
     project: zonda.doc.Project,
@@ -22,26 +61,18 @@ fn note_example_text_warning_once(
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
-    let locale = desk.i18n.active_locale_tag()
-    let warn_labels: Vec<str> = []
+    let any_new = false
     for (deliv_id, _) in planned {
-        let labels = example_text_labels_for_deliverable(project, deliv_id, locale)
+        let labels = example_text_labels_for_deliverable(project, deliv_id, desk)
         if labels.is_empty() {
             let _ = s.warned_example_deliverables.remove(deliv_id)
             continue
         }
         if s.warned_example_deliverables.insert(deliv_id.clone()) {
-            for lbl in labels {
-                if !warn_labels.contains(lbl) { warn_labels.push(lbl.clone()) }
-            }
+            any_new = true
         }
     }
-    if !warn_labels.is_empty() {
-        let warn_msg = desk.say_about("export-example-text-warning", "names", std.text.join(warn_labels, ", "))
-        s.example_text_warning = .Some(warn_msg)
-    } else {
-        s.example_text_warning = .None
-    }
+    s.show_example_text_warning = any_new
     out.ask(.Say(""))
 }
 
@@ -56,7 +87,7 @@ fn view_deliverable_title_line(
     desk: zonda_ui.Desk,
 ) {
     let t = desk.theme
-    if example_text_labels_for_deliverable(project, deliv_id, desk.i18n.active_locale_tag()).is_empty() {
+    if example_text_labels_for_deliverable(project, deliv_id, desk).is_empty() {
         zonda_ui.line(mut v, "name", deliv_name, kit.font_ui_medium(), t.text_primary, room)
         return
     }
@@ -70,7 +101,8 @@ fn view_deliverable_title_line(
     }
 }
 
-/// Renders the pre-export example-text note and one-time export warning banner (if active).
+/// Renders the pre-export example-text note or one-time export warning banner (formatted live in
+/// the active locale, and hidden immediately when the planned selection has no example text).
 fn view_example_text_notes(
     mut v: ui.View<Msg>,
     s: State,
@@ -78,31 +110,26 @@ fn view_example_text_notes(
     planned: [(str, ExportProfile)],
     desk: zonda_ui.Desk,
 ) {
-    let t = desk.theme
-    let locale = desk.i18n.active_locale_tag()
-    let example_labels: Vec<str> = []
-    for (deliv_id, _) in planned {
-        for lbl in example_text_labels_for_deliverable(project, deliv_id, locale) {
-            if !example_labels.contains(lbl) { example_labels.push(lbl.clone()) }
-        }
-    }
-    if s.example_text_warning is .Some(warn_msg) {
+    let example_labels = planned_example_text_labels(project, planned, desk)
+    if example_labels.is_empty() { return }
+    let names = std.text.join(example_labels, ", ")
+    if s.show_example_text_warning {
+        let warn_msg = desk.say_about("export-example-text-warning", "names", names)
         zonda_ui.banner(mut v, "export-example-text-warning", .Warning, warn_msg, CONTENT_W, desk, text_msg)
         return
     }
-    if !example_labels.is_empty() {
-        let note = desk.say_about("export-example-text-note", "names", std.text.join(example_labels, ", "))
-        let note_st = v.style(ui.Style {
-            bg: .Some(t.bg_surface_raised),
-            border_w: kit.HAIRLINE_W,
-            border: .Some(t.status_warn),
-            radius: kit.RADIUS_CONTROL,
-            pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS),
-        })
-        v.col("export-example-text-note", ui.Box { w: .Fill, h: .Hug, style: note_st }) { mut v =>
-            probe.name(mut v, "export-example-text-note")
-            v.text_box("export-example-text-note-text", note, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.status_warn) }))
-            probe.name(mut v, "export-example-text-note-text")
-        }
+    let t = desk.theme
+    let note = desk.say_about("export-example-text-note", "names", names)
+    let note_st = v.style(ui.Style {
+        bg: .Some(t.bg_surface_raised),
+        border_w: kit.HAIRLINE_W,
+        border: .Some(t.status_warn),
+        radius: kit.RADIUS_CONTROL,
+        pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS),
+    })
+    v.col("export-example-text-note", ui.Box { w: .Fill, h: .Hug, style: note_st }) { mut v =>
+        probe.name(mut v, "export-example-text-note")
+        v.text_box("export-example-text-note-text", note, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.status_warn) }))
+        probe.name(mut v, "export-example-text-note-text")
     }
 }

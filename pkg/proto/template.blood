@@ -62,6 +62,21 @@ pub struct TemplateApplyPlan {
     pub text_slot_layer_ids: Map<str, str> = Map.new()
 }
 
+/// Resolves a template timed shape's optional Brand Kit fill color variable against `variables`,
+/// returning `(resolved_fill, bound_fill_variable_id)`. Unbound variables clear cleanly so the
+/// template's built-in fill color stays active when no Brand Kit is in use.
+pub fn resolve_template_shape_fill(
+    variables: Map<str, zonda.doc.Variable>,
+    sh: zonda.doc.TimedShapeLayer,
+) -> (zonda.doc.ShapeFill, Option<str>) {
+    if sh.fill_variable is .Some(var_id) {
+        if find_color_variable(variables, var_id) is .Some((matched, color)) {
+            return (.Solid(color), .Some(matched))
+        }
+    }
+    (sh.shape.fill.clone(), .None)
+}
+
 /// Resolves optional Brand Kit font/color variables declared on a template `TimedTextLayer`
 /// against `variables` (applying them where the template allows it and falling back cleanly to
 /// the template's own style when no matching variable is defined).
@@ -250,6 +265,7 @@ pub fn plan_apply_template(
     let slot_generated_clips: Vec<Vec<str>> = []
     for _ in 0u64..media_slot_count { slot_generated_clips.push([]) }
     let clip_id_map: Map<str, Vec<str>> = Map.new()
+    let clip_span_map: Map<str, zonda.time.TimeRange> = Map.new()
 
     let one_rate = try { zonda.time.Rational.new(1, 1)? } catch { te => fail .Doc(.Time(te)) }
     let new_tracks: Vec<zonda.doc.Track> = []
@@ -258,6 +274,9 @@ pub fn plan_apply_template(
         let new_tid = track_id_map.lookup(t.id) ?? "tpl-track"
         let new_clips: Vec<zonda.doc.Clip> = []
         for clip in t.clips {
+            if (try zonda.time.TimeRange.from_start_duration(clip.timeline_in, clip.duration)) is .Ok(sp) {
+                clip_span_map.insert(clip.id.clone(), sp)
+            }
             let remapped_matte: Option<zonda.doc.TrackMatte> = match clip.track_matte {
                 .Some(m) => {
                     let src = track_id_map.lookup(m.source_id) ?? m.source_id.clone()
@@ -380,14 +399,9 @@ pub fn plan_apply_template(
         shape_id_map.insert(sh.id.clone(), new_sid.clone())
         let copy = sh.clone()
         copy.id = new_sid
-        if copy.fill_variable is .Some(var_id) {
-            if find_color_variable(project.variables, var_id) is .Some((matched, color)) {
-                copy.fill_variable = .Some(matched)
-                copy.shape.fill = .Solid(color)
-            } else {
-                copy.fill_variable = .None
-            }
-        }
+        let (resolved_fill, bound_fill) = resolve_template_shape_fill(project.variables, sh)
+        copy.shape.fill = resolved_fill
+        copy.fill_variable = bound_fill
         if copy.stroke_variable is .Some(var_id) {
             if find_color_variable(project.variables, var_id) is .Some((matched, color)) {
                 copy.stroke_variable = .Some(matched)
@@ -547,16 +561,13 @@ pub fn plan_apply_template(
                 motion_ext.set(new_comp_id, .clip(mapped_ids[0]), .Some(im))
                 added_motion = true
             } else if mapped_ids.len() >= 2 {
+                // Anchor every looped sub-clip to the slot's continuous timeline span so enter,
+                // hold (zoom/pan), and leave match the preview without resetting at loop seams.
+                let shared_span = clip_span_map.lookup(orig_cid)
                 for i in 0u64..mapped_ids.len() {
-                    let part = zonda.doc.ItemMotion {
-                        enter: if i == 0 { im.enter } else { .None },
-                        hold: im.hold,
-                        leave: if i + 1 == mapped_ids.len() { im.leave } else { .None },
-                    }
-                    if !part.is_empty() {
-                        motion_ext.set(new_comp_id, .clip(mapped_ids[i]), .Some(part))
-                        added_motion = true
-                    }
+                    motion_ext.set(new_comp_id, .clip(mapped_ids[i]), .Some(im))
+                    motion_ext.set_clip_span(new_comp_id, mapped_ids[i], shared_span)
+                    added_motion = true
                 }
             }
         }
