@@ -443,7 +443,7 @@ test "a GPU that is lost while a photo goes to it says nothing about the photo" 
         let .Some(gpu) = f.gpu else { assert false; return }
         assert f.photos.read.len() == 1
         render.Wgpu.destroy_device(gpu.device)
-        f.fill_photos(0)
+        f.fill_photos(p, view, 0)
         assert f.gpu is .None && f.photos.refused.is_empty() && f.photos.read.is_empty()
         f.close(mut sh)
         sh.close()
@@ -456,7 +456,7 @@ test "the worker leaves what is no longer wanted, and ends with work left" {
         defer { std.sync.Channel.release(move jobs) }
         let photos = std.sync.Channel.new<Photo>(0)
         defer { std.sync.Channel.release(move photos) }
-        for round in [1u64, 1, 2] { let _ = jobs.try_send(.Read { round, project_dir: "/nowhere", media: "m$round", file: "assets/x.png" }) }
+        for round in [1u64, 1, 2] { let _ = jobs.try_send(.Read { round, project_dir: "/nowhere", media: "m$round", file: "assets/x.png", size: .None }) }
         scope {
             let worker = fork { read_photos(jobs, photos) }
             let first = try photos.recv()
@@ -468,7 +468,7 @@ test "the worker leaves what is no longer wanted, and ends with work left" {
         // Closed with work in it: nothing of that is done.
         let late = std.sync.Channel.new<PhotoJob>(0)
         defer { std.sync.Channel.release(move late) }
-        let _ = late.try_send(.Read { round: 3, project_dir: "/nowhere", media: "m", file: "assets/x.png" })
+        let _ = late.try_send(.Read { round: 3, project_dir: "/nowhere", media: "m", file: "assets/x.png", size: .None })
         std.sync.Channel.close(late)
         read_photos(late, photos)
         assert photos.try_recv() is .Err(_)
@@ -521,6 +521,44 @@ test "a photo or video whose file was replaced under the same name is shown as i
             assert render.compare_rgba_images(now, reference.at(dir, p, "both", ms(at), view)?)?.max_channel_delta <= 1
         }
         reference.close()
+        f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "an SVG on a video track is read in the size in which it comes on, and isn't drawn again" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_svg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Logo", "2026-12-26T10:00:00Z")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        let logo = "<svg viewBox=\"0 0 8 4\"><rect width=\"8\" height=\"4\" fill=\"red\"/></svg>"
+        std.sys.write_text(std.path.join(dir, "assets/logo.svg"), logo)?
+        p.media.insert("logo", zonda.doc.SmartMedia { id: "logo", kind: .Image, storage: .CopiedAsset, asset_path: "assets/logo.svg", sha256: zonda.doc.sha256_bytes(logo), size_bytes: logo.len(), width: 8, height: 4, duration: .None })
+        let shown = clip("c", "logo", 0, 500, 0, 1, 1)?
+        shown.transform = zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 10.0f32, scale_y: 10.0f32, rotation_deg: 0.0f32 }
+        add_timed(mut p, "film", 128, 96, 500, [track("v", .Video, [shown])])?
+        p.validate()?
+        let sh = window()
+        // Twice as large as the composition.
+        let view = FilmView.whole(256, 192)
+        let jobs = std.sync.Channel.new<PhotoJob>(0)
+        defer { std.sync.Channel.release(move jobs) }
+        let photos = std.sync.Channel.new<Photo>(0)
+        defer { std.sync.Channel.release(move photos) }
+        let f = Film.open(p, dir, "film", SLOT, .Off, false)?
+        f.expect_photos()
+        f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        assert help(mut f, jobs, photos, 9) == 1
+        assert f.photos.read.len() == 1 && f.photos.read[0].read.image.width == 160 && f.photos.read[0].read.image.height == 80
+        f.fill_photos(p, view, 0)
+        let there = f.renderer.image_texture_handle("logo")
+        f.pump(p, view, mut sh, ui.WindowHost.now_ns(), HZ120)
+        assert f.is_settled() && f.fault() is .None && there is .Some(_) && f.renderer.image_texture_handle("logo") == there
         f.close(mut sh)
         sh.close()
     }

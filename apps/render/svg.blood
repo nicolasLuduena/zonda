@@ -1,0 +1,79 @@
+/// How large an SVG is drawn into its texture: as it shows in the frame, whatever size the file says.
+namespace render
+
+/// Filters work on whole pictures. Those of an SVG have at most so many pixels, unless the file says more itself.
+const MAX_FILTERED_SVG_PIXELS: f64 = 16_777_216.0
+
+/// The next of eight steps between a scale and its double, so that a layer that grows isn't drawn anew for every
+/// frame. Whole numbers up to 16 are steps themselves.
+fn raster_step(scale: f64) -> f64 {
+    if !(scale > 0.0) { return 0.0 }
+    // Beyond that every picture is as large as one can be, and `scale` may be infinite.
+    if scale > 1_000_000.0 { return 1_000_000.0 }
+    let below = std.f64.exp2(std.f64.floor(std.f64.log2(scale)))
+    // Less than a thousandth is what `f32` made of a step.
+    below * std.f64.ceil(scale / below * 8.0 - 0.001) / 8.0
+}
+
+/// How the layers of a frame show one picture: its own size, and the largest scale along each side.
+@derive(Copy)
+priv struct Showing { width: u32 = 0, height: u32 = 0, across: f64 = 0.0, down: f64 = 0.0 }
+
+/// The size for an SVG that layers of `frame` show, on a target that has `view_scale` times the pixels of the canvas
+/// along a side. One texture serves them all. Nothing where no layer shows it.
+fn EvaluatedFrame.svg_size(f: EvaluatedFrame, media_id: str, view_scale: f64, max_dim: u32) -> Option<(u32, u32)> {
+    let seen = Showing {}
+    for l in f.layers { seen.look_at(l, media_id) }
+    // `composite_plan` has them among the layers.
+    for m in f.matte_sources { seen.look_at(m.layer, media_id) }
+    if seen.width == 0 { return .None }
+    .Some((raster_side(seen.width, seen.across * view_scale, max_dim), raster_side(seen.height, seen.down * view_scale, max_dim)))
+}
+
+priv fn Showing.look_at(mut s: Showing, layer: EvaluatedLayer, media_id: str) {
+    match layer {
+        .Image(img) => s.take(img, media_id)
+        .Filtered(fl) => if fl.source is .Some(.Image(img)) { s.take(img, media_id) }
+        .Transition(tr) => {
+            if tr.from is .Some(from) && from.source is .Image(img) { s.take(img, media_id) }
+            if tr.to is .Some(to) && to.source is .Image(img) { s.take(img, media_id) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Showing.take(mut s: Showing, img: EvaluatedImageLayer, media_id: str) {
+    if img.media_id != media_id { return }
+    s.width = img.source_width
+    s.height = img.source_height
+    s.across = std.f64.max(s.across, std.f64.abs(img.transform.scale_x.to_f64()))
+    s.down = std.f64.max(s.down, std.f64.abs(img.transform.scale_y.to_f64()))
+}
+
+/// The same for whoever reads the picture before `render_frame_to_target` draws the frame with its canvas `width` by
+/// `height` pixels large: `read_project_image` takes it, and nothing is drawn twice.
+pub fn EvaluatedFrame.picture_size(f: EvaluatedFrame, media_id: str, width: f64, height: f64) -> Option<(u32, u32)> {
+    f.svg_size(media_id, f.view_scale(width, height), MAX_CANVAS_DIMENSION)
+}
+
+fn EvaluatedFrame.view_scale(f: EvaluatedFrame, width: f64, height: f64) -> f64 {
+    std.f64.max(width / f.canvas_width.to_f64(), height / f.canvas_height.to_f64())
+}
+
+priv fn raster_side(own: u32, scale: f64, max_dim: u32) -> u32 {
+    let most = std.num.min(max_dim, MAX_CANVAS_DIMENSION).to_f64()
+    std.f64.clamp(std.f64.ceil(own.to_f64() * raster_step(scale)), 1.0, most).to_u32()
+}
+
+/// The size in which the filters of an image layer work: that of the file, or for an SVG that of its texture.
+fn CachedTexture.filter_size(t: CachedTexture, img: EvaluatedImageLayer) -> (u32, u32) {
+    if !(t.source is .Some(src) && src.asked is .Some(_)) { return (img.source_width, img.source_height) }
+    let own = img.source_width.to_f64() * img.source_height.to_f64()
+    let by = std.f64.min(1.0, std.f64.sqrt(std.f64.max(MAX_FILTERED_SVG_PIXELS, own) / (t.width.to_f64() * t.height.to_f64())))
+    (std.num.max((t.width.to_f64() * by).to_u32(), 1), std.num.max((t.height.to_f64() * by).to_u32(), 1))
+}
+
+fn draw_svg(bytes: [u8], size: (u32, u32)) -> RgbaImageBuffer fails { RenderError } {
+    let drawn = try { zonda.picture.render_svg(bytes, size.0, size.1)? } catch { e => fail map_picture_error(e) }
+    from_picture_buffer(move drawn)?
+}
