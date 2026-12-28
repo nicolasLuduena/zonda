@@ -12,7 +12,7 @@ fn lt_png(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> fails { zonda.picture.PictureEr
 fn lt_jpeg(c: [u8; 4]) -> Vec<u8> fails { zonda.picture.PictureError } { zonda.picture.encode_jpg_bytes(make_unusable_solid(64, 64, c)?, 90u8)? }
 
 /// Pages `p0`, `p1` and so on. `on` says how many pictures of `side` each has: `m0-0`, `m0-1`, `m1-0`.
-fn lt_project(on: Vec<u64>, side: u32) -> zonda.doc.Project fails { zonda.doc.DocError } {
+fn lt_project(on: Vec<u64>, side: u32, scale: f32 = 1.0) -> zonda.doc.Project fails { zonda.doc.DocError } {
     let p = zonda.doc.Project.new("Live", "2026-12-22T10:00:00Z")?
     let pages: Vec<zonda.doc.Page> = []
     for i in 0..on.len() {
@@ -20,7 +20,7 @@ fn lt_project(on: Vec<u64>, side: u32) -> zonda.doc.Project fails { zonda.doc.Do
         for k in 0..on[i] {
             let id = "m$i-$k"
             p.media.insert(id.clone(), zonda.doc.SmartMedia { id: id.clone(), kind: .Image, storage: .CopiedAsset, asset_path: "assets/$id.png", sha256: zonda.doc.sha256_bytes(std.bytes.of_str(id).view_of()), size_bytes: 100, width: side, height: side })
-            layers.push(zonda.doc.Layer { id: "l$i-$k", name: "Photo", visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D { x: 32.0f32, y: 32.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }, content: .Image { media_id: move id } })
+            layers.push(zonda.doc.Layer { id: "l$i-$k", name: "Photo", visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D { x: 32.0f32, y: 32.0f32, scale_x: scale, scale_y: scale, rotation_deg: 0.0f32 }, content: .Image { media_id: move id } })
         }
         pages.push(zonda.doc.Page { id: "p$i", name: "Page $i", width: 64, height: 64, background: zonda.doc.ColorRgba.from_u8(10u8, 10u8, 10u8, 255u8), layers: move layers })
     }
@@ -71,7 +71,7 @@ fn LiveLab.wish(l: LiveLab) -> Option<(u64, str)> {
 }
 
 fn LiveLab.answer(l: LiveLab, round: u64, id: str) needs { std.sys.Fs } {
-    let picture: Option<render.ReadImage> = try render.read_project_image(l.dir, id, "assets/$id.png")
+    let picture: Option<render.ReadImage> = try render.read_project_image(l.dir, id, "assets/$id.png", .None)
     let _ = l.news.try_send(PictureNews { round, media_id: id.clone(), asset_path: "assets/$id.png", picture: move picture })
 }
 
@@ -251,7 +251,7 @@ test "a page waits for no reader that takes nothing" {
         // Full: it is asked for again later.
         let full = std.sync.Channel.new<PictureJob>(1)
         defer { std.sync.Channel.release(move full) }
-        let _ = full.try_send(.Read { round: 0, project_dir: "", media_id: "", asset_path: "" })
+        let _ = full.try_send(.Read { round: 0, project_dir: "", media_id: "", asset_path: "", size: .None })
         l.app.panels.canvas.pump_live(full, l.news)
         assert l.app.panels.canvas.live.asked.is_empty() && l.app.panels.canvas.awaits_page()
         let _ = full.try_recv()
@@ -365,7 +365,7 @@ test "the reader reads nothing for a round that is over" {
         let l = LiveLab.open("reader", lt_project([1u64], 64)?)?
         defer { LiveLab.close(move l) }
         l.write("m0-0", lt_png(64, 64, LT_RED)?)?
-        for round in [1u64, 2] { let _ = l.jobs.try_send(.Read { round, project_dir: l.dir.clone(), media_id: "m0-0", asset_path: "assets/m0-0.png" }) }
+        for round in [1u64, 2] { let _ = l.jobs.try_send(.Read { round, project_dir: l.dir.clone(), media_id: "m0-0", asset_path: "assets/m0-0.png", size: .None }) }
         scope {
             let reader = fork { read_pictures(l.jobs, l.news) }
             let got = try { l.news.recv()? } catch { std.sync.ChannelClosed { .. } => { assert false; return } }
@@ -430,5 +430,39 @@ test "a GPU of its own that is lost is replaced, and the page isn't given up for
         now.destroy_for_test()
         l.app.panels.canvas.close_live(mut l.sh)
         assert l.app.panels.canvas.live.offscreen is .None
+    }
+}
+
+test "the reader draws an SVG in the size in which its page shows it, and the window doesn't draw it again" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        // Shown twice as large as it is, on this page and on the next one.
+        let l = LiveLab.open("svg", lt_project([1u64, 1], 32, 2.0)?)?
+        defer { LiveLab.close(move l) }
+        for id in ["m0-0", "m1-0"] { l.write(id, std.bytes.of_str("<svg viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" fill=\"red\"/></svg>"))? }
+        l.trade()
+        l.go(0)
+        for _ in 0..2 {
+            // Between them it is told to let go of the one before.
+            let wish: Option<PictureJob> = .None
+            for _ in 0..4 {
+                l.trade()
+                while l.jobs.try_recv() is .Ok(job) { if job is .Read { .. } { wish = .Some(move job) } }
+                if wish is .Some(_) { break }
+                let _ = l.tend()
+            }
+            let .Some(.Read { round, media_id, asset_path, size, .. }) = move wish else { assert false; return }
+            assert size == .Some((64u32, 64u32))
+            let picture: Option<render.ReadImage> = try render.read_project_image(l.dir, media_id, asset_path, size)
+            assert picture is .Some(read) && read.image.width == 64
+            let _ = l.news.try_send(PictureNews { round, media_id: media_id.clone(), asset_path, picture: move picture })
+            l.trade()
+            l.app.panels.canvas.live.take_pictures(l.sh)
+            let there = l.texture(media_id)
+            if media_id == "m1-0" { l.go(1) } else { let _ = l.tend() }
+            assert l.app.panels.canvas.live.on && there != 0 && l.texture(media_id) == there
+        }
     }
 }

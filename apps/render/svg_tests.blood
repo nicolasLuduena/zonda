@@ -131,3 +131,54 @@ test "an SVG that is too large, or changes during an export, is dealt with" {
         gpu.close()
     }
 }
+
+test "an SVG that is read ahead comes in the size in which its frame shows it, and isn't drawn again" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("render_svg_ahead")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        std.sys.write_text(std.path.join(dir, "assets/logo.svg"), TWO)?
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        for is_filtered in [false, true] {
+            let layer: EvaluatedLayer = if is_filtered { .Filtered(EvaluatedFilteredLayer { source: .Some(.Image(svg_image(10.0, 48.0))), filters: [same_filter()] }) } else { .Image(svg_image(10.0, 48.0)) }
+            let frame = svg_frame(96, [move layer])
+            for side in [96u32, 192] {
+                let size = frame.picture_size("logo", side.to_f64(), side.to_f64())
+                assert size == .Some((80 * side / 96, 40 * side / 96)) && frame.picture_size("other", 96.0, 96.0) is .None
+                let up = ImageUpload { read: read_project_image(dir, "logo", "assets/logo.svg", size)? }
+                assert r.upload_image_part(gpu.queue(), mut up, std.u64.MAX)?
+                let there = r.image_texture_handle("logo")
+                let target = r.create_render_target(gpu.queue(), side, side, FORMAT_BGRA8_UNORM)?
+                r.render_frame_to_target(gpu.queue(), target, dir, frame, ViewportDrawParams.full_target(side, side, FORMAT_BGRA8_UNORM, true), .None)?
+                assert there is .Some(_) && r.image_texture_handle("logo") == there
+                target.close()
+            }
+        }
+        r.release_gpu()
+        gpu.close()
+    }
+}
+
+test "an export fails when an SVG can't be drawn in another size, instead of showing the last one" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("render_svg_export")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        let path = std.path.join(dir, "assets/logo.svg")
+        std.sys.write_text(path, TWO)?
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.for_export()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        assert is_sharp(gpu.render_frame_rgba(mut r, dir, svg_frame(64, [.Image(svg_image(2.0, 32.0))]))?, 2)
+        // It can't be read any more, though nothing says that the file is another one.
+        std.sys.write_text(path, "<svg><script/></svg>")?
+        r.gpu.first_stamps.insert(path.clone(), FileStamp.read(path))
+        assert (try gpu.render_frame_rgba(mut r, dir, svg_frame(64, [.Image(svg_image(4.0, 32.0))]))) is .Err(.ImageDecode { .. })
+        r.release_gpu()
+        gpu.close()
+    }
+}

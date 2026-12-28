@@ -20,7 +20,8 @@ priv const GPUS_LOST: u64 = 3
 
 /// The channels outlive a project: `round` is a later one for every project and every state of it.
 pub enum PictureJob {
-    Read { round: u64, project_dir: str, media_id: str, asset_path: str }
+    /// An SVG is drawn in this `size`.
+    Read { round: u64, project_dir: str, media_id: str, asset_path: str, size: Option<(u32, u32)> }
     /// Lets go of one that is on the GPU. Freeing 48 MB of pixels takes half a refresh.
     Free(render.ReadImage)
 }
@@ -38,9 +39,9 @@ pub fn read_pictures(jobs: std.sync.Channel<PictureJob>, news: std.sync.Channel<
         if jobs.is_closed() { return }
         for one in waiting { if one is .Read { round, .. } { newest = std.num.max(newest, round) } }
         let .Ok(job) = try waiting.remove(0) else { continue }
-        let .Read { round, project_dir, media_id, asset_path } = move job else { continue }
+        let .Read { round, project_dir, media_id, asset_path, size } = move job else { continue }
         if round < newest { continue }
-        let picture: Option<render.ReadImage> = try { Option.Some(render.read_project_image(project_dir, media_id, asset_path)?) } catch { _ => .None }
+        let picture: Option<render.ReadImage> = try { Option.Some(render.read_project_image(project_dir, media_id, asset_path, size)?) } catch { _ => .None }
         if news.try_send(PictureNews { round, media_id, asset_path, picture: move picture }) is .Err(_) { return }
     }
 }
@@ -57,8 +58,8 @@ priv struct LiveState { deliverable_id: Option<str>, composition_id: str, page_i
 
 priv fn LiveState.is_page(a: LiveState, b: LiveState) -> bool { a.deliverable_id == b.deliverable_id && a.composition_id == b.composition_id && a.page_id == b.page_id }
 
-/// A picture of the open page (`own`), or of one beside it.
-struct NearPicture { media_id: str, asset_path: str, bytes: u64, own: bool }
+/// A picture of the open page (`own`), or of one beside it. `size` is the one in which its page shows an SVG.
+struct NearPicture { media_id: str, asset_path: str, bytes: u64, own: bool, size: Option<(u32, u32)> }
 
 /// The GPU that is drawn with: the window's, or one of its own where that can't be had.
 @derive(Copy)
@@ -163,9 +164,16 @@ priv fn LivePage.is_near(l: LivePage, key: str, own: bool) -> bool {
     false
 }
 
-priv fn near_picture(img: zonda.doc.EvaluatedImageLayer, own: bool) -> NearPicture {
-    let (w, h) = (std.num.min(img.source_width, 65_536u32).to_u64(), std.num.min(img.source_height, 65_536u32).to_u64())
-    NearPicture { media_id: img.media_id.clone(), asset_path: img.asset_path.clone(), bytes: w * h * 4, own }
+/// The pictures of a page. `LivePage.render` draws it as large as its output.
+priv fn near_pictures(scene: zonda.doc.EvaluatedScene, own: bool) -> Vec<NearPicture> {
+    let near: Vec<NearPicture> = []
+    let frame = render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(scene))
+    for img in pictures_of(scene) {
+        let (w, h) = (std.num.min(img.source_width, 65_536u32).to_u64(), std.num.min(img.source_height, 65_536u32).to_u64())
+        let size = frame.picture_size(img.media_id, scene.output_width.to_f64(), scene.output_height.to_f64())
+        near.push(NearPicture { media_id: img.media_id.clone(), asset_path: img.asset_path.clone(), bytes: w * h * 4, own, size })
+    }
+    near
 }
 
 /// Whether a picture of a page beside of so many bytes has its place next to the others: `own` and `ahead` say what those take.
@@ -256,7 +264,7 @@ pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: s
             if p.own != own || s.live.asked.contains(key) || !s.live.lacks(p.media_id, p.asset_path) { continue }
             if s.live.came.any(|up| picture_key(up.read.media_id, up.read.asset_path) == key) { continue }
             if s.live.asked.len() >= (if own { PICTURES_ASKED } else { 1 }) { return }
-            match jobs.try_send(.Read { round: s.live.round, project_dir: s.live.project_dir.clone(), media_id: p.media_id.clone(), asset_path: p.asset_path.clone() }) {
+            match jobs.try_send(.Read { round: s.live.round, project_dir: s.live.project_dir.clone(), media_id: p.media_id.clone(), asset_path: p.asset_path.clone(), size: p.size }) {
                 .Ok(()) => { let _ = s.live.asked.insert(key) }
                 .Err(.Full { .. }) => return
                 .Err(.Closed { .. }) => { s.live.has_reader = false; s.live.asked = Set.new(); return }
@@ -272,7 +280,7 @@ priv fn LivePage.look_around(mut l: LivePage, now: LiveState, active: ActiveStat
     let is_new = l.near_for != .Some(now.clone())
     if !is_new && (l.knows_beside || !l.has_reader || l.state != .Some(now.clone()) && l.refused != .Some(now.clone())) { return }
     let before = std.mem.replace(mut l.near, [])
-    for img in pictures_of(active.scene) { l.add_near(near_picture(img, true)) }
+    for p in move near_pictures(active.scene, true) { l.add_near(p) }
     if is_new {
         // A file may be another one since.
         if l.near_for is .Some(was) && (was.revision != now.revision || was.loaded != now.loaded) { l.start_over() }
@@ -280,7 +288,7 @@ priv fn LivePage.look_around(mut l: LivePage, now: LiveState, active: ActiveStat
         l.settled = Set.new()
         l.near_for = .Some(now.clone())
     } else {
-        for scene in scenes_beside(active, desk) { for img in pictures_of(scene) { l.add_near(near_picture(img, false)) } }
+        for scene in scenes_beside(active, desk) { for p in move near_pictures(scene, false) { l.add_near(p) } }
     }
     l.knows_beside = !is_new
     l.stale = Set.new()
@@ -362,7 +370,7 @@ priv fn State.note_drawn(mut s: State, desk: zonda_ui.Desk, project: zonda.doc.P
 }
 
 /// Brings the pictures that came to the GPU: all that the open page waits for, or else a part of another one.
-priv fn LivePage.take_pictures(mut l: LivePage, sh: ui.Window) needs { ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+fn LivePage.take_pictures(mut l: LivePage, sh: ui.Window) needs { ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
     // Those that no page here needs any more only make room.
     let kept: Vec<render.ImageUpload> = []
     for up in move std.mem.replace(mut l.came, []) {

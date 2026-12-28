@@ -15,28 +15,48 @@ fn raster_step(scale: f64) -> f64 {
     below * std.f64.ceil(scale / below * 8.0 - 0.001) / 8.0
 }
 
-/// The size for an SVG that `layer` shows, and maybe other layers of `frame`, on a target that has `view_scale` times
-/// the pixels of the canvas along a side. One texture serves them all.
-fn EvaluatedFrame.svg_size(f: EvaluatedFrame, layer: EvaluatedImageLayer, view_scale: f64, max_dim: u32) -> (u32, u32) {
-    let scale = [0.0f64, 0.0]
+/// How the layers of a frame show one picture: its own size, and the largest scale along each side.
+@derive(Copy)
+priv struct Showing { width: u32 = 0, height: u32 = 0, across: f64 = 0.0, down: f64 = 0.0 }
+
+/// The size for an SVG that layers of `frame` show, on a target that has `view_scale` times the pixels of the canvas
+/// along a side. One texture serves them all. Nothing where no layer shows it.
+fn EvaluatedFrame.svg_size(f: EvaluatedFrame, media_id: str, view_scale: f64, max_dim: u32) -> Option<(u32, u32)> {
+    let seen = Showing {}
     for l in f.layers {
         match l {
-            .Image(img) => widen(mut scale, img, layer.media_id)
-            .Filtered(fl) => if fl.source is .Some(.Image(img)) { widen(mut scale, img, layer.media_id) }
+            .Image(img) => seen.take(img, media_id)
+            .Filtered(fl) => if fl.source is .Some(.Image(img)) { seen.take(img, media_id) }
             .Transition(tr) => {
-                if tr.from is .Some(from) && from.source is .Image(img) { widen(mut scale, img, layer.media_id) }
-                if tr.to is .Some(to) && to.source is .Image(img) { widen(mut scale, img, layer.media_id) }
+                if tr.from is .Some(from) && from.source is .Image(img) { seen.take(img, media_id) }
+                if tr.to is .Some(to) && to.source is .Image(img) { seen.take(img, media_id) }
             }
             _ => {}
         }
     }
-    (raster_side(layer.source_width, scale[0] * view_scale, max_dim), raster_side(layer.source_height, scale[1] * view_scale, max_dim))
+    if seen.width == 0 { return .None }
+    .Some((raster_side(seen.width, seen.across * view_scale, max_dim), raster_side(seen.height, seen.down * view_scale, max_dim)))
 }
 
-priv fn widen(mut scale: [f64; 2], img: EvaluatedImageLayer, media_id: str) {
+priv fn Showing.take(mut s: Showing, img: EvaluatedImageLayer, media_id: str) {
     if img.media_id != media_id { return }
-    scale[0] = std.f64.max(scale[0], std.f64.abs(img.transform.scale_x.to_f64()))
-    scale[1] = std.f64.max(scale[1], std.f64.abs(img.transform.scale_y.to_f64()))
+    s.width = img.source_width
+    s.height = img.source_height
+    s.across = std.f64.max(s.across, std.f64.abs(img.transform.scale_x.to_f64()))
+    s.down = std.f64.max(s.down, std.f64.abs(img.transform.scale_y.to_f64()))
+}
+
+/// The same for whoever reads the picture before `render_frame_to_target` draws the frame with its canvas `width` by
+/// `height` pixels large: `read_project_image` takes it, and nothing is drawn twice.
+pub fn EvaluatedFrame.picture_size(f: EvaluatedFrame, media_id: str, width: f64, height: f64) -> Option<(u32, u32)> {
+    let scale = f.view_scale(width, height)
+    if !f.needs_compositing() { return f.svg_size(media_id, scale, MAX_CANVAS_DIMENSION) }
+    let plan = try { composite_plan(f)? } catch { _ => return .None }
+    plan.frame.svg_size(media_id, scale, MAX_CANVAS_DIMENSION)
+}
+
+fn EvaluatedFrame.view_scale(f: EvaluatedFrame, width: f64, height: f64) -> f64 {
+    std.f64.max(width / f.canvas_width.to_f64(), height / f.canvas_height.to_f64())
 }
 
 priv fn raster_side(own: u32, scale: f64, max_dim: u32) -> u32 {
