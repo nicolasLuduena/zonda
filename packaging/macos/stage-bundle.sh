@@ -454,9 +454,9 @@ ARCHIVE_EXTRA=(LICENSE THIRD-PARTY-NOTICES.md)
 for lic in "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt; do
   [[ -f "${lic}" ]] && cp -f "${lic}" "${DOC_DIR}/$(basename "${lic}")"
 done
-cp -f "${REPO_ROOT}/packaging/library/LICENSE-CC0-1.0.txt" "${DOC_DIR}/LICENSE-CC0-1.0.txt"
 python3 "${REPO_ROOT}/packaging/starter_library.py" stage "${APP_DIR}/Contents/Resources/library" \
   || die "the starter library can't be staged"
+cp -f "${APP_DIR}/Contents/Resources/library/LICENSE-CC0-1.0.txt" "${DOC_DIR}/LICENSE-CC0-1.0.txt"
 if [[ -n "${FFMPEG_LICENSE}" ]]; then
   [[ -f "${FFMPEG_LICENSE}" ]] || die "FFmpeg license file not found: ${FFMPEG_LICENSE}"
   grep -qi 'GNU LESSER GENERAL PUBLIC LICENSE' "${FFMPEG_LICENSE}" \

@@ -27,6 +27,7 @@ CC0_SHA256 = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
 MAX_BYTES = 10_000_000
 # What `LIBRARY_LICENCES` in pkg/doc/library.blood accepts.
 LICENCES = ("CC0-1.0", "Public domain")
+KINDS = ("photo", "sticker", "clip", "sound")
 FIELDS = ("id", "title", "author", "source_page", "licence", "licence_page", "date_checked")
 
 
@@ -34,17 +35,59 @@ class StarterLibraryError(Exception):
     """The set can't be shipped."""
 
 
+def ordinary_file(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file()
+
+
+def is_positive_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def read_items(folder: Path) -> list[dict[str, Any]]:
+    """Read and validate the schema shape of `folder/index.json` without following symlinks."""
+    index = folder / INDEX
+    if folder.is_symlink() or not folder.is_dir() or not ordinary_file(index):
+        raise StarterLibraryError(f"{index} can't be read: not an ordinary file in an ordinary folder")
     try:
-        items = json.loads((folder / INDEX).read_text(encoding="utf-8"))["items"]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise StarterLibraryError(f"{folder / INDEX} can't be read: {exc}") from exc
+        data = json.loads(index.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise StarterLibraryError(f"{index} can't be read: {exc}") from exc
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise StarterLibraryError(f"{index} must have integer `schema_version` == 1")
+    items = data.get("items")
     if not isinstance(items, list) or not items:
-        raise StarterLibraryError(f"{folder / INDEX} has no items")
+        raise StarterLibraryError(f"{index} has no items")
+    seen_ids: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise StarterLibraryError(f"{index} has an item that is not an object")
+        raw_id = item.get("id")
+        name = raw_id if isinstance(raw_id, str) and raw_id.strip() else "?"
+        for field in FIELDS:
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                raise StarterLibraryError(f"{name}: `{field}` is missing")
+        if item["id"] in seen_ids:
+            raise StarterLibraryError(f"{name}: duplicate item `id`")
+        seen_ids.add(item["id"])
+        kind = item.get("kind")
+        if not isinstance(kind, str) or kind not in KINDS:
+            raise StarterLibraryError(f"{name}: `kind` {kind!r} is not accepted")
+        if "file" not in item:
+            raise StarterLibraryError(f"{name}: `file` is missing")
+        for part in ("file", "thumbnail", "preview"):
+            if part not in item or (part != "file" and item[part] is None):
+                continue
+            media = item[part]
+            if not isinstance(media, dict):
+                raise StarterLibraryError(f"{name}: `{part}` must be an object")
+            if not isinstance(media.get("sha256"), str):
+                raise StarterLibraryError(f"{name}: `{part}.sha256` must be a string")
+            if not is_positive_int(media.get("size_bytes")):
+                raise StarterLibraryError(f"{name}: `{part}.size_bytes` must be a positive integer")
     return items
 
 
@@ -60,30 +103,32 @@ def check(folder: Path, notices: Path | None = None) -> list[dict[str, Any]]:
     items = read_items(folder)
     expected = {INDEX, CC0_TEXT}
     for item in items:
-        name = item.get("id", "?")
-        for field in FIELDS:
-            if not isinstance(item.get(field), str) or not item[field].strip():
-                raise StarterLibraryError(f"{name}: `{field}` is missing")
+        name = item["id"]
         if item["licence"] not in LICENCES:
             raise StarterLibraryError(f"{name}: the licence {item['licence']!r} is not accepted")
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", item["date_checked"]):
             raise StarterLibraryError(f"{name}: `date_checked` is not a date")
         for part in ("file", "thumbnail", "preview"):
-            if part not in item:
+            if part not in item or (part != "file" and item[part] is None):
                 continue
             digest, size = item[part]["sha256"], item[part]["size_bytes"]
             path = folder / digest
-            if not re.fullmatch(r"[0-9a-f]{64}", digest) or path.is_symlink() or not path.is_file():
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or not ordinary_file(path):
                 raise StarterLibraryError(f"{name}: its {part} {digest} is missing")
-            if path.stat().st_size != size or sha256(path) != digest:
+            if path.lstat().st_size != size or sha256(path) != digest:
                 raise StarterLibraryError(f"{name}: its {part} {digest} is damaged")
             expected.add(digest)
-    if not (folder / CC0_TEXT).is_file() or sha256(folder / CC0_TEXT) != CC0_SHA256:
+    cc0_path = folder / CC0_TEXT
+    if not ordinary_file(cc0_path) or sha256(cc0_path) != CC0_SHA256:
         raise StarterLibraryError(f"{CC0_TEXT} is missing or not the text of CC0 1.0")
-    found = {p.name for p in folder.iterdir()}
+    entries = list(folder.iterdir())
+    for entry in entries:
+        if not ordinary_file(entry):
+            raise StarterLibraryError(f"{entry.name} is not an ordinary file")
+    found = {p.name for p in entries}
     if found != expected:
         raise StarterLibraryError(f"files that no item has: {', '.join(sorted(found - expected))}")
-    total = sum(p.stat().st_size for p in folder.iterdir())
+    total = sum(p.lstat().st_size for p in entries)
     if total >= MAX_BYTES:
         raise StarterLibraryError(f"it has {total} bytes, and must have fewer than {MAX_BYTES}")
     if notices is not None:
@@ -97,12 +142,16 @@ def check(folder: Path, notices: Path | None = None) -> list[dict[str, Any]]:
 def stage(dest: Path) -> None:
     """Copy the set to `dest`, which must not be there yet, and check the copy."""
     items = check(SOURCE, NOTICES)
+    if dest.exists() or dest.is_symlink():
+        raise StarterLibraryError(f"{dest} already exists")
     dest.mkdir(parents=True)
     for path in sorted(SOURCE.iterdir()):
-        shutil.copyfile(path, dest / path.name)
+        if not ordinary_file(path):
+            raise StarterLibraryError(f"{path} is not an ordinary file")
+        shutil.copyfile(path, dest / path.name, follow_symlinks=False)
         (dest / path.name).chmod(0o644)
     check(dest)
-    total = sum(p.stat().st_size for p in dest.iterdir())
+    total = sum(p.lstat().st_size for p in dest.iterdir())
     print(f"Staged the starter library: {len(items)} items, {total} bytes")
 
 

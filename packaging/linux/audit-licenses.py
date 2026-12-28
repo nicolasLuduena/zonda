@@ -430,11 +430,19 @@ def inspect_fonts(repo_root: pathlib.Path) -> list[dict[str, str]]:
 
 def inspect_starter_library(repo_root: pathlib.Path) -> list[dict[str, str]]:
     index = repo_root / "packaging" / "library" / "index.json"
-    if not index.is_file():
-        return []
+    if index.is_symlink() or not index.is_file():
+        raise AuditError(f"missing or non-regular starter library index: {index}")
     fields = ("id", "title", "kind", "author", "source_page", "licence", "licence_page", "date_checked")
-    items = json.loads(index.read_text(encoding="utf-8"))["items"]
-    return [{**{f: item[f] for f in fields}, "sha256": item["file"]["sha256"]} for item in items]
+    try:
+        data = json.loads(index.read_text(encoding="utf-8"))
+        items = data["items"]
+        if not isinstance(items, list) or not items:
+            raise AuditError(f"starter library index has no items: {index}")
+        return [{**{f: item[f] for f in fields}, "sha256": item["file"]["sha256"]} for item in items]
+    except AuditError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        raise AuditError(f"failed to parse starter library index {index}: {exc}") from exc
 
 
 def inspect_vendored_packages(repo_root: pathlib.Path) -> dict[str, Any]:

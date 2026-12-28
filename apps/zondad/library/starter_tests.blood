@@ -6,9 +6,9 @@ namespace zondad
 const NO_NETWORK: str = "http://127.0.0.1:9"
 
 /// A new computer with an app that has the set in `folder`.
-priv fn starter_facts(root: str, folder: str = "packaging/library") -> Facts {
+priv fn starter_facts(root: str, folder: str = "packaging/library") -> Facts needs { std.sys.Fs } {
     let facts = lib_facts(root)
-    facts.starter_library = .Some(folder.clone())
+    facts.starter_library = .Some(StarterFolder { dir: folder.clone(), app: std.sys.Fs.resolve(folder) ?? "" })
     facts
 }
 
@@ -200,8 +200,111 @@ test "the starter set is found beside an installed program, and not beside one t
             std.sys.Fs.make_dir_all(folder)?
             assert starter_library_folder(program) is .None
             std.sys.write_text(std.path.join(folder, "index.json"), "{}")?
-            assert starter_library_folder(program) == .Some(folder)
+            assert starter_library_folder(program) is .Some(found) && found.dir == folder
         }
         assert starter_library_folder("") is .None && starter_library_folder(std.path.join(root, "gone/zondad")) is .None
+    }
+}
+
+test "on Windows, where a program's own path starts with \\\\?\\, the starter set's path has no slash" {
+    let places = starter_library_places(.Windows, "\\\\?\\C:\\Program Files\\Zonda\\bin\\zondad.exe")
+    assert places[0].dir == "\\\\?\\C:\\Program Files\\Zonda\\share\\zonda-ui\\library"
+    assert places[1].dir == "\\\\?\\C:\\Program Files\\Zonda\\Resources\\library"
+    assert places[0].app == "\\\\?\\C:\\Program Files\\Zonda"
+    assert starter_library_places(.Posix, "/Applications/Zonda.app/Contents/MacOS/zondad")[1].dir == "/Applications/Zonda.app/Contents/Resources/library"
+    assert starter_library_places(.Posix, "zondad").is_empty()
+}
+
+test "a starter set that is a link, has a link for its list, or leads out of the app is not used" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_starter_links_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let index = std.sys.Fs.read("packaging/library/index.json")?
+        let elsewhere = std.path.join(root, "elsewhere/zonda-ui/library")
+        std.sys.Fs.make_dir_all(elsewhere)?
+        std.sys.Fs.write(std.path.join(elsewhere, "index.json"), index)?
+        for (name, is_used) in [("plain", true), ("folder", false), ("list", false), ("parent", false)] {
+            let app = std.path.join(root, name)
+            let program = std.path.join(app, "bin/zondad")
+            let dir = std.path.join(app, "share/zonda-ui/library")
+            std.sys.Fs.make_dir_all(std.path.join(app, "bin"))?
+            std.sys.write_text(program, "")?
+            if name == "parent" {
+                std.sys.Fs.symlink(std.path.join(root, "elsewhere"), std.path.join(app, "share"))?
+            } else if name == "folder" {
+                // Also a link that stays in the app.
+                std.sys.Fs.make_dir_all(std.path.join(app, "share/zonda-ui/real"))?
+                std.sys.Fs.write(std.path.join(app, "share/zonda-ui/real/index.json"), index)?
+                std.sys.Fs.symlink(std.path.join(app, "share/zonda-ui/real"), dir)?
+            } else {
+                std.sys.Fs.make_dir_all(dir)?
+                if name == "list" { std.sys.Fs.symlink(std.path.join(elsewhere, "index.json"), std.path.join(dir, "index.json"))? }
+                else { std.sys.Fs.write(std.path.join(dir, "index.json"), index)? }
+            }
+            let facts = lib_facts(root)
+            facts.starter_library = starter_library_folder(program)
+            assert StarterLibrary.open(facts).index.items.is_empty() == !is_used
+        }
+    }
+}
+
+test "a starter file is answered only as what it is, whatever a list calls it" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_starter_kinds_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let coin = starter_item("coin")?
+        // A sticker whose thumbnail is the bytes of a sound, under the right hash.
+        let odd = starter_item("red-heart")?
+        odd.id = "odd"
+        odd.file.sha256 = "e".repeat(64)
+        odd.thumbnail = .Some(zonda.doc.LibraryMediaFile { width: 10u32, height: 10u32, ..coin.file.clone() })
+        let lists = (zonda.doc.LibraryIndex { items: [odd.clone()] }).to_json_str()?
+
+        // The host says so, and the sound came with the app.
+        std.sys.write_text(std.path.join(srv.serve_dir, "index.json"), lists)?
+        let hosted = handle_library_thumbnail(item_request("odd").view_of(), starter_facts(root), policy, || false, LIBRARY_THUMB_CACHE_MAX_BYTES, .Some(srv.base_url.clone()))
+        assert hosted.status != 200u16 && !hosted.body.contains("packaging/library")
+
+        // Somebody changed the set that came with the app.
+        let folder = std.path.join(root, "library")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(std.path.join(folder, "index.json"), lists)?
+        std.sys.Fs.write(std.path.join(folder, coin.file.sha256), std.sys.Fs.read("packaging/library/${coin.file.sha256}")?)?
+        let facts = starter_facts(root, folder)
+        let list = handle_library_index(facts, policy, || false)
+        assert list.body.contains("\"odd\"") && list.body.contains("\"cached_thumbs\":{}")
+        assert handle_library_thumbnail(item_request("odd").view_of(), facts, policy, || false, LIBRARY_THUMB_CACHE_MAX_BYTES, .Some(NO_NETWORK)).status == 503u16
+    }
+}
+
+test "online, a starter picture is shown from the app, or from the cache when the app's is damaged" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_starter_thumbs_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let folder = std.path.join(root, "library")
+        std.sys.Fs.make_dir_all(folder)?
+        let items = [starter_item("red-heart")?, starter_item("gold-star")?]
+        std.sys.write_text(std.path.join(folder, "index.json"), (zonda.doc.LibraryIndex { items: [items[0].clone(), items[1].clone()] }).to_json_str()?)?
+        let facts = starter_facts(root, folder)
+        let cache = resolve_library_cache_dir(facts).ok() ?? fail Failure { message: "no cache dir" }
+        for (i, is_damaged) in [(0u64, false), (1, true)] {
+            let .Some(thumbnail) = items[i].thumbnail else { fail Failure { message: "no thumbnail" } }
+            let bytes = std.sys.Fs.read("packaging/library/${thumbnail.sha256}")?
+            let _ = store_library_file(cache, .Thumbs, thumbnail.sha256, bytes.view_of(), LIBRARY_THUMB_CACHE_MAX_BYTES).ok() ?? fail Failure { message: "not stored" }
+            if is_damaged { bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 1u8 }
+            std.sys.Fs.write(std.path.join(folder, thumbnail.sha256), bytes)?
+        }
+        let list = handle_library_index(facts, policy, || false, .Some(NO_NETWORK))
+        let .Some(heart) = items[0].thumbnail else { return }
+        let .Some(star) = items[1].thumbnail else { return }
+        assert list.body.contains("\"${heart.sha256}\":\"$folder/${heart.sha256}\"")
+        assert list.body.contains("/thumbs/${star.sha256}.img\"") && !list.body.contains("$folder/${star.sha256}")
     }
 }

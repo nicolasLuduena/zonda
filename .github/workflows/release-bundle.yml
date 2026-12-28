@@ -321,7 +321,43 @@ jobs:
           done
 
           check="$(mktemp -d)"
-          zstd -dc "$tarball" | tar -xf - -C "$check" share/zonda-ui/library
+          trap 'rm -rf "$check"' EXIT
+          python3 - "$tarball" "$check" <<'PY'
+          import io, shutil, subprocess, sys, tarfile
+          from pathlib import Path
+
+          tarball, dest = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
+          res = subprocess.run(["zstd", "-dc", str(tarball)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+          if res.returncode != 0:
+              sys.exit(f"zstd -dc failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+          prefix = "share/zonda-ui/library"
+          with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:") as tf:
+              for m in tf.getmembers():
+                  rel = m.name.replace("\\", "/")
+                  while rel.startswith("./"):
+                      rel = rel[2:]
+                  rel = rel.rstrip("/")
+                  if rel != prefix and not rel.startswith(prefix + "/"):
+                      continue
+                  if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
+                      sys.exit(f"refusing non-regular tar member: {m.name!r}")
+                  if rel.startswith("/"):
+                      sys.exit(f"refusing absolute tar member path: {m.name!r}")
+                  parts = rel.split("/")
+                  if any(p in ("", ".", "..") for p in parts):
+                      sys.exit(f"refusing invalid tar member path: {m.name!r}")
+                  target = (dest / Path(*parts)).resolve()
+                  target.relative_to(dest)
+                  if m.isdir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      src = tf.extractfile(m)
+                      if src is None:
+                          sys.exit(f"failed to read tar member: {m.name!r}")
+                      with src, target.open("wb") as out:
+                          shutil.copyfileobj(src, out)
+          PY
           python3 packaging/starter_library.py check "$check/share/zonda-ui/library"
 
           # Verify AppImage starts with ELF magic (\x7fELF).

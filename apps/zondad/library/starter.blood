@@ -6,6 +6,12 @@ namespace zondad
 /// The folder, seen from the one that the programs are in: on Linux and Windows, and in a macOS app.
 const STARTER_LIBRARY_PLACES: [str; 2] = ["share/zonda-ui/library", "Resources/library"]
 
+/// A folder that the set may be in, and the folder of the installed app, which it must not lead out of.
+pub struct StarterFolder {
+    dir: str
+    app: str
+}
+
 /// What came with the app. Its list is empty when nothing did.
 struct StarterLibrary {
     /// Canonical, or `""` when there is none.
@@ -13,38 +19,71 @@ struct StarterLibrary {
     index: zonda.doc.LibraryIndex = zonda.doc.LibraryIndex {},
 }
 
+/// Where the set may be for the program at `program`, which is canonical. On Windows that starts with `\\?\`, and then only
+/// `\` separates folders.
+fn starter_library_places(flavor: std.path.PathFlavor, program: str) -> Vec<StarterFolder> {
+    let out: Vec<StarterFolder> = []
+    let bin = std.path.parent_in(flavor, program) ?? return out
+    let app = std.path.parent_in(flavor, bin) ?? return out
+    for place in STARTER_LIBRARY_PLACES {
+        let dir = app.clone()
+        for part in place.split("/") { dir = std.path.join_in(flavor, dir, part) }
+        out.push(StarterFolder { dir, app: app.clone() })
+    }
+    out
+}
+
 /// Where the files that came with `program`, this program's own file, are. `None` when it was not installed with any,
 /// like one that was only built.
-pub fn starter_library_folder(program: str) -> Option<str> needs { std.sys.Fs } {
+pub fn starter_library_folder(program: str) -> Option<StarterFolder> needs { std.sys.Fs } {
     if program == "" { return .None }
     let flavor = std.path.host_flavor()
     let real = std.sys.Fs.resolve(program) ?? return .None
-    let bin = std.path.parent_in(flavor, real) ?? return .None
-    let root = std.path.parent_in(flavor, bin) ?? return .None
-    for place in STARTER_LIBRARY_PLACES {
-        let dir = std.path.join(root, place)
-        if std.sys.Fs.exists(std.path.join(dir, LIBRARY_INDEX_FILE)) ?? false { return .Some(dir) }
+    for place in starter_library_places(flavor, real) {
+        let dir = std.sys.Fs.lstat(place.dir) ?? continue
+        if !(dir.kind is .Dir) { continue }
+        let index = std.sys.Fs.lstat(std.path.join_in(flavor, place.dir, LIBRARY_INDEX_FILE)) ?? continue
+        if index.kind is .File { return .Some(place.clone()) }
     }
     .None
 }
 
+/// Nothing when the folder or its list is a link, or it is outside the app.
 fn StarterLibrary.open(facts: Facts) -> StarterLibrary needs { std.sys.Fs } {
     let none = StarterLibrary {}
-    let .Some(folder) = facts.starter_library else { return none }
-    let dir = std.sys.Fs.resolve(folder) ?? return none
+    let .Some(place) = facts.starter_library else { return none }
+    let there = std.sys.Fs.lstat(place.dir) ?? return none
+    if !(there.kind is .Dir) { return none }
+    let dir = std.sys.Fs.resolve(place.dir) ?? return none
+    if !path_within_root(dir, place.app) { return none }
     let index = load_cached_index(dir) ?? return none
     StarterLibrary { dir, index }
 }
 
-/// The path of this file if it came with the app and is whole.
-fn StarterLibrary.file(s: StarterLibrary, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
-    if s.dir == "" { return .None }
-    verified_file_in(s.dir, "", expected)
+/// The file if it came with the app, is whole, and is what an item of this `kind` may have. A thumbnail is a `Photo`.
+fn StarterLibrary.bytes(s: StarterLibrary, kind: zonda.doc.LibraryKind, expected: zonda.doc.LibraryMediaFile) -> Option<LibraryFetched> needs { std.sys.Fs } {
+    if s.dir == "" || !zonda.doc.is_valid_lower_sha256(expected.sha256) { return .None }
+    let bytes = read_bounded_cache_file(s.dir, expected.sha256, expected.size_bytes) ?? return .None
+    match check_library_bytes(kind, expected, move bytes) {
+        .Ok(checked) => .Some(checked),
+        .Err(_) => .None,
+    }
 }
 
-/// Adds the pictures of what came with the app, so that they are there without asking for each.
-fn StarterLibrary.collect_thumb_paths(s: StarterLibrary, mut out: Map<str, str>) needs { std.sys.Fs } {
-    if s.dir != "" { collect_thumb_paths_in(s.dir, "", s.index, mut out) }
+/// The path of the file if [[StarterLibrary.bytes]] has it.
+fn StarterLibrary.file(s: StarterLibrary, kind: zonda.doc.LibraryKind, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
+    if s.bytes(kind, expected) is .None { return .None }
+    .Some(std.path.join_in(std.path.host_flavor(), s.dir, expected.sha256))
+}
+
+/// The pictures of what came with the app, so that they are there without asking for each.
+fn StarterLibrary.thumb_paths(s: StarterLibrary) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for item in s.index.items {
+        let .Some(thumbnail) = item.thumbnail else { continue }
+        if s.file(.Photo, thumbnail) is .Some(path) { out.insert(thumbnail.sha256.clone(), path) }
+    }
+    out
 }
 
 /// The item with this id: the one that came with the app, as in [[zonda.doc.LibraryIndex.with_shipped]], or the one in
@@ -61,25 +100,4 @@ fn StarterLibrary.item_or_listed(
     let listed = load_or_refresh_index(cache_dir, policy, stopped, base_override)?
     if listed is .Some(index) && find_library_item(index, item_id) is .Some(item) { return .Ok(item) }
     .Err(.ItemNotFound { item_id: item_id.clone() })
-}
-
-/// The checked bytes of a file: those that came with the app, or else fetched from the host. One that got damaged on
-/// this computer is fetched too.
-fn StarterLibrary.bytes_or_fetched(
-    s: StarterLibrary,
-    kind: zonda.doc.LibraryKind,
-    expected: zonda.doc.LibraryMediaFile,
-    max_bytes: u64,
-    policy: zonda.tools.HttpEndpointPolicy,
-    stopped: || -> bool,
-    base_override: Option<str>,
-) -> Result<LibraryFetched, LibraryError> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
-    if s.dir != "" && read_bounded_cache_file(s.dir, expected.sha256, max_bytes) is .Some(bytes) {
-        if check_library_bytes(kind, expected, bytes.clone()) is .Ok(checked) { return .Ok(checked) }
-    }
-    let base_url = match base_override {
-        .Some(b) => b.clone(),
-        .None => library_base_url(policy)? ?? return .Err(.Unconfigured),
-    }
-    fetch_library_bytes(base_url, kind, expected, max_bytes, policy, stopped)
 }

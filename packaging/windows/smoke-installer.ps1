@@ -15,7 +15,9 @@ $requiredFiles = @(
   'bin\zondad.exe',
   'bin\zonda.exe',
   'share\doc\zonda-ui\LICENSE',
+  'share\doc\zonda-ui\LICENSE-CC0-1.0.txt',
   'share\zonda-ui\library\index.json',
+  'share\zonda-ui\library\LICENSE-CC0-1.0.txt',
   'share\doc\zonda-ui\LICENSE-FFMPEG.txt'
 )
 $requiredDlls = @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll', 'libcurl*.dll')
@@ -52,6 +54,36 @@ foreach ($file in $requiredFiles) {
 foreach ($pattern in $requiredDlls) {
   if (@(Get-ChildItem -Path (Join-Path $binDir $pattern) -File -ErrorAction SilentlyContinue).Count -eq 0) {
     $errors += "Installed directory missing required runtime DLL matching bin\$pattern"
+  }
+}
+
+$libraryDir = Join-Path $installDir 'share\zonda-ui\library'
+$libraryIndex = Join-Path $libraryDir 'index.json'
+if (Test-Path -LiteralPath $libraryIndex -PathType Leaf) {
+  try {
+    $libData = Get-Content -LiteralPath $libraryIndex -Raw | ConvertFrom-Json
+    $expectedHashes = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($item in @($libData.items)) {
+      foreach ($part in @('file', 'thumbnail', 'preview')) {
+        if ($null -ne $item.$part -and -not [string]::IsNullOrWhiteSpace($item.$part.sha256)) {
+          [void]$expectedHashes.Add($item.$part.sha256)
+        }
+      }
+    }
+    if ($expectedHashes.Count -eq 0) {
+      $errors += 'Installed starter library index.json lists no media files'
+    } else {
+      $missingMedia = @($expectedHashes | Where-Object { -not (Test-Path -LiteralPath (Join-Path $libraryDir $_) -PathType Leaf) })
+      if ($missingMedia.Count -gt 0) {
+        $errors += "Installed starter library is missing $($missingMedia.Count) of $($expectedHashes.Count) media file(s)"
+      }
+      $actualCount = @(Get-ChildItem -LiteralPath $libraryDir -Force -File -ErrorAction SilentlyContinue).Count
+      if ($actualCount -ne ($expectedHashes.Count + 2)) {
+        $errors += "Installed starter library has $actualCount file(s), expected $($expectedHashes.Count + 2)"
+      }
+    }
+  } catch {
+    $errors += "Installed starter library index.json could not be parsed: $_"
   }
 }
 

@@ -37,17 +37,17 @@ pub fn resolve_library_cache_dir(facts: Facts) -> Result<str, LibraryError> need
     }
     let path = root.base.clone()
     for part in root.parts {
-        path = std.path.join(path, part)
+        path = std.path.join_in(std.path.host_flavor(), path, part)
     }
     let cache_root = try { private_folder(path)? } catch { e => return .Err(.CacheIo { detail: e.message }) }
-    let lib_dir = try { private_folder(std.path.join(cache_root, LIBRARY_CACHE_DIR))? } catch { e => return .Err(.CacheIo { detail: e.message }) }
+    let lib_dir = try { private_folder(std.path.join_in(std.path.host_flavor(), cache_root, LIBRARY_CACHE_DIR))? } catch { e => return .Err(.CacheIo { detail: e.message }) }
     .Ok(lib_dir)
 }
 
 /// Ensures a subdirectory (a shelf or `tmp`) exists inside `cache_dir` with `0700` permissions
 /// and no symlinks, returning its canonical path.
 pub fn ensure_library_subdir(cache_dir: str, name: str) -> Result<str, LibraryError> needs { std.sys.Fs } {
-    let sub = try { private_folder(std.path.join(cache_dir, name))? } catch { e => return .Err(.CacheIo { detail: e.message }) }
+    let sub = try { private_folder(std.path.join_in(std.path.host_flavor(), cache_dir, name))? } catch { e => return .Err(.CacheIo { detail: e.message }) }
     if !path_within_root(sub, cache_dir) {
         return .Err(.CacheIo { detail: "library cache subdir escaped cache root" })
     }
@@ -77,14 +77,14 @@ pub fn write_atomic_private(dir: str, file_name: str, bytes: [u8]) -> Result<str
     if file_name.is_empty() || file_name.contains("/") || file_name.contains("\\") || file_name == "." || file_name == ".." {
         return .Err(.CacheIo { detail: "invalid cache filename" })
     }
-    let dest = std.path.join(dir, file_name)
+    let dest = std.path.join_in(std.path.host_flavor(), dir, file_name)
     let st = try std.sys.Fs.lstat(dest)
     if st is .Ok(meta) && (meta.kind is .Symlink) {
         return .Err(.CacheIo { detail: "symlink rejected at cache destination" })
     }
     let stamp = std.sys.Clock.now()
     let tmp_name = ".tmp-${stamp}-${file_name}"
-    let tmp_path = std.path.join(dir, tmp_name)
+    let tmp_path = std.path.join_in(std.path.host_flavor(), dir, tmp_name)
     let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 0o600u32)
     let fd = match move opened {
         .Ok(f) => f,
@@ -117,7 +117,7 @@ pub fn write_unique_temp_private(
     let now_ns = std.sys.Clock.now()
     for attempt: u64 in 0..64 {
         let name = "${prefix}-${pid}-${seed}-${now_ns}-${attempt}.${ext}"
-        let path = std.path.join(dir, name)
+        let path = std.path.join_in(std.path.host_flavor(), dir, name)
         let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)
         match move opened {
             .Ok(fd) => {
@@ -174,7 +174,7 @@ fn read_bounded_cache_file(dir: str, file_name: str, max_bytes: u64) -> Option<V
     if file_name.is_empty() || file_name.contains("/") || file_name.contains("\\") || file_name == "." || file_name == ".." {
         return .None
     }
-    let path = std.path.join(dir, file_name)
+    let path = std.path.join_in(std.path.host_flavor(), dir, file_name)
     let meta = std.sys.Fs.lstat(path) ?? return .None
     if !(meta.kind is .File) || meta.len > max_bytes { return .None }
     let real = std.sys.Fs.resolve(path) ?? return .None
@@ -221,21 +221,15 @@ pub fn save_index_meta(cache_dir: str, now_unix_s: i64) -> Result<(), LibraryErr
 /// Returns the canonical path of the cached file if it exists, is not a symlink, matches
 /// `expected.size_bytes`, and passes SHA-256 verification.
 pub fn lookup_library_file(cache_dir: str, shelf: LibraryShelf, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
-    let shelf_dir = std.path.join(cache_dir, shelf.dir())
+    if !zonda.doc.is_valid_lower_sha256(expected.sha256) { return .None }
+    let shelf_dir = std.path.join_in(std.path.host_flavor(), cache_dir, shelf.dir())
     let real_shelf = std.sys.Fs.resolve(shelf_dir) ?? return .None
     if !path_within_root(real_shelf, cache_dir) { return .None }
-    verified_file_in(real_shelf, shelf.ending(), expected)
-}
-
-/// The canonical path of `<sha256><ending>` in `dir`, which is canonical itself, if it is an ordinary file with exactly
-/// the bytes that `expected` says.
-fn verified_file_in(dir: str, ending: str, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
-    if !zonda.doc.is_valid_lower_sha256(expected.sha256) { return .None }
-    let candidate = std.path.join(dir, "${expected.sha256}$ending")
+    let candidate = std.path.join_in(std.path.host_flavor(), real_shelf, "${expected.sha256}${shelf.ending()}")
     let meta = std.sys.Fs.lstat(candidate) ?? return .None
     if !(meta.kind is .File) || meta.len != expected.size_bytes { return .None }
     let real = std.sys.Fs.resolve(candidate) ?? return .None
-    if !path_within_root(real, dir) { return .None }
+    if !path_within_root(real, real_shelf) { return .None }
     let bytes = std.sys.Fs.read(real) ?? return .None
     if bytes.len() != expected.size_bytes { return .None }
     if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != expected.sha256 { return .None }
@@ -243,28 +237,21 @@ fn verified_file_in(dir: str, ending: str, expected: zonda.doc.LibraryMediaFile)
 }
 
 /// Collects a map `sha256 -> canonical local path` for every item in `idx` whose thumbnail is
-/// already present in the user's cache folder (fast stat+size check so offline lists render
+/// already present in the user's cache folder and not in `out` yet (fast stat+size check so offline lists render
 /// thumbnails immediately without re-hashing 1,000 files on every index read).
-pub fn collect_cached_thumb_paths(cache_dir: str, idx: zonda.doc.LibraryIndex) -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new()
-    let thumbs_dir = std.path.join(cache_dir, LibraryShelf.Thumbs.dir())
-    let real_thumbs = std.sys.Fs.resolve(thumbs_dir) ?? return out
-    if !path_within_root(real_thumbs, cache_dir) { return out }
-    collect_thumb_paths_in(real_thumbs, LibraryShelf.Thumbs.ending(), idx, mut out)
-    out
-}
-
-/// Adds the thumbnails of `idx` that are in `dir`, which is canonical, as `<sha256><ending>`.
-fn collect_thumb_paths_in(dir: str, ending: str, idx: zonda.doc.LibraryIndex, mut out: Map<str, str>) needs { std.sys.Fs } {
+pub fn collect_cached_thumb_paths(cache_dir: str, idx: zonda.doc.LibraryIndex, mut out: Map<str, str>) needs { std.sys.Fs } {
+    let thumbs_dir = std.path.join_in(std.path.host_flavor(), cache_dir, LibraryShelf.Thumbs.dir())
+    let real_thumbs = std.sys.Fs.resolve(thumbs_dir) ?? return
+    if !path_within_root(real_thumbs, cache_dir) { return }
     for item in idx.items {
         let .Some(thumbnail) = item.thumbnail else { continue }
         let sha = thumbnail.sha256
         if !zonda.doc.is_valid_lower_sha256(sha) || out.contains(sha) { continue }
-        let candidate = std.path.join(dir, "${sha}$ending")
+        let candidate = std.path.join_in(std.path.host_flavor(), real_thumbs, "${sha}${LibraryShelf.Thumbs.ending()}")
         let meta = std.sys.Fs.lstat(candidate) ?? continue
         if !(meta.kind is .File) || meta.len != thumbnail.size_bytes { continue }
         let real = std.sys.Fs.resolve(candidate) ?? continue
-        if path_within_root(real, dir) {
+        if path_within_root(real, real_thumbs) {
             out.insert(sha.clone(), real)
         }
     }
@@ -304,7 +291,7 @@ pub fn evict_shelf_to_limit(shelf_dir: str, shelf: LibraryShelf, max_total_bytes
     for e in listed {
         // A name with a dot in front is a file that another worker still writes.
         if e.name.starts_with(".") || !e.name.ends_with(shelf.ending()) { continue }
-        let p = std.path.join(shelf_dir, e.name)
+        let p = std.path.join_in(std.path.host_flavor(), shelf_dir, e.name)
         let st = std.sys.Fs.lstat(p) ?? continue
         if !(st.kind is .File) { continue }
         total = total.saturating_add(st.len)
@@ -325,7 +312,7 @@ pub fn evict_shelf_to_limit(shelf_dir: str, shelf: LibraryShelf, max_total_bytes
     for entry in entries {
         if total <= max_total_bytes { break }
         if entry.name == keep_name { continue }
-        let p = std.path.join(shelf_dir, entry.name)
+        let p = std.path.join_in(std.path.host_flavor(), shelf_dir, entry.name)
         let st = std.sys.Fs.lstat(p) ?? continue
         if !(st.kind is .File) { continue }
         let real = std.sys.Fs.resolve(p) ?? continue

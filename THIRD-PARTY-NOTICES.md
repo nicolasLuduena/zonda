@@ -45,8 +45,9 @@ flags and per-platform build provenance.
 
 ## Starter Library — CC0 1.0 and public domain
 
-`packaging/library/` holds the sounds and stickers that come with Zonda's releases, in `library/` beside the
-programs. They are free to use for anything, without credit. The text of CC0 1.0 is there too, as
+`packaging/library/` holds the sounds and stickers that come with Zonda's releases, in
+`share/zonda-ui/library/` (Linux and Windows) and `Zonda.app/Contents/Resources/library/` (macOS). They are
+free to use for anything, without credit. The text of CC0 1.0 is there too, as
 [LICENSE-CC0-1.0.txt](packaging/library/LICENSE-CC0-1.0.txt).
 
 - **Kenney's sounds** come from his Starter Kits on GitHub, whose READMEs say: "Assets included in this package

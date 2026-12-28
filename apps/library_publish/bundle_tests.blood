@@ -40,3 +40,63 @@ test "bundle adds items to the set and replaces them, removes only their old fil
         assert std.sys.Fs.list(set)?.len() == 8
     }
 }
+
+test "bundle refuses a file that the set has already, items it doesn't know, and a linked set, and changes nothing" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, frames.FramesFfi, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("library_bundle_refused_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let set = std.path.join(td.path(), "set")
+        let first = std.path.join(td.path(), "first")
+        let again = std.path.join(td.path(), "again")
+        let index = std.path.join(set, "index.json")
+        put_item(first, "beach", GOOD_ITEM, 10u8)?
+        provide { std.sys.Stdio.Capture } { run(.Bundle { set: set.clone() }, first)? }
+        let before = std.sys.Fs.read_text(index)?
+
+        put_item(again, "copy", GOOD_ITEM.replace("sunset-beach", "same-picture"), 10u8)?
+        assert (try run(.Bundle { set: set.clone() }, again)) is .Err(e) && e.message.contains("`same-picture` and `sunset-beach` have the same file")
+        assert std.sys.Fs.read_text(index)? == before
+
+        put_item(again, "copy", GOOD_ITEM.replace("sunset-beach", "lake"), 20u8)?
+        let newer = before.replace("\"items\":[", "\"items\":[{\"id\":\"drum\",\"kind\":\"hologram\"},")
+        assert newer != before
+        std.sys.write_text(index, newer)?
+        assert (try run(.Bundle { set: set.clone() }, again)) is .Err(e) && e.message.contains("1 items of a kind")
+        assert std.sys.Fs.read_text(index)? == newer && std.sys.Fs.list(set)?.len() == 3
+        std.sys.write_text(index, before)?
+
+        let link = std.path.join(td.path(), "link")
+        std.sys.Fs.symlink(set, link)?
+        assert (try run(.Bundle { set: link }, again)) is .Err(e) && e.message.contains("not an ordinary folder")
+        assert std.sys.Fs.read_text(index)? == before
+
+        let broken_set = std.path.join(td.path(), "broken_set")
+        std.sys.Fs.make_dir_all(broken_set)?
+        std.sys.Fs.symlink(std.path.join(td.path(), "missing.json"), std.path.join(broken_set, "index.json"))?
+        assert (try run(.Bundle { set: broken_set }, again)) is .Err(e) && e.message.contains("not an ordinary file")
+    }
+}
+
+test "bundle replaces links in the set without writing through them, and an old file may be gone already" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, frames.FramesFfi, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("library_bundle_links_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let set = std.path.join(td.path(), "set")
+        let first = std.path.join(td.path(), "first")
+        put_item(first, "beach", GOOD_ITEM, 10u8)?
+        provide { std.sys.Stdio.Capture } { run(.Bundle { set: set.clone() }, first)? }
+        let old = std.path.join(set, zonda.doc.sha256_bytes(std.sys.Fs.read(std.path.join(first, "beach/photo.png"))?))
+        std.sys.Fs.remove(old)?
+
+        put_item(first, "beach", GOOD_ITEM, 20u8)?
+        let photo = std.sys.Fs.read(std.path.join(first, "beach/photo.png"))?
+        let outside = std.path.join(td.path(), "outside")
+        std.sys.write_text(outside, "mine")?
+        let new = std.path.join(set, zonda.doc.sha256_bytes(photo))
+        std.sys.Fs.symlink(outside, new)?
+        provide { std.sys.Stdio.Capture } { run(.Bundle { set: set.clone() }, first)? }
+        assert std.sys.Fs.read_text(outside)? == "mine"
+        assert std.sys.Fs.lstat(new)?.kind is .File && std.sys.Fs.read(new)? == photo
+        assert std.sys.Fs.list(set)?.len() == 3
+    }
+}
