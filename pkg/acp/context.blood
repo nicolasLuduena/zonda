@@ -260,6 +260,8 @@ pub struct SessionContextInput {
     pub brand_voice: Option<str> = .None
     /// Optional live-editing/export guidance injected above the brand voice and skill sections.
     pub session_guidance: Option<str> = .None
+    /// The AI media tools that are ready, or `None` when nobody looked.
+    pub media_providers: Option<MediaProviders> = .None
 }
 
 /// Canonical, bounded, untrusted-content-safe ACP session context delivered via `session/new`
@@ -274,6 +276,7 @@ pub struct RenderedSessionContext {
     pub brand_kit: Option<InjectedBrandKit> = .None
     /// What of the brand's voice is in `rendered_markdown` (when no Brand Kit is active).
     pub brand_voice: Option<str> = .None
+    pub media_providers: Option<MediaProviders> = .None
     pub skills: Vec<InjectedSkill> = []
     pub omitted_skills: u64 = 0
     pub truncated: bool = false
@@ -377,6 +380,17 @@ pub fn RenderedSessionContext.assemble(input: SessionContextInput, limits: Sessi
         overall_truncated = true
     }
 
+    let final_media: Option<MediaProviders> = .None
+    if input.media_providers is .Some(found) {
+        let (media, section, cut) = found.fitted(max_body_end.saturating_sub(rendered.len()).saturating_sub(1))
+        if cut { overall_truncated = true }
+        if section != "" {
+            rendered.push("\n")
+            rendered.push(section)
+            final_media = .Some(media)
+        }
+    }
+
     // Active Brand Kit (or standalone brand voice) goes before Skills, so Skills never push it out.
     let final_brand_kit: Option<InjectedBrandKit> = .None
     let final_brand_voice: Option<str> = .None
@@ -478,6 +492,7 @@ pub fn RenderedSessionContext.assemble(input: SessionContextInput, limits: Sessi
         locale: clean_locale,
         brand_kit: final_brand_kit,
         brand_voice: final_brand_voice,
+        media_providers: final_media,
         skills: final_skills,
         omitted_skills,
         truncated: overall_truncated,
@@ -491,6 +506,7 @@ pub fn RenderedSessionContext.assemble(input: SessionContextInput, limits: Sessi
         locale: assembled.locale,
         brand_kit: assembled.brand_kit,
         brand_voice: assembled.brand_voice,
+        media_providers: assembled.media_providers,
         skills: assembled.skills,
         omitted_skills: assembled.omitted_skills,
         truncated: assembled.truncated,
@@ -575,66 +591,6 @@ priv fn sanitize_workspace_id(raw: str) -> Option<str> {
         .None
     } else {
         .Some("${trimmed}")
-    }
-}
-
-priv fn push_workspace_id_line(mut lines: Vec<str>, label: str, value: Option<str>) {
-    if value is .Some(id) {
-        lines.push("${label}: ${neutralize_context_tags(id)}")
-    }
-}
-
-priv fn render_workspace_selection_markdown(ctx: ActiveWorkspaceContext) -> str {
-    let lines: Vec<str> = []
-    push_workspace_id_line(mut lines, "Active deliverable", ctx.active_deliverable_id)
-    push_workspace_id_line(mut lines, "Active composition", ctx.active_composition_id)
-    push_workspace_id_line(mut lines, "Active page", ctx.active_page_id)
-    if ctx.active_page_index is .Some(page_index) {
-        lines.push("Active page index: $page_index")
-    }
-    push_workspace_id_line(mut lines, "Selected layer", ctx.selected_layer_id)
-    push_workspace_id_line(mut lines, "Selected track", ctx.selected_track_id)
-    push_workspace_id_line(mut lines, "Selected clip", ctx.selected_clip_id)
-    if ctx.playhead_ticks is .Some(ticks) {
-        lines.push("Playhead ticks: $ticks")
-    }
-    if ctx.selected_range_start_ticks is .Some(start) && ctx.selected_range_end_ticks is .Some(end) {
-        lines.push("Selected range ticks: $start..$end")
-    }
-
-    let out = "<zonda-workspace-selection>\n"
-    out.push(std.text.join(lines, "\n"))
-    out.push("\n</zonda-workspace-selection>")
-    out
-}
-
-/// What the person has selected and where the playhead is, ready for a `session/prompt`. It has a
-/// fingerprint of its own, so that a change of it does not send the session context again. Its size
-/// is bounded by its fixed lines of at most [[MAX_SINGLE_LINE_META_BYTES]] each.
-@derive(Eq, Show)
-pub struct RenderedWorkspaceSelection {
-    pub rendered_markdown: str
-    /// SHA-256 of `rendered_markdown` in lowercase hex.
-    pub fingerprint: str
-}
-
-/// Validates, sanitizes and renders `raw`. `.None` when nothing is selected.
-pub fn RenderedWorkspaceSelection.of(raw: ActiveWorkspaceContext) -> Option<RenderedWorkspaceSelection> fails { AcpError } {
-    validate_workspace_context(raw)?
-    let clean = raw.sanitize()
-    if clean.is_empty() { return .None }
-    .Some(RenderedWorkspaceSelection.from_markdown(render_workspace_selection_markdown(clean)))
-}
-
-/// Takes back a selection that the agent was told of before.
-pub fn RenderedWorkspaceSelection.cleared() -> RenderedWorkspaceSelection {
-    RenderedWorkspaceSelection.from_markdown("<zonda-workspace-selection>\nNothing is selected.\n</zonda-workspace-selection>")
-}
-
-priv fn RenderedWorkspaceSelection.from_markdown(markdown: str) -> RenderedWorkspaceSelection {
-    RenderedWorkspaceSelection {
-        rendered_markdown: markdown.clone(),
-        fingerprint: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(markdown))),
     }
 }
 
@@ -930,7 +886,7 @@ pub fn escape_attr(raw: str) -> str {
 /// Neutralizes untrusted `<zonda-*` and `</zonda-*` envelope delimiters (case-insensitive)
 /// so untrusted `.md` skills cannot break out of their data wrapper.
 pub fn neutralize_context_tags(input: str) -> str {
-    let prefixes: [str; 12] = [
+    let prefixes: [str; 14] = [
         "<zonda-brand-voice",
         "</zonda-brand-voice",
         "<zonda-session-context",
@@ -943,6 +899,8 @@ pub fn neutralize_context_tags(input: str) -> str {
         "</zonda-brand-kit",
         "<zonda-chat-recap",
         "</zonda-chat-recap",
+        "<zonda-ai-media",
+        "</zonda-ai-media",
     ]
 
     let out = ""
@@ -1027,6 +985,10 @@ pub fn push_rendered_context_json(mut out: std.bytes.Bytes, ctx: RenderedSession
     if ctx.brand_voice is .Some(voice) {
         out.push_str(",\"brand_voice\":")
         out.push_str(std.json.encode(voice))
+    }
+    if ctx.media_providers is .Some(media) {
+        out.push_str(",\"media_providers\":")
+        out.push_str(media.encode_json())
     }
     out.push_str(",\"skills\":[")
     for i in 0..ctx.skills.len() {

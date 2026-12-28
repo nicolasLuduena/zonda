@@ -1,0 +1,106 @@
+// What agents hear of the AI media tools that are ready, in the session context and from `media_status`.
+namespace zondad
+
+/// What a `media_status` answer says of them.
+fn ai_media_of(answer: str) -> zonda.acp.MediaProviders fails { Failure, std.json.Bad } {
+    let .Some(found) = parse_json(answer)?.get_view("ai_media") else { fail Failure { message: answer.clone() } }
+    std.json.decode<zonda.acp.MediaProviders>(found.encode())?
+}
+
+fn ready_ids(media: zonda.acp.MediaProviders) -> Vec<str> { [one.tool_id.clone() for one in media.ready] }
+
+test "connected services are in the session context and in media_status, without their keys" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_ready_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project(std.path.join(td.path(), "p"), "Ready", "2026-01-01T00:00:00Z")?.folder
+        let config = std.path.join(td.path(), "own")
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(config.clone()), config_dir: config.clone() }
+        let d = desk_for(folder)?
+
+        connect_all(config, [])?
+        let (none, _) = d.called_with("media_status", "{}", Caller.Agent { project: folder.clone(), room: 0 }, facts, lock)?
+        assert none.contains("\"missing_media\":[]") && ai_media_of(none)? == (zonda.acp.MediaProviders { not_connected: ["images", "video", "voiceover", "sfx", "cutout", "captions"] })
+        assert context_of(folder, config)?.rendered_markdown.contains("No AI media tool is ready.")
+
+        connect_all(config, ["openai", "elevenlabs", "fal"])?
+        let (all, change) = d.called_with("media_status", "{}", Caller.Agent { project: folder.clone(), room: 0 }, facts, lock)?
+        let media = ai_media_of(all)?
+        assert change is .None && all.contains("\"total_media\":0") && media.not_connected == ["captions"]
+        assert [(one.capability.clone(), one.tool.clone(), one.tool_id.clone(), one.is_default) for one in media.ready] == [
+            ("images", "generate_image", "zonda.service.fal.images", true), ("images", "generate_image", "zonda.service.openai.images", false),
+            ("video", "video_gen", "zonda.service.fal.video", true),
+            ("voiceover", "audio_synth", "zonda.service.elevenlabs.voiceover", true), ("voiceover", "audio_synth", "zonda.service.openai.voiceover", false),
+            ("sfx", "generate_sound_effect", "zonda.service.elevenlabs.sfx", true), ("cutout", "matte_segment", "zonda.service.fal.cutout", true),
+        ]
+        assert !media.ready.any(|one| one.runs_on != "cloud")
+        let context = context_of(folder, config)?
+        assert context.rendered_markdown.contains("- video: fal.ai Kling (tool `video_gen`, tool_id `zonda.service.fal.video`, cloud, default)")
+        assert context.meta_json.contains("\"media_providers\":{\"ready\":[{")
+        for said in [all, context.rendered_markdown.clone(), context.meta_json.clone()] {
+            assert !said.contains(SERVICE_KEY) && !said.contains("api_key") && !said.contains("https://")
+        }
+    }
+}
+
+test "only what can run now is ready: a key that is gone, a missing program and the video template are not" {
+    provide { Machine } {
+        let td = zondad_test_temp_dir("zondad_unready_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "project")?
+        let config = std.path.join(td.path(), "own")
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+        connect_all(config, ["openai"])?
+        assert ready_ids(ready_media(config, project, strict)) == ["zonda.service.openai.images", "zonda.service.openai.voiceover"]
+        let store = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+        assert store.delete_secret("openai_api_key")?
+        let _ = store.save_atomic(config)?
+        assert ready_ids(ready_media(config, project, strict)).is_empty()
+
+        // One's own tools: the first has its program but not its key, the second the other way round.
+        std.sys.Fs.make_dir_all(std.path.join(config, "plugins"))?
+        let program = std.path.join(td.path(), "speak")
+        put_text(program, "#!/bin/sh\n")?
+        set_mode(program, 0o700u32)?
+        put_text(std.path.join(config, "plugins/a.json"), voice_tool_manifest("own.voice", program, ["{output_path}"], .Some("wav")).to_json_str())?
+        put_text(std.path.join(config, "plugins/b.json"), voice_tool_manifest("gone.voice", "${program}-gone", ["{output_path}"], .Some("wav")).to_json_str())?
+        assert ready_ids(ready_media(config, project, strict)).is_empty()
+        let _ = store.set_secret("VOICE_API_KEY", VOICE_TEST_SECRET)?
+        let _ = store.save_atomic(config)?
+        let ready = ready_media(config, project, strict)
+        assert ready_ids(ready) == ["own.voice"] && ready.ready[0].runs_on == "local" && !ready.not_connected.contains("voiceover")
+        // `gone.voice` comes first by its id, so a call that names nothing would take that one.
+        assert !ready.ready[0].is_default
+
+        // Broken files say that nothing is ready, and stop no chat.
+        std.sys.write_text(std.path.join(config, SERVICES_FILE_NAME), "{")?
+        std.sys.write_text(std.path.join(config, "secrets.json"), "{")?
+        assert ready_ids(ready_media(config, project, strict)).is_empty()
+    }
+}
+
+test "without a service every tool says which ones to connect, and where" {
+    provide { std.sys.Host } {
+        let td = zondad_test_temp_dir("zondad_unconnected_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "project")?
+        let config = std.path.join(td.path(), "own")
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(config.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let place = JobPlace { project_dir: project.clone() }
+        let tools = installed_media_tools(config, project, settings.policy)
+        let where = " in Settings, under Connected Services"
+        assert said(try plan_image(place, ImageGenRequest { prompt: "x" }, settings)).ends_with("connect OpenAI or fal.ai · Flux & Kling$where")
+        for asked in [Option<str>.None, .Some("zonda.tool.video-gen-byok")] {
+            let refused = said(try plan_video(place, VideoGenRequest { prompt: "x", tool_id: asked.clone() }, settings))
+            assert refused.starts_with("400 ") && refused.ends_with("connect fal.ai · Flux & Kling$where")
+        }
+        assert (try audio_synth_tool(.None, tools)) is .Err(e) && e.message().ends_with("connect ElevenLabs or OpenAI$where")
+        assert said(try plan_sound(place, SoundEffectRequest { prompt: "x" }, settings)).ends_with("connect ElevenLabs$where")
+        assert connect_hint(.MatteSegment) == "connect fal.ai · Flux & Kling or Local Cutout$where"
+    }
+}
