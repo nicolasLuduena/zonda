@@ -922,6 +922,7 @@ media-job-cancel-button = Cancelar trabajo
 media-job-progress-percent = { $percent }%
 media-job-active-indicator = Trabajos Multimedia ({ $count })
 media-jobs-action-failed = Error en el trabajo multimedia: { $reason }
+media-gen-busy-button = Generando…
 
 # AI Background Removal & Cutout (matte_segment)
 cmd-category-layer = Capa
@@ -944,11 +945,16 @@ image-gen-prompt-placeholder = Describe la imagen que quieres generar…
 image-gen-negative-prompt-label = Prompt negativo (opcional)
 image-gen-aspect-ratio-label = Relación de aspecto
 image-gen-place-on-page-label = Colocar en la página activa
+image-gen-place-no-page-hint = No hay ninguna página abierta donde colocarla. La imagen solo se añade a Medios.
 image-gen-submit-button = Generar imagen
 image-gen-setup-hint-title = Ningún generador de imágenes configurado
 image-gen-setup-hint-body = Agrega un generador de imágenes a tu carpeta de complementos y guarda su clave en Ajustes, en Avanzado.
 image-gen-open-providers-button = Abrir Ajustes
 image-gen-started-notice = Generación de imagen iniciada. Sigue el progreso en Trabajos Multimedia.
+image-gen-running-notice = Generando la imagen… { $percent }%
+image-gen-succeeded-notice = Imagen generada. Búscala en Medios.
+image-gen-failed-notice = Error al generar la imagen: { $reason }
+image-gen-cancelled-notice = Generación de imagen cancelada.
 image-gen-err-empty-prompt = Escribe un prompt antes de generar una imagen.
 image-gen-err-prompt-too-long = El prompt supera la longitud máxima permitida.
 image-gen-err-negative-prompt-too-long = El prompt negativo supera la longitud máxima permitida.
@@ -999,6 +1005,10 @@ video-gen-err-negative-start-ticks = La posición inicial en la línea de tiempo
 video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de vídeo antes de colocar un clip en la línea de tiempo.
 video-gen-err-invalid-field = Uno o más identificadores opcionales no son válidos.
 video-gen-started-notice = Trabajo de generación de vídeo { $jobId } iniciado.
+video-gen-running-notice = Generando el vídeo… { $percent }%
+video-gen-succeeded-notice = Vídeo generado. Búscalo en Medios.
+video-gen-failed-notice = Error al generar el vídeo: { $reason }
+video-gen-cancelled-notice = Generación de vídeo cancelada.
 
 # Borrado Mágico y Relleno Generativo (inpaint_edit) Modo de máscara
 inpaint-mask-overlay-title = Marca lo que debe cambiar

@@ -1,0 +1,212 @@
+/// What the Generate drawers say about the job they started, and what they refuse while it runs (issue #177).
+namespace zonda_ui.panels.generate
+
+priv const PROMPTED: str = "a quiet poster"
+priv const IMAGE_ROUTE: str = "/v1/media-jobs/image-gen"
+priv const VIDEO_ROUTE: str = "/v1/media-jobs/video-gen"
+
+priv fn image_stage() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = open_stage_with_project("en")?
+    s.app.desk.overlay = .Some(.ImageGen)
+    s.app.panels.generate.image_gen.open()
+    s.app.panels.generate.image_gen.set_tools([MediaToolSummary { id: "user.image", name: "Image", kind: "image_gen", backend_kind: "http_async" }])
+    s.app.panels.generate.image_gen.set_prompt_input(PROMPTED)
+    redraw(mut s)
+    s
+}
+
+priv fn video_stage() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = open_stage_with_project("en")?
+    s.app.desk.overlay = .Some(.VideoGen)
+    s.app.panels.generate.video_gen.open()
+    s.app.panels.generate.video_gen.set_prompt(PROMPTED)
+    redraw(mut s)
+    s
+}
+
+priv fn redraw(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) {
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+priv fn send(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, msg: Msg) {
+    s.app.on(zonda_ui.from_generate(msg.clone()), mut ui.Cmds.new<zonda_ui.Msg>())
+    redraw(mut s)
+}
+
+/// How often this route was called.
+priv fn calls(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, route: str) -> u64 {
+    let n: u64 = 0
+    for e in s.app.errands {
+        if e.ask is .Call { route: r, .. } && r == route { n += 1 }
+    }
+    n
+}
+
+priv fn job_text(id: str, kind: str, state: str, dir: str = SAMPLE_DIR) -> str {
+    "{\"job_id\":\"$id\",\"project_dir\":\"$dir\",\"tool_id\":\"user.tool\",\"tool_kind\":\"$kind\",\"backend_kind\":\"http_async\",\"state\":$state,\"created_at\":\"2026-12-20T00:00:00Z\",\"updated_at\":\"2026-12-20T00:00:01Z\"}"
+}
+
+priv const QUEUED: str = "{\"state\":\"queued\"}"
+priv const HALF: str = "{\"state\":\"running\",\"progress\":0.5}"
+priv const DONE: str = "{\"state\":\"succeeded\",\"asset_id\":\"a1\",\"relative_path\":\"assets/a1.png\"}"
+priv const FAILED: str = "{\"state\":\"failed\",\"reason\":\"HTTP request failed (status 401): invalid key\"}"
+priv const CANCELLED: str = "{\"state\":\"cancelled\"}"
+
+priv fn told(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, event: zonda_ui.Event) {
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.generate, event, s.app.desk, mut out)
+    redraw(mut s)
+}
+
+priv fn answer(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, tag: str, body: str) { told(mut s, .Answer { tag: tag.clone(), result: .Ok(body.clone()) }) }
+
+priv fn started(id: str, kind: str, dir: str = SAMPLE_DIR) -> str { "{\"project_dir\":\"$dir\",\"job\":${job_text(id, kind, QUEUED, dir)}}" }
+
+priv fn news(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str, kind: str, state: str) {
+    s.app.take_in(.Live(.MediaJobEvent { project_dir: SAMPLE_DIR, sequence: 1u64, job_json: job_text(id, kind, state) }))
+    redraw(mut s)
+}
+
+priv fn image_says(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str { s.app.panels.generate.image_gen.status_message() ?? "" }
+priv fn image_fault(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str { s.app.panels.generate.image_gen.error_message() ?? "" }
+priv fn video_says(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str { s.app.panels.generate.video_gen.status_message() ?? "" }
+priv fn video_fault(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str { s.app.panels.generate.video_gen.error_message() ?? "" }
+
+test "an image is asked for once until its job ends, and the banner follows the job" {
+    for (last, says, fault) in [
+        (DONE, "Image generated. Find it in Media.", "")
+        (FAILED, "", "Image generation failed: HTTP request failed (status 401): invalid key")
+        (CANCELLED, "Image generation cancelled.", "")
+    ] {
+        let s = image_stage()?
+        assert !s.get("btn-image-gen-submit")?.disabled
+        send(mut s, .SubmitImageGen)
+        send(mut s, .SubmitImageGen)
+        assert calls(s, IMAGE_ROUTE) == 1
+        assert s.get("btn-image-gen-submit")?.disabled
+
+        answer(mut s, TAG_START_IMAGE_GEN, started("j1", "image_gen"))
+        assert image_says(s).contains("started")
+        news(mut s, "j1", "image_gen", HALF)
+        assert image_says(s) == "Generating the image… 50%"
+        send(mut s, .SubmitImageGen)
+        assert calls(s, IMAGE_ROUTE) == 1 && s.get("btn-image-gen-submit")?.disabled
+
+        // Somebody else's job says nothing here.
+        news(mut s, "other", "image_gen", FAILED)
+        assert image_says(s) == "Generating the image… 50%" && image_fault(s) == ""
+
+        news(mut s, "j1", "image_gen", last)
+        assert image_says(s) == says && image_fault(s) == fault
+        assert s.tree().warnings == []
+        assert !s.get("btn-image-gen-submit")?.disabled
+        send(mut s, .SubmitImageGen)
+        assert calls(s, IMAGE_ROUTE) == 2
+    }
+}
+
+test "a video is asked for once until its job ends, and the banner follows the job" {
+    for (last, says, fault) in [
+        (DONE, "Video generated. Find it in Media.", "")
+        (FAILED, "", "Video generation failed: HTTP request failed (status 401): invalid key")
+        (CANCELLED, "Video generation cancelled.", "")
+    ] {
+        let s = video_stage()?
+        send(mut s, .SubmitVideoGen)
+        send(mut s, .SubmitVideoGen)
+        assert calls(s, VIDEO_ROUTE) == 1
+        assert s.get("btn-video-gen-submit")?.disabled
+
+        answer(mut s, TAG_START_VIDEO_GEN, started("j1", "video_gen"))
+        news(mut s, "j1", "video_gen", HALF)
+        assert video_says(s) == "Generating the video… 50%"
+        send(mut s, .SubmitVideoGen)
+        assert calls(s, VIDEO_ROUTE) == 1
+
+        news(mut s, "j1", "video_gen", last)
+        assert video_says(s) == says && video_fault(s) == fault
+        assert s.tree().warnings == []
+        assert !s.get("btn-video-gen-submit")?.disabled
+    }
+}
+
+test "a job that ended before the answer to its start came lets go of the button" {
+    let s = image_stage()?
+    send(mut s, .SubmitImageGen)
+    news(mut s, "j1", "image_gen", FAILED)
+    answer(mut s, TAG_START_IMAGE_GEN, started("j1", "image_gen"))
+    assert image_fault(s).contains("invalid key") && image_says(s) == ""
+    assert !s.get("btn-image-gen-submit")?.disabled
+}
+
+test "a start that fails or is refused lets go of the button" {
+    let s = image_stage()?
+    send(mut s, .SubmitImageGen)
+    told(mut s, .Answer { tag: TAG_START_IMAGE_GEN, result: .Err("no") })
+    assert image_fault(s).contains("no") && !s.get("btn-image-gen-submit")?.disabled
+
+    send(mut s, .SubmitImageGen)
+    told(mut s, .Refused { tag: TAG_START_IMAGE_GEN, project_dir: SAMPLE_DIR })
+    assert !s.get("btn-image-gen-submit")?.disabled
+
+    // What becomes of a request of another project is nothing to this one.
+    send(mut s, .SubmitImageGen)
+    told(mut s, .Refused { tag: TAG_START_IMAGE_GEN, project_dir: OTHER_DIR })
+    told(mut s, .Answer { tag: TAG_START_IMAGE_GEN, result: .Ok(started("j9", "image_gen", OTHER_DIR)) })
+    assert s.get("btn-image-gen-submit")?.disabled
+}
+
+test "a job stays guarded after the connection was lost, until the list says what became of it" {
+    for (listed, is_free) in [(job_text("j1", "image_gen", HALF), false), (job_text("j1", "image_gen", DONE), true), ("", true)] {
+        let s = image_stage()?
+        send(mut s, .SubmitImageGen)
+        answer(mut s, TAG_START_IMAGE_GEN, started("j1", "image_gen"))
+        told(mut s, .Disconnected)
+        s.app.panels.generate.image_gen.set_tools([MediaToolSummary { id: "user.image", name: "Image", kind: "image_gen", backend_kind: "http_async" }])
+        redraw(mut s)
+        assert s.get("btn-image-gen-submit")?.disabled
+        told(mut s, .Answer { tag: TAG_LIST_JOBS, result: .Ok("{\"project_dir\":\"$SAMPLE_DIR\",\"jobs\":[$listed]}") })
+        assert s.get("btn-image-gen-submit")?.disabled == !is_free
+    }
+}
+
+test "a list that was made before the job ended does not bring it back" {
+    let s = image_stage()?
+    send(mut s, .SubmitImageGen)
+    answer(mut s, TAG_START_IMAGE_GEN, started("j1", "image_gen"))
+    news(mut s, "j1", "image_gen", DONE)
+    told(mut s, .Answer { tag: TAG_LIST_JOBS, result: .Ok("{\"project_dir\":\"$SAMPLE_DIR\",\"jobs\":[${job_text("j1", "image_gen", HALF)}]}") })
+    assert image_says(s) == "Image generated. Find it in Media." && !s.get("btn-image-gen-submit")?.disabled
+}
+
+test "what became of a job is there when the drawer opens again, once" {
+    let s = image_stage()?
+    send(mut s, .SubmitImageGen)
+    answer(mut s, TAG_START_IMAGE_GEN, started("j1", "image_gen"))
+    send(mut s, .Close)
+    news(mut s, "j1", "image_gen", FAILED)
+    send(mut s, .SwitchOverlay(.ImageGen))
+    assert image_fault(s).contains("invalid key")
+    send(mut s, .Close)
+    send(mut s, .SwitchOverlay(.ImageGen))
+    assert image_fault(s) == "" && image_says(s) == ""
+}
+
+test "a picture can be placed on a page only where there is one, and the drawer says so" {
+    let s = image_stage()?
+    assert !s.get("image-gen-place-toggle")?.disabled
+    assert s.tree().find("image-gen-place-hint") is .None
+
+    for locale in ["en", "es"] {
+        s.app.desk.i18n.set_locale(locale)?
+        s.app.desk.layout.selection.selected_deliverable_id = .Some("deliv-timed")
+        redraw(mut s)
+        assert s.get("image-gen-place-toggle")?.disabled
+        assert s.tree().find("image-gen-place-hint") is .Some(_)
+        assert s.tree().warnings == []
+        // The choice stays for the next page.
+        send(mut s, .ToggleImagePlaceOnPage)
+        assert s.app.panels.generate.image_gen.place_on_active_page()
+    }
+}

@@ -12,6 +12,8 @@ pub struct State {
     image_gen: ImageGenDrawerState = ImageGenDrawerState.new()
     video_gen: VideoGenDrawerState = VideoGenDrawerState.new()
     jobs: zonda_ui.panels.providers.MediaJobsState = zonda_ui.panels.providers.MediaJobsState.new()
+    image_run: GenRun = GenRun {}
+    video_run: GenRun = GenRun {}
     jobs_list_in_flight: bool = false
     /// FIFO queue of expected project directories for in-flight `GET /v1/plugins` refreshes,
     /// matching `ShellState::media_tools_pending_projects` in `crates/zonda-ui/src/shell.rs`.
@@ -80,7 +82,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ImagePromptChanged(text) => s.image_gen.set_prompt_input(text)
         .ImageNegativeChanged(text) => s.image_gen.set_negative_prompt_input(text)
         .SelectImageAspectRatio(ratio) => s.image_gen.set_aspect_ratio(ratio)
-        .ToggleImagePlaceOnPage => s.image_gen.set_place_on_active_page(!s.image_gen.place_on_active_page())
+        .ToggleImagePlaceOnPage => if active_image_gen_placement(desk) is .Some(_) { s.image_gen.set_place_on_active_page(!s.image_gen.place_on_active_page()) }
         .SubmitImageGen => trigger_start_image_gen(mut s, desk, mut out)
         .VideoPromptChanged(text) => s.video_gen.set_prompt(text)
         .VideoAspectChanged(text) => s.video_gen.set_aspect_ratio(text)
@@ -109,13 +111,17 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .OverlayChanged { was, now } => {
             if was == .Some(.ImageGen) && now != .Some(.ImageGen) {
                 s.image_gen.close()
+                // Its end was read.
+                if !s.image_run.is_busy(s.jobs, desk) { s.image_run.forget(desk) }
             }
             if was == .Some(.VideoGen) && now != .Some(.VideoGen) {
                 s.video_gen.close()
+                if !s.video_run.is_busy(s.jobs, desk) { s.video_run.forget(desk) }
             }
             if now == .Some(.ImageGen) && was != .Some(.ImageGen) {
                 s.image_gen.set_status_message(.None)
                 s.image_gen.set_error_message(.None)
+                tell_image_run(mut s, desk)
                 s.image_gen.open()
                 if desk.is_connected() {
                     request_media_tools_refresh(mut s, desk, mut out)
@@ -135,6 +141,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 }
                 s.video_gen.set_status_message(.None)
                 s.video_gen.set_error_message(.None)
+                tell_video_run(mut s, desk)
                 s.video_gen.open()
                 if desk.is_connected() && desk.mirror is .Some(_) {
                     request_media_jobs(mut s, desk, mut out)
@@ -152,12 +159,14 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         .Disconnected => {
             reset_for_project_switch(mut s)
             s.media_tools_pending_projects.clear()
+            s.image_run.waiting.clear()
+            s.video_run.waiting.clear()
         }
         .ProjectChanged => {
             reset_for_project_switch(mut s)
             if desk.is_connected() && desk.mirror is .Some(_) {
                 request_media_tools_refresh(mut s, desk, mut out)
-                if desk.overlay == .Some(.VideoGen) {
+                if desk.overlay == .Some(.VideoGen) || s.image_run.job_id(desk) is .Some(_) || s.video_run.job_id(desk) is .Some(_) {
                     request_media_jobs(mut s, desk, mut out)
                 }
             }
@@ -175,7 +184,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             if !desk.is_open(project_dir) { return }
             let parsed = try zonda_ui.panels.providers.decode_media_job(job_json)
             if move parsed is .Ok(job) && desk.is_open(job.project_dir) {
-                s.jobs.upsert_job(move job)
+                take_job(mut s, move job, desk)
             }
         }
         .Answer { tag, result } => handle_answer(mut s, tag, result, desk, mut out)
@@ -192,6 +201,70 @@ priv fn reset_for_project_switch(mut s: State) {
     s.video_track_input = ""
     s.jobs.clear_for_project_switch()
     s.jobs_list_in_flight = false
+}
+
+/// Keeps what is new about a job, and says it in the drawer that started it.
+priv fn take_job(mut s: State, move job: zonda_ui.panels.providers.MediaJobRecord, desk: zonda_ui.Desk) {
+    let id = job.job_id.clone()
+    s.jobs.upsert_job(move job)
+    if s.image_run.job_id(desk) == .Some(id.clone()) { tell_image_run(mut s, desk) }
+    if s.video_run.job_id(desk) == .Some(move id) { tell_video_run(mut s, desk) }
+}
+
+/// Takes the list of the daemon. It can be older than what was heard of the jobs that were started here.
+priv fn take_jobs(mut s: State, move jobs: Vec<zonda_ui.panels.providers.MediaJobRecord>, desk: zonda_ui.Desk) {
+    let image = s.image_run.job(s.jobs, desk)
+    let video = s.video_run.job(s.jobs, desk)
+    s.jobs.replace_jobs(move jobs)
+    if move image is .Some(job) { s.jobs.upsert_job(move job) }
+    if move video is .Some(job) { s.jobs.upsert_job(move job) }
+    forget_lost_runs(mut s, desk)
+    tell_image_run(mut s, desk)
+    tell_video_run(mut s, desk)
+}
+
+/// Lets go of a job that nothing more can be learned about, so that another one can be started.
+priv fn forget_lost_runs(mut s: State, desk: zonda_ui.Desk) {
+    if s.image_run.job(s.jobs, desk) is .None { s.image_run.forget(desk) }
+    if s.video_run.job(s.jobs, desk) is .None { s.video_run.forget(desk) }
+}
+
+priv fn tell_image_run(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(job) = s.image_run.job(s.jobs, desk) else { return }
+    let (says, fault) = run_words("image-gen", job, desk)
+    s.image_gen.set_status_message(move says)
+    if job.state.is_terminal() { s.image_gen.set_error_message(move fault) }
+}
+
+priv fn tell_video_run(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(job) = s.video_run.job(s.jobs, desk) else { return }
+    let (says, fault) = run_words("video-gen", job, desk)
+    s.video_gen.set_status_message(move says)
+    if job.state.is_terminal() { s.video_gen.set_error_message(move fault) }
+}
+
+/// What a drawer says about its job, and what went wrong with it. The messages of `drawer` begin with its name.
+priv fn run_words(drawer: str, job: zonda_ui.panels.providers.MediaJobRecord, desk: zonda_ui.Desk) -> (Option<str>, Option<str>) {
+    match job.state {
+        .Queued => {
+            let args = zonda.i18n.Args.new()
+            args.text("jobId", job.job_id)
+            (.Some(desk.say_with("$drawer-started-notice", args)), .None)
+        }
+        .Running { .. } => {
+            let args = zonda.i18n.Args.new()
+            args.number("percent", zonda_ui.panels.providers.media_job_progress_percent(job.state).to_i64())
+            (.Some(desk.say_with("$drawer-running-notice", args)), .None)
+        }
+        .Succeeded { .. } => (.Some(desk.say("$drawer-succeeded-notice")), .None)
+        .Failed { reason } => (.None, .Some(desk.say_about("$drawer-failed-notice", "reason", reason)))
+        .Cancelled => (.Some(desk.say("$drawer-cancelled-notice")), .None)
+    }
+}
+
+/// The request of the open project came to nothing.
+priv fn start_failed(mut run: GenRun, desk: zonda_ui.Desk) {
+    if desk.project_dir() is .Some(dir) { run.answered(dir) }
 }
 
 priv fn opt_trimmed(raw: str) -> Option<str> {
@@ -222,6 +295,8 @@ priv fn request_media_jobs(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.
 }
 
 priv fn trigger_start_image_gen(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.image_run.is_busy(s.jobs, desk) { return }
+    s.image_run.forget(desk)
     let active_placement = active_image_gen_placement(desk)
     match s.image_gen.build_request(active_placement) {
         .Ok(req) => {
@@ -235,7 +310,10 @@ priv fn trigger_start_image_gen(mut s: State, desk: zonda_ui.Desk, mut out: zond
             }
             let built = try image_gen_start_body(dir, req, desk.launch.config_dir)
             match move built {
-                .Ok(body) => out.call_project_edit(desk, TAG_START_IMAGE_GEN, "/v1/media-jobs/image-gen", .Some(move body))
+                .Ok(body) => {
+                    s.image_run.sent(dir)
+                    out.call_project_edit(desk, TAG_START_IMAGE_GEN, "/v1/media-jobs/image-gen", .Some(move body))
+                }
                 .Err(err) => {
                     let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
                     s.image_gen.set_error_message(.Some(msg.clone()))
@@ -251,12 +329,15 @@ priv fn trigger_start_image_gen(mut s: State, desk: zonda_ui.Desk, mut out: zond
 }
 
 priv fn trigger_start_video_gen(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.video_run.is_busy(s.jobs, desk) { return }
+    s.video_run.forget(desk)
     s.video_gen.set_reference_image_asset_id(opt_trimmed(s.video_ref_image_input))
     s.video_gen.set_end_frame_asset_id(opt_trimmed(s.video_end_frame_input))
     s.video_gen.set_track_id(opt_trimmed(s.video_track_input))
     match s.video_gen.build_request() {
         .Ok(req) => {
             s.video_gen.set_error_message(.None)
+            s.video_gen.set_status_message(.None)
             let .Some(dir) = desk.project_dir() else {
                 let msg = desk.say_about("media-jobs-action-failed", "reason", desk.say("time-travel-err-no-active-project"))
                 s.video_gen.set_status_message(.None)
@@ -266,7 +347,10 @@ priv fn trigger_start_video_gen(mut s: State, desk: zonda_ui.Desk, mut out: zond
             }
             let built = try video_gen_start_body(dir, req, desk.launch.config_dir)
             match move built {
-                .Ok(body) => out.call_project_edit(desk, TAG_START_VIDEO_GEN, "/v1/media-jobs/video-gen", .Some(move body))
+                .Ok(body) => {
+                    s.video_run.sent(dir)
+                    out.call_project_edit(desk, TAG_START_VIDEO_GEN, "/v1/media-jobs/video-gen", .Some(move body))
+                }
                 .Err(err) => {
                     let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
                     s.video_gen.set_status_message(.None)
@@ -301,11 +385,16 @@ priv fn trigger_cancel_job(mut s: State, job_id: str, desk: zonda_ui.Desk, mut o
     }
 }
 
-priv fn handle_refused(mut s: State, tag: str, _project_dir: str, _desk: zonda_ui.Desk) {
+priv fn handle_refused(mut s: State, tag: str, project_dir: str, desk: zonda_ui.Desk) {
     if tag == TAG_LIST_TOOLS {
         let _ = s.media_tools_pending_projects.try_remove(0u64)
     } else if tag == TAG_LIST_JOBS {
         s.jobs_list_in_flight = false
+        if desk.is_open(project_dir) { forget_lost_runs(mut s, desk) }
+    } else if tag == TAG_START_IMAGE_GEN {
+        s.image_run.answered(project_dir)
+    } else if tag == TAG_START_VIDEO_GEN {
+        s.video_run.answered(project_dir)
     }
 }
 
@@ -353,16 +442,17 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
                 let decoded = try decode_media_job_envelope(body)
                 match move decoded {
                     .Ok((resp_dir, job)) => {
+                        s.image_run.answered(resp_dir)
+                        s.image_run.follow(resp_dir, job.job_id)
                         if desk.is_open(resp_dir) && desk.is_open(job.project_dir) {
-                            s.jobs.upsert_job(move job)
                             s.image_gen.set_error_message(.None)
-                            s.image_gen.set_status_message(.Some(desk.say("image-gen-started-notice")))
+                            take_job(mut s, move job, desk)
                         }
                     }
-                    .Err(err) => show_image_gen_error(mut s, desk, err.message())
+                    .Err(err) => { start_failed(mut s.image_run, desk); show_image_gen_error(mut s, desk, err.message()) }
                 }
             }
-            .Err(reason) => show_image_gen_error(mut s, desk, reason)
+            .Err(reason) => { start_failed(mut s.image_run, desk); show_image_gen_error(mut s, desk, reason) }
         }
         return
     }
@@ -373,19 +463,17 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
                 let decoded = try decode_media_job_envelope(body)
                 match move decoded {
                     .Ok((resp_dir, job)) => {
+                        s.video_run.answered(resp_dir)
+                        s.video_run.follow(resp_dir, job.job_id)
                         if desk.is_open(resp_dir) && desk.is_open(job.project_dir) {
-                            let args = zonda.i18n.Args.new()
-                            args.text("jobId", job.job_id)
-                            let notice = desk.say_with("video-gen-started-notice", args)
                             s.video_gen.set_error_message(.None)
-                            s.video_gen.set_status_message(.Some(move notice))
-                            s.jobs.upsert_job(move job)
+                            take_job(mut s, move job, desk)
                         }
                     }
-                    .Err(err) => show_video_gen_error(mut s, desk, err.message())
+                    .Err(err) => { start_failed(mut s.video_run, desk); show_video_gen_error(mut s, desk, err.message()) }
                 }
             }
-            .Err(reason) => show_video_gen_error(mut s, desk, reason)
+            .Err(reason) => { start_failed(mut s.video_run, desk); show_video_gen_error(mut s, desk, reason) }
         }
         return
     }
@@ -403,12 +491,12 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
                         } else {
                             false
                         }
-                        if !has_foreign { s.jobs.replace_jobs(move jobs) }
+                        if has_foreign { forget_lost_runs(mut s, desk) } else { take_jobs(mut s, move jobs, desk) }
                     }
-                    .Err(err) => show_video_gen_error(mut s, desk, err.message())
+                    .Err(err) => { forget_lost_runs(mut s, desk); show_video_gen_error(mut s, desk, err.message()) }
                 }
             }
-            .Err(reason) => show_video_gen_error(mut s, desk, reason)
+            .Err(reason) => { forget_lost_runs(mut s, desk); show_video_gen_error(mut s, desk, reason) }
         }
         return
     }
@@ -419,7 +507,7 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
                 let decoded = try zonda_ui.panels.providers.decode_media_job_cancel(body)
                 match move decoded {
                     .Ok(job) => {
-                        if desk.is_open(job.project_dir) { s.jobs.upsert_job(move job) }
+                        if desk.is_open(job.project_dir) { take_job(mut s, move job, desk) }
                     }
                     .Err(err) => show_video_gen_error(mut s, desk, err.message())
                 }
