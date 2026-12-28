@@ -13,12 +13,13 @@ namespace zonda_ui.panels.mask
 pub const MAX_DONE_PARTS: u64 = 1024
 pub const MAX_LIVE_PARTS: u64 = 512
 
-/// Finer rows than this no screen shows, unless a stroke would be lost between them.
-priv const FINEST_ROWS: f64 = 2048.0
-priv const MAX_ROWS: f64 = 65536.0
+/// A picture is seen whole on a screen, where more rows than this can't be told apart.
+priv const MAX_ROWS: f64 = 512.0
 
-/// More than this beside each other in one row can't be drawn with the parts there are. The narrowest gaps close.
-priv const MAX_SPANS: u64 = 256
+/// More than this beside each other in one row can't be drawn with the parts there are. All gaps close then that are
+/// narrower than what so many would leave of the width.
+priv const MAX_SPANS: u64 = 64
+priv const SPANS_LEFT: f64 = 48.0
 
 /// Part of a stroke between two rows of the picture: from `x0` to `x1` at `y0`, and from `x2` to `x3` at `y1`.
 @derive(Copy, Eq, Show)
@@ -49,7 +50,7 @@ pub fn StrokeCover.new(radius: f32, size: [f32; 2]) -> Option<StrokeCover> {
     let (w, h) = (size[0].to_f64(), size[1].to_f64())
     if !(w > 0.0 && h > 0.0) || !std.f64.is_finite(w) || !std.f64.is_finite(h) || !std.f32.is_finite(radius) || radius <= 0.0 { return .None }
     let r = brush_reach(radius, size)
-    let apart = std.num.max(std.num.max(r / 40.0, std.num.min(h / FINEST_ROWS, r / 2.0)), h / MAX_ROWS)
+    let apart = std.num.max(r / 40.0, h / MAX_ROWS)
     // An even number, for a part has a row at either end and one between.
     let count = std.num.max(std.f64.ceil(h / apart / 2.0), 1.0).to_u64() * 2u64
     let rows: Vec<Vec<Span>> = []
@@ -72,9 +73,14 @@ pub fn StrokeCover.add(mut c: StrokeCover, point: NormalizedMaskPoint) {
     let end = (c.rows.len() - 1u64).to_f64()
     let first = std.f64.clamp(std.f64.floor((std.num.min(a.1, b.1) - c.radius) / c.apart), 0.0, end).to_u64()
     let last = std.f64.clamp(std.f64.ceil((std.num.max(a.1, b.1) + c.radius) / c.apart), 0.0, end).to_u64()
+    // Between rows that are so far apart a stroke could be lost, so there each has what is near it.
+    let is_coarse = c.apart > 0.5 * c.radius
     for k in first..=last {
-        if pen.span_at(k.to_f64() * c.apart) is .Some(s) && s.to >= 0.0 && s.from <= w {
+        let y = k.to_f64() * c.apart
+        if (if is_coarse { pen.span_near(y, c.apart) } else { pen.span_at(y) }) is .Some(s) && s.to >= 0.0 && s.from <= w {
             cover(mut c.rows[k], Span { from: std.num.max(s.from, 0.0), to: std.num.min(s.to, w) })
+            // Many at once, so that it isn't needed again for each point.
+            if c.rows[k].len() > MAX_SPANS { close_gaps(mut c.rows[k], w / SPANS_LEFT) }
         }
     }
     c.low = std.num.min(c.low, first)
@@ -92,6 +98,7 @@ priv fn cover(mut row: Vec<Span>, new: Span) {
         if row[half].to < new.from { i = half + 1u64 } else { after = half }
     }
     let n = row.len()
+    if i < n && row[i].from <= new.from && row[i].to >= new.to { return }
     let j = i
     let one = new
     while j < n && row[j].from <= new.to {
@@ -103,7 +110,6 @@ priv fn cover(mut row: Vec<Span>, new: Span) {
         let k = n
         while k > i { row[k] = row[k - 1u64]; k -= 1 }
         row[i] = new
-        if row.len() > MAX_SPANS { close_narrowest(mut row) }
         return
     }
     row[i] = one
@@ -118,11 +124,14 @@ priv fn take_out(mut row: Vec<Span>, i: u64, j: u64) {
     for _ in i..j { let _ = try row.pop() }
 }
 
-priv fn close_narrowest(mut row: Vec<Span>) {
-    let at: u64 = 1
-    for k in 2u64..row.len() { if row[k].from - row[k - 1u64].to < row[at].from - row[at - 1u64].to { at = k } }
-    row[at - 1u64].to = row[at].to
-    take_out(mut row, at, at + 1u64)
+/// Closes the gaps no wider than `gap`.
+priv fn close_gaps(mut row: Vec<Span>, gap: f64) {
+    let last: u64 = 0
+    for k in 1u64..row.len() {
+        if row[k].from - row[last].to <= gap { row[last].to = row[k].to } else { last += 1; row[last] = row[k] }
+    }
+    let n = row.len()
+    take_out(mut row, last + 1u64, n)
 }
 
 /// What `a` or `b` cover, into `out`. Gaps no wider than `gap` close.
@@ -260,20 +269,28 @@ priv fn without_gaps(row: [Span], gap: f64) -> Vec<Span> {
     out
 }
 
-/// A brush that is pulled straight from `a` to `b`: a round at either end, and a box between them.
+/// A brush that is pulled straight from `a` to `b`: a round at either end, and a box between them. `slope` is how far
+/// it goes to the side with each step down, and `half` is half of its width there.
 @derive(Copy)
-priv struct Pen { a: (f64, f64), b: (f64, f64), r: f64, corners: Option<[(f64, f64); 4]> }
+priv struct Pen { a: (f64, f64), b: (f64, f64), r: f64, slope: f64, half: f64, corners: Option<[(f64, f64); 4]> }
 
 priv fn Pen.between(a: (f64, f64), b: (f64, f64), r: f64) -> Pen {
     let len = std.f64.hypot(b.0 - a.0, b.1 - a.1)
-    if len <= 1.0e-9 { return Pen { a, b, r, corners: .None } }
+    if len <= 1.0e-9 { return Pen { a, b, r, slope: 0.0, half: 0.0, corners: .None } }
     let nx = (a.1 - b.1) / len * r
     let ny = (b.0 - a.0) / len * r
-    Pen { a, b, r, corners: .Some([(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)]) }
+    let way = b.1 - a.1
+    let (slope, half): (f64, f64) = if way == 0.0 { (0.0, 0.0) } else { ((b.0 - a.0) / way, r * len / std.f64.abs(way)) }
+    Pen { a, b, r, slope, half, corners: .Some([(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)]) }
 }
 
 /// What lies under it at the height `y`.
 priv fn Pen.span_at(p: Pen, y: f64) -> Option<Span> {
+    // Away from both ends only the long sides are left.
+    if (y > p.a.1 + p.r && y < p.b.1 - p.r) || (y > p.b.1 + p.r && y < p.a.1 - p.r) {
+        let x = p.a.0 + (y - p.a.1) * p.slope
+        return .Some(Span { from: x - p.half, to: x + p.half })
+    }
     let from = std.f64.INFINITY
     let to = std.f64.NEG_INFINITY
     for end in [p.a, p.b] {
@@ -294,6 +311,28 @@ priv fn Pen.span_at(p: Pen, y: f64) -> Option<Span> {
         }
     }
     if from <= to { .Some(Span { from, to }) } else { .None }
+}
+
+/// What lies under it less than `far` above or below `y`, rounded up to the whole width of the brush.
+priv fn Pen.span_near(p: Pen, y: f64, far: f64) -> Option<Span> {
+    let (low, high) = (y - far - p.r, y + far + p.r)
+    if (low > p.a.1 && high < p.b.1) || (low > p.b.1 && high < p.a.1) {
+        let x = p.a.0 + (y - p.a.1) * p.slope
+        let aside = (far + p.r) * std.f64.abs(p.slope) + p.r
+        return .Some(Span { from: x - aside, to: x + aside })
+    }
+    let way = p.b.1 - p.a.1
+    let (s, t) = (0.0f64, 1.0f64)
+    if way == 0.0 {
+        if p.a.1 < low || p.a.1 > high { return .None }
+    } else {
+        let (one, other) = ((low - p.a.1) / way, (high - p.a.1) / way)
+        s = std.num.max(s, std.num.min(one, other))
+        t = std.num.min(t, std.num.max(one, other))
+        if s > t { return .None }
+    }
+    let (from, to) = (p.a.0 + (p.b.0 - p.a.0) * s, p.a.0 + (p.b.0 - p.a.0) * t)
+    .Some(Span { from: std.num.min(from, to) - p.r, to: std.num.max(from, to) + p.r })
 }
 
 /// A stroke with its parts.
