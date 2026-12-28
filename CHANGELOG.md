@@ -2,6 +2,19 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.8.0] - 2026-12-28
+
+### Features
+
+- Added `tools/library`, one command that checks the Library's content and publishes new photos to the app.
+
+### Fixes & Improvements
+
+- Slides of a carousel open at once: the canvas draws them itself, keeps their photos ready, and shows the last slide until the next one is there.
+- Cutting a clip or undoing the cut while the film plays no longer interrupts the sound or the picture.
+- Media generation jobs now say why they failed, the Generate Image and Generate Video drawers follow their job to its end and can't start it twice, and Generate Image says when there is no page to place the image on.
+- Bundle Microsoft's x64 Visual C++ Redistributable in the Windows installer and install it automatically when missing.
+
 ## [0.7.0] - 2026-12-27
 
 ### Features
