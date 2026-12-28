@@ -17,6 +17,9 @@ pub const MAX_LIVE_PARTS: u64 = 512
 priv const FINEST_ROWS: f64 = 2048.0
 priv const MAX_ROWS: f64 = 65536.0
 
+/// More than this beside each other in one row can't be drawn with the parts there are. The narrowest gaps close.
+priv const MAX_SPANS: u64 = 256
+
 /// Part of a stroke between two rows of the picture: from `x0` to `x1` at `y0`, and from `x2` to `x3` at `y1`.
 @derive(Copy, Eq, Show)
 pub struct StrokePart { pub y0: f64, pub y1: f64, pub x0: f64, pub x1: f64, pub x2: f64, pub x3: f64 }
@@ -34,6 +37,9 @@ pub struct StrokeCover {
     /// The first and the last row that something was covered in.
     priv low: u64
     priv high: u64
+    /// Where the paint begins and ends, for that is mostly between two rows.
+    priv top: f64
+    priv bottom: f64
     priv points: u64 = 0
     priv last: NormalizedMaskPoint = NormalizedMaskPoint { x: 0.0, y: 0.0 }
 }
@@ -48,7 +54,7 @@ pub fn StrokeCover.new(radius: f32, size: [f32; 2]) -> Option<StrokeCover> {
     let count = std.num.max(std.f64.ceil(h / apart / 2.0), 1.0).to_u64() * 2u64
     let rows: Vec<Vec<Span>> = []
     for _ in 0u64..=count { rows.push([]) }
-    .Some(StrokeCover { size, radius: r, apart: h / count.to_f64(), rows: move rows, low: count, high: 0 })
+    .Some(StrokeCover { size, radius: r, apart: h / count.to_f64(), rows: move rows, low: count, high: 0, top: h, bottom: 0.0 })
 }
 
 /// How far a brush paints, in pixels of the picture. The daemon paints at least one, too.
@@ -73,44 +79,92 @@ pub fn StrokeCover.add(mut c: StrokeCover, point: NormalizedMaskPoint) {
     }
     c.low = std.num.min(c.low, first)
     c.high = std.num.max(c.high, last)
+    c.top = std.num.min(c.top, std.num.max(std.num.min(a.1, b.1) - c.radius, 0.0))
+    c.bottom = std.num.max(c.bottom, std.num.min(std.num.max(a.1, b.1) + c.radius, h))
 }
 
 /// Puts `new` among those that are there. Those that it touches become one with it.
 priv fn cover(mut row: Vec<Span>, new: Span) {
-    let one = new
-    let is_in = false
-    let out: Vec<Span> = []
-    for s in row {
-        if s.from <= new.from && s.to >= new.to { return }
-        if s.to < one.from { out.push(s) }
-        else if s.from > one.to {
-            if !is_in { out.push(one); is_in = true }
-            out.push(s)
-        } else { one = Span { from: std.num.min(one.from, s.from), to: std.num.max(one.to, s.to) } }
+    // The first one that doesn't end before it.
+    let (i, after): (u64, u64) = (0, row.len())
+    while i < after {
+        let half = (i + after) / 2u64
+        if row[half].to < new.from { i = half + 1u64 } else { after = half }
     }
-    if !is_in { out.push(one) }
-    row = move out
+    let n = row.len()
+    let j = i
+    let one = new
+    while j < n && row[j].from <= new.to {
+        one = Span { from: std.num.min(one.from, row[j].from), to: std.num.max(one.to, row[j].to) }
+        j += 1
+    }
+    if j == i {
+        row.push(new)
+        let k = n
+        while k > i { row[k] = row[k - 1u64]; k -= 1 }
+        row[i] = new
+        if row.len() > MAX_SPANS { close_narrowest(mut row) }
+        return
+    }
+    row[i] = one
+    take_out(mut row, i + 1u64, j)
+}
+
+/// Takes those from `i` up to `j` out.
+priv fn take_out(mut row: Vec<Span>, i: u64, j: u64) {
+    if i >= j { return }
+    let n = row.len()
+    for k in j..n { row[i + k - j] = row[k] }
+    for _ in i..j { let _ = try row.pop() }
+}
+
+priv fn close_narrowest(mut row: Vec<Span>) {
+    let at: u64 = 1
+    for k in 2u64..row.len() { if row[k].from - row[k - 1u64].to < row[at].from - row[at - 1u64].to { at = k } }
+    row[at - 1u64].to = row[at].to
+    take_out(mut row, at, at + 1u64)
+}
+
+/// What `a` or `b` cover, into `out`. Gaps no wider than `gap` close.
+priv fn cover_both(a: [Span], b: [Span], gap: f64, mut out: Vec<Span>) {
+    out.clear()
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len || j < b.len {
+        let is_a = j >= b.len || (i < a.len && a[i].from <= b[j].from)
+        let s = if is_a { a[i] } else { b[j] }
+        if is_a { i += 1 } else { j += 1 }
+        let n = out.len()
+        if n > 0u64 && s.from - out[n - 1u64].to <= gap { out[n - 1u64].to = std.num.max(out[n - 1u64].to, s.to) } else { out.push(s) }
+    }
 }
 
 /// The parts of what is covered, none over another: `most` at the most, or one. The fewer there may be, the higher
 /// are the rows and the wider the gaps that close.
 pub fn StrokeCover.parts(c: StrokeCover, most: u64) -> Vec<StrokePart> {
-    let step: u64 = 2
+    let (parts, _) = c.parts_from(2, most)
+    parts
+}
+
+/// The same with rows no lower than `step`, and how high they came out. A stroke that grows rarely needs lower ones
+/// again, so its next cut can begin there.
+priv fn StrokeCover.parts_from(c: StrokeCover, first: u64, most: u64) -> (Vec<StrokePart>, u64) {
+    let step = first
     while true {
         let is_last = step >= c.rows.len() - 1u64
-        let parts = c.cut(step, is_last)
-        if is_last || parts.len() <= most { return parts }
+        let parts = c.cut(step, is_last, most)
+        if is_last || parts.len() <= most { return (parts, step) }
         step *= 2u64
     }
-    []
+    ([], step)
 }
 
 /// A part that can still go on below, and between which slopes its sides may lie to stay close to all rows so far.
 @derive(Copy)
 priv struct Open { part: u64, left: Span, right: Span }
 
-/// Cuts at every row whose number is a multiple of `step`. `whole` makes one part of it all.
-priv fn StrokeCover.cut(c: StrokeCover, step: u64, whole: bool) -> Vec<StrokePart> {
+/// Cuts at every row whose number is a multiple of `step`. `whole` makes one part of it all. It gives up with more
+/// than `most` parts, which is as good as none.
+priv fn StrokeCover.cut(c: StrokeCover, step: u64, whole: bool, most: u64) -> Vec<StrokePart> {
     let parts: Vec<StrokePart> = []
     if c.points == 0u64 { return parts }
     let high = step.to_f64() * c.apart
@@ -120,16 +174,20 @@ priv fn StrokeCover.cut(c: StrokeCover, step: u64, whole: bool) -> Vec<StrokePar
     let k = if whole { 0u64 } else { c.low / step * step }
     let above = without_gaps(c.rows[k].view_of(), gap)
     let open: Vec<Open> = []
-    while k < c.high {
+    // Used again and again for what lies between two cuts.
+    let (all, spare): (Vec<Span>, Vec<Span>) = ([], [])
+    while k < c.high && (whole || parts.len() <= most) {
         let next = std.num.min(k + step, end)
         let below = without_gaps(c.rows[next].view_of(), gap)
-        let between = if next == k + 2u64 { without_gaps(c.rows[k + 1u64].view_of(), gap) } else {
-            let all: Vec<Span> = []
-            for i in k + 1u64..next { for s in c.rows[i] { cover(mut all, s) } }
-            without_gaps(all.view_of(), gap)
+        all.clear()
+        for i in k + 1u64..next {
+            if c.rows[i].is_empty() { continue }
+            cover_both(all.view_of(), c.rows[i].view_of(), gap, mut spare)
+            std.mem.swap(mut all, mut spare)
         }
-        let (y0, y1) = (k.to_f64() * c.apart, next.to_f64() * c.apart)
-        let row = pieces(above.view_of(), between.view_of(), below.view_of(), y0, y1)
+        // Nothing is painted above its top and below its bottom, however high the row is.
+        let (y0, y1) = (std.num.max(k.to_f64() * c.apart, c.top), std.num.min(next.to_f64() * c.apart, c.bottom))
+        let row = pieces(above.view_of(), all.view_of(), below.view_of(), y0, y1)
         let goes_on: Vec<Open> = []
         let o: u64 = 0
         for p in row {
@@ -239,7 +297,16 @@ priv fn Pen.span_at(p: Pen, y: f64) -> Option<Span> {
 }
 
 /// A stroke with its parts.
-priv struct DrawnStroke { cover: StrokeCover, parts: Vec<StrokePart>, finest: u64 }
+///
+/// `points` are those that `cover` has, and `radius` is the one it has them with. `step` is how high its rows are.
+priv struct DrawnStroke { cover: StrokeCover, points: Vec<NormalizedMaskPoint>, radius: f32, parts: Vec<StrokePart>, finest: u64 = 0, step: u64 = 2 }
+
+/// Whether it is the beginning of the stroke through these points, or all of it.
+priv fn DrawnStroke.begins(one: DrawnStroke, points: [NormalizedMaskPoint], radius: f32) -> bool {
+    if one.radius != radius || one.points.len() > points.len { return false }
+    for i in 0u64..one.points.len() { if one.points[i] != points[i] { return false } }
+    true
+}
 
 /// The parts of all strokes of a mask, kept from one frame to the next. `keep_up` is called when something changed.
 pub struct DrawnStrokes {
@@ -249,9 +316,11 @@ pub struct DrawnStrokes {
 }
 
 /// Cuts what is new of `strokes`, and of `live`, the one that is being painted, over a picture of this `size`.
-/// `strokes` only gets longer, or begins anew.
+/// What is kept of a stroke is only used while its points and its radius are still the same.
 pub fn DrawnStrokes.keep_up(mut d: DrawnStrokes, strokes: [InpaintBrushStroke], live: Option<Vec<NormalizedMaskPoint>>, radius: f32, size: [f32; 2]) {
-    if d.size != size || strokes.len < d.done.len() { d = DrawnStrokes { size } }
+    let is_same = d.size == size && d.done.len() <= strokes.len
+    if is_same { for i in 0u64..d.done.len() { if d.done[i].points.len() != strokes[i].points.len() || !d.done[i].begins(strokes[i].points.view_of(), strokes[i].radius) { is_same = false; break } } }
+    if !is_same { d = DrawnStrokes { size } }
     let is_new = d.done.len() < strokes.len
     while d.done.len() < strokes.len {
         let stroke = strokes[d.done.len()]
@@ -264,19 +333,27 @@ pub fn DrawnStrokes.keep_up(mut d: DrawnStrokes, strokes: [InpaintBrushStroke], 
     if is_new { d.share() }
     let was = std.mem.replace(mut d.live, .None)
     let .Some(points) = live else { return }
-    let known: u64 = if was is .Some(w) { w.cover.points } else { 0u64 }
     let .Some(one) = taken_up(move was, points.view_of(), radius, size) else { return }
-    if one.cover.points != known || one.parts.is_empty() { one.parts = one.cover.parts(MAX_LIVE_PARTS) }
+    if one.parts.is_empty() {
+        let (parts, step) = one.cover.parts_from(one.step, MAX_LIVE_PARTS)
+        one.parts = move parts
+        one.step = step
+    }
     d.live = .Some(move one)
 }
 
-/// `was` with the points that it doesn't have yet, or a new one when it is another stroke.
+/// `was` with the points that it doesn't have yet, or a new one when it is another stroke. It has no parts when there
+/// were any.
 priv fn taken_up(move was: Option<DrawnStroke>, points: [NormalizedMaskPoint], radius: f32, size: [f32; 2]) -> Option<DrawnStroke> {
     let one: Option<DrawnStroke> = .None
-    if was is .Some(w) && w.cover.points > 0u64 && w.cover.points <= points.len && points[w.cover.points - 1u64] == w.cover.last { one = move was }
-    if one is .None && StrokeCover.new(radius, size) is .Some(cover) { one = .Some(DrawnStroke { cover, parts: [], finest: 0 }) }
+    if was is .Some(w) && w.begins(points, radius) { one = move was }
+    if one is .None && StrokeCover.new(radius, size) is .Some(cover) { one = .Some(DrawnStroke { cover, points: [], radius, parts: [] }) }
     let .Some(stroke) = move one else { return .None }
-    for i in stroke.cover.points..points.len { stroke.cover.add(points[i]) }
+    if stroke.points.len() < points.len { stroke.parts = [] }
+    for i in stroke.points.len()..points.len {
+        stroke.cover.add(points[i])
+        stroke.points.push(points[i])
+    }
     .Some(move stroke)
 }
 

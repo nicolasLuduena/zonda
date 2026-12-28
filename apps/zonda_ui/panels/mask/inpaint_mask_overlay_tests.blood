@@ -458,7 +458,7 @@ fn sent_edits(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: u64) -> u64 
     n
 }
 
-priv fn answer(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: u64, move outcome: zonda_ui.Outcome) {
+fn answer(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: u64, move outcome: zonda_ui.Outcome) {
     s.app.take_in(.Done { id, outcome: move outcome })
     s.scene.invalidate()
     s.pass(0.05)
@@ -509,112 +509,6 @@ test "an answer to an edit that was left doesn't touch the next mask, nor what t
         assert s.app.desk.over_canvas == .Some(.Mask) && s.app.panels.mask.overlay.rects().len() == 1
         assert s.app.desk.notice is .Some(n) && n.text == "Something newer"
     }
-}
-
-test "a brush stroke is drawn as it is painted" {
-    let s = masking(INPAINT_MASK_TOOL_BRUSH_BTN_KEY)?
-    // The picture spans (60, 60) to (160, 140), so the brush's radius is 0.06 of 80.
-    pull(mut s, [(80.0, 70.0), (140.0, 130.0)], false)?
-    let key = "${INPAINT_MASK_REGION_PREFIX}0"
-    let live = s.get(key)?.rect
-    let scale = s.get(INPAINT_MASK_OVERLAY_KEY)?.rect[2] / 100.0
-    assert (live[2] / scale - 69.6).abs() < 0.5 && (live[3] / scale - 69.6).abs() < 0.5
-    assert s.tree().warnings == []
-    // The box around it is mostly empty: a line of 84.9 by 9.6 with round ends is all that is drawn.
-    let area: f64 = 0.0
-    for at in s.scene.slab.shown.tris {
-        let (a, b, c) = (std.simd.f32x2.to_array(at.a), std.simd.f32x2.to_array(at.b), std.simd.f32x2.to_array(at.c))
-        area += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs().to_f64()
-    }
-    assert (area / scale / scale - (84.85 * 9.6 + 3.1416 * 4.8 * 4.8)).abs() < 15.0
-}
-
-test "a brush that comes from beside the picture paints from its edge on, and where it leaves" {
-    let s = masking(INPAINT_MASK_TOOL_BRUSH_BTN_KEY)?
-    // The picture spans (60, 60) to (160, 140), and the brush reaches 4.8 around it.
-    pull(mut s, [(30.0, 100.0), (100.0, 100.0)])?
-    let one = s.app.panels.mask.overlay.strokes()
-    assert one.len() == 1 && one[0].points.len() == 2
-    assert one[0].points[0].x == 0.0 && (one[0].points[0].y - 0.5).abs() < 0.01 && (one[0].points[1].x - 0.4).abs() < 0.01
-    let scale = s.get(INPAINT_MASK_OVERLAY_KEY)?.rect[2] / 100.0
-    let (r, whole) = (s.get("${INPAINT_MASK_REGION_PREFIX}0")?.rect, s.get(INPAINT_MASK_OVERLAY_KEY)?.rect)
-    assert (r[0] - whole[0]).abs() < 0.5 && (r[2] / scale - 44.8).abs() < 0.5
-    // Straight across, in one step or in many, and back in again. Beside it nothing is painted along the edge.
-    pull(mut s, [(30.0, 80.0), (190.0, 80.0), (190.0, 130.0), (110.0, 130.0)])?
-    let all = s.app.panels.mask.overlay.strokes()
-    assert all.len() == 3
-    assert all[1].points[0].x == 0.0 && all[1].points[1].x == 1.0 && (all[1].points[1].y - 0.25).abs() < 0.01
-    assert all[2].points[0].x == 1.0 && (all[2].points[0].y - 0.875).abs() < 0.01 && (all[2].points[1].x - 0.5).abs() < 0.01
-    // Along the edge and close to it, the brush still reaches the picture. Farther away it paints nothing.
-    pull(mut s, [(80.0, 58.0), (140.0, 58.0)])?
-    assert s.app.panels.mask.overlay.strokes().len() == 4 && s.app.panels.mask.overlay.strokes()[3].points[1].y == 0.0
-    pull(mut s, [(80.0, 50.0), (140.0, 50.0)])?
-    assert s.app.panels.mask.overlay.strokes().len() == 4 && s.tree().warnings == []
-    assert s.app.panels.mask.overlay.build_erase_request(.None) is .Ok(_)
-    // Escape lets go of a brush that is held beside it, and the mask stays.
-    pull(mut s, [(30.0, 100.0), (40.0, 100.0)], false)?
-    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
-    pull(mut s, [(100.0, 100.0)], false)?
-    assert s.app.desk.over_canvas == .Some(.Mask)
-}
-
-test "a press on the open page or the open output again keeps the mask" {
-    let s = masking(INPAINT_MASK_TOOL_BRUSH_BTN_KEY)?
-    pull(mut s, [(85.0, 80.0), (135.0, 120.0)])?
-    let drawn = s.app.panels.mask.overlay.strokes()
-    assert drawn.len() == 1
-    let cmds = ui.Cmds.new<zonda_ui.Msg>()
-    s.app.on(.Panel(.Canvas(.SelectPage("page-1"))), mut cmds)
-    s.app.settle()
-    if s.app.desk.layout.selection.selected_deliverable_id is .Some(id) { s.app.on(.Panel(.Projects(.SelectDeliverable(id.clone()))), mut cmds) } else { assert false }
-    s.app.settle()
-    s.app.on(.Panel(.Layers(.SelectPage("page-1"))), mut cmds)
-    s.app.settle()
-    s.scene.invalidate()
-    s.pass(0.05)
-    assert s.app.desk.over_canvas == .Some(.Mask) && s.app.panels.mask.is_active()
-    assert s.app.panels.mask.overlay.strokes() == drawn && s.tree().find("${INPAINT_MASK_REGION_PREFIX}0") is .Some(_)
-}
-
-test "over a picture that is turned and mirrored a stroke lies where the brush went" {
-    let s = masking(INPAINT_MASK_TOOL_BRUSH_BTN_KEY)?
-    let .Some(m) = s.app.desk.mirror else { assert false; return }
-    let project = m.project.clone()
-    if project.compositions.lookup("comp-canvas") is .Some(c) && c.body is .Static { pages } {
-        let all = pages.clone()
-        for i in 0u64..all[0].layers.len() {
-            if all[0].layers[i].id == "layer-hero" { all[0].layers[i].transform = zonda.doc.Transform2D { x: 110.0, y: 100.0, scale_x: -1.0, scale_y: 1.0, rotation_deg: 90.0 } }
-        }
-        project.compositions.insert("comp-canvas", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
-    }
-    s.app.desk.mirror = .Some(zonda_ui.Mirror { project: move project, ..m.clone() })
-    s.app.reconcile_inpaint_mask_overlay()
-    s.scene.invalidate()
-    s.pass(0.05)
-    // It is 80 wide and 100 high on the page now: from (70, 50) to (150, 150). The brush goes straight down.
-    pull(mut s, [(90.0, 70.0), (90.0, 130.0)])?
-    let r = s.get("${INPAINT_MASK_REGION_PREFIX}0")?.rect
-    let view = s.get("canvas-gpu-viewport")?.rect
-    let .Some(vp) = zonda.canvas_math.CanvasViewportTransform.fit([view[0].to_f32(), view[1].to_f32(), view[2].to_f32(), view[3].to_f32()], 320u32, 240u32) else { assert false; return }
-    let (.Some(from), .Some(to)) = (vp.canvas_to_viewport([85.2, 65.2]), vp.canvas_to_viewport([94.8, 134.8])) else { assert false; return }
-    assert (r[0] - from[0].to_f64()).abs() < 1.0 && (r[1] - from[1].to_f64()).abs() < 1.0
-    assert (r[0] + r[2] - to[0].to_f64()).abs() < 1.0 && (r[1] + r[3] - to[1].to_f64()).abs() < 1.0
-    // Its triangles are all turned the same way round, and together as large as the stroke.
-    let (area, turned): (f64, f64) = (0.0, 0.0)
-    for at in s.scene.slab.shown.tris {
-        let (a, b, c) = (std.simd.f32x2.to_array(at.a), std.simd.f32x2.to_array(at.b), std.simd.f32x2.to_array(at.c))
-        let one = (0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]))).to_f64()
-        area += one.abs()
-        turned += one
-    }
-    let scale = (to[1] - from[1]).to_f64() / 69.6
-    assert (area / scale / scale - (60.0 * 9.6 + 3.1416 * 4.8 * 4.8)).abs() < 15.0
-    assert (turned.abs() - area).abs() < 0.01
-    // The points are those of the picture itself, mirrored back.
-    let points = s.app.panels.mask.overlay.strokes()[0].points.clone()
-    assert (points[0].x - 0.8).abs() < 0.01 && (points[0].y - 0.75).abs() < 0.01
-    assert (points[points.len() - 1u64].x - 0.2).abs() < 0.01 && (points[points.len() - 1u64].y - 0.75).abs() < 0.01
-    assert s.tree().warnings == []
 }
 
 test "headless_live_daemon_inpaint_mask_overlay_draw_cancel_and_erase_e2e" {

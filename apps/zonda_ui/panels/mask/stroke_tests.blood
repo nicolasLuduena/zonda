@@ -188,3 +188,72 @@ test "what is kept of the strokes is what they are now" {
     d.keep_up([], .None, 0.06, [200.0f32, 300.0f32])
     assert d.done.is_empty() && d.triangles() == 0
 }
+
+test "many turns over a picture that is far wider or higher than the other way stay quick to paint" {
+    provide { std.sys.Clock.Live } {
+        for (size, turns, is_upright) in [([4000.0f32, 400.0f32], 256u64, true), ([20_000.0f32, 200.0f32], 512u64, true), ([20_000.0f32, 200.0f32], 256u64, true), ([100.0f32, 32_768.0f32], 512u64, false), ([100.0f32, 32_768.0f32], 512u64, true), ([6000.0f32, 4000.0f32], 512u64, true)] {
+            let d = DrawnStrokes {}
+            let painted: Vec<NormalizedMaskPoint> = []
+            for i in 0u64..turns {
+                let along = i.to_f32() / turns.to_f32()
+                let across: f32 = if i % 2u64 == 0u64 { 0.0 } else { 1.0 }
+                painted.push(if is_upright { NormalizedMaskPoint { x: along, y: across } } else { NormalizedMaskPoint { x: across, y: along } })
+                if i % 32u64 == 0u64 { d.keep_up([], .Some(painted.clone()), 0.06, size) }
+            }
+            d.keep_up([], .Some(painted.clone()), 0.06, size)
+            painted.push(NormalizedMaskPoint { x: 1.0, y: 1.0 })
+            let began = std.sys.Clock.now()
+            d.keep_up([], .Some(painted.clone()), 0.06, size)
+            let live = std.sys.Clock.now()
+            assert d.triangles() > 0 && d.triangles() <= 2u64 * MAX_LIVE_PARTS
+            d.keep_up([InpaintBrushStroke { points: painted.clone(), radius: 0.06 }], .None, 0.06, size)
+            let done = std.sys.Clock.now()
+            assert d.triangles() > 0 && d.triangles() <= 2u64 * MAX_DONE_PARTS
+            // Many times what they take, and still far less than it took when each row was gone through again and again.
+            assert live - began < 100_000_000u64 && done - live < 500_000_000u64
+        }
+    }
+}
+
+test "a short stroke stays as high as it is, however few parts it gets" {
+    let size = [3000.0f32, 2000.0f32]
+    let .Some(c) = StrokeCover.new(0.01, size) else { assert false; return }
+    // From 990 to 1010, with a radius of 20.
+    for (x, y) in [(0.2f32, 0.495f32), (0.25, 0.505), (0.3, 0.495), (0.6, 0.505)] { c.add(NormalizedMaskPoint { x, y }) }
+    for most in [1u64, 2, 3, 5, 9, 1000] {
+        let parts = c.parts(most)
+        assert !parts.is_empty() && parts.len() <= most
+        let (top, bottom) = (std.f64.INFINITY, 0.0f64)
+        for p in parts { top = std.num.min(top, p.y0); bottom = std.num.max(bottom, p.y1); assert p.y1 > p.y0 }
+        assert top >= 969.9 && top < 972.0 && bottom > 1028.0 && bottom <= 1030.1
+    }
+    // Also when many of them share the parts.
+    let strokes: Vec<InpaintBrushStroke> = []
+    for i in 0u64..MAX_INPAINT_BRUSH_STROKES {
+        let y = 0.05 + 0.9 * i.to_f32() / 512.0
+        strokes.push(InpaintBrushStroke { points: [NormalizedMaskPoint { x: 0.2, y }, NormalizedMaskPoint { x: 0.4, y }], radius: 0.01 })
+    }
+    let d = DrawnStrokes {}
+    d.keep_up(strokes.view_of(), .None, 0.01, size)
+    for one in d.done { for p in one.parts { assert p.y1 - p.y0 <= 40.1 } }
+}
+
+test "a stroke with another radius or another beginning is cut anew" {
+    let size = [300.0f32, 200.0f32]
+    let (a, b, c) = (NormalizedMaskPoint { x: 0.2, y: 0.2 }, NormalizedMaskPoint { x: 0.8, y: 0.3 }, NormalizedMaskPoint { x: 0.4, y: 0.9 })
+    let d = DrawnStrokes {}
+    d.keep_up([], .Some([a, b]), 0.06, size)
+    // The same last point after another one.
+    d.keep_up([], .Some([c, b]), 0.06, size)
+    assert d.live is .Some(one) && one.parts == anew([c, b], size)
+    let thin = one_parts(d)
+    d.keep_up([], .Some([c, b]), 0.12, size)
+    assert one_parts(d) != thin
+    // What was painted thick is done thin, and then it is another stroke altogether.
+    d.keep_up([InpaintBrushStroke { points: [c, b], radius: 0.06 }], .None, 0.06, size)
+    assert d.done[0].parts == thin
+    d.keep_up([InpaintBrushStroke { points: [a, b], radius: 0.06 }], .None, 0.06, size)
+    assert d.done.len() == 1 && d.done[0].parts == anew([a, b], size)
+}
+
+priv fn one_parts(d: DrawnStrokes) -> Vec<StrokePart> { if d.live is .Some(one) { one.parts.clone() } else { [] } }
