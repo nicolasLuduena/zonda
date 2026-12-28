@@ -1,0 +1,434 @@
+/// What the open page keeps on the GPU, what it asks the reader for, and what it does when something goes wrong.
+/// `page_switch_tests.blood` holds what it draws against the daemon.
+namespace zonda_ui.panels.canvas
+
+const LT_RED: [u8; 4] = [200u8, 40, 40, 255]
+const LT_BLUE: [u8; 4] = [40u8, 60, 200, 255]
+
+struct LiveLab { app: zonda_ui.Shell, sh: ui.Window, dir: str, jobs: std.sync.Channel<PictureJob>, news: std.sync.Channel<PictureNews> }
+
+fn lt_png(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> fails { zonda.picture.PictureError } { zonda.picture.encode_png_bytes(make_unusable_solid(w, h, c)?)? }
+
+fn lt_jpeg(c: [u8; 4]) -> Vec<u8> fails { zonda.picture.PictureError } { zonda.picture.encode_jpg_bytes(make_unusable_solid(64, 64, c)?, 90u8)? }
+
+/// Pages `p0`, `p1` and so on. `on` says how many pictures of `side` each has: `m0-0`, `m0-1`, `m1-0`.
+fn lt_project(on: Vec<u64>, side: u32) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.new("Live", "2026-12-22T10:00:00Z")?
+    let pages: Vec<zonda.doc.Page> = []
+    for i in 0..on.len() {
+        let layers: Vec<zonda.doc.Layer> = []
+        for k in 0..on[i] {
+            let id = "m$i-$k"
+            p.media.insert(id.clone(), zonda.doc.SmartMedia { id: id.clone(), kind: .Image, storage: .CopiedAsset, asset_path: "assets/$id.png", sha256: zonda.doc.sha256_bytes(std.bytes.of_str(id).view_of()), size_bytes: 100, width: side, height: side })
+            layers.push(zonda.doc.Layer { id: "l$i-$k", name: "Photo", visible: true, opacity: 1.0f32, transform: zonda.doc.Transform2D { x: 32.0f32, y: 32.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }, content: .Image { media_id: move id } })
+        }
+        pages.push(zonda.doc.Page { id: "p$i", name: "Page $i", width: 64, height: 64, background: zonda.doc.ColorRgba.from_u8(10u8, 10u8, 10u8, 255u8), layers: move layers })
+    }
+    p.compositions.insert("comp", zonda.doc.Composition { id: "comp", name: "Deck", body: .Static { pages: move pages } })
+    for id in ["a", "b"] { p.deliverables.insert(id.clone(), zonda.doc.Deliverable { id: id.clone(), name: id.clone(), composition_id: "comp", format: .Png, width: 64, height: 64 }) }
+    p
+}
+
+fn LiveLab.open(name: str, move project: zonda.doc.Project) -> LiveLab
+    needs { ui.WindowHost, kit.FontFiles, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { zonda.i18n.Error, zonda.doc.DocError, std.sys.IoError } {
+    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-live-$name-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all("$dir/assets")?
+    let json = project.to_json_pretty()?
+    let app = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst) }, true)?
+    let sh = ui.Window.open(640.0, 480.0, "live", .Dark, .Headless { scale: .Scale1x })
+    app.take_in(.Connected { pid: 1u32, port: 2u16, picture: zonda_ui.Picture { recent: [], mirror: .Some(zonda_ui.Mirror { project_dir: dir.clone(), revision: 0, project: move project, project_json: json }), ws_live: true, commands_json: "", enabled_commands: [] } })
+    app.do_ask(.Projects, .SelectDeliverable(.Some("a")))
+    app.settle()
+    LiveLab { app: move app, sh: move sh, dir, jobs: std.sync.Channel.new<PictureJob>(0), news: std.sync.Channel.new<PictureNews>(0) }
+}
+
+fn LiveLab.close(move l: LiveLab) needs { ui.WindowHost, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs } {
+    let LiveLab { app, sh, dir, jobs, news } = move l
+    app.panels.canvas.close_live(mut sh)
+    sh.close()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move news)
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+/// One refresh of the canvas.
+fn LiveLab.tend(mut l: LiveLab) -> bool needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } { l.app.panels.canvas.tend_live(l.app.desk, mut l.sh) }
+
+fn LiveLab.go(mut l: LiveLab, page: u64) needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    l.app.do_ask(.Layers, .SelectComposition { id: .Some("comp"), page_id: .Some("p$page") })
+    l.app.settle()
+    let _ = l.tend()
+}
+
+fn LiveLab.trade(mut l: LiveLab) { l.app.panels.canvas.pump_live(l.jobs, l.news) }
+
+fn LiveLab.write(l: LiveLab, id: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("${l.dir}/assets/$id.png", bytes)? }
+
+/// The next picture that is asked for, `(round, media)`.
+fn LiveLab.wish(l: LiveLab) -> Option<(u64, str)> {
+    while l.jobs.try_recv() is .Ok(job) { if job is .Read { round, media_id, .. } { return .Some((round, media_id.clone())) } }
+    .None
+}
+
+fn LiveLab.answer(l: LiveLab, round: u64, id: str) needs { std.sys.Fs } {
+    let picture: Option<render.ReadImage> = try render.read_project_image(l.dir, id, "assets/$id.png")
+    let _ = l.news.try_send(PictureNews { round, media_id: id.clone(), asset_path: "assets/$id.png", picture: move picture })
+}
+
+/// Reads and brings pictures until none is lacking, at most so many. Says how many were asked for.
+fn LiveLab.serve(mut l: LiveLab, most: u64) -> u64 needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let read: u64 = 0
+    let _ = l.tend()
+    while l.app.panels.canvas.is_loading() && read <= most {
+        l.trade()
+        if l.wish() is .Some(w) { l.answer(w.0, w.1); read += 1 }
+        l.trade()
+        let _ = l.tend()
+    }
+    read
+}
+
+/// How many of the pictures of a page are on the GPU.
+fn LiveLab.count(l: LiveLab, page: u64, of: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..of { if l.texture("m$page-$k") != 0 { n += 1 } }
+    n
+}
+
+/// Where the picture is on the GPU, or 0.
+fn LiveLab.texture(l: LiveLab, id: str) -> u64 { if l.app.panels.canvas.live.renderer is .Some(r) { r.image_texture_handle(id) ?? 0 } else { 0 } }
+
+test "a deck of many pages keeps only so many pictures, with a reader and without" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let on: Vec<u64> = Vec.filled(270u64, 1u64)
+        let l = LiveLab.open("many", lt_project(on, 4)?)?
+        defer { LiveLab.close(move l) }
+        let png = lt_png(4, 4, LT_RED)?
+        for i in 0u64..270 { l.write("m$i-0", png)? }
+        for i in 0u64..270 {
+            l.go(i)
+            assert l.app.panels.canvas.live.on && l.app.panels.canvas.live.near.len() == 1
+        }
+        assert l.app.panels.canvas.live.renderer is .Some(r) && r.cached_image_count() <= 256
+        // Nothing is read in time for somebody who presses faster than that.
+        l.app.panels.canvas.close_live(mut l.sh)
+        l.trade()
+        for i in 0u64..60 {
+            l.go(i)
+            l.trade()
+            assert l.app.panels.canvas.live.near.len() <= 4 && l.app.panels.canvas.live.asked.len() <= 2
+        }
+    }
+}
+
+test "the pictures of the pages beside take only so much" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        // 144 MB each on the second page: two are too many.
+        let l = LiveLab.open("ahead", lt_project([0u64, 3], 6000)?)?
+        defer { LiveLab.close(move l) }
+        l.trade()
+        l.go(0)
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.on && l.app.panels.canvas.live.near.len() == 1
+        // All of the open page are needed.
+        l.go(1)
+        assert l.app.panels.canvas.live.near.len() == 3
+    }
+}
+
+test "pictures that are larger than the project says take no more of the GPU" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        // 64 MB each, and the project says 4 bytes.
+        let l = LiveLab.open("spoof", lt_project([3u64, 6], 1)?)?
+        defer { LiveLab.close(move l) }
+        let png = lt_png(4096, 4096, LT_RED)?
+        for k in 0u64..3 { l.write("m0-$k", png)? }
+        for k in 0u64..6 { l.write("m1-$k", png)? }
+        l.trade()
+        l.go(0)
+        // Each is read once, also those that have no room.
+        assert l.serve(20) == 9
+        assert l.count(0, 3) == 3 && l.count(1, 6) == 4
+        // The open page has all of its own. Back on the first one, those of the second make room.
+        l.go(1)
+        let _ = l.serve(20)
+        assert l.count(1, 6) == 6
+        l.go(0)
+        for _ in 0u64..3 { l.app.panels.canvas.live.scene = .None; let _ = l.tend() }
+        assert l.serve(20) <= 6
+        assert l.count(0, 3) == 3
+        assert l.app.panels.canvas.live.renderer is .Some(r) && r.cached_image_bytes() <= render.MAX_IMAGE_CACHE_BYTES
+    }
+}
+
+test "a page beside with very many pictures brings only as many as there is room for" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("crowd", lt_project([1u64, 270], 4)?)?
+        defer { LiveLab.close(move l) }
+        let png = lt_png(4, 4, LT_RED)?
+        l.write("m0-0", png)?
+        for k in 0u64..270 { l.write("m1-$k", png)? }
+        l.trade()
+        l.go(0)
+        assert l.serve(400) == 256
+        assert l.texture("m0-0") != 0
+        assert l.app.panels.canvas.live.renderer is .Some(r) && r.cached_image_count() == render.MAX_CACHED_IMAGES
+    }
+}
+
+test "a page that waits for a reader that stops reads its picture itself" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("stopped", lt_project([1u64], 64)?)?
+        defer { LiveLab.close(move l) }
+        l.write("m0-0", lt_png(64, 64, LT_RED)?)?
+        l.trade()
+        l.go(0)
+        l.trade()
+        assert l.app.panels.canvas.live.asked.len() == 1 && l.app.panels.canvas.awaits_page()
+        stop_picture_jobs(l.jobs)
+        l.trade()
+        assert l.app.panels.canvas.live.asked.is_empty() && !l.app.panels.canvas.awaits_page()
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.on && l.texture("m0-0") != 0
+    }
+}
+
+test "another output of the same pages is drawn as its own, also after one that couldn't be drawn" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("outputs", lt_project([1u64], 64)?)?
+        defer { LiveLab.close(move l) }
+        l.write("m0-0", lt_png(64, 64, LT_RED)?)?
+        l.go(0)
+        assert l.app.panels.canvas.live.on && l.app.panels.canvas.has_drawn(l.app.desk) && l.app.panels.canvas.rendered_text_overflows is .Some(_)
+        for id in ["b", "a"] {
+            l.app.do_ask(.Projects, .SelectDeliverable(.Some(id.clone())))
+            l.app.settle()
+            let _ = l.tend()
+            assert l.app.panels.canvas.live.on && l.app.panels.canvas.has_drawn(l.app.desk) && l.app.panels.canvas.rendered_text_overflows is .Some(_)
+            assert l.app.panels.canvas.rendered_key is .Some(k) && k.deliverable_id == .Some(id.clone())
+        }
+        // What failed for one output says nothing about another.
+        l.app.panels.canvas.close_live(mut l.sh)
+        std.sys.Fs.remove("${l.dir}/assets/m0-0.png")?
+        let _ = l.tend()
+        assert !l.app.panels.canvas.live.on && l.app.panels.canvas.live.refused is .Some(_)
+        l.write("m0-0", lt_png(64, 64, LT_RED)?)?
+        l.app.do_ask(.Projects, .SelectDeliverable(.Some("b")))
+        l.app.settle()
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.on && l.app.panels.canvas.live.refused is .None
+    }
+}
+
+test "a page waits for no reader that takes nothing" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("deaf", lt_project([1u64], 64)?)?
+        defer { LiveLab.close(move l) }
+        l.write("m0-0", lt_png(64, 64, LT_RED)?)?
+        l.trade()
+        l.go(0)
+        // Full: it is asked for again later.
+        let full = std.sync.Channel.new<PictureJob>(1)
+        defer { std.sync.Channel.release(move full) }
+        let _ = full.try_send(.Read { round: 0, project_dir: "", media_id: "", asset_path: "" })
+        l.app.panels.canvas.pump_live(full, l.news)
+        assert l.app.panels.canvas.live.asked.is_empty() && l.app.panels.canvas.awaits_page()
+        let _ = full.try_recv()
+        l.app.panels.canvas.pump_live(full, l.news)
+        assert l.app.panels.canvas.live.asked.len() == 1
+        // Closed: the page reads it itself.
+        l.app.panels.canvas.close_live(mut l.sh)
+        let _ = l.tend()
+        std.sync.Channel.close(full)
+        l.app.panels.canvas.pump_live(full, l.news)
+        assert !l.app.panels.canvas.awaits_page()
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.on
+    }
+}
+
+test "a page whose file is spoiled keeps its last picture, and one that can't be drawn doesn't show another page" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("spoiled", lt_project([1u64, 1], 64)?)?
+        defer { LiveLab.close(move l) }
+        l.write("m0-0", lt_png(64, 64, LT_RED)?)?
+        l.go(0)
+        let good = l.texture("m0-0")
+        assert l.app.panels.canvas.live.on && good != 0
+        std.sys.write_text("${l.dir}/assets/m0-0.png", "spoiled")?
+        l.app.desk.loaded += 1
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.on && l.texture("m0-0") == good && l.app.panels.canvas.has_drawn(l.app.desk)
+        // The second page has no file at all.
+        l.go(1)
+        assert !l.app.panels.canvas.live.on && l.app.panels.canvas.live.refused is .Some(_) && l.app.panels.canvas.has_drawn(l.app.desk)
+        l.go(0)
+        assert l.app.panels.canvas.live.on && l.texture("m0-0") == good
+    }
+}
+
+test "a JPEG that is still written doesn't take the place of the picture from before" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("cut", lt_project([1u64], 64)?)?
+        defer { LiveLab.close(move l) }
+        let whole = lt_jpeg(LT_BLUE)?
+        l.write("m0-0", lt_jpeg(LT_RED)?)?
+        l.trade()
+        l.go(0)
+        for part in ["first", "cut", "whole"] {
+            if part != "first" {
+                let end = if part == "cut" { whole.len() - 2 } else { whole.len() }
+                l.write("m0-0", [b for b in whole.view_of()[..end]])?
+                l.app.desk.loaded += 1
+                let _ = l.tend()
+            }
+            let before = l.texture("m0-0")
+            l.trade()
+            let .Some((round, id)) = l.wish() else { assert false; return }
+            l.answer(round, id)
+            l.trade()
+            let _ = l.tend()
+            assert l.app.panels.canvas.live.on && !l.app.panels.canvas.awaits_page() && l.app.panels.canvas.has_drawn(l.app.desk)
+            assert (l.texture("m0-0") == before) == (part == "cut")
+        }
+    }
+}
+
+test "an answer from before a change doesn't count" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("round", lt_project([1u64], 64)?)?
+        defer { LiveLab.close(move l) }
+        l.write("m0-0", lt_png(64, 64, LT_RED)?)?
+        l.trade()
+        l.go(0)
+        l.trade()
+        let .Some((first, id)) = l.wish() else { assert false; return }
+        l.app.desk.loaded += 1
+        let _ = l.tend()
+        l.trade()
+        let .Some((second, _)) = l.wish() else { assert false; return }
+        assert second > first
+        // One that couldn't be read then may be there now.
+        let _ = l.news.try_send(PictureNews { round: first, media_id: id.clone(), asset_path: "assets/m0-0.png", picture: .None })
+        l.answer(first, id)
+        l.trade()
+        assert l.app.panels.canvas.awaits_page() && l.app.panels.canvas.live.asked.len() == 1 && l.app.panels.canvas.live.came.is_empty()
+        l.app.panels.canvas.close_live(mut l.sh)
+        let _ = l.tend()
+        l.trade()
+        let .Some((third, _)) = l.wish() else { assert false; return }
+        l.answer(second, id)
+        l.trade()
+        assert third > second && l.app.panels.canvas.live.came.is_empty()
+        l.answer(third, id)
+        l.trade()
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.on
+    }
+}
+
+test "the reader reads nothing for a round that is over" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("reader", lt_project([1u64], 64)?)?
+        defer { LiveLab.close(move l) }
+        l.write("m0-0", lt_png(64, 64, LT_RED)?)?
+        for round in [1u64, 2] { let _ = l.jobs.try_send(.Read { round, project_dir: l.dir.clone(), media_id: "m0-0", asset_path: "assets/m0-0.png" }) }
+        scope {
+            let reader = fork { read_pictures(l.jobs, l.news) }
+            let got = try { l.news.recv()? } catch { std.sync.ChannelClosed { .. } => { assert false; return } }
+            assert got.round == 2 && got.picture is .Some(_)
+            stop_picture_jobs(l.jobs)
+            std.tasks.Task.join_ok(move reader)
+        }
+        assert l.news.try_recv() is .Err(_)
+    }
+}
+
+test "a picture that is half on the GPU is let go when no page beside needs it" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        // 5.8 MB, more than one refresh brings.
+        let l = LiveLab.open("half", lt_project([0u64, 1, 0, 0, 0], 1200)?)?
+        defer { LiveLab.close(move l) }
+        l.write("m1-0", lt_png(1200, 1200, LT_RED)?)?
+        l.trade()
+        l.go(0)
+        let _ = l.tend()
+        l.trade()
+        let .Some((round, id)) = l.wish() else { assert false; return }
+        l.answer(round, id)
+        l.trade()
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.came.len() == 1 && l.app.panels.canvas.live.came[0].row > 0 && l.texture("m1-0") == 0
+        l.go(4)
+        let _ = l.tend()
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.came.is_empty() && l.app.panels.canvas.live.spent.len() == 1 && l.texture("m1-0") == 0
+    }
+}
+
+test "a GPU of its own that is lost is replaced, and the page isn't given up for it" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("lost", lt_project([1u64, 1], 64)?)?
+        defer { LiveLab.close(move l) }
+        for id in ["m0-0", "m1-0"] { l.write(id, lt_png(64, 64, LT_RED)?)? }
+        l.go(0)
+        // Without the window's there is one of its own.
+        let .Some(lent) = l.sh.lend_gpu() else { assert false; return }
+        render.Wgpu.destroy_device(lent.device)
+        for _ in 0u64..3 { let _ = l.tend() }
+        let .Some(first) = l.app.panels.canvas.live.offscreen else { assert false; return }
+        let old = first
+        let key = old.device_key()
+        old.destroy_for_test()
+        // The first draw finds out, and the next has another one.
+        l.go(1)
+        for _ in 0u64..2 { let _ = l.tend() }
+        let .Some(second) = l.app.panels.canvas.live.offscreen else { assert false; return }
+        let now = second
+        assert now.device_key() != key && !now.is_lost()
+        assert l.texture("m1-0") != 0
+        // One that is lost when the project is closed ends nothing either.
+        now.destroy_for_test()
+        l.app.panels.canvas.close_live(mut l.sh)
+        assert l.app.panels.canvas.live.offscreen is .None
+    }
+}

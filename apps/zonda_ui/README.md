@@ -189,4 +189,6 @@ To drive the real window on a private screen (input, sound, portals, or two apps
 tools/desk run apps/zonda_ui/flows/scrub_play.desk --app out/zonda_ui --project "$dir/projects/NAME" --out out/desk-run
 ```
 
+`switch_slides.desk` opens the slides of the carousel in `flows/switch-slides-project` and checks that each is on the canvas with the press.
+
 Flows that reference extra template variables (such as `${ZONDAD}` or `${LOCALE}` in `copy_docs.desk` and `dev-mode.desk`) take them via `--var KEY=VALUE`. See `AGENTS.md` for `tools/desk compare` and interactive desk commands.

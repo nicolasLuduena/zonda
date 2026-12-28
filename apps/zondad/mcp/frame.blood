@@ -138,32 +138,6 @@ fn evaluate_target(
     }
 }
 
-/// The applied Platform Preset's safe-zone rectangles, or `None` when none is applied.
-fn applied_safe_zones(
-    project: zonda.doc.Project,
-    composition_id: str,
-) -> Option<zonda.diagnostics.SafeZoneBounds> fails { EditError } {
-    let preset = try { zonda.presets.read_applied_platform_preset(project, composition_id)? } catch {
-        e => fail EditError.Chat(.HostRejected { reason: e.message() })
-    }
-    let .Some(applied) = preset else { return .None }
-    let zones = applied.safe_zones
-    return .Some(zonda.diagnostics.SafeZoneBounds {
-        action_safe: zonda.diagnostics.NormalizedZoneRect {
-            x: zones.action_safe.x,
-            y: zones.action_safe.y,
-            width: zones.action_safe.width,
-            height: zones.action_safe.height,
-        },
-        title_safe: zonda.diagnostics.NormalizedZoneRect {
-            x: zones.title_safe.x,
-            y: zones.title_safe.y,
-            width: zones.title_safe.width,
-            height: zones.title_safe.height,
-        },
-    })
-}
-
 /// The guide overlay `render_frame` draws when `show_safe_zones` is set.
 fn frame_guides(
     project: zonda.doc.Project,
@@ -184,36 +158,6 @@ fn frame_guides(
     ))
 }
 
-fn measure_text_for_diagnostics(
-    engine: std.sync.Mutex<text.TextEngine>,
-    content: str,
-    language: str,
-    style: zonda.doc.TextStyle,
-) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { zonda.proto.ProtoError } {
-    let measured = engine.with { mut e => try e.measure_text(content, language, style) }
-    let res = try { measured? } catch {
-        e => fail zonda.proto.ProtoError.InvalidField {
-            field: "text.measured_size",
-            reason: "Parley text layout measurement failed: ${render.map_text_error(e).message()}",
-        },
-    }
-    res
-}
-
-fn measure_caption_for_diagnostics(
-    engine: std.sync.Mutex<text.TextEngine>,
-    caption: zonda.doc.EvaluatedCaptionLayer,
-) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { zonda.proto.ProtoError } {
-    let measured = engine.with { mut e => try render.measure_caption_with_engine(mut e, caption) }
-    let res = try { measured? } catch {
-        e => fail zonda.proto.ProtoError.InvalidField {
-            field: "caption.measured_size",
-            reason: "Parley caption layout measurement failed: caption track `${caption.track_id}`: ${e.message()}",
-        },
-    }
-    res
-}
-
 /// `compute_target_layout_diagnostics`: measures every visible text and caption layer with the
 /// Project's fonts and evaluates the deterministic layout diagnostics.
 fn layout_diagnostics(
@@ -223,42 +167,14 @@ fn layout_diagnostics(
     fonts: text.ProjectFonts,
     cache: text.FontCache,
 ) -> zonda.diagnostics.LayoutDiagnosticReport needs { text.TextFfi } fails { EditError } {
-    let config = zonda.diagnostics.LayoutDiagnosticsConfig.default()
-    config.safe_zones = applied_safe_zones(project, composition_id)?
-    // All texts share the work that a frame may take. Two closures can only change the same engine
-    // through a lock.
+    // Two closures can only change the same engine through a lock.
     let engine = std.sync.Mutex.new(text.TextEngine.with_project_fonts(fonts, cache))
     defer {
         let e = std.sync.Mutex.into_inner(move engine)
         e.close()
     }
-    let report = try {
-        match target {
-            .Scene(scene) => zonda.diagnostics.evaluate_scene_layout_diagnostics_with_captions(
-                scene,
-                config,
-                { text, language, style => measure_text_for_diagnostics(engine, text, language, style)? },
-                { caption => measure_caption_for_diagnostics(engine, caption)? },
-            )?,
-            .Frame(frame) => zonda.diagnostics.evaluate_frame_layout_diagnostics_with_captions(
-                frame,
-                config,
-                { text, language, style => measure_text_for_diagnostics(engine, text, language, style)? },
-                { caption => measure_caption_for_diagnostics(engine, caption)? },
-            )?,
-        }
-    } catch {
-        zonda.proto.ProtoError.InvalidField { field, reason } => {
-            if field == "text.measured_size" || field == "caption.measured_size" {
-                fail EditError.Chat(.HostRejected { reason: reason })
-            }
-            fail EditError.Chat(.HostRejected {
-                reason: zonda.proto.ProtoError.InvalidField { field, reason }.message(),
-            })
-        },
-        e => fail EditError.Chat(.HostRejected { reason: e.message() }),
-    }
-    report
+    let frame = match target { .Scene(scene) => zonda.doc.EvaluatedFrame.from_scene(scene), .Frame(frame) => frame.clone() }
+    try { render.layout_diagnostics(engine, project, composition_id, frame)? } catch { e => fail EditError.Chat(.HostRejected { reason: e.reason }) }
 }
 
 fn diagnostics_json(report: zonda.diagnostics.LayoutDiagnosticReport) -> Vec<str> {

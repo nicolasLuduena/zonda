@@ -1,0 +1,104 @@
+/// What the layout diagnostics say about a page or a frame, with its texts measured as they are drawn. The
+/// daemon tells it to agents, and the window marks the texts that don't fit with it.
+namespace render
+
+/// Why there is no report.
+pub struct LayoutRefused { reason: str }
+
+/// The applied Platform Preset's safe-zone rectangles, or `None` when none is applied.
+pub fn applied_safe_zones(
+    project: zonda.doc.Project,
+    composition_id: str,
+) -> Option<zonda.diagnostics.SafeZoneBounds> fails { LayoutRefused } {
+    let preset = try { zonda.presets.read_applied_platform_preset(project, composition_id)? } catch {
+        e => fail LayoutRefused { reason: e.message() }
+    }
+    let .Some(applied) = preset else { return .None }
+    let zones = applied.safe_zones
+    .Some(zonda.diagnostics.SafeZoneBounds {
+        action_safe: zonda.diagnostics.NormalizedZoneRect {
+            x: zones.action_safe.x,
+            y: zones.action_safe.y,
+            width: zones.action_safe.width,
+            height: zones.action_safe.height,
+        },
+        title_safe: zonda.diagnostics.NormalizedZoneRect {
+            x: zones.title_safe.x,
+            y: zones.title_safe.y,
+            width: zones.title_safe.width,
+            height: zones.title_safe.height,
+        },
+    })
+}
+
+pub fn measure_text_for_diagnostics(
+    engine: std.sync.Mutex<text.TextEngine>,
+    content: str,
+    language: str,
+    style: zonda.doc.TextStyle,
+) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { zonda.proto.ProtoError } {
+    let measured = engine.with { mut e => try e.measure_text(content, language, style) }
+    let res = try { measured? } catch {
+        e => fail zonda.proto.ProtoError.InvalidField {
+            field: "text.measured_size",
+            reason: "Parley text layout measurement failed: ${map_text_error(e).message()}",
+        },
+    }
+    res
+}
+
+pub fn measure_caption_for_diagnostics(
+    engine: std.sync.Mutex<text.TextEngine>,
+    caption: zonda.doc.EvaluatedCaptionLayer,
+) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { zonda.proto.ProtoError } {
+    let measured = engine.with { mut e => try measure_caption_with_engine(mut e, caption) }
+    let res = try { measured? } catch {
+        e => fail zonda.proto.ProtoError.InvalidField {
+            field: "caption.measured_size",
+            reason: "Parley caption layout measurement failed: caption track `${caption.track_id}`: ${e.message()}",
+        },
+    }
+    res
+}
+
+/// Measures every visible text and caption of `frame` with the fonts of `engine` and evaluates the deterministic
+/// layout diagnostics. A page is `EvaluatedFrame.from_scene`. All texts share the work that a frame may take.
+pub fn layout_diagnostics(
+    engine: std.sync.Mutex<text.TextEngine>,
+    project: zonda.doc.Project,
+    composition_id: str,
+    frame: zonda.doc.EvaluatedFrame,
+) -> zonda.diagnostics.LayoutDiagnosticReport needs { text.TextFfi } fails { LayoutRefused } {
+    let config = zonda.diagnostics.LayoutDiagnosticsConfig.default()
+    config.safe_zones = applied_safe_zones(project, composition_id)?
+    let report = try {
+        zonda.diagnostics.evaluate_frame_layout_diagnostics_with_captions(
+            frame,
+            config,
+            { text, language, style => measure_text_for_diagnostics(engine, text, language, style)? },
+            { caption => measure_caption_for_diagnostics(engine, caption)? },
+        )?
+    } catch {
+        zonda.proto.ProtoError.InvalidField { field, reason } => {
+            if field == "text.measured_size" || field == "caption.measured_size" { fail LayoutRefused { reason } }
+            fail LayoutRefused { reason: zonda.proto.ProtoError.InvalidField { field, reason }.message() }
+        },
+        e => fail LayoutRefused { reason: e.message() },
+    }
+    report
+}
+
+/// The same for a page of the project whose fonts the renderer has, in the letters that it draws.
+pub fn SceneRenderer.page_layout_diagnostics(
+    mut r: SceneRenderer,
+    project: zonda.doc.Project,
+    scene: zonda.doc.EvaluatedScene,
+) -> zonda.diagnostics.LayoutDiagnosticReport needs { text.TextFfi } fails { LayoutRefused } {
+    let e = r.text_slot.take_engine()
+    e.start_frame()
+    // Two closures can only change the same engine through a lock.
+    let engine = std.sync.Mutex.new(move e)
+    let report = try layout_diagnostics(engine, project, scene.composition_id, zonda.doc.EvaluatedFrame.from_scene(scene))
+    r.text_slot.engine = .Some(std.sync.Mutex.into_inner(move engine))
+    report?
+}

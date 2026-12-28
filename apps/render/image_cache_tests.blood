@@ -114,3 +114,46 @@ test "a picture that is on the GPU is not uploaded twice, and one with too few p
         gpu.close()
     }
 }
+
+test "a page of any width is read back whole, though a row of it doesn't end where the GPU's does" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        for w in [64u32, 90] {
+            let target = r.create_render_target(gpu.queue(), w, 50, FORMAT_BGRA8_UNORM)?
+            let frame = EvaluatedFrame { canvas_width: w, canvas_height: 50, output_width: w, output_height: 50, background: ColorRgba.from_u8(200u8, 100u8, 50u8, 255u8), ..frame_of([]) }
+            r.render_frame_to_target(gpu.queue(), target, "", frame, ViewportDrawParams.full_target(w, 50, FORMAT_BGRA8_UNORM, true), .None)?
+            let pixels = gpu.readback_texture_bgra8_premul(target.texture, w, 50)?
+            assert pixels.len() == w.to_u64() * 50 * 4
+            for i in 0..pixels.len() / 4 { assert pixels[i * 4..i * 4 + 4] == [50u8, 100, 200, 255] }
+            target.close()
+        }
+        r.release_gpu()
+        gpu.close()
+    }
+}
+
+test "a picture is fresh until its file is another one" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("image_fresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        for i in 5u64..7 { picture_file(dir, i)? }
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        assert !r.has_fresh_image(dir, "m5", "assets/p5.png")
+        let _ = gpu.render_frame_rgba(mut r, dir, frame_of([5, 6]))?
+        assert r.has_fresh_image(dir, "m5", "assets/p5.png") && r.has_fresh_image(dir, "m6", "assets/p6.png")
+        let other = make_solid_png_bytes(48u32, 32u32, [40u8, 200u8, 40u8, 255u8])?
+        std.sys.Fs.write_atomic(std.path.join(dir, "assets/p5.png"), other.view_of())?
+        assert r.has_image(dir, "m5", "assets/p5.png") && !r.has_fresh_image(dir, "m5", "assets/p5.png")
+        assert r.has_fresh_image(dir, "m6", "assets/p6.png")
+        // The new one takes its place.
+        let up = ImageUpload { read: read_project_image(dir, "m5", "assets/p5.png")? }
+        assert r.upload_image_part(gpu.queue(), mut up, std.u64.MAX)? && r.has_fresh_image(dir, "m5", "assets/p5.png")
+        r.release_gpu()
+        gpu.close()
+    }
+}
