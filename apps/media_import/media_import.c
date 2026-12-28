@@ -1326,6 +1326,47 @@ int32_t m2_probe_video(
     return M2_OK;
 }
 
+// What `ictx`, or its first audio stream (Ogg keeps them there), says under `key`. Cut at `cap`.
+static uint64_t copy_tag(const AVFormatContext *ictx, const char *key, uint8_t *buf, size_t cap) {
+    const AVDictionaryEntry *tag = av_dict_get(ictx->metadata, key, NULL, 0);
+    for (unsigned i = 0; !tag && i < ictx->nb_streams; i++) {
+        const AVStream *stream = ictx->streams[i];
+        if (stream && stream->codecpar && stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) tag = av_dict_get(stream->metadata, key, NULL, 0);
+    }
+    if (!tag || !tag->value || !buf) return 0;
+    size_t len = strnlen(tag->value, cap);
+    memcpy(buf, tag->value, len);
+    return (uint64_t)len;
+}
+
+int32_t m2_read_song_tags(
+    const uint8_t *path_ptr, size_t path_len, uint8_t *title_buf, size_t title_cap, uint64_t *out_title_len,
+    uint8_t *artist_buf, size_t artist_cap, uint64_t *out_artist_len, uint8_t *err_buf, size_t err_cap, int32_t *out_errno
+) {
+    if (!path_ptr || !out_title_len || !out_artist_len || !out_errno) return M2_ERR_INVALID_FIELD;
+    *out_errno = 0;
+    *out_title_len = *out_artist_len = 0;
+    if (has_forbidden_path_bytes_or_parent(path_ptr, path_len)) {
+        set_err((char *)err_buf, err_cap, "path traversal rejected");
+        return M2_ERR_PATH_TRAVERSAL;
+    }
+    ensure_ffmpeg_init();
+    char *path = dup_slice(path_ptr, path_len);
+    if (!path) {
+        *out_errno = ENOMEM;
+        set_err((char *)err_buf, err_cap, "out of memory");
+        return M2_ERR_IO;
+    }
+    AVFormatContext *ictx = NULL;
+    int rc = open_media_input_checked(path, "expected a non-empty regular audio file", &ictx, (char *)err_buf, err_cap, out_errno);
+    free(path);
+    if (rc != M2_OK) return rc;
+    *out_title_len = copy_tag(ictx, "title", title_buf, title_cap);
+    *out_artist_len = copy_tag(ictx, "artist", artist_buf, artist_cap);
+    avformat_close_input(&ictx);
+    return M2_OK;
+}
+
 int32_t m2_probe_audio(
     const uint8_t *path_ptr,
     size_t path_len,
