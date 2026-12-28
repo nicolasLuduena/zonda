@@ -1,0 +1,112 @@
+/// What the card about a reel's song says: where it starts, how it is called, and what of it is refused.
+namespace zonda.doc
+
+priv const SONG_TICKS: i64 = zonda.time.TICKS_PER_SECOND
+
+/// A ten second reel whose guide track has these clips: `(timeline_in, duration, source_in)` in seconds.
+priv fn reel_with(clips: Vec<(i64, i64, i64)>) -> Project fails { DocError } {
+    let p = Project.from_json_str("""
+        {"schema_version":1,"title":"Reel","created_at":"2026-12-28T00:00:00Z","updated_at":"2026-12-28T00:00:00Z",
+         "media":{"m":{"id":"m","kind":"audio","storage":"copied_asset","asset_path":"assets/song.mp3","sha256":"${"a".repeat(64)}","size_bytes":10,"width":0,"height":0,"duration":${200 * SONG_TICKS}}},
+         "compositions":{"reel":{"id":"reel","name":"Reel","body":{"kind":"timed","timeline":{"width":128,"height":96,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":${10 * SONG_TICKS},"tracks":[]}}}},
+         "deliverables":{}}
+        """)?
+    let one = try { zonda.time.Rational.new(1, 1)? } catch { e => fail .Time(e) }
+    let all: Vec<AudioClip> = []
+    for (at, long, from) in clips {
+        all.push(AudioClip {
+            id: "c${all.len()}", name: "Song", media_id: "m", timeline_in: zonda.time.Ticks.new(at * SONG_TICKS)
+            duration: zonda.time.Ticks.new(long * SONG_TICKS), source_in: zonda.time.Ticks.new(from * SONG_TICKS), playback_rate: one, gain: 1.0f32
+        })
+    }
+    if !all.is_empty() {
+        p.add_audio_track("reel", AudioTrack { id: "guide", name: "Song", gain: 1.0f32, clips: all })?
+        let ext = SoundExt {}
+        ext.set_guide_track("reel", .Some("guide"))
+        ext.set_song("reel", Song { title: "Agua", artist: "Río", start: .Some(zonda.time.Ticks.new(7 * SONG_TICKS)) })
+        write_sound_ext(mut p, ext)?
+    }
+    p
+}
+
+test "the start follows how the guide is trimmed and moved, whatever was typed" {
+    let trimmed = song_to_add(reel_with([(0, 10, 42)])?, "reel")? ?? SongToAdd {}
+    assert trimmed.start == .Some(zonda.time.Ticks.new(42 * SONG_TICKS)) && trimmed.comes_in is .None
+    assert trimmed.name() == "Agua - Río" && song_time(trimmed.start ?? zonda.time.ZERO) == "0:42"
+
+    let later = song_to_add(reel_with([(3, 5, 40)])?, "reel")? ?? SongToAdd {}
+    assert song_time(later.start ?? zonda.time.ZERO) == "0:40" && later.comes_in_words() == .Some("0:03")
+
+    // Cut in two, in the order that edits left them: the part that is heard first counts.
+    let cut = song_to_add(reel_with([(5, 2, 90), (1, 2, 60)])?, "reel")? ?? SongToAdd {}
+    assert song_time(cut.start ?? zonda.time.ZERO) == "1:00" && cut.comes_in_words() == .Some("0:01")
+}
+
+test "without a guide the typed start counts, and a reel without a song has nothing to add" {
+    let p = reel_with([])?
+    assert song_to_add(p, "reel")? is .None && song_to_add(p, "nothing")? is .None
+    let ext = SoundExt {}
+    // Beats alone are no song.
+    ext.set_beats("reel", [zonda.time.ZERO])
+    write_sound_ext(mut p, ext)?
+    assert song_to_add(p, "reel")? is .None
+    ext.set_song("reel", Song { start: .Some(zonda.time.Ticks.new(65 * SONG_TICKS)) })
+    write_sound_ext(mut p, ext)?
+    let song = song_to_add(p, "reel")? ?? SongToAdd {}
+    assert song.name() == "" && song.to_json() == "{\"start_ticks\":${65 * SONG_TICKS},\"start\":\"1:05\"}"
+}
+
+test "a song is kept with the guide and the beats, copied with its film, and goes with its guide" {
+    let p = reel_with([(0, 10, 42)])?
+    let ext = read_sound_ext(p)? ?? SoundExt {}
+    let song = Song { title: "Agua", artist: "Río", page: "https://www.youtube.com/watch?v=a_B-9&t=42", start: .Some(zonda.time.ZERO) }
+    ext.set_song("reel", song)
+    ext.set_beats("reel", [zonda.time.ZERO])
+    ext.copy_composition("reel", "copy")
+    write_sound_ext(mut p, ext)?
+    let back = read_sound_ext(p)? ?? SoundExt {}
+    assert back == ext && back.song("copy") == song && back.beats("copy").len() == 1 && back.is_guide_track("copy", "guide")
+    assert back.forget_track("reel", "guide")
+    assert back.song("reel").is_empty() && back.beats("reel").len() == 1 && back.song("copy") == song
+}
+
+test "a song that is no song is refused" {
+    let long = "x".repeat(301)
+    for (fields, why) in [
+        ("\"title\":\"\"", "empty"), ("\"title\":\"  \"", "blank"), ("\"title\":\"a\\nb\"", "control"), ("\"artist\":\"$long\"", "length")
+        ("\"title\":\"a\",\"title\":\"b\"", "duplicate"), ("\"start\":-1", "before"), ("\"start\":1.5", ""), ("\"lyrics\":\"la\"", "unknown")
+        ("\"page\":\"http://a.b\"", "https"), ("\"page\":\"javascript:alert(1)\"", "https"), ("\"page\":\"file:///etc/passwd\"", "https")
+    ] {
+        let p = reel_with([])?
+        p.ext.insert(SOUND_EXT_NAMESPACE.clone(), "{\"schema_version\":1,\"compositions\":{\"reel\":{$fields}}}")
+        let got = try read_sound_ext(p)
+        assert got is .Err(e) && e.message().contains(why)
+    }
+}
+
+test "only a plain https address is a page" {
+    for good in ["https://a.b", "https://youtu.be/x_Y-1", "https://www.tiktok.com/@ana/music?lang=es&x=%20+~"] { assert is_plain_page(good) }
+    for bad in ["", "https://", "http://a.b", "HTTPS://a.b", "file:///etc/passwd", "--help", "https://-a.b", "https://u@a.b/", "https://a.b:80/", "https://a_b/", "https://a.b?x", "https://a.b/c d", "https://a.b/$$(id)", "https://a.b/;ls", "https://a.b/'", "https://a.b/\n", "https://a.b/${"x".repeat(300)}"] { assert !is_plain_page(bad) }
+}
+
+test "times are read as they are written, and text from a file is made fit" {
+    for (typed, seconds) in [("42", 42i64), ("0:42", 42), (" 1:02:03 ", 3723), ("90:00", 5400)] { assert parse_song_time(typed) == .Some(zonda.time.Ticks.new(seconds * SONG_TICKS)) }
+    for bad in ["", ":", "1:", "0:60", "1:2:3:4", "-1", "0:4a", "1.5", "99999", "0:042"] { assert parse_song_time(bad) is .None }
+    assert song_time(zonda.time.Ticks.new(3723 * SONG_TICKS)) == "1:02:03" && song_time(zonda.time.Ticks.new(43 * SONG_TICKS - 1)) == "0:42"
+    let half = SongToAdd { comes_in: .Some(zonda.time.Ticks.new(3 * SONG_TICKS + SONG_TICKS / 2)) }
+    assert half.comes_in_words() == .Some("0:03.5")
+    let hardly = SongToAdd { comes_in: .Some(zonda.time.Ticks.new(SONG_TICKS / 30)) }
+    assert hardly.comes_in_words() is .None
+    assert song_text("  Agua\n\u{0}viva ") == "Agua  viva"
+    let cut = song_text("ñ".repeat(400))
+    assert cut.len() <= MAX_SONG_TEXT_BYTES && cut.starts_with("ññ")
+    (Song { title: cut }).validate()?
+}
+
+test "what is sent about a song is read back, and nothing else is" {
+    let song = SongToAdd { title: "Agua", artist: "Río", page: "https://a.b/c", start: .Some(zonda.time.Ticks.new(42 * SONG_TICKS)), comes_in: .Some(zonda.time.Ticks.new(3 * SONG_TICKS)) }
+    let sent = song.to_json()
+    assert sent.contains("\"name\":\"Agua - Río\"") && sent.contains("\"start\":\"0:42\"") && sent.contains("\"comes_in\":\"0:03\"")
+    assert read_song_to_add(sent)? == song
+    for bad in ["[]", "{\"title\":\"a\",\"title\":\"b\"}", "{\"page\":\"file:///x\"}", "{\"start_ticks\":-1}", "{\"comes_in_ticks\":-1}", "{\"more\":1}"] { assert (try read_song_to_add(bad)).is_err() }
+}

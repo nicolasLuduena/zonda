@@ -1,0 +1,195 @@
+/// The song of a reel in the Export panel (#261): the card under a finished export, and the fields.
+namespace zonda_ui.panels.export
+
+priv const SONG_DIR: str = "/projects/SongReel"
+
+priv const SONG_REEL: str = """
+    {"schema_version":1,"title":"Song Reel","created_at":"2026-12-28T00:00:00Z","updated_at":"2026-12-28T00:00:00Z",
+     "compositions":{
+       "comp-still":{"id":"comp-still","name":"Still","body":{"kind":"static","pages":[{"id":"page-1","name":"One","width":128,"height":96,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}},
+       "comp-reel":{"id":"comp-reel","name":"Reel","body":{"kind":"timed","timeline":{"width":128,"height":96,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":3528000000,"tracks":[]}}}},
+     "deliverables":{
+       "d-reel":{"id":"d-reel","name":"Reel","composition_id":"comp-reel","format":"mp4","width":128,"height":96},
+       "d-still":{"id":"d-still","name":"Still","composition_id":"comp-still","format":"png","width":128,"height":96}}}
+    """
+
+priv fn seconds(n: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(n * zonda.time.TICKS_PER_SECOND) }
+
+/// The reel with what is known about its song, and with a guide track when that song is trimmed to `from`.
+priv fn song_project(song: zonda.doc.Song, from: Option<zonda.time.Ticks> = .None) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.from_json_str(SONG_REEL)?
+    let ext = zonda.doc.SoundExt {}
+    if from is .Some(source_in) {
+        p.media.insert("m-song", zonda.doc.SmartMedia { id: "m-song", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/song.mp3", sha256: "b".repeat(64), size_bytes: 4096, width: 0, height: 0, duration: .Some(seconds(200)) })
+        let one = try { zonda.time.Rational.new(1, 1)? } catch { e => fail .Time(e) }
+        p.audio_tracks.insert("comp-reel", [zonda.doc.AudioTrack {
+            id: "track-guide", name: "song", gain: 1.0f32, muted: false
+            clips: [zonda.doc.AudioClip { id: "aclip-guide", name: "song", media_id: "m-song", timeline_in: zonda.time.ZERO, duration: seconds(5), source_in, playback_rate: one, gain: 1.0f32 }]
+        }])
+        ext.set_guide_track("comp-reel", .Some("track-guide"))
+    }
+    ext.set_song("comp-reel", song)
+    zonda.doc.write_sound_ext(mut p, ext)?
+    p
+}
+
+priv fn song_picture(p: zonda.doc.Project, revision: u64) -> zonda_ui.Picture fails { zonda.doc.DocError } {
+    zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: SONG_DIR.clone(), title: "Song Reel" }]
+        mirror: .Some(zonda_ui.Mirror { project_dir: SONG_DIR.clone(), revision, can_undo: true, project: p.clone(), project_json: p.to_json_pretty()? })
+        ws_live: true
+        commands_json: ""
+        enabled_commands: ["edit.undo"]
+    }
+}
+
+priv struct SongBench { s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> }
+
+priv fn SongBench.open(p: zonda.doc.Project, deliverable: str = "d-reel", locale: str = "en") -> SongBench fails { zonda.doc.DocError, zonda.i18n.Error, probe.Refused } {
+    let launch = zonda_ui.LaunchConfig { locale: .Some(locale.clone()), deliverable: .Some(deliverable.clone()) }
+    let b = SongBench { s: probe.Stage.open(zonda_ui.Shell.new(launch, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H) }
+    b.s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: song_picture(p, 3)? })
+    b.rest()
+    b.press("btn-open-export-drawer")?
+    b.s.app.errands.clear()
+    b
+}
+
+priv fn SongBench.rest(mut b: SongBench) { b.s.scene.invalidate(); b.s.pass(0.1) }
+priv fn SongBench.press(mut b: SongBench, key: str) fails { probe.Refused } { b.s.play("[{\"key\": \"$key\"}]")?; b.s.pass(0.1) }
+priv fn SongBench.has(mut b: SongBench, key: str) -> bool { b.s.tree().find(key) is .Some(_) }
+priv fn SongBench.words(mut b: SongBench, key: str) -> str { if b.s.tree().find(key) is .Some(e) { e.text.clone() ?? "" } else { "" } }
+
+priv fn SongBench.write(mut b: SongBench, key: str, text: str) fails { probe.Refused } {
+    b.press(key)?
+    b.s.play("[{\"type\": \"type\", \"text\": \"$text\", \"every\": 0.01}]")?
+    b.rest()
+}
+
+/// A finished export comes in, with `song` in it as `zondad` writes it.
+priv fn SongBench.finish(mut b: SongBench, id: str, song: str) {
+    let more = if song.is_empty() { "" } else { ",\"song\":$song" }
+    b.s.app.take_in(.Live(.ExportJobEvent { project_dir: SONG_DIR.clone(), sequence: 1, job_json: "{\"job_id\":\"$id\",\"project_dir\":\"$SONG_DIR\",\"deliverable_id\":\"d-reel\",\"deliverable_name\":\"Reel\",\"composition_id\":\"comp-reel\",\"format\":\"mp4\",\"progress\":{\"current_frame\":300,\"total_frames\":300,\"state\":\"completed\",\"error\":null},\"output_paths\":[\"$id.mp4\"]$more,\"created_at\":\"2026-12-28T00:00:00Z\",\"updated_at\":\"2026-12-28T00:00:01Z\"}" }))
+    b.rest()
+}
+
+/// What the edits that were sent since the last look say about the song, in their order.
+priv fn SongBench.kept(mut b: SongBench) -> Vec<zonda.doc.Song> fails { zonda.proto.ProtoError, zonda.doc.DocError } {
+    let out: Vec<zonda.doc.Song> = []
+    for e in b.s.app.errands {
+        let .Edit { transaction, .. } = e.ask else { continue }
+        let tx = zonda.proto.Transaction.from_json_str(transaction)?
+        assert tx.commands.len() == 1
+        let p = zonda.doc.Project.from_json_str(SONG_REEL)?
+        if tx.commands[0] is .SetProjectExt { r#namespace, value: .Some(json) } { p.ext.insert(r#namespace.clone(), json.clone()) }
+        out.push((zonda.doc.read_sound_ext(p)? ?? zonda.doc.SoundExt {}).song("comp-reel"))
+    }
+    b.s.app.errands.clear()
+    out
+}
+
+priv fn known() -> zonda.doc.Song { zonda.doc.Song { title: "Canción de Agua", artist: "Río" } }
+
+test "a finished export says which song to add and where it starts, and copies its name" {
+    let b = SongBench.open(song_project(known())?)?
+    b.finish("one", "{\"title\":\"Canción de Agua\",\"artist\":\"Río\",\"name\":\"Canción de Agua - Río\",\"start_ticks\":${seconds(42).value},\"start\":\"0:42\"}")
+    assert b.words("export-song-words-0") == "Add this song when you post: Canción de Agua, Río. Start it at 0:42."
+    assert !b.has("btn-open-export-song-0")
+    b.press("btn-copy-export-song-0")?
+    assert b.s.app.errands.any(|e| e.ask == .WriteClipboard { tag: zonda_ui.TAG_COPY_TEXT, text: "Canción de Agua - Río" })
+    assert b.s.tree().warnings == []
+    // It stays with its export when the panel was closed.
+    b.s.app.on(zonda_ui.Msg.Escape, mut ui.Cmds.new<zonda_ui.Msg>())
+    b.rest()
+    assert !b.has("export-song-card-0")
+    b.press("btn-open-export-drawer")?
+    assert b.has("export-song-card-0")
+}
+
+test "the card says when the song comes in later, and does without a name it doesn't know" {
+    let b = SongBench.open(song_project(known())?)?
+    b.finish("one", "{\"start_ticks\":${seconds(42).value},\"start\":\"0:42\",\"comes_in_ticks\":${seconds(3).value},\"comes_in\":\"0:03\"}")
+    assert b.words("export-song-words-0") == "Add your song. Start it at 0:42. It comes in at 0:03 of the video."
+    assert !b.has("btn-copy-export-song-0")
+    b.finish("two", "{\"title\":\"Canción de Agua\",\"name\":\"Canción de Agua\"}")
+    assert b.words("export-song-words-0") == "Add this song when you post: Canción de Agua."
+    // One without a song has no card.
+    b.finish("three", "")
+    assert b.has("export-job-card-0") && !b.has("export-song-card-0") && b.has("export-song-card-1")
+
+    let es = SongBench.open(song_project(known())?, "d-reel", "es")?
+    es.finish("one", "{\"title\":\"Canción de Agua\",\"artist\":\"Río\",\"start_ticks\":${seconds(42).value},\"comes_in_ticks\":${seconds(3).value}}")
+    assert es.words("export-song-words-0") == "Añade esta canción al publicar: Canción de Agua, Río. Empiézala en 0:42. Entra en 0:03 del vídeo."
+    assert es.s.tree().warnings == []
+}
+
+test "the song's page opens in the browser, and only a plain https page is taken from an export" {
+    let page = "https://open.spotify.com/track/4uLU6hMCjMI?si=a1"
+    let b = SongBench.open(song_project(known())?)?
+    b.finish("one", "{\"title\":\"Canción de Agua\",\"page\":\"$page\"}")
+    b.press("btn-open-export-song-0")?
+    assert b.s.app.errands.len() == 1
+    let tag = "export-song-page $page"
+    assert b.s.app.errands[0].ask == .OpenPage { tag: tag.clone(), url: page.clone() }
+    b.s.app.tell(.Some(.Export), .Answer { tag, result: .Err("failed to launch xdg-open: not found") })
+    b.s.app.settle()
+    b.rest()
+    assert b.s.app.desk.notice is .Some(n) && n.text == b.s.app.desk.say_about("service-why-browser", "url", page)
+    b.finish("two", "{\"title\":\"Canción de Agua\",\"page\":\"http://a.b\"}")
+    assert b.s.app.panels.export.jobs.len() == 1
+}
+
+test "what is typed about the song is one edit, and is in the project before the export starts" {
+    let b = SongBench.open(song_project(zonda.doc.Song {})?)?
+    assert b.s.get("btn-export-song")?.label == .Some("Song: Say which one it is") && !b.has("export-song-title")
+    b.press("btn-export-song")?
+    b.write("export-song-title", " Canción de Agua ")?
+    assert b.s.app.desk.typing && b.kept()?.is_empty()
+    // The next field keeps the one before. The project hasn't answered yet, and nothing is lost of either.
+    b.write("export-song-artist", "Río")?
+    assert b.kept()? == [zonda.doc.Song { title: "Canción de Agua" }]
+    b.write("export-song-start", "0:42")?
+    assert b.kept()? == [known()]
+    let all = zonda.doc.Song { start: .Some(seconds(42)), ..known() }
+    b.press("btn-start-export")?
+    assert b.s.app.errands.len() == 2
+    assert b.s.app.errands[0].ask is .Edit { .. } && b.s.app.errands[1].ask is .Call { route: "/v1/exports/start", .. }
+    assert b.kept()? == [all.clone()]
+    assert b.s.get("btn-export-song")?.label == .Some("Song: Canción de Agua - Río")
+
+    // Once the project has it, it says what the field says, after an undo too.
+    b.s.app.take_in(.Synced { ours: true, picture: song_picture(song_project(all)?, 4)? })
+    assert b.s.app.panels.export.song_draft is .None
+    b.s.app.take_in(.Synced { ours: true, picture: song_picture(song_project(known())?, 5)? })
+    b.rest()
+    assert b.words("export-song-start") == ""
+    b.s.app.on(zonda_ui.Msg.Escape, mut ui.Cmds.new<zonda_ui.Msg>())
+    assert b.kept()?.is_empty()
+}
+
+test "a page that isn't one and a time that isn't one are said, and don't go into the project" {
+    let b = SongBench.open(song_project(known())?)?
+    b.press("btn-export-song")?
+    b.write("export-song-page", "http://a.b")?
+    assert !b.has("export-song-page-wrong")
+    b.write("export-song-start", "soon")?
+    assert b.has("export-song-page-wrong") && !b.has("export-song-start-wrong") && b.kept()?.is_empty()
+    b.s.scene.input(mut b.s.app, ui.Input.Key { key: .Enter, mods: ui.Mods {} })
+    b.rest()
+    assert b.has("export-song-start-wrong") && b.kept()?.is_empty()
+    assert b.s.tree().warnings == []
+}
+
+test "with a guide track the start is said and follows how that is trimmed" {
+    let b = SongBench.open(song_project(known(), .Some(seconds(42)))?)?
+    b.press("btn-export-song")?
+    assert !b.has("export-song-start") && b.words("export-song-from-guide") == "Starts at 0:42, where the guide song is trimmed to."
+    b.s.app.take_in(.Synced { ours: true, picture: song_picture(song_project(known(), .Some(seconds(65)))?, 4)? })
+    b.rest()
+    assert b.words("export-song-from-guide") == "Starts at 1:05, where the guide song is trimmed to."
+}
+
+test "a picture has no song" {
+    let b = SongBench.open(song_project(known())?, "d-still")?
+    assert !b.has("export-song-section")
+}

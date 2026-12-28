@@ -1,6 +1,6 @@
 /// Sound metadata per timed composition, stored under `Project.ext["zonda.sound"]`.
 /// Records which audio track (if any) is the guide track: heard while editing and scrubbing,
-/// never exported. Also records the beats that were marked, which need no guide track.
+/// never exported. Also records the beats that were marked and what the song is called, which need no guide track.
 namespace zonda.doc
 
 /// Namespaced key under `Project.ext` for per-composition sound settings (guide track, etc.).
@@ -19,10 +19,12 @@ pub struct CompositionSound {
     pub guide_track_id: Option<str> = .None
     /// Beats from the start of the composition, in order. One can lie past the end of a film that was made shorter.
     pub beats: Vec<zonda.time.Ticks> = []
+    /// What the song is called and where it starts, for whoever adds it when posting.
+    pub song: Song = Song {}
 }
 
 pub fn CompositionSound.is_empty(s: CompositionSound) -> bool {
-    s.guide_track_id is .None && s.beats.is_empty()
+    s.guide_track_id is .None && s.beats.is_empty() && s.song.is_empty()
 }
 
 pub fn CompositionSound.validate(s: CompositionSound) fails { DocError } {
@@ -36,6 +38,7 @@ pub fn CompositionSound.validate(s: CompositionSound) fails { DocError } {
         validate_identifier(track_id, "sound.guide_track_id")?
     }
     validate_beats(s.beats)?
+    s.song.validate()?
 }
 
 /// Payload stored under `Project.ext["zonda.sound"]`: per-composition sound metadata by composition id.
@@ -87,9 +90,11 @@ pub fn SoundExt.is_guide_track(ext: SoundExt, composition_id: str, track_id: str
 }
 
 /// Sets or replaces the guide track for `composition_id` (at most one per composition),
-/// or clears it when `track_id` is `.None`, pruning empty composition entries.
+/// or clears it when `track_id` is `.None`, pruning empty composition entries. The song goes with its guide track:
+/// it is part of the film from then on, or not in it at all.
 pub fn SoundExt.set_guide_track(mut ext: SoundExt, composition_id: str, track_id: Option<str>) {
     let entry = ext.compositions.lookup(composition_id) ?? CompositionSound {}
+    if track_id is .None && entry.guide_track_id is .Some(_) { entry.song = Song {} }
     entry.guide_track_id = track_id.clone()
     ext.keep(composition_id, move entry)
 }
@@ -105,6 +110,24 @@ pub fn SoundExt.set_beats(mut ext: SoundExt, composition_id: str, beats: Vec<zon
     let entry = ext.compositions.lookup(composition_id) ?? CompositionSound {}
     entry.beats = sorted_beats(beats)
     ext.keep(composition_id, move entry)
+}
+
+/// What is known about the song of `composition_id`.
+pub fn SoundExt.song(ext: SoundExt, composition_id: str) -> Song {
+    let .Some(entry) = ext.compositions.get_view(composition_id) else { return Song {} }
+    entry.song.clone()
+}
+
+/// Sets what is known about the song of `composition_id`. An empty one clears the record.
+pub fn SoundExt.set_song(mut ext: SoundExt, composition_id: str, song: Song) {
+    let entry = ext.compositions.lookup(composition_id) ?? CompositionSound {}
+    entry.song = song.clone()
+    ext.keep(composition_id, move entry)
+}
+
+/// Gives the composition `to` all that is recorded for `from`.
+pub fn SoundExt.copy_composition(mut ext: SoundExt, from: str, to: str) {
+    ext.keep(to, ext.compositions.lookup(from) ?? CompositionSound {})
 }
 
 priv fn SoundExt.keep(mut ext: SoundExt, composition_id: str, move entry: CompositionSound) {
@@ -159,6 +182,13 @@ priv fn write_composition_sound(entry: CompositionSound, mut w: std.json.Writer)
     if !entry.beats.is_empty() {
         w.key("beats")
         write_beats(entry.beats, mut w)
+    }
+    if !entry.song.title.is_empty() { w.field_str("title", entry.song.title) }
+    if !entry.song.artist.is_empty() { w.field_str("artist", entry.song.artist) }
+    if !entry.song.page.is_empty() { w.field_str("page", entry.song.page) }
+    if entry.song.start is .Some(at) {
+        w.key("start")
+        w.i64(at.value)
     }
     w.end_object()
 }
@@ -249,6 +279,7 @@ priv fn decode_composition_sound(mut r: JsonReader) -> CompositionSound fails { 
     r.begin_object()?
     let guide_track_id: Option<str> = .None
     let beats: Option<Vec<zonda.time.Ticks>> = .None
+    let song = Song {}
     let first = true
     while r.next_key(first)? is .Some(key) {
         first = false
@@ -261,10 +292,21 @@ priv fn decode_composition_sound(mut r: JsonReader) -> CompositionSound fails { 
                 if beats is .Some(_) { fail malformed(.Data, "duplicate field `beats`") }
                 beats = .Some(decode_beats(mut r)?)
             },
+            "title" | "artist" | "page" => {
+                let text = r.read_str()?
+                if text.is_empty() { fail malformed(.Data, "`$key` cannot be empty") }
+                let slot = match key { "title" => song.title.clone(), "artist" => song.artist.clone(), _ => song.page.clone() }
+                if !slot.is_empty() { fail malformed(.Data, "duplicate field `$key`") }
+                match key { "title" => song.title = text, "artist" => song.artist = text, _ => song.page = text }
+            },
+            "start" => {
+                if song.start is .Some(_) { fail malformed(.Data, "duplicate field `start`") }
+                song.start = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
+            },
             _ => fail malformed(.Data, "unknown field `$key`"),
         }
     }
-    let entry = CompositionSound { guide_track_id, beats: beats ?? [] }
+    let entry = CompositionSound { guide_track_id, beats: beats ?? [], song: move song }
     entry.validate()?
     entry
 }

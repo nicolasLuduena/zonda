@@ -2043,6 +2043,23 @@ guide-include-cancel = Cancelar
 guide-include-tx = Incluir canción en la exportación
 export-guide-excluded = { $song } no estará en el archivo
 export-guide-default-song = La canción
+export-song-heading = Canción
+export-song-unnamed = Indica cuál es
+export-song-title = Título
+export-song-artist = Artista
+export-song-page = Página web
+export-song-start = Empiézala en { $time }.
+export-song-page-wrong = Una página web empieza por https:// y no tiene espacios.
+export-song-start-wrong = Escribe minutos y segundos, como 0:42.
+export-song-from-guide = Empieza en { $time }, donde está recortada la canción guía.
+export-song-add = Añade esta canción al publicar: { $title }, { $artist }.
+export-song-add-title = Añade esta canción al publicar: { $title }.
+export-song-add-yours = Añade tu canción.
+export-song-start-at = Empieza en
+export-song-comes-in = Entra en { $time } del vídeo.
+export-song-copy = Copiar el nombre
+export-song-open-page = Abrir su página
+export-song-tx = Cambiar los datos de la canción
 
 # Golpes de la canción (reels)
 beats-tap = Marcar el ritmo

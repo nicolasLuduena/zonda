@@ -1,0 +1,197 @@
+/// The song of a reel as somebody adds it when they post: what it is called, its page, and where to start it.
+/// `SoundExt` stores what was typed; [[song_to_add]] says what follows from it and from the guide track.
+namespace zonda.doc
+
+/// The longest title or artist, in bytes.
+pub const MAX_SONG_TEXT_BYTES: u64 = 300
+/// The longest address of a page that is opened.
+pub const MAX_PAGE_URL_LEN: u64 = 300
+
+/// What is known about the song of one composition. What isn't known is empty.
+@derive(Eq, Show)
+pub struct Song {
+    pub title: str = ""
+    pub artist: str = ""
+    /// The song on the web: see [[is_plain_page]].
+    pub page: str = ""
+    /// Where in the song the reel starts, for a reel without a guide track. The guide track knows better.
+    pub start: Option<zonda.time.Ticks> = .None
+}
+
+pub fn Song.is_empty(s: Song) -> bool { s.title.is_empty() && s.artist.is_empty() && s.page.is_empty() && s.start is .None }
+
+pub fn Song.validate(s: Song) fails { DocError } {
+    validate_song_text(s.title, "sound.title")?
+    validate_song_text(s.artist, "sound.artist")?
+    if !s.page.is_empty() && !is_plain_page(s.page) { fail .InvalidField { field: "sound.page", reason: "the page of a song must be a plain https:// address" } }
+    if s.start is .Some(at) && at < zonda.time.ZERO { fail .InvalidField { field: "sound.start", reason: "a song cannot start before its beginning" } }
+}
+
+priv fn validate_song_text(text: str, field: str) fails { DocError } {
+    if text.len() > MAX_SONG_TEXT_BYTES { fail .InvalidField { field: field.clone(), reason: "song text exceeds maximum allowed length" } }
+    if !text.is_empty() && (is_blank(text) || contains_control(text)) { fail .InvalidField { field: field.clone(), reason: "song text cannot be blank or contain control characters" } }
+}
+
+/// `raw`, typed or read from a file, as a title or an artist can be: on one line, without space around it, and not too long.
+pub fn song_text(raw: str) -> str {
+    let plain = ""
+    for cp in raw.chars() {
+        // A character has at most four bytes, and none is cut in two.
+        if plain.len() + 4 > MAX_SONG_TEXT_BYTES { break }
+        plain.push_scalar(if is_control(cp) { ' ' } else { cp })
+    }
+    "${plain.trim()}"
+}
+
+/// Whether the system's browser may be asked for `url`: only `https://` and the letters that a plain address has, so
+/// nothing that a shell, a file or another program could be reached with.
+pub fn is_plain_page(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() > MAX_PAGE_URL_LEN { return false }
+    let rest = url["https://".len()..]
+    if rest.is_empty() || !is_letter_or_digit(rest.byte(0)) { return false }
+    let is_host = true
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' { is_host = false }
+        let fits = is_letter_or_digit(b) || b == '-' || b == '.' || b == '/' || !is_host && (b == '_' || b == '~' || b == '@' || b == '?' || b == '=' || b == '&' || b == '%' || b == '+')
+        if !fits { return false }
+    }
+    true
+}
+
+priv fn is_letter_or_digit(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' }
+
+/// `0:42`, or `1:02:03`, for a moment of a song: the whole seconds that have passed by then.
+pub fn song_time(at: zonda.time.Ticks) -> str {
+    let s = std.num.max(at.value, 0i64) / zonda.time.TICKS_PER_SECOND
+    if s >= 3600 { "${s / 3600}:${two_digits(s / 60 % 60)}:${two_digits(s % 60)}" } else { "${s / 60}:${two_digits(s % 60)}" }
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The moment that somebody typed: `42`, `0:42` or `1:02:03`. None when it is no such time.
+pub fn parse_song_time(typed: str) -> Option<zonda.time.Ticks> {
+    let total = 0i64
+    let parts = 0u64
+    for part in typed.trim().split(":") {
+        if part.is_empty() || part.len() > 4 { return .None }
+        let n = 0i64
+        for i in 0u64..part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' { return .None }
+            n = n * 10 + (b - '0').to_i64()
+        }
+        // Only the first of them may be more than its clock holds.
+        if parts > 0 && (n > 59 || part.len() > 2) { return .None }
+        total = total * 60 + n
+        parts += 1
+    }
+    if parts == 0 || parts > 3 { return .None }
+    .Some(zonda.time.Ticks.new(total * zonda.time.TICKS_PER_SECOND))
+}
+
+/// What somebody who posts a reel has to know about its song.
+@derive(Eq, Show)
+pub struct SongToAdd {
+    pub title: str = ""
+    pub artist: str = ""
+    pub page: str = ""
+    /// The moment of the song that is heard first.
+    pub start: Option<zonda.time.Ticks> = .None
+    /// When in the reel that is, unless it is at its first frame.
+    pub comes_in: Option<zonda.time.Ticks> = .None
+}
+
+/// `Song - Artist`, as one looks for it. Empty without a title.
+pub fn SongToAdd.name(s: SongToAdd) -> str {
+    if s.title.is_empty() || s.artist.is_empty() { s.title.clone() } else { "${s.title} - ${s.artist}" }
+}
+
+/// `0:03`, or `0:03.5` between two seconds. None when nobody would hear that the song isn't there from the start.
+pub fn SongToAdd.comes_in_words(s: SongToAdd) -> Option<str> {
+    let .Some(at) = s.comes_in else { return .None }
+    let tenth = zonda.time.TICKS_PER_SECOND / 10
+    let tenths = at.value / tenth + (at.value % tenth + tenth / 2) / tenth
+    if tenths <= 0 { return .None }
+    let whole = song_time(zonda.time.Ticks.new(tenths / 10 * zonda.time.TICKS_PER_SECOND))
+    .Some(if tenths % 10 == 0 { whole } else { "$whole.${tenths % 10}" })
+}
+
+/// The song to add to `composition_id` when it is posted. None for one that isn't a film, or that has no song.
+pub fn song_to_add(project: Project, composition_id: str) -> Option<SongToAdd> fails { DocError } {
+    let .Some(composition) = project.compositions.get_view(composition_id) else { return .None }
+    let .Timed { timeline } = composition.body else { return .None }
+    let .Some(ext) = read_sound_ext(project)? else { return .None }
+    let song = ext.song(composition_id)
+    let out = SongToAdd { title: song.title.clone(), artist: song.artist.clone(), page: song.page.clone(), start: song.start }
+    let first: Option<AudioClip> = .None
+    if ext.guide_track(composition_id) is .Some(guide) {
+        for track in project.audio_tracks_for(composition_id) {
+            if track.id != guide { continue }
+            // An edit leaves the clips in any order, and one can lie past the end of a film that was made shorter.
+            for clip in track.clips {
+                if clip.timeline_in >= timeline.duration { continue }
+                if first is .Some(f) && f.timeline_in <= clip.timeline_in { continue }
+                first = .Some(clip.clone())
+            }
+        }
+    }
+    if first is .Some(clip) {
+        out.start = .Some(clip.source_in)
+        if clip.timeline_in > zonda.time.ZERO { out.comes_in = .Some(clip.timeline_in) }
+    } else if song.is_empty() { return .None }
+    .Some(out)
+}
+
+/// Writes `s` for a program: exact ticks, and the same times and the name as a person reads them.
+pub fn SongToAdd.write(s: SongToAdd, mut w: std.json.Writer) {
+    w.begin_object()
+    if !s.title.is_empty() { w.field_str("title", s.title) }
+    if !s.artist.is_empty() { w.field_str("artist", s.artist) }
+    if !s.title.is_empty() { w.field_str("name", s.name()) }
+    if !s.page.is_empty() { w.field_str("page", s.page) }
+    if s.start is .Some(at) {
+        w.key("start_ticks")
+        w.i64(at.value)
+        w.field_str("start", song_time(at))
+    }
+    if s.comes_in is .Some(at) {
+        w.key("comes_in_ticks")
+        w.i64(at.value)
+        if s.comes_in_words() is .Some(words) { w.field_str("comes_in", words) }
+    }
+    w.end_object()
+}
+
+pub fn SongToAdd.to_json(s: SongToAdd) -> str {
+    let w = std.json.Writer.new()
+    s.write(mut w)
+    w.finish()
+}
+
+/// Reads what [[SongToAdd.write]] wrote.
+pub fn read_song_to_add(raw: str) -> SongToAdd fails { DocError } {
+    let r = JsonReader.new(raw)
+    r.begin_object()?
+    let out = SongToAdd {}
+    let seen: Set<str> = Set.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) { fail malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "title" => out.title = r.read_str()?
+            "artist" => out.artist = r.read_str()?
+            "page" => out.page = r.read_str()?
+            "start_ticks" => out.start = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
+            "comes_in_ticks" => out.comes_in = .Some(zonda.time.Ticks.new(doc_json_read_i64(mut r)?))
+            // They follow from the others.
+            "name" | "start" | "comes_in" => { let _ = r.read_str()? }
+            _ => fail malformed(.Data, "unknown field `$key`")
+        }
+    }
+    r.expect_eof()?
+    (Song { title: out.title.clone(), artist: out.artist.clone(), page: out.page.clone(), start: out.start }).validate()?
+    if out.comes_in is .Some(at) && at < zonda.time.ZERO { fail .InvalidField { field: "song.comes_in", reason: "a song cannot come in before the start" } }
+    out
+}
