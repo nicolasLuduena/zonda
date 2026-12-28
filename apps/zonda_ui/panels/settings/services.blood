@@ -7,7 +7,7 @@ priv const TAG_SERVICES: str = "settings-services:"
 /// The name of the service comes after these two.
 priv const TAG_CONNECT: str = "settings-service-connect:"
 priv const TAG_DISCONNECT: str = "settings-service-disconnect:"
-priv const TAG_PASTE_KEY: str = "settings-service-paste"
+priv const TAG_PASTE_KEY: str = "settings-service-paste:"
 priv const TAG_KEY_PAGE: str = "settings-service-key-page"
 
 /// How the names of the texts to read of this section begin.
@@ -64,6 +64,9 @@ pub struct ServicesState {
     /// Goes up with every request for the list, and as a service begins to change and has changed. An answer to an
     /// older request is about how things were before.
     now: u64 = 0
+    /// Goes up with every clipboard paste request, so a late reply never lands in another service or session.
+    paste_seq: u64 = 0
+    pending_paste: Option<str> = .None
     /// What can be chosen, by service.
     options: Map<str, Vec<Choosables>> = Map.new()
     /// Goes up whenever that is asked for.
@@ -115,6 +118,7 @@ fn ServicesState.close(mut s: ServicesState) {
     s.open = .None
     s.key.put("")
     s.fault = .None
+    s.pending_paste = .None
 }
 
 priv fn is_open_in(overlay: Option<zonda_ui.Overlay>) -> bool { overlay is .Some(.Settings(_)) }
@@ -138,7 +142,12 @@ fn ServicesState.on(mut s: ServicesState, msg: ServiceMsg, desk: zonda_ui.Desk, 
             // The button that was pressed gives the keyboard back.
             if edit is .Paste | .Clear { cmds.focus(key_id(id)) }
             match edit {
-                .Paste => out.ask(.ReadClipboard { tag: TAG_PASTE_KEY })
+                .Paste => {
+                    s.paste_seq += 1
+                    let tag = "$TAG_PASTE_KEY${s.paste_seq}:$id"
+                    s.pending_paste = .Some(tag.clone())
+                    out.ask(.ReadClipboard { tag })
+                }
                 .Save => s.try_open(desk, mut out)
                 _ => s.key.change(edit)
             }
@@ -175,6 +184,7 @@ priv fn ServicesState.connect(mut s: ServicesState, one: Service, desk: zonda_ui
     let body = try service_body(one.id, if typed == "" { .None } else { .Some(zonda_ui.panels.providers.SecretInput.new(typed)) }, false, desk.launch.config_dir)
     let .Ok(text) = body else { s.fault = .Some(Fault { service_id: one.id.clone(), reason: "" }); return }
     s.busy = .Some(one.id.clone())
+    s.pending_paste = .None
     s.now += 1
     out.call("$TAG_CONNECT${one.id}", "/v1/services/connect", .Some(text))
 }
@@ -209,17 +219,21 @@ fn ServicesState.hear(mut s: ServicesState, event: zonda_ui.Event, desk: zonda_u
             // Whoever goes to another section leaves the setup, or closes all there is. Another drawer only covers it,
             // with the key that was typed.
             if now is .None || is_open_in(now) && now != .Some(.Settings(.Services)) { s.leave(mut out) }
-            else if now != .Some(.Settings(.Services)) { s.key.change(.Unpick); s.voices_of = .None; s.hush(mut out) }
+            else if now != .Some(.Settings(.Services)) { s.key.change(.Unpick); s.pending_paste = .None; s.voices_of = .None; s.hush(mut out) }
             // Another section may have changed the keys.
             let is_here = now == .Some(.Settings(.Services)) && was != now
             if is_here || is_open_in(now) && !is_open_in(was) { s.ask_for_list(desk, mut out) }
         }
         .Connected | .EventsMissed | .PluginsChanged => if is_open_in(desk.overlay) { s.ask_for_list(desk, mut out) }
         .ProjectChanged => s.leave(mut out)
-        .Disconnected => s = ServicesState { now: s.now + 1, looks: s.looks + 1 }
+        .Disconnected => s = ServicesState { now: s.now + 1, looks: s.looks + 1, paste_seq: s.paste_seq + 1 }
         .Clipboard { tag, text } => {
-            // What is there already can't be seen, so what is pasted takes its place. Nothing is pasted under another drawer.
-            if tag == TAG_PASTE_KEY && desk.overlay == .Some(.Settings(.Services)) && s.open is .Some(_) && s.busy is .None { s.key.paste(text) }
+            // What is there already can't be seen, so what is pasted takes its place. Nothing is pasted under another drawer
+            // or from an older request after switching services.
+            if s.pending_paste == .Some(tag.clone()) && desk.overlay == .Some(.Settings(.Services)) && s.open is .Some(_) && s.busy is .None {
+                s.pending_paste = .None
+                s.key.paste(text)
+            }
         }
         .Answer { tag, result } => s.hear_answer(tag, result, desk, mut out)
         .Refused { tag, .. } => s.hear_answer(tag, .Err(""), desk, mut out)

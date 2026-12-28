@@ -597,83 +597,86 @@ test "M3: secret value field accepts AltGr characters and Ctrl+V/Cmd+V clipboard
         assert sec.as_str() == "@#\\~"
     }
 
-    // 2. Ctrl+V (cmd: true) and Cmd+V (ctrl: true) request ReadClipboard from Shell.
-    s.app.errands.clear()
-    s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch: 118u32 }, mods: ui.Mods { cmd: true } })
-    assert s.app.errands.len() == 1u64
-    assert s.app.errands[0].ask is .ReadClipboard { tag: "providers-paste-secret" }
-
-    s.app.errands.clear()
-    s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch: 118u32 }, mods: ui.Mods { ctrl: true } })
-    assert s.app.errands.len() == 1u64
-    assert s.app.errands[0].ask is .ReadClipboard { tag: "providers-paste-secret" }
-
-    // Ctrl+Shift+V pastes too, and opens no other drawer.
-    s.app.errands.clear()
-    s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch: 118u32 }, mods: ui.Mods { cmd: true, shift: true } })
-    assert s.app.errands.len() == 1u64 && s.app.errands[0].ask is .ReadClipboard { tag: "providers-paste-secret" }
-    assert s.app.desk.overlay == .Some(.Settings(.Advanced))
+    // 2. Ctrl+V (cmd: true), Cmd+V (ctrl: true), and Ctrl+Shift+V request ReadClipboard with a fresh paste tag.
+    for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }, ui.Mods { cmd: true, shift: true }] {
+        s.app.errands.clear()
+        s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch: 118u32 }, mods })
+        assert s.app.errands.len() == 1u64 && read_paste_tag(s) != "" && s.app.desk.overlay == .Some(.Settings(.Advanced))
+    }
 
     // 3. Delivering Clipboard event strips \r/\n, keeps tree strictly masked, and submits clean value.
-    let pasted = "sk-pasted-secret-9999\r\n"
     let out = zonda_ui.Out.new()
-    hear(mut s.app.panels.providers, .Clipboard { tag: TAG_PASTE_SECRET, text: pasted }, s.app.desk, mut out)
-    s.scene.invalidate()
-    s.pass(0.1)
-    assert s.app.panels.providers.drawer.has_value_input()
+    hear(mut s.app.panels.providers, .Clipboard { tag: read_paste_tag(s), text: "sk-pasted-secret-9999\r\n" }, s.app.desk, mut out)
+    s.scene.invalidate(); s.pass(0.1)
     let pasted_json = s.tree().json()
-    assert pasted_json.contains("\"${"•".repeat("sk-pasted-secret-9999".len())}\"")
-    assert !pasted_json.contains("sk-pasted-secret-9999")
-    assert !pasted_json.contains("pasted-secret")
-
+    assert s.app.panels.providers.drawer.has_value_input() && pasted_json.contains("\"${"•".repeat("sk-pasted-secret-9999".len())}\"")
+    assert !pasted_json.contains("sk-pasted-secret-9999") && !pasted_json.contains("pasted-secret")
     s.app.panels.providers.drawer.key_input = "PASTED_KEY"
     let taken_paste = s.app.panels.providers.drawer.take_pending_secret()
     assert taken_paste is .Ok(_)
-    if move taken_paste is .Ok((k, sec)) {
-        assert k == "PASTED_KEY"
-        assert sec.as_str() == "sk-pasted-secret-9999"
-    }
+    if move taken_paste is .Ok((k, sec)) { assert k == "PASTED_KEY" && sec.as_str() == "sk-pasted-secret-9999" }
 
     // The buttons paste and clear, and give the keyboard back. What is pasted takes the place of what was there.
-    s.app.errands.clear()
-    s.play("[{\"key\": \"btn-providers-secret-value-input-paste\"}]")?
-    assert s.app.errands.len() == 1u64 && s.app.errands[0].ask is .ReadClipboard { tag: "providers-paste-secret" }
-    assert s.get("providers-secret-value-input")?.focused
-    for text in ["first", "second"] { hear(mut s.app.panels.providers, .Clipboard { tag: TAG_PASTE_SECRET, text: text.clone() }, s.app.desk, mut out) }
+    for text in ["first", "second"] {
+        let t = request_paste(mut s)?
+        assert s.get("providers-secret-value-input")?.focused
+        hear(mut s.app.panels.providers, .Clipboard { tag: t, text: text.clone() }, s.app.desk, mut out)
+    }
     assert s.app.panels.providers.drawer.value_input.as_str() == "second"
-    s.scene.invalidate()
-    s.pass(0.1)
+    s.scene.invalidate(); s.pass(0.1)
     s.play("[{\"key\": \"btn-providers-secret-value-input-clear\"}]")?
     assert !s.app.panels.providers.drawer.has_value_input() && s.get("providers-secret-value-input")?.focused
-    // Ctrl+A and Delete take away all of it.
     s.play("[{\"type\": \"type\", \"text\": \"abc\"}, {\"t\": 0.2, \"type\": \"key\", \"name\": \"a\", \"ctrl\": true}, {\"t\": 0.3, \"type\": \"key\", \"name\": \"Delete\"}]")?
     assert !s.app.panels.providers.drawer.has_value_input()
 
-    // 4. Clipboard event arriving after drawer is closed is ignored.
+    // 4. Stale Clipboard event arriving after closing & reopening (or switching overlay & back) is ignored.
+    let stale_close = request_paste(mut s)?
     s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
     assert s.app.desk.overlay is .None
-    hear(mut s.app.panels.providers, .Clipboard { tag: TAG_PASTE_SECRET, text: "late-secret" }, s.app.desk, mut out)
+    hear(mut s.app.panels.providers, .Clipboard { tag: stale_close.clone(), text: "late-secret" }, s.app.desk, mut out)
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    hear(mut s.app.panels.providers, .Clipboard { tag: stale_close, text: "late-after-reopen" }, s.app.desk, mut out)
+    assert s.app.desk.overlay == .Some(.Settings(.Advanced)) && !s.app.panels.providers.drawer.has_value_input()
+    let stale_switch = request_paste(mut s)?
+    s.app.show(.Export); s.app.show(.Settings(.Advanced))
+    hear(mut s.app.panels.providers, .Clipboard { tag: stale_switch, text: "late-after-switch" }, s.app.desk, mut out)
     assert !s.app.panels.providers.drawer.has_value_input()
+}
+
+priv fn read_paste_tag(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str {
+    for one in s.app.errands { if one.ask is .ReadClipboard { tag } && tag.starts_with(TAG_PASTE_SECRET) { return tag.clone() } }
+    ""
+}
+
+priv fn request_paste(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str fails { probe.Refused } {
+    s.app.settle()
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-providers-secret-value-input-paste\"}]")?
+    let tag = read_paste_tag(s)
+    assert tag != ""
+    tag
 }
 
 test "the search of the settings forgets a secret that was typed, and lets none be pasted unseen" {
     let s = open_stage_with_project("en")?
     s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
     s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"abc\"}]")?
-    assert s.app.panels.providers.drawer.has_value_input()
+    let stale_search = request_paste(mut s)?
     // The search covers the field: what was typed goes, and what was asked to be pasted comes too late.
     s.play("[{\"type\": \"key\", \"name\": \"f\", \"ctrl\": true}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"theme\"}]")?
     assert s.app.panels.settings.is_searching() && !s.app.panels.providers.drawer.has_value_input()
-    s.app.tell(.Some(.Providers), .Clipboard { tag: TAG_PASTE_SECRET, text: RAW_UI_SECRET })
+    s.app.tell(.Some(.Providers), .Clipboard { tag: stale_search, text: RAW_UI_SECRET })
     assert !s.app.panels.providers.drawer.has_value_input()
-    // Without a search the field is there again, and takes it.
+    // Without a search the field is there again, and takes a new paste.
     s.app.on(zonda_ui.from_settings(.Search("")), mut ui.Cmds.new<zonda_ui.Msg>())
-    s.app.tell(.Some(.Providers), .Clipboard { tag: TAG_PASTE_SECRET, text: "x" })
+    s.scene.invalidate(); s.pass(0.1)
+    s.app.tell(.Some(.Providers), .Clipboard { tag: request_paste(mut s)?, text: "x" })
     assert s.app.panels.providers.drawer.value_input.as_str() == "x"
     // So does the section after a search from which another one was opened.
     s.app.on(zonda_ui.from_settings(.Search("theme")), mut ui.Cmds.new<zonda_ui.Msg>())
     for section in [zonda_ui.panels.settings.Section.Look, .Advanced] { s.app.show(.Settings(section)) }
-    s.app.tell(.Some(.Providers), .Clipboard { tag: TAG_PASTE_SECRET, text: "y" })
+    s.scene.invalidate(); s.pass(0.1)
+    s.app.tell(.Some(.Providers), .Clipboard { tag: request_paste(mut s)?, text: "y" })
     assert s.app.panels.providers.drawer.value_input.as_str() == "y"
 }
 
