@@ -214,34 +214,31 @@ priv fn view_static_viewport(
         }
         let matching_rendered_page = !previews && s.rendered_key is .Some(rk)
             && rk.project_dir == project_dir
-            && active_deliv == .Some(rk.deliverable_id.clone())
+            && active_deliv == rk.deliverable_id
             && rk.composition_id == resolved.id
             && rk.page_id == page.id
         let matching_rendered_revision = matching_rendered_page
             && desk.mirror is .Some(mm)
             && s.rendered_key is .Some(rk)
-            && rk.revision == mm.revision
+            && rk.revision == mm.revision && rk.loaded == desk.loaded
         // The one of a preview, also for a moment after it was taken; but a layer that is pulled goes on from there.
-        let live = !previews && s.live.on
-        let own_art = live || !desk.shows_preview_picture()
-        let art = if !own_art { s.preview_image } else if live { ui.ImageId.external(LIVE_SLOT) } else if matching_rendered_page { s.uploaded_image } else { ui.ImageId.none() }
-        let baked_safe_zones = own_art && !art.is_none()
-            && (live || s.rendered_key is .Some(rk) && rk.show_safe_zones)
+        let own_art = !previews && s.live.pulled || !desk.shows_preview_picture()
+        // Until another page of the same composition can be drawn, the last one stays.
+        let live = own_art && s.live.shows(project_dir, resolved.id)
+        let art = if !own_art { s.preview_image } else if live { ui.ImageId.external(LIVE_SLOT) } else { ui.ImageId.none() }
+        let art_of = if live { s.live.shape() } else { (page.width, page.height) }
+        let baked_safe_zones = live && s.live.has_guides()
 
         // Measure visible Text layers once to drive both safe-margin frames, selection bounds, and the overflow strip.
         let sel_id = s.effective_selected_layer_id(desk)
         let override_pair: Option<(str, zonda.doc.Transform2D)> = if !previews && sel_id is .Some(id) && s.effective_selected_layer_transform(id) is .Some(tr) { .Some((id.clone(), tr)) } else { .None }
-        let daemon_ovs: Option<[LayerTextOverflow]> = if matching_rendered_revision {
-            .Some(s.rendered_text_overflows.view_of())
-        } else {
-            .None
-        }
+        let exact_ovs: Option<[LayerTextOverflow]> = if matching_rendered_revision && s.rendered_text_overflows is .Some(known) { .Some(known.view_of()) } else { .None }
         let shown_page = if previews { page.clone() } else { s.page_with_wrap(page, sel_id) }
         // The frames around the picked text are where it is drawn, not where the window's own letters would be.
         let picked_box: Option<TextBox> = if !previews && sel_id is .Some(id) && desk.mirror is .Some(mm) { s.picked_box(mm.project, resolved.id, page, id) } else { .None }
         let text_measurements: Map<str, EvaluatedTextMeasurement> = if desk.over_canvas != .Some(.Compare)
             && desk.shown() is .Some(mm) {
-            s.texts_on(mut v, desk, mm.project, resolved.id, shown_page, previews, override_pair, picked_box, daemon_ovs)
+            s.texts_on(mut v, desk, mm.project, resolved.id, shown_page, previews, override_pair, picked_box, exact_ovs)
         } else {
             Map.new()
         }
@@ -319,6 +316,7 @@ priv fn view_static_viewport(
             "canvas-safe-zone-overlay",
             preset,
             art,
+            art_of,
             baked_safe_zones,
             text_overlays.view_of(),
             selected_overlay,
@@ -358,8 +356,8 @@ priv fn own_strips(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) -> (bool,
     let .Some(active) = s.active_static else { return (false, false) }
     let .Some(page) = resolve_active_static_page(desk.mirror, s.active_static, desk.layout.selection.selected_deliverable_id) else { return (false, false) }
     if desk.over_canvas == .Some(.Compare) { return (!s.skipped_effects.is_empty(), false) }
-    let current = s.rendered_key is .Some(rk) && rk.project_dir == m.project_dir && rk.revision == m.revision && rk.composition_id == active.composition_id && rk.page_id == page.id
-    let known: Option<[LayerTextOverflow]> = if current { .Some(s.rendered_text_overflows.view_of()) } else { .None }
+    let current = s.rendered_key is .Some(rk) && rk.project_dir == m.project_dir && rk.revision == m.revision && rk.loaded == desk.loaded && rk.composition_id == active.composition_id && rk.page_id == page.id
+    let known: Option<[LayerTextOverflow]> = if current && s.rendered_text_overflows is .Some(all) { .Some(all.view_of()) } else { .None }
     let picked: Option<TextBox> = if s.effective_selected_layer_id(desk) is .Some(id) { s.picked_box(m.project, active.composition_id, page, id) } else { .None }
     let measured = s.texts_on(mut v, desk, m.project, active.composition_id, page, false, .None, picked, known)
     (!s.skipped_effects.is_empty(), !overflow_badges_of(page, measured, desk).is_empty())
@@ -448,6 +446,7 @@ priv fn view_timed_viewport(
             "video-hud-safe-zone-row",
             preset,
             if desk.shows_preview_picture() { s.preview_image } else { ui.ImageId.none() },
+            (canvas_w, canvas_h),
             false,
             empty_text_ovs.view_of(),
             picked,
@@ -562,6 +561,7 @@ priv fn view_viewport_surface(
     safe_zone_overlay_key: str,
     preset: Option<ResolvedSafeZonePreset>,
     art: ui.ImageId,
+    art_of: (u32, u32),
     baked_safe_zones: bool,
     text_overlays: [TextSafeMarginOverlay],
     selected_overlay: Option<zonda.canvas_math.SelectedLayerOverlay>,
@@ -610,6 +610,7 @@ priv fn view_viewport_surface(
                         background,
                         preset,
                         art,
+                        art_of,
                         baked_safe_zones,
                     )
                 }
@@ -703,6 +704,7 @@ priv fn view_fitted_canvas_artwork(
     background: zonda.doc.ColorRgba,
     preset: Option<ResolvedSafeZonePreset>,
     art: ui.ImageId,
+    art_of: (u32, u32),
     baked_safe_zones: bool,
 ) {
     let fitted_opt = zonda.canvas_math.fit_canvas_rect_in_slot_with_zoom_and_pan(
@@ -729,7 +731,9 @@ priv fn view_fitted_canvas_artwork(
             style: v.style(ui.Style { bg: .Some(bg_color) })
         }) { mut v =>
             if !art.is_none() {
-                v.image("art-img", ui.Size { w: fw, h: fh }, art)
+                // The page before, while this one can't be drawn yet, may have another shape. It isn't stretched.
+                let own = if art_of == (canvas_w, canvas_h) { [0.0f32, 0.0, fw, fh] } else { zonda.canvas_math.fit_canvas_rect_in_slot_with_zoom_and_pan([0.0, 0.0, fw, fh], art_of.0, art_of.1, 1.0, [0.0, 0.0]) ?? [0.0f32, 0.0, fw, fh] }
+                view_signed_box(mut v, SignedBoxKeys { x: "art-img-x", y: "art-img-y", tx: "art-img-tx", ty: "art-img-ty" }, own[0], own[1], own[2], own[3]) { mut v => v.image("art-img", ui.Size { w: own[2], h: own[3] }, art) }
             }
             if s.safe_zones_enabled && !baked_safe_zones {
                 // Draw crisp action-safe and title-safe rectangles projected directly onto the

@@ -226,7 +226,7 @@ test "built-in shader gate checks recomputed inline SHA-256 + kind and names ski
     assert skipped_effect_names_for_active(proj, "comp-carousel", .Some("page-2")) == []
 }
 
-test "render-frame strict JSON decoding, base64 integrity, and keep-last-good on error" {
+test "render-frame strict JSON decoding, and base64 integrity" {
     let pixels: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
     let img = zonda.picture.RgbaImageBuffer.new(2u32, 2u32, move pixels)?
     let png = zonda.picture.encode_png_bytes(img)?
@@ -248,20 +248,6 @@ test "render-frame strict JSON decoding, base64 integrity, and keep-last-good on
     // Non-PNG mime type is rejected
     let wrong_mime = "{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"composition_id\":\"c\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"show_safe_zones\":false,\"width\":2,\"height\":2,\"relative_path\":\"a\",\"output_path\":\"b\",\"mime_type\":\"image/jpeg\",\"png_bytes\":1,\"sha256\":\"$sha\"}"
     assert parse_render_frame_reply(wrong_mime) is .Err(_)
-
-    // Panel keeps last good picture if a later refresh returns an error or corrupted base64
-    let stage = make_stage_with_json(CAROUSEL_JSON, "/p")?
-    let out = zonda_ui.Out.new()
-    stage.app.panels.canvas.in_flight_seq = .Some(1u64)
-    stage.app.panels.canvas.render_in_flight = true
-    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame-1", result: .Ok(valid_json) }, stage.app.desk, mut out)
-    assert stage.app.panels.canvas.frame_buffer is .Some(b) && b.width == 2 && stage.app.panels.canvas.dirty_upload
-
-    stage.app.panels.canvas.in_flight_seq = .Some(2u64)
-    stage.app.panels.canvas.render_in_flight = true
-    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame-2", result: .Err("daemon busy") }, stage.app.desk, mut out)
-    assert stage.app.panels.canvas.frame_buffer is .Some(b) && b.width == 2
-    assert stage.app.panels.canvas.frame_error is .Some(_)
 }
 
 test "headless stage: static viewport, slide strip, page switch, add/reorder, safe zones, zoom, and ES locale" {
@@ -327,15 +313,14 @@ test "headless stage: static viewport, slide strip, page switch, add/reorder, sa
     assert stage.app.errands.len() == 1
     assert stage.app.errands[0].ask is .Edit { transaction, .. } && transaction.contains("\"type\":\"reorder_page\"") && transaction.contains("\"page_id\":\"page-2\"") && transaction.contains("\"to_index\":0")
 
-    // Tap btn-viewport-safe-zones -> shows safe-zone overlay legend and dispatches render-frame
+    // Tap btn-viewport-safe-zones -> shows safe-zone overlay legend. The window draws the guides, and asks nothing of the daemon
     stage.app.errands.clear()
     stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"btn-viewport-safe-zones\", \"hold\": 0.02}]")?
     assert stage.get("btn-viewport-safe-zones")?.selected
     assert stage.tree().find("canvas-safe-zone-overlay") is .Some(_)
     assert stage.tree().find("viewport-safe-zone-indicator") is .Some(_)
     assert collect_all_texts(stage.tree()).contains("4:3 Safe Zones")
-    assert stage.app.errands.len() == 1
-    assert stage.app.errands[0].ask is .Call { route: "/v1/projects/render-frame", body: .Some(b), .. } && b.contains("\"show_safe_zones\":true")
+    assert stage.app.errands.is_empty()
 
     // Zoom with Ctrl+= and reset with canvas-zoom-reset-btn
     stage.play("[{\"t\": 0.04, \"type\": \"key\", \"name\": \"=\", \"ctrl\": true}]")?
@@ -471,9 +456,10 @@ priv fn make_render_frame_reply_json(
     wj.finish()
 }
 
-test "H1: Shell.pump sync_image uploads rendered layered page PNG and renders it onto headless window" {
+test "H1: the window draws a layered page itself, and asks the daemon for no picture of it" {
     provide {
-        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
     } {
         let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u3-h1-${std.sys.Clock.now()}")
         let proj_dir = std.path.join(root, "proj")
@@ -539,6 +525,7 @@ test "H1: Shell.pump sync_image uploads rendered layered page PNG and renders it
         assert sh.is_open()
         shell.dress(mut sh)
         defer {
+            shell.panels.canvas.close_live(mut sh)
             shell.panels.canvas.release_image(mut sh)
             sh.close()
         }
@@ -565,41 +552,11 @@ test "H1: Shell.pump sync_image uploads rendered layered page PNG and renders it
         let _ = news.send(.Connected { pid: 1u32, port: 2u16, picture: move pic })
         let changed1 = shell.pump(orders, news, mut sh)
         assert changed1
-        // Drain `orders` to find the sequenced render-frame request (other panels also issue startup calls).
-        let req_id: u64 = 0
-        while orders.try_recv() is .Ok(r) {
-            if r.order is .Call { route: "/v1/projects/render-frame", .. } {
-                req_id = r.id
-            }
-        }
-        assert req_id != 0
-        assert shell.panels.canvas.in_flight_seq == .Some(1u64)
-
-        // Daemon responds with a bright red rendered frame PNG (distinct from blue page background).
-        let red_png = make_solid_rgba_png(320u32, 240u32, [242u8, 25u8, 25u8, 255u8])?
-        let sha = zonda.doc.sha256_bytes(red_png.view_of())
-        let b64 = encode_b64_for_test(red_png.view_of())
-        let reply_json = make_render_frame_reply_json(
-            proj_dir,
-            "deliv-layered",
-            "comp-layered",
-            0,
-            false,
-            320u32,
-            240u32,
-            ".zonda/cache/qa/layered.png",
-            red_png.len(),
-            sha,
-            .Some(b64),
-        )
-        let _ = news.send(.Done { id: req_id, outcome: .Ok(reply_json) })
-        let changed2 = shell.pump(orders, news, mut sh)
-        assert changed2
-        assert !shell.panels.canvas.uploaded_image.is_none()
-        assert !shell.panels.canvas.dirty_upload
+        assert shell.panels.canvas.tend_live(shell.desk, mut sh) && shell.panels.canvas.live.on
+        while orders.try_recv() is .Ok(r) { assert !(r.order is .Call { route: "/v1/projects/render-frame", .. }) }
 
         // Present the frame and verify the rendered screenshot actually contains bright red pixels
-        // from the uploaded `render-frame` image (not just the blue solid background rectangle).
+        // from the page's texture (not just the blue solid background rectangle).
         scene.invalidate()
         let kind = scene.step_host(shell, mut sh)
         let _ = sh.present(mut scene, kind, false)
@@ -618,52 +575,21 @@ test "H1: Shell.pump sync_image uploads rendered layered page PNG and renders it
         }
         assert red_pixels > 500
 
-        // Also verify disk-backed `.zonda/cache/qa/` fallback (`png_base64: null`) flows through
-        // `hear -> pending_fallback_reply -> Shell.pump -> sync_image` and replaces the uploaded image.
-        let qa_dir = std.path.join(proj_dir, ".zonda/cache/qa")
-        std.sys.Fs.make_dir_all(qa_dir)?
-        let green_png = make_solid_rgba_png(320u32, 240u32, [20u8, 235u8, 40u8, 255u8])?
-        let green_sha = zonda.doc.sha256_bytes(green_png.view_of())
-        std.sys.Fs.write(std.path.join(qa_dir, "layered-disk.png"), green_png)?
+        // The guides are drawn here too.
         let cmds_tmp = ui.Cmds.new<zonda_ui.Msg>()
         shell.on(zonda_ui.from_canvas(.ToggleSafeZones), mut cmds_tmp)
         let _ = shell.pump(orders, news, mut sh)
-        let req2_id: u64 = 0
-        while orders.try_recv() is .Ok(r) {
-            if r.order is .Call { route: "/v1/projects/render-frame", .. } {
-                req2_id = r.id
-            }
-        }
-        assert req2_id != 0
-        let disk_reply_json = make_render_frame_reply_json(
-            proj_dir,
-            "deliv-layered",
-            "comp-layered",
-            0,
-            true,
-            320u32,
-            240u32,
-            ".zonda/cache/qa/layered-disk.png",
-            green_png.len(),
-            green_sha,
-            .None,
-        )
-        let _ = news.send(.Done { id: req2_id, outcome: .Ok(disk_reply_json) })
-        assert shell.pump(orders, news, mut sh)
-        assert shell.panels.canvas.pending_fallback_reply is .None
-        assert shell.panels.canvas.frame_sha256 == .Some(green_sha)
-        assert !shell.panels.canvas.uploaded_image.is_none()
-        assert !shell.panels.canvas.dirty_upload
-
-        // Explicit release_image clears the handle cleanly before close.
-        shell.panels.canvas.release_image(mut sh)
-        assert shell.panels.canvas.uploaded_image.is_none()
+        let drawn = shell.panels.canvas.live.drawn
+        assert shell.panels.canvas.tend_live(shell.desk, mut sh) && shell.panels.canvas.live.drawn == drawn + 1
+        assert !shell.panels.canvas.tend_live(shell.desk, mut sh) && shell.panels.canvas.live.drawn == drawn + 1
+        while orders.try_recv() is .Ok(r) { assert !(r.order is .Call { route: "/v1/projects/render-frame", .. }) }
     }
 }
 
-test "H2: SelectionChanged prevents uploaded image bleed and stale skipped-effects across static and timed deliverables" {
+test "H2: SelectionChanged prevents image bleed and stale skipped-effects across static and timed deliverables" {
     provide {
-        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
     } {
         let multi_json = """
         {
@@ -762,6 +688,7 @@ test "H2: SelectionChanged prevents uploaded image bleed and stale skipped-effec
         let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
         stage.app.dress(mut sh)
         defer {
+            stage.app.panels.canvas.close_live(mut sh)
             stage.app.panels.canvas.release_image(mut sh)
             sh.close()
         }
@@ -781,19 +708,7 @@ test "H2: SelectionChanged prevents uploaded image bleed and stale skipped-effec
             enabled_commands: [],
         }
         stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
-        assert stage.app.panels.canvas.in_flight_seq == .Some(1u64)
-
-        // Upload a rendered frame for `a-fx` (comp-a / page-a1)
-        let png_a = make_solid_rgba_png(320u32, 240u32, [255u8, 0u8, 0u8, 255u8])?
-        let sha_a = zonda.doc.sha256_bytes(png_a.view_of())
-        let b64_a = encode_b64_for_test(png_a.view_of())
-        let reply_a = make_render_frame_reply_json(
-            dir, "a-fx", "comp-a", 0, false, 320u32, 240u32, ".zonda/cache/qa/a.png", png_a.len(), sha_a, .Some(b64_a)
-        )
-        let dummy_out = zonda_ui.Out.new()
-        hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame-1", result: .Ok(reply_a) }, stage.app.desk, mut dummy_out)
-        assert stage.app.panels.canvas.sync_image(mut sh)
-        assert !stage.app.panels.canvas.uploaded_image.is_none()
+        assert stage.app.panels.canvas.tend_live(stage.app.desk, mut sh)
 
         stage.scene.invalidate()
         stage.pass(0.1)
@@ -801,24 +716,23 @@ test "H2: SelectionChanged prevents uploaded image bleed and stale skipped-effec
         assert stage.scene.slab.v.decl.images.len() == 1
 
         // Switch to `b-clean` via Shell's SelectDeliverable -> SelectionChanged must refresh canvas,
-        // dispatch render-frame for `b-clean`, clear skipped effects, and NOT draw `a-fx`'s image!
+        // clear skipped effects, and NOT draw `a-fx`'s image!
         stage.app.errands.clear()
         stage.app.do_ask(.Projects, .SelectDeliverable(.Some("b-clean")))
         stage.app.settle()
         assert stage.app.panels.canvas.skipped_effects.is_empty()
-        let asked_b = for err in stage.app.errands {
-            if err.ask is .Call { route: "/v1/projects/render-frame", body: .Some(b), .. } && b.contains("\"deliverable_id\":\"b-clean\"") {
-                break true
-            }
-        } else {
-            false
-        }
-        assert asked_b
+        assert !stage.app.errands.any(|err| err.ask is .Call { route: "/v1/projects/render-frame", .. })
 
         stage.scene.invalidate()
         stage.pass(0.1)
         assert stage.tree().find("canvas-skipped-effects-strip") is .None
         assert stage.scene.slab.v.decl.images.is_empty()
+
+        // Once it is drawn, its own picture is there.
+        assert stage.app.panels.canvas.tend_live(stage.app.desk, mut sh)
+        stage.scene.invalidate()
+        stage.pass(0.1)
+        assert stage.scene.slab.v.decl.images.len() == 1
 
         // Switch to timed deliverable `c-reel` -> ZERO image bleed and ZERO stale skipped effects!
         stage.app.errands.clear()
@@ -826,6 +740,8 @@ test "H2: SelectionChanged prevents uploaded image bleed and stale skipped-effec
         stage.app.settle()
         assert stage.app.panels.canvas.active_static is .None
         assert stage.app.panels.canvas.skipped_effects.is_empty()
+        let _ = stage.app.panels.canvas.tend_live(stage.app.desk, mut sh)
+        assert !stage.app.panels.canvas.live.on
 
         stage.scene.invalidate()
         stage.pass(0.1)
@@ -835,6 +751,7 @@ test "H2: SelectionChanged prevents uploaded image bleed and stale skipped-effec
         // Switching back to `a-fx` restores both its matching image and its skipped-effects line.
         stage.app.do_ask(.Projects, .SelectDeliverable(.Some("a-fx")))
         stage.app.settle()
+        assert stage.app.panels.canvas.tend_live(stage.app.desk, mut sh)
         stage.scene.invalidate()
         stage.pass(0.1)
         assert stage.get("canvas-skipped-effects-text")?.text == .Some("Effects not drawn: VHS Glitch")
@@ -994,51 +911,6 @@ test "M4: zoomed (>100%) and left/up-panned viewport honors negative coordinates
         }
     }
     assert found_neg
-}
-
-test "M5: monotonic render-frame sequence ignores stale out-of-order answers and refusals" {
-    let stage = make_stage_with_json(CAROUSEL_JSON, "/p")?
-    let png_old = make_solid_rgba_png(2u32, 2u32, [255u8, 0u8, 0u8, 255u8])?
-    let sha_old = zonda.doc.sha256_bytes(png_old.view_of())
-    let b64_old = encode_b64_for_test(png_old.view_of())
-    let reply_old = make_render_frame_reply_json(
-        "/p", "deliv-carousel", "comp-carousel", 0, false, 2u32, 2u32, ".zonda/cache/qa/old.png", png_old.len(), sha_old, .Some(b64_old)
-    )
-
-    let png_new = make_solid_rgba_png(2u32, 2u32, [0u8, 255u8, 0u8, 255u8])?
-    let sha_new = zonda.doc.sha256_bytes(png_new.view_of())
-    let b64_new = encode_b64_for_test(png_new.view_of())
-    let reply_new = make_render_frame_reply_json(
-        "/p", "deliv-carousel", "comp-carousel", 0, true, 2u32, 2u32, ".zonda/cache/qa/new.png", png_new.len(), sha_new, .Some(b64_new)
-    )
-
-    // Issue seq 1 then supersede with seq 2 (ToggleSafeZones)
-    let out = zonda_ui.Out.new()
-    let cmds = ui.Cmds.new<zonda_ui.Msg>()
-    on(mut stage.app.panels.canvas, .ToggleSafeZones, stage.app.desk, mut out, mut cmds)
-    let seq1 = stage.app.panels.canvas.in_flight_seq
-    assert seq1 == .Some(1u64)
-
-    on(mut stage.app.panels.canvas, .ToggleSafeZones, stage.app.desk, mut out, mut cmds)
-    on(mut stage.app.panels.canvas, .ToggleSafeZones, stage.app.desk, mut out, mut cmds)
-    assert stage.app.panels.canvas.in_flight_seq == .Some(3u64)
-    assert stage.app.panels.canvas.safe_zones_enabled
-
-    // Stale seq 1 .Refused, .Err, and .Ok must ALL be ignored without touching in-flight seq 3
-    hear(mut stage.app.panels.canvas, .Refused { tag: "canvas-render-frame-1", project_dir: "/p" }, stage.app.desk, mut out)
-    assert stage.app.panels.canvas.render_in_flight && stage.app.panels.canvas.in_flight_seq == .Some(3u64)
-
-    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame-1", result: .Err("stale err") }, stage.app.desk, mut out)
-    assert stage.app.panels.canvas.render_in_flight && stage.app.panels.canvas.frame_error is .None
-
-    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame-2", result: .Ok(reply_old) }, stage.app.desk, mut out)
-    assert stage.app.panels.canvas.render_in_flight && stage.app.panels.canvas.frame_buffer is .None
-
-    // Matching seq 3 .Ok IS accepted
-    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame-3", result: .Ok(reply_new) }, stage.app.desk, mut out)
-    assert !stage.app.panels.canvas.render_in_flight
-    assert stage.app.panels.canvas.in_flight_seq is .None
-    assert stage.app.panels.canvas.frame_buffer is .Some(b) && b.pixels[1] == 255u8
 }
 
 test "M6: parse_applied_preset_json rejects empty platforms, control/bidi/traversal strings, and duplicate safe_zones" {

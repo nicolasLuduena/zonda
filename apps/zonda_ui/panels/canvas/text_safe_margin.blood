@@ -45,7 +45,7 @@ pub struct TextOverflowSummary {
     pub overflow_y_px: f32
 }
 
-/// Per-layer text overflow entry decoded from daemon `render-frame` diagnostics.
+/// By how much a text doesn't fit, measured in the letters that it is drawn in.
 @derive(Eq, Show)
 pub struct LayerTextOverflow {
     pub layer_id: str
@@ -271,11 +271,18 @@ pub fn evaluate_text_overflow_for_layer(
     .None
 }
 
-priv fn lookup_daemon_overflow(
-    daemon_overflows: Option<[LayerTextOverflow]>,
+/// The texts of a page that don't fit.
+fn text_overflows_of(report: zonda.diagnostics.LayoutDiagnosticReport) -> Vec<LayerTextOverflow> {
+    let found: Vec<LayerTextOverflow> = []
+    for diag in report.diagnostics { if diag is .TextOverflow { layer_id, overflow_x_px, overflow_y_px } { found.push(LayerTextOverflow { layer_id: layer_id.clone(), overflow_x_px, overflow_y_px }) } }
+    found
+}
+
+priv fn lookup_exact_overflow(
+    exact_overflows: Option<[LayerTextOverflow]>,
     layer_id: str,
 ) -> Option<TextOverflowSummary> {
-    let .Some(list) = daemon_overflows else { return .None }
+    let .Some(list) = exact_overflows else { return .None }
     for entry in list {
         if entry.layer_id == layer_id {
             return .Some(TextOverflowSummary {
@@ -295,7 +302,7 @@ pub fn evaluate_single_text_layer_overflow_with_measurer(
     page: zonda.doc.Page,
     layer: zonda.doc.Layer,
     effective_transform: zonda.doc.Transform2D,
-    daemon_overflows: Option<[LayerTextOverflow]>,
+    exact_overflows: Option<[LayerTextOverflow]>,
     measure_span: |str, zonda.doc.TextStyle| -> f32,
 ) -> Option<EvaluatedTextMeasurement> {
     let comp_id: Option<str> = match composition_id {
@@ -303,7 +310,7 @@ pub fn evaluate_single_text_layer_overflow_with_measurer(
         .None => zonda.canvas_math.find_composition_id_for_page(project, page),
     }
     let bound = bindings_by_layer(project, comp_id, page.id).get(layer.id) ?? []
-    evaluate_with_bindings(project, bound.view_of(), page, layer, effective_transform, daemon_overflows, measure_span)
+    evaluate_with_bindings(project, bound.view_of(), page, layer, effective_transform, exact_overflows, measure_span)
 }
 
 priv fn evaluate_with_bindings(
@@ -312,7 +319,7 @@ priv fn evaluate_with_bindings(
     page: zonda.doc.Page,
     layer: zonda.doc.Layer,
     effective_transform: zonda.doc.Transform2D,
-    daemon_overflows: Option<[LayerTextOverflow]>,
+    exact_overflows: Option<[LayerTextOverflow]>,
     measure_span: |str, zonda.doc.TextStyle| -> f32,
 ) -> Option<EvaluatedTextMeasurement> {
     if !can_place(effective_transform) { return .None }
@@ -326,7 +333,7 @@ priv fn evaluate_with_bindings(
     ) else {
         return .None
     }
-    evaluate_sized(resolved, natural_size, page, layer.id, effective_transform, daemon_overflows)
+    evaluate_sized(resolved, natural_size, page, layer.id, effective_transform, exact_overflows)
 }
 
 priv fn can_place(t: zonda.doc.Transform2D) -> bool { (try t.validate()) is .Ok(_) && std.f32.abs(t.scale_x) > 0.0 && std.f32.abs(t.scale_y) > 0.0 }
@@ -338,7 +345,7 @@ priv fn evaluate_sized(
     page: zonda.doc.Page,
     layer_id: str,
     effective_transform: zonda.doc.Transform2D,
-    daemon_overflows: Option<[LayerTextOverflow]>,
+    exact_overflows: Option<[LayerTextOverflow]>,
 ) -> Option<EvaluatedTextMeasurement> {
     if !can_place(effective_transform) { return .None }
     let resolved_font_size = resolved.style.font_size
@@ -350,10 +357,10 @@ priv fn evaluate_sized(
         })
     }
 
-    // Prefer authoritative Parley overflow deltas from daemon `render-frame` diagnostics when
+    // Prefer the overflow deltas of the renderer's own text engine when
     // available for this exact page/revision; otherwise fall back to pure Blood overflow math.
-    let overflow = if daemon_overflows is .Some(_) {
-        lookup_daemon_overflow(daemon_overflows, layer_id)
+    let overflow = if exact_overflows is .Some(_) {
+        lookup_exact_overflow(exact_overflows, layer_id)
     } else {
         evaluate_text_overflow_for_layer(
             resolved.text,
@@ -381,10 +388,10 @@ priv fn evaluate_in_view<M>(
     page: zonda.doc.Page,
     layer: zonda.doc.Layer,
     transform: zonda.doc.Transform2D,
-    daemon_overflows: Option<[LayerTextOverflow]>,
+    exact_overflows: Option<[LayerTextOverflow]>,
 ) -> Option<EvaluatedTextMeasurement> {
     let bound = bindings.get(layer.id) ?? []
-    evaluate_with_bindings(project, bound.view_of(), page, layer, transform, daemon_overflows, { span, style =>
+    evaluate_with_bindings(project, bound.view_of(), page, layer, transform, exact_overflows, { span, style =>
         let face = if style.font_weight >= 600u16 { ui.FACE_BOLD } else { ui.FACE_REGULAR }
         let measured = v.measure_text(span, ui.Font.sized(style.font_size, face))
         if std.f32.is_finite(measured) && measured > 0.0 { measured } else { measure_span_fallback(span, style.font_size, style.font_weight) }

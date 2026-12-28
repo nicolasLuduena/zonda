@@ -1,0 +1,269 @@
+/// Another page of a deck is opened: the window draws it itself, at once where its photos were made ready, and asks
+/// the daemon for no picture. On a real daemon, as in `preview_tests.blood`, whose own picture it is held against.
+namespace zonda_ui
+
+const SLIDES: [[u8; 3]; 5] = [[200u8, 40, 40], [40, 160, 60], [50, 80, 210], [210, 150, 30], [150, 60, 190]]
+
+fn save_photo(dir: str, i: u64, c: [u8; 3]) -> zonda.doc.SmartMedia needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pixels: Vec<u8> = []
+    for _ in 0u64..160 * 100 { pixels.push(c[0]); pixels.push(c[1]); pixels.push(c[2]); pixels.push(255) }
+    let png = try { zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer { width: 160, height: 100, pixels })? } catch { _ => fail std.Malformed { at: 0 } }
+    std.sys.Fs.make_dir_all("$dir/assets")?
+    std.sys.Fs.write("$dir/assets/photo-$i.png", png)?
+    zonda.doc.SmartMedia { id: "photo-$i", kind: .Image, storage: .CopiedAsset, asset_path: "assets/photo-$i.png", sha256: zonda.doc.sha256_bytes(png.view_of()), size_bytes: png.len(), width: 160, height: 100 }
+}
+
+/// Five pages, each with a photo and a line in the project's own font. The line of the second doesn't fit.
+fn save_slides(dir: str, colors: [[u8; 3]; 5]) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, zonda.doc.DocError, zonda.time.TimeError } {
+    save_reel_and_deck(dir)?
+    let p = zonda.doc.Project.from_json_str(std.sys.Fs.read_text("$dir/zonda.json")?)?
+    let pages: Vec<zonda.doc.Page> = []
+    for i in 0u64..5 {
+        let photo = save_photo(dir, i, colors[i])?
+        p.media.insert(photo.id.clone(), photo.clone())
+        let page = page_of("s$i", [20u8, 24, 34])
+        page.layers = [
+            zonda.doc.Layer { id: "photo-$i", name: "Photo", visible: true, opacity: 1.0f32, transform: put_at(160.0, 100.0), content: .Image { media_id: photo.id.clone() } }
+            zonda.doc.Layer { id: "words-$i", name: "Words", visible: true, opacity: 1.0f32, transform: put_at(160.0, 190.0), content: .Text { text: if i == 1 { "A line that is far too long for this page" } else { "Slide" }, language: "en", style: zonda.doc.TextStyle { font_family: "Zonda Fixture Block", font_size: 24.0f32, font_weight: 400, color: color_of(WHITE), alignment: .Center } } }
+        ]
+        pages.push(move page)
+    }
+    let font = std.sys.Fs.read("tests/fixtures/fonts/zonda-fixture-block.ttf")?
+    std.sys.Fs.write("$dir/assets/block.ttf", font)?
+    p.media.insert("block", zonda.doc.SmartMedia { id: "block", kind: .Font, storage: .CopiedAsset, asset_path: "assets/block.ttf", sha256: zonda.doc.sha256_bytes(font.view_of()), size_bytes: font.len(), width: 0, height: 0 })
+    p.compositions.insert("comp-deck", zonda.doc.Composition { id: "comp-deck", name: "Deck", body: .Static { pages: move pages } })
+    std.sys.write_text("$dir/zonda.json", p.to_json_pretty()?)?
+}
+
+/// Reads what the canvas asks for, as the thread beside the window does, until it asks for nothing more. Says what was read.
+fn Eye.serve(mut e: Eye, mut app: Shell, wishes: std.sync.Channel<zonda_ui.panels.canvas.PictureJob>, pictures: std.sync.Channel<zonda_ui.panels.canvas.PictureNews>) -> str
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } {
+    let (read, quiet) = ("", 0u64)
+    while quiet < 4 {
+        quiet += 1
+        app.panels.canvas.pump_live(wishes, pictures)
+        while wishes.try_recv() is .Ok(job) {
+            let .Read { project_dir, media_id, asset_path } = move job else { continue }
+            quiet = 0
+            read = if read == "" { media_id.clone() } else { "$read $media_id" }
+            let picture: Option<render.ReadImage> = try render.read_project_image(project_dir, media_id, asset_path)
+            let _ = pictures.try_send(zonda_ui.panels.canvas.PictureNews { project_dir, media_id, asset_path, picture: move picture })
+        }
+        app.panels.canvas.pump_live(wishes, pictures)
+        e.refresh(mut app)
+    }
+    read
+}
+
+/// Opens a page and makes the one refresh that follows the press. Fails when a picture is asked of the daemon.
+fn Eye.open_page(mut e: Eye, mut app: Shell, page: str) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } fails { Unmet } {
+    app.do_ask(.Layers, .SelectComposition { id: .Some("comp-deck"), page_id: .Some(page.clone()) })
+    app.settle()
+    e.refresh(mut app)
+    asks_no_picture(app)?
+}
+
+fn asks_no_picture(app: Shell) fails { Unmet } { sure(!app.errands.any(|one| one.ask is .Call { route: "/v1/projects/render-frame", .. }), "the daemon is asked for no picture")? }
+
+/// Whether the canvas shows the photo of this page, and of no other.
+fn Eye.shows_slide(e: Eye, i: u64, colors: [[u8; 3]; 5]) -> bool needs { ui.WindowHost, std.sys.Fs } fails { Unmet } {
+    let pixels = e.canvas()?
+    for k in 0u64..5 { if (count_of(pixels, colors[k]) > 5000) != (k == i) { return false } }
+    true
+}
+
+/// Hears the news until the daemon has told of a file that changed.
+fn Eye.hear_of_file(mut e: Eye, mut app: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>, loaded: u64)
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } fails { Unmet } {
+    let until = std.sys.Clock.now() + 30_000_000_000
+    while app.desk.loaded == loaded {
+        sure(std.sys.Clock.now() < until, "the daemon tells of the changed file")?
+        e.frames(mut app, orders, news, jobs, answers)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// The open page looks as the daemon draws it, and the same texts don't fit, by as much.
+fn Eye.agrees(mut e: Eye, mut app: Shell, daemon: zonda.client.DaemonClient, dir: str, i: u64)
+    needs { ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe } fails { Unmet } {
+    let own = e.canvas()?
+    let body = zonda_ui.panels.canvas.build_render_frame_page_body(dir, "deliv-deck", i, app.panels.canvas.safe_zones_enabled)
+    let .Ok(reply) = zonda_ui.panels.canvas.parse_render_frame_reply(told(daemon, "/v1/projects/render-frame", .Some(body))?) else { fail Unmet { what: "the daemon draws page $i" } }
+    let .Ok(buf) = zonda_ui.panels.canvas.decode_render_frame_png(reply) else { fail Unmet { what: "the daemon's picture can be read" } }
+    let .Some(found) = app.panels.canvas.rendered_text_overflows.clone() else { fail Unmet { what: "the texts were measured" } }
+    sure(found == reply.text_overflows && found.is_empty() == (i != 1), "the texts of page $i that don't fit: ${found.len()}, and by the daemon ${reply.text_overflows.len()}")?
+    // Its picture takes the place of the page for a moment, so that both are seen through the same view.
+    let slot = ui.ExternalSlot { raw: 4 }
+    let bgra = buf.pixels.clone()
+    for at in 0..bgra.len() / 4 { bgra[at * 4] = buf.pixels[at * 4 + 2]; bgra[at * 4 + 2] = buf.pixels[at * 4] }
+    let blank = Vec.filled(bgra.len(), 255u8)
+    for (pixels, is_same) in [(blank, false), (bgra, true)] {
+        sure(e.sh.upload_external_premul(slot, pixels.view_of(), buf.width.to_u64(), buf.height.to_u64()), "the window takes it")?
+        e.scene.invalidate()
+        e.refresh(mut app)
+        let step = largest_step(e.canvas()?, own)
+        sure((step <= 2) == is_same, "page $i and the daemon's: $step apart")?
+    }
+}
+
+fn try_slides(mut app: Shell, mut eye: Eye, dir: str, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    let wishes = std.sync.Channel.new<zonda_ui.panels.canvas.PictureJob>(0)
+    defer { std.sync.Channel.release(move wishes) }
+    let pictures = std.sync.Channel.new<zonda_ui.panels.canvas.PictureNews>(0)
+    defer { std.sync.Channel.release(move pictures) }
+    app.panels.canvas.pump_live(wishes, pictures)
+    // The deck was open already, and read its photos itself.
+    app.panels.canvas.close_live(mut eye.sh)
+
+    // The open page first, and then the one that comes next.
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    eye.open_page(mut app, "s0")?
+    sure(!app.panels.canvas.live.on && app.panels.canvas.awaits_page() && !app.panels.canvas.has_drawn(app.desk), "the page waits for its photo: ${app.panels.canvas.live.on}, ${app.panels.canvas.awaits_page()}, ${app.panels.canvas.has_drawn(app.desk)}")?
+    let read = eye.serve(mut app, wishes, pictures)
+    sure(read == "photo-0 photo-1", "the first page's photo and the next one's are read, and not $read")?
+    sure(eye.shows_slide(0, SLIDES)? && app.panels.canvas.has_drawn(app.desk) && !app.panels.canvas.is_loading(), "the first page is there")?
+
+    // The next page is there in the refresh of the press, and its own neighbour is made ready.
+    let (drawn, begun) = (app.panels.canvas.live.drawn, std.sys.Clock.now())
+    eye.open_page(mut app, "s1")?
+    std.sys.Stdio.eprintln("opening the next page: the refresh took ${(std.sys.Clock.now() - begun) / 1000} us")
+    sure(eye.shows_slide(1, SLIDES)? && app.panels.canvas.live.drawn == drawn + 1, "the next page is there at once")?
+    sure(wishes.try_recv() is .Err(_), "nothing had to be read for it")?
+    let read = eye.serve(mut app, wishes, pictures)
+    sure(read == "photo-2", "only the page after it is made ready, and not $read")?
+
+    // One that was open before is still on the GPU.
+    eye.open_page(mut app, "s0")?
+    sure(eye.shows_slide(0, SLIDES)?, "the page from before is there at once")?
+    let read = eye.serve(mut app, wishes, pictures)
+    sure(read == "", "nothing is read again, and not $read")?
+
+    // The last page isn't ready: the one before it stays until it is.
+    let before = eye.canvas()?
+    eye.open_page(mut app, "s4")?
+    sure(parts_apart(eye.canvas()?, before) == 0 && app.panels.canvas.awaits_page() && !app.panels.canvas.has_drawn(app.desk), "the page from before stays")?
+    let read = eye.serve(mut app, wishes, pictures)
+    sure(read == "photo-4 photo-3" && eye.shows_slide(4, SLIDES)?, "the last page is there, with $read")?
+
+    // The guides are drawn here, and nothing is asked or read for them.
+    let (plain, drawn) = (eye.canvas()?, app.panels.canvas.live.drawn)
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(from_canvas(.ToggleSafeZones), mut cmds)
+    app.settle()
+    eye.refresh(mut app)
+    asks_no_picture(app)?
+    sure(app.panels.canvas.live.drawn == drawn + 1 && parts_apart(eye.canvas()?, plain) > 0, "the guides are there at once")?
+    sure(eye.serve(mut app, wishes, pictures) == "", "nothing is read for the guides")?
+
+    // A film takes the page's place, and gives all of it back.
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-reel")))
+    app.settle()
+    eye.refresh(mut app)
+    sure(!app.panels.canvas.live.on && !app.panels.canvas.is_loading(), "a film has no page")?
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    eye.open_page(mut app, "s1")?
+    let read = eye.serve(mut app, wishes, pictures)
+    sure(read == "photo-1 photo-2 photo-0", "all is read again, and not $read")?
+
+    // Another project has photos of the same names. Nothing of the first one is seen in it.
+    let other = "$dir-other"
+    let colors: [[u8; 3]; 5] = [[240u8, 120, 160], [120, 240, 160], [160, 120, 240], [90, 90, 20], [20, 90, 90]]
+    let saved: Option<()> = try save_slides(other, colors)
+    sure(saved is .Some(_), "another project is saved")?
+    let text: Option<str> = try std.sys.Fs.read_text("$other/zonda.json")
+    let .Some(json) = text else { fail Unmet { what: "it can be read" } }
+    let read_back: Option<zonda.doc.Project> = try zonda.doc.Project.from_json_str(json)
+    let .Some(project) = move read_back else { fail Unmet { what: "it is a project" } }
+    app.take_in(.Opened(Picture { recent: [], mirror: .Some(Mirror { project_dir: other.clone(), revision: 0, project: move project, project_json: json }), ws_live: true, commands_json: "[]", enabled_commands: [] }))
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    eye.open_page(mut app, "s1")?
+    sure(!app.panels.canvas.live.on, "nothing of the other project is on the canvas")?
+    let read = eye.serve(mut app, wishes, pictures)
+    sure(read == "photo-1 photo-2 photo-0" && eye.shows_slide(1, colors)?, "its own photos are read and seen: $read")?
+
+    app.take_in(.Opened(Picture { recent: [], mirror: .None, ws_live: false, commands_json: "[]", enabled_commands: [] }))
+    eye.refresh(mut app)
+    sure(!app.panels.canvas.live.on && !app.panels.canvas.is_loading() && app.panels.canvas.rendered_key is .None, "a closed project leaves nothing")?
+}
+
+/// What the window draws against what the daemon draws, and files that change while the deck is open.
+fn try_slides_agree(mut app: Shell, mut eye: Eye, dir: str, paths: zonda.client.DaemonPaths, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, jobs: std.sync.Channel<PreviewJob>, answers: std.sync.Channel<PreviewAnswer>)
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, player.Media, ui.LinuxGpu
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { Unmet } {
+    eye.frames(mut app, orders, news, jobs, answers)
+    let wishes = std.sync.Channel.new<zonda_ui.panels.canvas.PictureJob>(0)
+    defer { std.sync.Channel.release(move wishes) }
+    let pictures = std.sync.Channel.new<zonda_ui.panels.canvas.PictureNews>(0)
+    defer { std.sync.Channel.release(move pictures) }
+    app.panels.canvas.pump_live(wishes, pictures)
+    // The deck was open already, and read its photos itself.
+    app.panels.canvas.close_live(mut eye.sh)
+
+    app.do_ask(.Layers, .SelectDeliverable(.Some("deliv-deck")))
+    let cmds = ui.Cmds.new<Msg>()
+    app.on(from_canvas(.ToggleSafeZones), mut cmds)
+    // With the guides and without, it is what the daemon draws.
+    let daemon = daemon_of(paths)?
+    for guides in [true, false] {
+        for i in [4u64, 1] {
+            eye.open_page(mut app, "s$i")?
+            let _ = eye.serve(mut app, wishes, pictures)
+            eye.agrees(mut app, daemon, dir, i)?
+            // The texture is the window's own again.
+            app.panels.canvas.close_live(mut eye.sh)
+            eye.refresh(mut app)
+            let _ = eye.serve(mut app, wishes, pictures)
+        }
+        if guides { app.on(from_canvas(.ToggleSafeZones), mut cmds); app.settle(); eye.refresh(mut app) }
+    }
+
+    // A photo and a font that change on the disk are seen, and the old picture stays until the new one is read.
+    sure(eye.shows_slide(1, SLIDES)?, "the second page is open")?
+    let (loaded, old) = (app.desk.loaded, eye.canvas()?)
+    let changed = SLIDES
+    changed[1] = [20u8, 200, 220]
+    let photo: Option<zonda.doc.SmartMedia> = try save_photo(dir, 1, changed[1])
+    sure(photo is .Some(_), "the photo is changed")?
+    eye.hear_of_file(mut app, orders, news, jobs, answers, loaded)?
+    sure(parts_apart(eye.canvas()?, old) == 0, "nothing blinks meanwhile")?
+    let read = eye.serve(mut app, wishes, pictures)
+    sure(read.contains("photo-1") && eye.shows_slide(1, changed)?, "the changed photo is there, with $read")?
+    let (loaded, own_font) = (app.desk.loaded, eye.canvas()?)
+    let copied: Option<()> = try {
+        let other = std.sys.Fs.read("tests/fixtures/fonts/zonda-fixture-block-alt.ttf")?
+        std.sys.Fs.write("$dir/assets/block.ttf", other)?
+    }
+    sure(copied is .Some(_), "the font is changed")?
+    eye.hear_of_file(mut app, orders, news, jobs, answers, loaded)?
+    let _ = eye.serve(mut app, wishes, pictures)
+    sure(parts_apart(eye.canvas()?, own_font) > 0, "the changed font is used")?
+}
+
+test "another page is opened by the window alone, at once where it was made ready" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.Slides) == 0
+    }
+}
+
+test "a page of a deck looks as the daemon draws it, and a file that changes on the disk is seen" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi
+    } {
+        assert run_story(.SlidesAgree) == 0
+    }
+}
