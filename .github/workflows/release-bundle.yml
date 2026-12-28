@@ -866,7 +866,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = "out\$env:TARGET.exe"
-          $verifyArgs = @('packaging/windows/verify-delayload.py', $exe)
+          $verifyArgs = @(
+            'packaging/windows/verify-delayload.py',
+            '--check-runtime-deps',
+            '--allow-vcredist',
+            $exe
+          )
           if ($env:TARGET -eq 'zonda_cli') {
             $version = (python scripts/release-changeset.py version).Trim()
             $verifyArgs += @('--smoke-system32-only', '--expected-version', $version)
@@ -891,6 +896,7 @@ jobs:
       decided: ${{ steps.licence.outputs.decided }}
       version: ${{ steps.stage.outputs.version }}
       zip_sha256: ${{ steps.stage.outputs.zip_sha256 }}
+      vc_redist_sha256: ${{ steps.stage.outputs.vc_redist_sha256 }}
     steps:
       - name: Exclude build directories from Windows Defender
         shell: pwsh
@@ -995,6 +1001,12 @@ jobs:
             --verify-delayload `
             --archive $archive
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The installer bundles this exact Microsoft-signed file; later jobs check its digest.
+          $vcRedist = 'out/bundle/unsigned/vc_redist.x64.exe'
+          python packaging/windows/vc_redist.py locate --out $vcRedist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vcRedistDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $vcRedist).Hash.ToLowerInvariant()
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "vc_redist_sha256=$vcRedistDigest"
           $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
           Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_sha256=$digest"
@@ -1051,10 +1063,11 @@ jobs:
         with:
           name: unsigned-windows-x64
           path: ${{ runner.temp }}/in
-      - name: Verify unsigned zip SHA-256 digest
+      - name: Verify unsigned zip and vc_redist.x64.exe SHA-256 digests
         shell: pwsh
         env:
           VERSION: ${{ needs.bundle-windows.outputs.version }}
+          EXPECTED_VC_REDIST_SHA: ${{ needs.bundle-windows.outputs.vc_redist_sha256 }}
           EXPECTED_SHA: ${{ needs.bundle-windows.outputs.zip_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1064,6 +1077,8 @@ jobs:
             Write-Output "::error::Unsigned Windows zip digest mismatch (expected $env:EXPECTED_SHA, got $actual)."
             exit 1
           }
+          python packaging/windows/vc_redist.py verify (Join-Path $env:RUNNER_TEMP 'in\vc_redist.x64.exe') --sha256 "$env:EXPECTED_VC_REDIST_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Import Windows Authenticode signing certificate
         shell: pwsh
         env:
@@ -1114,6 +1129,7 @@ jobs:
             '--version', $env:VERSION,
             '--no-smoke',
             '--archive', $outZip,
+            '--vc-redist', (Join-Path $env:RUNNER_TEMP 'in\vc_redist.x64.exe'),
             '--installer', $outInstaller
           )
           $signed = 'false'
@@ -1217,11 +1233,17 @@ jobs:
         with:
           name: zonda-windows-x64
           path: ${{ runner.temp }}/signed
+      - name: Download the vc_redist.x64.exe handed over by bundle-windows
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows-x64
+          path: ${{ runner.temp }}/unsigned
       - name: Verify SHA-256 digests, /DELAYLOAD tables, System32-only smoke, and Authenticode
         shell: pwsh
         env:
           VERSION: ${{ needs.bundle-windows.outputs.version }}
           EXPECTED_ZIP_SHA: ${{ needs.sign-windows.outputs.zip_sha256 }}
+          EXPECTED_VC_REDIST_SHA: ${{ needs.bundle-windows.outputs.vc_redist_sha256 }}
           EXPECTED_INST_SHA: ${{ needs.sign-windows.outputs.installer_sha256 }}
           WAS_SIGNED: ${{ needs.sign-windows.outputs.signed }}
         run: |
@@ -1264,17 +1286,34 @@ jobs:
             exit 1
           }
 
-          # Verify /DELAYLOAD tables on zonda-ui.exe and zondad.exe, and verify /DELAYLOAD +
-          # System32-only PATH smoke (no sibling DLLs) on zonda.exe in one pass per executable.
+          # Verify /DELAYLOAD + clean Windows OS import allowlist on zonda-ui.exe and zondad.exe,
+          # and verify /DELAYLOAD + runtime deps + System32-only PATH smoke on zonda.exe in one pass.
           python packaging/windows/verify-delayload.py `
+            --check-runtime-deps `
+            --allow-vcredist `
+            --bundle-dir $binDir `
             (Join-Path $binDir 'zonda-ui.exe') `
             (Join-Path $binDir 'zondad.exe')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           python packaging/windows/verify-delayload.py `
+            --check-runtime-deps `
+            --allow-vcredist `
+            --bundle-dir $binDir `
             --smoke-system32-only `
             --expected-version $env:VERSION `
             (Join-Path $binDir 'zonda.exe')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify Microsoft's signature on the redistributable, then that the installer embeds that
+          # exact file, installs silently per user, and uninstalls cleanly.
+          python packaging/windows/vc_redist.py verify (Join-Path $env:RUNNER_TEMP 'unsigned\vc_redist.x64.exe') --sha256 "$env:EXPECTED_VC_REDIST_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./packaging/windows/smoke-installer.ps1 `
+            -Installer $instPath `
+            -Version $env:VERSION `
+            -VcRedistSha256 $env:EXPECTED_VC_REDIST_SHA `
+            -WorkDir $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Verify Authenticode signatures when signed.

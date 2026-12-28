@@ -660,7 +660,7 @@ def _smoke_check_live_daemon(bin_dir: Path, minimal_env: dict[str, str]) -> None
 def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
     bin_dir = stage_dir / "bin"
     # Minimal PATH containing only Windows system dirs so all bundled DLLs must resolve from bin/.
-    minimal_env = _load_verify_delayload_module().build_system32_only_env()
+    minimal_env = _load_sibling_module("verify-delayload.py").build_system32_only_env()
 
     for staged_name, _, prefix in PROGRAMS:
         exe = bin_dir / staged_name
@@ -751,13 +751,14 @@ def safe_extract_unsigned_archive(archive_path: Path, stage_dir: Path) -> dict[s
     return dlls
 
 
-def _load_verify_delayload_module():
-    helper_path = Path(__file__).resolve().parent / "verify-delayload.py"
-    if not helper_path.is_file():
-        die(f"missing delay-load verifier helper: {helper_path}")
-    spec = importlib.util.spec_from_file_location("zonda_verify_delayload", helper_path)
+def _load_sibling_module(filename: str):
+    path = Path(__file__).resolve().parent / filename
+    if not path.is_file():
+        die(f"missing packaging helper: {path}")
+    name = "zonda_" + path.stem.replace("-", "_")
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        die(f"failed to load delay-load verifier module from {helper_path}")
+        die(f"failed to load packaging helper {path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
@@ -771,8 +772,12 @@ def verify_stage_delayload(
     readobj: Path | None = None,
 ) -> None:
     """Verify all staged executables delay-load FFmpeg/libcurl via `llvm-readobj --coff-imports`."""
-    verifier = _load_verify_delayload_module()
+    verifier = _load_sibling_module("verify-delayload.py")
     bin_dir = stage_dir / "bin"
+    # `dll_names` holds only the DLLs that must be delay-loaded; bin/ may stage others.
+    bundled_dlls = tuple(
+        sorted(p.name for p in bin_dir.iterdir() if p.is_file() and p.suffix.lower() == ".dll")
+    )
     try:
         tool = readobj or verifier.find_llvm_readobj()
         for staged_name, _, _ in PROGRAMS:
@@ -781,6 +786,9 @@ def verify_stage_delayload(
                 exe,
                 readobj=tool,
                 forbid_eager_dlls=tuple(dll_names),
+                check_runtime_deps=True,
+                bundled_dlls=bundled_dlls,
+                allow_vcredist=True,
             )
             print(
                 f"Verified /DELAYLOAD on bin/{staged_name}: "
@@ -833,12 +841,20 @@ def build_installer(
     installer_path: Path,
     icon_path: Path,
     app_version: str,
+    vc_redist_path: Path | None,
 ) -> None:
     if installer_path.suffix.lower() != ".exe":
         die(f"--installer path must end with .exe: {installer_path}")
     iss_path = repo_root / "packaging" / "windows" / "zonda.iss"
     if not iss_path.is_file():
         die(f"Inno Setup script not found: {iss_path}")
+
+    vc_redist_module = _load_sibling_module("vc_redist.py")
+    try:
+        vc_redist = vc_redist_module.find(vc_redist_path)
+        vc_redist_module.verify_signature(vc_redist.path)
+    except vc_redist_module.VcRedistError as exc:
+        die(str(exc))
 
     iscc = find_iscc()
     installer_path.parent.mkdir(parents=True, exist_ok=True)
@@ -850,6 +866,9 @@ def build_installer(
         f"/DMyAppVersion={app_version}",
         f"/DStageDir={stage_dir.resolve()}",
         f"/DIconFile={icon_path.resolve()}",
+        f"/DVcRedistFile={vc_redist.path}",
+        f"/DVcRedistMinMajor={vc_redist.version[0]}",
+        f"/DVcRedistMinMinor={vc_redist.version[1]}",
         f"/O{installer_path.parent.resolve()}",
         f"/F{installer_path.stem}",
         str(iss_path.resolve()),
@@ -922,6 +941,12 @@ def main(argv: list[str]) -> int:
         type=Path,
         default=None,
         help="Also build an Inno Setup 6 Windows installer .exe at this path",
+    )
+    ap.add_argument(
+        "--vc-redist",
+        type=Path,
+        default=None,
+        help="Path to Microsoft-signed vc_redist.x64.exe to bundle in --installer (default: auto-discover from Visual Studio)",
     )
     ap.add_argument(
         "--sha256-out",
@@ -1102,7 +1127,7 @@ def main(argv: list[str]) -> int:
         if os.name == "nt":
             smoke_check(stage_dir, args.expected_version)
             if args.verify_delayload:
-                verifier = _load_verify_delayload_module()
+                verifier = _load_sibling_module("verify-delayload.py")
                 try:
                     banner = verifier.smoke_system32_only(
                         bin_out / "zonda.exe",
@@ -1139,7 +1164,9 @@ def main(argv: list[str]) -> int:
     if args.installer is not None:
         assert icon_path is not None
         app_version = resolve_app_version(repo_root, args.version or args.expected_version)
-        build_installer(repo_root, stage_dir, args.installer, icon_path, app_version)
+        build_installer(
+            repo_root, stage_dir, args.installer, icon_path, app_version, args.vc_redist
+        )
         if signing_enabled:
             signtool = find_signtool()
             sign_and_verify_file(

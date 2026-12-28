@@ -1,0 +1,113 @@
+# Install the Inno Setup installer silently for the current user, check what it installed, then
+# uninstall it and require that nothing is left. Used by ci.yml and release-bundle.yml.
+param(
+  [Parameter(Mandatory)][string]$Installer,
+  [Parameter(Mandatory)][string]$Version,
+  # SHA-256 of the vc_redist.x64.exe that the installer must embed.
+  [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$VcRedistSha256,
+  [Parameter(Mandatory)][string]$WorkDir,
+  [int]$UninstallTimeoutSeconds = 30
+)
+$ErrorActionPreference = 'Stop'
+
+$requiredFiles = @(
+  'bin\zonda-ui.exe',
+  'bin\zondad.exe',
+  'bin\zonda.exe',
+  'share\doc\zonda-ui\LICENSE',
+  'share\doc\zonda-ui\LICENSE-FFMPEG.txt'
+)
+$requiredDlls = @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll', 'libcurl*.dll')
+
+$installerPath = (Resolve-Path -LiteralPath $Installer).ProviderPath
+$installDir = Join-Path $WorkDir 'zonda-smoke-installed'
+$installLog = Join-Path $WorkDir 'zonda-smoke-install.log'
+# An earlier run's files must not stand in for this one's.
+foreach ($stale in @($installDir, $installLog)) {
+  if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Recurse -Force }
+}
+
+$installProc = Start-Process -FilePath $installerPath -ArgumentList @(
+  '/VERYSILENT',
+  '/SUPPRESSMSGBOXES',
+  '/NORESTART',
+  '/CURRENTUSER',
+  "/DIR=`"$installDir`"",
+  "/LOG=`"$installLog`""
+) -Wait -PassThru
+if ($installProc.ExitCode -ne 0) {
+  if (Test-Path -LiteralPath $installLog) { Get-Content -LiteralPath $installLog | Select-Object -Last 60 }
+  Write-Output "::error::Silent per-user installer exited with code $($installProc.ExitCode)"
+  exit 1
+}
+
+$errors = @()
+$binDir = Join-Path $installDir 'bin'
+foreach ($file in $requiredFiles) {
+  if (-not (Test-Path -LiteralPath (Join-Path $installDir $file) -PathType Leaf)) {
+    $errors += "Installed directory missing required file: $file"
+  }
+}
+foreach ($pattern in $requiredDlls) {
+  if (@(Get-ChildItem -Path (Join-Path $binDir $pattern) -File -ErrorAction SilentlyContinue).Count -eq 0) {
+    $errors += "Installed directory missing required runtime DLL matching bin\$pattern"
+  }
+}
+
+# zonda.iss logs the digest its compiler took of the embedded file.
+$digestLine = "Bundled vc_redist.x64.exe SHA-256: $($VcRedistSha256.ToLowerInvariant())"
+if (-not (Test-Path -LiteralPath $installLog -PathType Leaf)) {
+  $errors += 'Installer wrote no log, so its vc_redist.x64.exe cannot be checked'
+} elseif (-not (Select-String -LiteralPath $installLog -SimpleMatch $digestLine -Quiet)) {
+  $errors += "Installer does not embed the expected vc_redist.x64.exe (log lacks '$digestLine')"
+}
+
+$zonda = Join-Path $binDir 'zonda.exe'
+if (Test-Path -LiteralPath $zonda -PathType Leaf) {
+  $savedPath = $env:PATH
+  try {
+    $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+    # -join keeps a crash with no output an empty string, so the exit code is still reported.
+    $banner = ((& $zonda --version) -join "`n").Trim()
+    if ($LASTEXITCODE -ne 0 -or $banner -ne "zonda $Version") {
+      $errors += "Installed zonda.exe --version mismatch (exit=$LASTEXITCODE, out='$banner', expected='zonda $Version')"
+    }
+  } catch {
+    $errors += "Installed zonda.exe did not start: $_"
+  } finally {
+    $env:PATH = $savedPath
+  }
+}
+
+$uninstaller = Join-Path $installDir 'unins000.exe'
+if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+  $errors += 'Installed directory missing uninstaller unins000.exe'
+} else {
+  $uninstallProc = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+  if ($uninstallProc.ExitCode -ne 0) {
+    $errors += "Silent uninstaller exited with code $($uninstallProc.ExitCode)"
+  } else {
+    # The uninstaller deletes itself from a temporary copy that can briefly outlive it.
+    $deadline = (Get-Date).AddSeconds($UninstallTimeoutSeconds)
+    do {
+      $leftover = @(Get-ChildItem -LiteralPath $installDir -Recurse -Force -File -ErrorAction SilentlyContinue)
+      if ($leftover.Count -eq 0) { break }
+      Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    if ($leftover.Count -ne 0) {
+      $names = ($leftover | Select-Object -First 10 -ExpandProperty FullName) -join ', '
+      $errors += "Silent uninstaller left $($leftover.Count) installed file(s): $names"
+    }
+  }
+}
+
+# Fallback cleanup only: every result above is already recorded.
+if (Test-Path -LiteralPath $installDir) {
+  Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($errors.Count -ne 0) {
+  foreach ($message in $errors) { Write-Output "::error::$message" }
+  exit 1
+}
+Write-Output "Verified silent per-user install and uninstall of $installerPath"
+exit 0
