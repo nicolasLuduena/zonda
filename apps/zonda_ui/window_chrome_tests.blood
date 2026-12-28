@@ -42,6 +42,51 @@ test "Ctrl+Shift+V pastes into the text field that has the keyboard, and opens t
     }
 }
 
+/// What the window has asked the clipboard for.
+priv fn asks_to_paste(s: probe.Stage<Shell, Msg>) -> bool { s.app.errands.any { e => e.ask is .ReadClipboard { .. } } }
+
+/// Ctrl, or Super, with Shift and V.
+priv fn paste_chord(mut s: probe.Stage<Shell, Msg>, mods: ui.Mods) {
+    for ch in [118u32, 86u32] { s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch }, mods }) }
+    s.pass(0.1)
+}
+
+test "Ctrl+Shift+V pastes into the field of a key" {
+    let s = window_with_project()?
+    chord(mut s, "k", true)?
+    s.play("[{\"key\": \"providers-secret-value-input\"}]")?
+    s.app.errands.clear()
+    s.play(PLAIN_PASTE)?
+    assert s.app.desk.overlay == .Some(.Settings(.Advanced)) && asks_to_paste(s)
+}
+
+test "the other key with Shift and V opens no videos over a field, and neither does AltGr the export" {
+    let other = ui.Mods { ctrl: true, shift: true }
+    for (letter, field) in [("", "chat-composer-input"), ("g", "image-gen-prompt-input"), ("v", "video-gen-prompt-input"), ("k", "providers-secret-name-input"), ("k", "providers-secret-value-input")] {
+        let s = window_with_project()?
+        if letter != "" { chord(mut s, letter, true)? }
+        if letter == "g" {
+            s.app.panels.generate.image_gen.set_tools([zonda_ui.panels.generate.MediaToolSummary { id: "t", name: "Tool", kind: "image_gen", backend_kind: "subprocess" }])
+            redraw(mut s)
+        }
+        let before = s.app.desk.overlay
+        s.play("[{\"key\": \"$field\"}]")?
+        paste_chord(mut s, other)
+        assert s.app.desk.overlay == before
+        s.scene.input(mut s.app, ui.Input.Key { key: .Char { ch: 'e' }, mods: ui.Mods { cmd: true, opt: true } })
+        assert s.app.desk.overlay == before
+    }
+}
+
+test "the drawers still open from a field, but for the one whose key pastes" {
+    for (letter, shift, overlay) in [("e", false, Overlay.Export), ("k", false, .Palette), ("p", true, .Palette), ("k", true, .Settings(.Advanced)), ("g", true, .ImageGen), ("h", true, .TimeTravel)] {
+        let s = window_with_project()?
+        s.play("[{\"key\": \"chat-composer-input\"}]")?
+        chord(mut s, letter, shift)?
+        assert s.app.desk.overlay == .Some(overlay)
+    }
+}
+
 priv fn type_key(mut s: probe.Stage<Shell, Msg>) fails { probe.Refused } {
     chord(mut s, "k", true)?
     s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"sk-unsaved\", \"every\": 0.01}]")?
@@ -49,7 +94,7 @@ priv fn type_key(mut s: probe.Stage<Shell, Msg>) fails { probe.Refused } {
 
 priv fn unsaved_key(s: probe.Stage<Shell, Msg>) -> str { s.app.panels.providers.drawer.value_input.as_str() }
 
-test "a key that isn't saved yet is there again after another drawer, and gone once the settings are closed" {
+test "a key that isn't saved yet is there again after another drawer, and gone once nothing lies over the window" {
     for (letter, shift, overlay) in [("e", false, Overlay.Export), ("p", true, .Palette), ("g", true, .ImageGen), ("h", true, .TimeTravel)] {
         // With the keyboard in the field, and beside it.
         for beside in [false, true] {
@@ -58,11 +103,20 @@ test "a key that isn't saved yet is there again after another drawer, and gone o
             if beside { s.play("[{\"key\": \"providers-secret-name-input\"}]")? }
             chord(mut s, letter, shift)?
             assert s.app.desk.overlay == .Some(overlay)
-            s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
-            assert s.app.desk.overlay is .None
-            chord(mut s, "k", true)?
+            // While the palette is open only its own shortcut toggles it; picking Settings there calls show.
+            if overlay == .Palette {
+                s.app.show(.Settings(.Advanced))
+                redraw(mut s)
+            } else {
+                chord(mut s, "k", true)?
+            }
             assert s.app.desk.overlay == .Some(.Settings(.Advanced)) && unsaved_key(s) == "sk-unsaved"
             assert !s.tree().json().contains("sk-unsaved")
+            // Closed from the other drawer, it is forgotten as from its own.
+            chord(mut s, letter, shift)?
+            assert s.app.desk.overlay == .Some(overlay) && unsaved_key(s) == "sk-unsaved"
+            s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+            assert s.app.desk.overlay is .None && unsaved_key(s) == ""
         }
     }
     // The shortcut of the videos types into the field, but their drawer opens from elsewhere too.
@@ -78,30 +132,90 @@ test "a key that isn't saved yet is there again after another drawer, and gone o
     assert s.app.desk.overlay is .None && unsaved_key(s) == ""
 }
 
-test "the notice stays above what scrolls in the right pane, in every tab" {
+/// The reel is open, which has all four tabs, in the smallest window.
+priv fn small_window() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
     let s = window_with_project()?
+    s.scene.input(mut s.app, ui.Input.Resize { width: MIN_WINDOW_W, height: MIN_WINDOW_H })
+    s.app.do_ask(.CopyDocs, .SelectDeliverable(.Some("b-reel")))
+    redraw(mut s)
+    s
+}
+
+priv fn say_notice(mut s: probe.Stage<Shell, Msg>, text: str) {
+    s.app.desk.notice = .Some(Notice { text: text.clone() })
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+priv fn bottom(r: [f64; 4]) -> f64 { r[1] + r[3] }
+
+test "the notice stays above what scrolls in the right pane, in every tab" {
     let long = std.text.join(["A line of the copy that takes some room." for _ in 0u64..80u64], "\n\n")
-    for tab in [zonda.layout.ChatPaneTab.Chat, .CopyDoc, .Inspector] {
-        s.app.on(.Tab(tab), mut ui.Cmds.new<Msg>())
-        s.app.desk.notice = .Some(Notice { text: "Disk full" })
-        s.scene.invalidate()
-        s.pass(0.1)
-        let at = s.get("shell-error-banner")?.rect
-        let (tabs, room) = (s.get("chat-pane-tabs")?.rect, s.get("slot-chat-content")?.rect)
-        assert at[1] >= tabs[1] + tabs[3] && at[1] + at[3] <= room[1]
-        s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": -900}]")?
-        assert s.get("shell-error-banner")?.rect == at && s.tree().warnings == []
+    // Where nothing scrolled, it would prove nothing.
+    let still: Vec<str> = []
+    for tab in zonda.layout.ALL_CHAT_PANE_TABS {
+        for text in ["Disk full", long.clone()] {
+            // A film with a transcript, and a conversation that is longer than the pane.
+            let s = zonda_ui.panels.transcript.stage_with_transcript("en", .Some("deliv-timed"), true)?
+            s.app.panels.chat.pane.select_loaded_thread(zonda_ui.panels.chat.make_thread("chat-aaa", [zonda_ui.panels.chat.make_turn("turn-$i", i + 1, "Prompt $i", "Reply $i", .Completed) for i in 0u64..30]))
+            s.scene.input(mut s.app, ui.Input.Resize { width: MIN_WINDOW_W, height: MIN_WINDOW_H })
+            s.app.on(.Tab(tab), mut ui.Cmds.new<Msg>())
+            say_notice(mut s, text)
+            let at = s.get("shell-error-banner")?.rect
+            let (tabs, room) = (s.get("chat-pane-tabs")?.rect, s.get("slot-chat-content")?.rect)
+            assert at[1] >= bottom(tabs) && bottom(at) <= room[1]
+            assert at[3] <= NOTICE_MAX_H.to_f64() && room[3] > 100.0
+            // The conversation is longer than the pane. The other tabs fit there, so they get a lower one.
+            if tab != .Chat {
+                s.scene.input(mut s.app, ui.Input.Resize { width: MIN_WINDOW_W, height: 320.0 })
+                redraw(mut s)
+                at = s.get("shell-error-banner")?.rect
+                room = s.get("slot-chat-content")?.rect
+                assert bottom(at) <= room[1] && room[3] > 0.0
+            }
+            let place = zonda_ui.panels.chat.pane_id().child(right_place(s.app, tab))
+            s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": -900}]")?
+            if s.scene.scroll_of(place) <= 0.0 { still.push("${std.text.show(tab)} ${room[3]}") }
+            assert s.get("shell-error-banner")?.rect == at && s.tree().warnings == []
+            s.play("[{\"key\": \"shell-error-banner-dismiss\"}]")?
+            assert s.app.desk.notice is .None && s.tree().find("shell-error-banner") is .None
+        }
     }
-    // One that says a lot doesn't take the pane away.
-    s.app.desk.notice = .Some(Notice { text: long })
-    s.scene.invalidate()
-    s.pass(0.1)
-    assert s.get("slot-chat-content")?.rect[3] > 200.0
-    s.app.desk.notice = .Some(Notice { text: "Disk full" })
-    s.scene.invalidate()
-    s.pass(0.1)
+    assert still == []
+}
+
+test "a long notice leaves room for the conversation and what connects an AI, and for the canvas when the pane is closed" {
+    let long = std.text.join(["A line of the copy that takes some room." for _ in 0u64..80u64], "\n\n")
+    let s = small_window()?
+    s.app.on(.Tab(.Chat), mut ui.Cmds.new<Msg>())
+    s.app.panels.connect.is_picking = true
+    for text in ["Disk full", long.clone()] {
+        say_notice(mut s, text)
+        let (at, room, dock, bar) = (s.get("shell-error-banner")?.rect, s.get("slot-chat-content")?.rect, s.get("connect-dock")?.rect, s.get("chat-composer-bar")?.rect)
+        assert bottom(at) <= room[1] && room[3] >= 40.0 && bottom(room) <= dock[1] + 0.5 && dock[3] >= 60.0
+        assert bottom(dock) <= bar[1] + 0.5 && bottom(bar) <= MIN_WINDOW_H.to_f64()
+        assert s.tree().warnings == []
+    }
     s.play("[{\"key\": \"shell-error-banner-dismiss\"}]")?
-    assert s.app.desk.notice is .None && s.tree().find("shell-error-banner") is .None
+    assert s.app.desk.notice is .None
+
+    // Over the canvas of the reel, with its timeline below.
+    s.app.desk.layout.set_right_open(false)
+    say_notice(mut s, long)
+    let (at, canvas, below) = (s.get("shell-error-banner")?.rect, s.get("slot-canvas-viewport")?.rect, s.get("slot-video-transport")?.rect)
+    assert bottom(at) <= canvas[1] && canvas[3] >= 160.0 && bottom(canvas) <= below[1] && bottom(below) <= MIN_WINDOW_H.to_f64()
+    s.play("[{\"key\": \"shell-error-banner-dismiss\"}]")?
+    assert s.app.desk.notice is .None
+}
+
+test "of an endless notice only the start is laid out" {
+    assert notice_words("Disk full") == "Disk full"
+    let words = notice_words("é".repeat(1000000))
+    assert words.len() <= NOTICE_MAX_BYTES && words.starts_with("éé") && words.ends_with("é…")
+    assert notice_high(-20.0) == kit.CONTROL_LG && notice_high(60.0) == 60.0 && notice_high(900.0) == NOTICE_MAX_H
+    let s = window_with_project()?
+    s.app.do_ask(.Export, .Say("é".repeat(100000)))
+    assert s.app.desk.notice is .Some(n) && n.text.len() <= NOTICE_MAX_BYTES && n.text.ends_with("é…")
 }
 
 test "the chip of the jobs follows every event of a job, with nothing else changing" {
