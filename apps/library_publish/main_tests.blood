@@ -7,6 +7,37 @@ test "the command takes an action, a folder and --dry-run" {
     assert parse_args(["publish", "--dry-run", "content"]) == .Some((.Publish { dry_run: true }, "content"))
     assert parse_args(["publish", "content", "--dryrun"]) is .None
     assert parse_args(["check", "content", "--dry-run"]) is .None
+    assert parse_args(["check", "--", "-content"]) == .Some((.Check, "-content"))
+    assert parse_args(["publish", "--", "content", "--dry-run"]) is .None
+    assert parse_args(["check", "-content"]) is .None
     assert parse_args(["publish"]) is .None
     assert parse_args(["remove", "content"]) is .None
+}
+
+test "publish takes the store from the environment, and --dry-run uploads nothing" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("library_main_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, b) = start_bench(td.path())?
+        defer { std.sys.IoChild.abort(move child) }
+        b.add("beach", 10u8)?
+        let env = std.sys.EnvMap.from([
+            ("ZONDA_LIBRARY_STORE_URL", "${b.store.url}//"),
+            ("ZONDA_LIBRARY_ACCESS_KEY_ID", "test-key-id"),
+            ("ZONDA_LIBRARY_SECRET_ACCESS_KEY", " test-secret-value\n"),
+            ("ZT_LOOPBACK", "1"),
+        ])?
+        provide { std.sys.Env.Fixed(env), std.sys.Stdio.Capture } {
+            run(.Publish { dry_run: true }, b.content)?
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "1 items are ready\nadd     beach\n1 to add, 0 to change, 0 to remove, 0 unchanged\nNothing was uploaded\n"
+            assert b.put_count()? == 0
+            run(.Publish { dry_run: false }, b.content)?
+            assert b.put_count()? == 3
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("ZONDA_LIBRARY_STORE_URL", b.store.url.clone())])?), std.sys.Stdio.Capture } {
+            // Checking needs no key; publishing says what is missing.
+            run(.Check, b.content)?
+            assert (try run(.Publish { dry_run: true }, b.content)) == .Err(Refusal { message: "ZONDA_LIBRARY_ACCESS_KEY_ID is not set" })
+        }
+    }
 }

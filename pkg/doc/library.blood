@@ -1,5 +1,4 @@
-// Ready-made Library index model, `ext["zonda.library"]` licence provenance, and local
-// case-/accent-insensitive search helpers.
+// Ready-made Library index model and `ext["zonda.library"]` licence provenance.
 namespace zonda.doc
 
 /// Namespaced key under `Project.ext` holding Library licence records per `SmartMedia.id`.
@@ -353,6 +352,13 @@ pub fn LibraryExt.validate(ext: LibraryExt) fails { DocError } {
 /// Decodes and validates a Library `index.json` payload with strict byte, depth, and item-count caps.
 /// Unknown item `kind` values are skipped gracefully so future item kinds do not break older apps.
 pub fn LibraryIndex.from_json_bytes(bytes: [u8]) -> LibraryIndex fails { DocError } {
+    let (idx, _) = LibraryIndex.from_json_bytes_counting(bytes)?
+    idx
+}
+
+/// [[LibraryIndex.from_json_bytes]], and how many items of unknown kinds it skipped. Whoever writes
+/// the index back has to know, since those items would be lost.
+pub fn LibraryIndex.from_json_bytes_counting(bytes: [u8]) -> (LibraryIndex, u64) fails { DocError } {
     if bytes.len > MAX_LIBRARY_INDEX_BYTES {
         fail .FileTooLarge { actual: bytes.len, max: MAX_LIBRARY_INDEX_BYTES }
     }
@@ -366,13 +372,14 @@ pub fn LibraryIndex.from_json_bytes(bytes: [u8]) -> LibraryIndex fails { DocErro
         },
     }
     let r = JsonReader.new(text)
-    let idx = decode_library_index(mut r)?
+    let skipped: u64 = 0
+    let idx = decode_library_index(mut r, mut skipped)?
     r.expect_eof()?
     idx.validate()?
-    idx
+    (idx, skipped)
 }
 
-priv fn decode_library_index(mut r: JsonReader) -> LibraryIndex fails { DocError } {
+priv fn decode_library_index(mut r: JsonReader, mut skipped: u64) -> LibraryIndex fails { DocError } {
     r.begin_object()?
     let schema_version: Option<u32> = .None
     let items: Option<Vec<LibraryPhotoItem>> = .None
@@ -386,7 +393,7 @@ priv fn decode_library_index(mut r: JsonReader) -> LibraryIndex fails { DocError
             },
             "items" => {
                 if items is .Some(_) { fail malformed(.Data, "duplicate field `items`") }
-                items = .Some(decode_library_items(mut r)?)
+                items = .Some(decode_library_items(mut r, mut skipped)?)
             },
             _ => fail malformed(.Data, "unknown field `$key`"),
         }
@@ -396,7 +403,7 @@ priv fn decode_library_index(mut r: JsonReader) -> LibraryIndex fails { DocError
     LibraryIndex { schema_version: sv, items: move list }
 }
 
-priv fn decode_library_items(mut r: JsonReader) -> Vec<LibraryPhotoItem> fails { DocError } {
+priv fn decode_library_items(mut r: JsonReader, mut skipped: u64) -> Vec<LibraryPhotoItem> fails { DocError } {
     r.begin_array()?
     let out: Vec<LibraryPhotoItem> = []
     let total_seen: u64 = 0
@@ -414,6 +421,8 @@ priv fn decode_library_items(mut r: JsonReader) -> Vec<LibraryPhotoItem> fails {
             let photo = decode_library_photo_item(mut ir)?
             ir.expect_eof()?
             out.push(move photo)
+        } else {
+            skipped += 1
         }
     }
     out
@@ -792,112 +801,4 @@ priv fn decode_library_licence_record(mut r: JsonReader) -> LibraryLicenceRecord
         licence_page: move lpv,
         date_checked: move dv,
     }
-}
-
-// ---- Local Case- and Accent-Insensitive Search ----
-
-/// Folds `text` to lowercase and strips Latin accents/diacritics (both precomposed and combining
-/// marks) so local search works uniformly across English, Spanish, and accented Latin text.
-pub fn fold_search_text(text: str) -> str {
-    let out = ""
-    for cp in text.chars() {
-        // Drop Unicode combining diacritical marks (handles NFD input like e + U+0301).
-        if cp >= 0x0300u32 && cp <= 0x036Fu32 { continue }
-        if cp >= 65u32 && cp <= 90u32 {
-            out.push_scalar(cp + 32u32)
-            continue
-        }
-        if cp < 128u32 {
-            out.push_scalar(cp)
-            continue
-        }
-        match cp {
-            // A / a with accents (À..Å, à..å, Ā..ą)
-            0x00C0u32 | 0x00C1u32 | 0x00C2u32 | 0x00C3u32 | 0x00C4u32 | 0x00C5u32
-            | 0x00E0u32 | 0x00E1u32 | 0x00E2u32 | 0x00E3u32 | 0x00E4u32 | 0x00E5u32
-            | 0x0100u32 | 0x0101u32 | 0x0102u32 | 0x0103u32 | 0x0104u32 | 0x0105u32 => out.push("a"),
-            // Æ / æ
-            0x00C6u32 | 0x00E6u32 => out.push("ae"),
-            // Ç / ç / Ć..č
-            0x00C7u32 | 0x00E7u32 | 0x0106u32 | 0x0107u32 | 0x0108u32 | 0x0109u32
-            | 0x010Au32 | 0x010Bu32 | 0x010Cu32 | 0x010Du32 => out.push("c"),
-            // Ð / ð / Ď..đ
-            0x00D0u32 | 0x00F0u32 | 0x010Eu32 | 0x010Fu32 | 0x0110u32 | 0x0111u32 => out.push("d"),
-            // E / e with accents (È..Ë, è..ë, Ē..ě)
-            0x00C8u32 | 0x00C9u32 | 0x00CAu32 | 0x00CBu32
-            | 0x00E8u32 | 0x00E9u32 | 0x00EAu32 | 0x00EBu32
-            | 0x0112u32 | 0x0113u32 | 0x0114u32 | 0x0115u32 | 0x0116u32 | 0x0117u32
-            | 0x0118u32 | 0x0119u32 | 0x011Au32 | 0x011Bu32 => out.push("e"),
-            // I / i with accents (Ì..Ï, ì..ï, Ĩ..ı)
-            0x00CCu32 | 0x00CDu32 | 0x00CEu32 | 0x00CFu32
-            | 0x00ECu32 | 0x00EDu32 | 0x00EEu32 | 0x00EFu32
-            | 0x0128u32 | 0x0129u32 | 0x012Au32 | 0x012Bu32 | 0x012Cu32 | 0x012Du32
-            | 0x012Eu32 | 0x012Fu32 | 0x0130u32 | 0x0131u32 => out.push("i"),
-            // Ñ / ñ / Ń..ň
-            0x00D1u32 | 0x00F1u32 | 0x0143u32 | 0x0144u32 | 0x0145u32 | 0x0146u32
-            | 0x0147u32 | 0x0148u32 => out.push("n"),
-            // O / o with accents (Ò..Ö, Ø, ò..ö, ø, Ō..ő)
-            0x00D2u32 | 0x00D3u32 | 0x00D4u32 | 0x00D5u32 | 0x00D6u32 | 0x00D8u32
-            | 0x00F2u32 | 0x00F3u32 | 0x00F4u32 | 0x00F5u32 | 0x00F6u32 | 0x00F8u32
-            | 0x014Cu32 | 0x014Du32 | 0x014Eu32 | 0x014Fu32 | 0x0150u32 | 0x0151u32 => out.push("o"),
-            // Œ / œ
-            0x0152u32 | 0x0153u32 => out.push("oe"),
-            // ß
-            0x00DFu32 => out.push("ss"),
-            // U / u with accents (Ù..Ü, ù..ü, Ũ..ų)
-            0x00D9u32 | 0x00DAu32 | 0x00DBu32 | 0x00DCu32
-            | 0x00F9u32 | 0x00FAu32 | 0x00FBu32 | 0x00FCu32
-            | 0x0168u32 | 0x0169u32 | 0x016Au32 | 0x016Bu32 | 0x016Cu32 | 0x016Du32
-            | 0x016Eu32 | 0x016Fu32 | 0x0170u32 | 0x0171u32 | 0x0172u32 | 0x0173u32 => out.push("u"),
-            // Ý / ý / ÿ / Ÿ
-            0x00DDu32 | 0x00FDu32 | 0x00FFu32 | 0x0178u32 => out.push("y"),
-            // Ś..š
-            0x015Au32 | 0x015Bu32 | 0x015Cu32 | 0x015Du32 | 0x015Eu32 | 0x015Fu32
-            | 0x0160u32 | 0x0161u32 => out.push("s"),
-            // Ź..ž
-            0x0179u32 | 0x017Au32 | 0x017Bu32 | 0x017Cu32 | 0x017Du32 | 0x017Eu32 => out.push("z"),
-            _ => out.push_scalar(cp),
-        }
-    }
-    out
-}
-
-/// Splits a raw query string into non-empty folded whitespace-separated search tokens.
-pub fn split_search_tokens(query: str) -> Vec<str> {
-    let folded = fold_search_text(query)
-    let out: Vec<str> = []
-    let cur = ""
-    for cp in folded.chars() {
-        if is_unicode_whitespace(cp) {
-            if !cur.is_empty() {
-                out.push(cur.clone())
-                cur = ""
-            }
-        } else {
-            cur.push_scalar(cp)
-        }
-    }
-    if !cur.is_empty() { out.push(cur) }
-    out
-}
-
-/// Precomputes a single folded search haystack for a Library photo item across title, id, author,
-/// and all keyword languages (`en`, `es`, etc.).
-pub fn library_item_search_haystack(item: LibraryPhotoItem) -> str {
-    let parts: Vec<str> = [fold_search_text(item.title), fold_search_text(item.id), fold_search_text(item.author)]
-    for lang in sorted_keys(item.keywords) {
-        let .Some(words) = item.keywords.get_view(lang) else { continue }
-        for w in words.view_of() {
-            parts.push(fold_search_text(w))
-        }
-    }
-    std.text.join(parts, " ")
-}
-
-/// Returns `true` when every folded token in `tokens` appears inside `folded_haystack`.
-pub fn matches_folded_tokens(folded_haystack: str, tokens: [str]) -> bool {
-    for tok in tokens {
-        if !folded_haystack.contains(tok) { return false }
-    }
-    true
 }

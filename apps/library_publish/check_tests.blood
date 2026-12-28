@@ -133,3 +133,75 @@ test "a folder without items or that isn't there is refused" {
         assert (try check_content(std.path.join(td.path(), "gone"))) is .Err(_)
     }
 }
+
+test "a content folder may be named with `..` or through a link" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("library_check_")?
+        defer std.test.TempDir.close_quiet(move td)
+        put_item(std.path.join(td.path(), "zonda-library"), "beach", GOOD_ITEM, 10u8)?
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "zonda"))?
+        std.sys.Fs.symlink("zonda-library", std.path.join(td.path(), "linked"))?
+        for dir in ["${td.path()}/zonda/../zonda-library", "${td.path()}/linked"] {
+            let content = check_content(dir)?
+            assert content.problems == []
+            assert content.index.items.len() == 1
+        }
+    }
+}
+
+test "check refuses links to items and to item.json, and files it may not read" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("library_check_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.path.join(td.path(), "content")
+        let outside = std.path.join(td.path(), "outside")
+        put_item(td.path(), "outside", GOOD_ITEM, 10u8)?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.symlink(outside, std.path.join(root, "item"))?
+        assert check_content(root)?.problems == ["item: it is a link, not a folder with an item"]
+
+        put_item(root, "json", GOOD_ITEM.replace("sunset-beach", "json"), 20u8)?
+        std.sys.Fs.remove(std.path.join(root, "json/item.json"))?
+        std.sys.Fs.symlink(std.path.join(outside, "item.json"), std.path.join(root, "json/item.json"))?
+        put_item(root, "locked", GOOD_ITEM.replace("sunset-beach", "locked"), 30u8)?
+        let photo = std.path.join(root, "locked/photo.png")
+        let done = std.sys.Process.run_status(std.sys.argv_command(["chmod", "000", photo.clone()]))?
+        assert done.status is std.sys.Exit.Code { code: 0 }
+        let problems = check_content(root)?.problems
+        assert problems[0] == "item: it is a link, not a folder with an item"
+        assert problems[1] == "json: item.json can't be read: item.json is not an ordinary file"
+        // Whoever may read everything, such as root, has nothing to complain about.
+        if (try std.sys.Fs.read(photo)) is .Err(_) {
+            assert problems.len() == 3 && problems[2].starts_with("locked: ")
+        }
+    }
+}
+
+test "a list over the app's limits is refused" {
+    let sha = zonda.doc.sha256_bytes(b"x")
+    let file = zonda.doc.LibraryMediaFile { sha256: sha, size_bytes: 1, width: 1u32, height: 1u32 }
+    let long = Vec.filled<u8>(500, 'w')
+    let words = Vec.filled<str>(32, std.text.from_utf8(long)?)
+    let keywords: Map<str, Vec<str>> = Map.new()
+    for lang in ["en", "es", "fr", "de"] { keywords.insert(lang.clone(), words.clone()) }
+    let item = zonda.doc.LibraryPhotoItem {
+        id: "a", title: "A", keywords: Map.new(), file: file.clone(), thumbnail: file.clone(), author: "A",
+        source_page: "https://example.org/", licence: "CC0-1.0", licence_page: "https://example.org/", date_checked: "2026-12-20",
+    }
+    let many = zonda.doc.LibraryIndex {}
+    for i in 0..zonda.doc.MAX_LIBRARY_INDEX_ITEMS + 1 {
+        let next = item.clone()
+        next.id = "item-$i"
+        many.items.push(move next)
+    }
+    assert (try index_json(many)) is .Err(e) && e.message.contains("item count")
+    // Each of these has 64 KB of words, so 100 of them are over 4 MiB.
+    let heavy = zonda.doc.LibraryIndex {}
+    item.keywords = keywords
+    for i in 0..100u64 {
+        let next = item.clone()
+        next.id = "item-$i"
+        heavy.items.push(move next)
+    }
+    assert (try index_json(heavy)) is .Err(e) && e.message == "the list is too large for the app"
+}

@@ -21,32 +21,22 @@ pub struct Published {
     priv etag: str
 }
 
-/// Only what tells an item that this version can't read from one that isn't there.
-@derive(std.Json)
-priv struct AnyIndex { items: Vec<AnyItem> }
-
-@derive(std.Json)
-priv struct AnyItem { kind: str }
-
 /// The store's index, or `None` before the first one.
 pub fn Store.published(store: Store) -> Option<Published> needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { Refusal } {
     let answer = store.send(.Get, INDEX_NAME, [], [], INDEX_TIMEOUT_MS, zonda.doc.MAX_LIBRARY_INDEX_BYTES)?
-    // A bucket that doesn't exist answers 404 too.
-    if answer.status == 404u16 && !std.text.from_utf8_lossy(answer.body).contains("NoSuchBucket") { return .None }
+    // A wrong address or bucket answers 404 too. Taking that for an empty Library would be a mistake.
+    if answer.status == 404u16 && std.text.from_utf8_lossy(answer.body).contains("<Code>NoSuchKey</Code>") { return .None }
     if answer.status != 200u16 { fail unexpected(answer.status, "reading the published list") }
-    let index = try { zonda.doc.LibraryIndex.from_json_bytes(answer.body)? } catch {
+    let (index, skipped) = try { zonda.doc.LibraryIndex.from_json_bytes_counting(answer.body)? } catch {
         e => fail Refusal { message: "the published list can't be read, so nothing was changed: ${plain(e)}" },
     }
-    // The app skips items of kinds it doesn't know. Publishing without them would remove them.
-    let text = std.text.from_utf8_lossy(answer.body)
-    let all = try { std.json.decode<AnyIndex>(text)? } catch {
-        _ => fail Refusal { message: "the published list can't be read, so nothing was changed" },
-    }
-    if all.items.len() != index.items.len() {
+    // Publishing without the items of unknown kinds would remove them.
+    if skipped > 0 {
         fail Refusal { message: "the published list has items that this version of tools/library doesn't know. Update Zonda's repository and try again" }
     }
     for h in answer.headers {
-        if std.text.ascii_lower_str(h.name) == "etag" { return .Some(Published { index, etag: h.value.clone() }) }
+        let value = h.value.trim()
+        if std.text.ascii_lower_str(h.name) == "etag" && value != "" { return .Some(Published { index, etag: value.clone() }) }
     }
     fail Refusal { message: "the store sent no ETag with the published list, so it can't be replaced safely" }
 }
@@ -79,6 +69,19 @@ priv fn Store.put(store: Store, name: str, body: Vec<u8>, mime_type: str, condit
     store.send(.Put, name, headers, body, timeout_ms, MAX_ANSWER_BYTES)?.status
 }
 
+/// The bucket's address without a slash at the end. Refuses one that isn't just a bucket.
+priv fn Store.bucket_url(store: Store) -> str fails { Refusal } {
+    let end = store.url.len()
+    while end > 0 && store.url.byte(end - 1) == '/' { end -= 1 }
+    let url = "${store.url[0..end]}"
+    if url.contains("?") || url.contains("#") { fail Refusal { message: "the store's address can't have a `?` or `#`" } }
+    let parsed = try { zonda.tools.parse_validated_http_endpoint_url(url, store.policy)? } catch {
+        e => fail Refusal { message: "the store's address can't be used: ${e.message()}" },
+    }
+    if parsed.path_and_query == "/" { fail Refusal { message: "the store's address has to end with the bucket's name" } }
+    url
+}
+
 priv fn Store.send(
     store: Store,
     method: zonda.tools.HttpMethod,
@@ -88,7 +91,7 @@ priv fn Store.send(
     timeout_ms: u64,
     max_response_bytes: u64,
 ) -> zonda.https_client.HttpResponse needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { Refusal } {
-    let url = "${store.url}/$name"
+    let url = "${store.bucket_url()?}/$name"
     let parsed = try { zonda.tools.parse_validated_http_endpoint_url(url, store.policy)? } catch {
         e => fail Refusal { message: "the store's address can't be used: ${e.message()}" },
     }

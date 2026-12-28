@@ -33,7 +33,7 @@ Make a folder with any name in the top folder of `zonda-library`. Put in it one 
 - `date_checked` is the day somebody read the licence on `licence_page`.
 - The size, hash and thumbnail are worked out for you.
 
-Files in the top folder, and names that start with a dot, are ignored. Every other folder there has to be an item.
+Files in the top folder, and names that start with a dot, are ignored. Every other folder there has to be an item. Links are refused.
 
 ## Approve it
 
@@ -59,6 +59,6 @@ Set these in the environment. The key is a Cloudflare R2 API token that may read
 
 ## Remove an item
 
-Delete its folder and publish. It leaves the list, but its files stay in the bucket, so apps with an older list keep working. Projects that use it have their own copy.
+Delete its folder and publish. The item leaves the list, but its files stay in the bucket, so apps with an older list keep working. Projects that use it have their own copy.
 
 If a file has to go for good, for example for a legal reason, publish without the item first and then delete its files in Cloudflare's dashboard. Their names are the `sha256` values in the last `index.json` that had the item.

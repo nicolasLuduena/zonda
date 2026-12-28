@@ -65,25 +65,36 @@ priv struct CheckedItem {
     thumbnail: ContentFile
 }
 
-pub fn check_content(root: str) -> Content needs { std.sys.Fs } fails { Refusal } {
+pub fn check_content(dir: str) -> Content needs { std.sys.Fs } fails { Refusal } {
+    let root = try { zonda.doc.canonicalize_existing(dir)? } catch {
+        e => fail Refusal { message: "can't read the content folder $dir: ${plain(e)}" },
+    }
     let entries = try { std.sys.Fs.list(root)? } catch {
-        e => fail Refusal { message: "can't read the content folder $root: ${e.kind.message()}" },
+        e => fail Refusal { message: "can't read the content folder $dir: ${e.kind.message()}" },
     }
     let folders: Vec<str> = []
-    for e in entries {
-        if e.kind is .Dir && !e.name.starts_with(".") { folders.push(e.name.clone()) }
-    }
-    if folders.is_empty() { fail Refusal { message: "there are no items in $root" } }
-    folders.sort()
-
     let problems: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { folders.push(e.name.clone()) }
+        if e.kind is .Symlink { problems.push("${e.name}: it is a link, not a folder with an item") }
+    }
+    if folders.is_empty() && problems.is_empty() { fail Refusal { message: "there are no items in $dir" } }
+    folders.sort()
+    problems.sort()
+
     let items: Vec<zonda.doc.LibraryPhotoItem> = []
     let files: Vec<ContentFile> = []
     let id_owner: Map<str, str> = Map.new()
     let file_owner: Map<str, str> = Map.new()
     for folder in folders {
         let found: Vec<str> = []
-        let checked = check_item(std.path.join(root, folder), mut found)
+        let inside = try zonda.doc.verify_existing_child_within_root(root, folder)
+        let .Ok(.Some(item_dir)) = inside else {
+            problems.push("$folder: its folder can't be read")
+            continue
+        }
+        let checked = check_item(item_dir, mut found)
         for problem in found { problems.push("$folder: $problem") }
         let .Some(CheckedItem { item, file, thumbnail }) = move checked else { continue }
         if id_owner.get_view(item.id) is .Some(owner) {
@@ -101,7 +112,16 @@ pub fn check_content(root: str) -> Content needs { std.sys.Fs } fails { Refusal 
         files.push(move thumbnail)
     }
     items.sort_by(|a, b| a.id.cmp(b.id))
-    Content { index: zonda.doc.LibraryIndex { items: move items }, files: move files, problems: move problems }
+    let index = zonda.doc.LibraryIndex { items: move items }
+    if problems.is_empty() && (try index_json(index)) is .Err(e) { problems.push(e.message) }
+    Content { index: move index, files: move files, problems: move problems }
+}
+
+/// The `index.json` for `index`. Refuses one that is over the app's limits.
+fn index_json(index: zonda.doc.LibraryIndex) -> str fails { Refusal } {
+    let json = try { index.to_json_str()? } catch { e => fail Refusal { message: "the list can't be made: ${plain(e)}" } }
+    if json.len() > zonda.doc.MAX_LIBRARY_INDEX_BYTES { fail Refusal { message: "the list is too large for the app" } }
+    json
 }
 
 /// Checks the item in `dir`. Adds a sentence to `problems` for everything a person has to fix, and
@@ -207,12 +227,12 @@ fn read_ordinary_file(path: str, max: u64, name: str) -> Vec<u8> needs { std.sys
         zonda.doc.DocError.PathTraversal { .. } => fail Refusal { message: "$name is not an ordinary file" },
         e => fail Refusal { message: plain(e) },
     }
-    let .Some((fd, _)) = move opened else { fail Refusal { message: "$name is not an ordinary file" } }
+    let .Some((fd, stat)) = move opened else { fail Refusal { message: "$name is not an ordinary file" } }
     defer std.sys.Fs.close_quiet(move fd)
+    let limit = if max < 1024 * 1024 { "${max / 1024} KiB" } else { "${max / (1024 * 1024)} MiB" }
+    if stat.len > max { fail Refusal { message: "$name is larger than $limit" } }
     let bytes = try { zonda.doc.read_fd_at_most(fd, max + 1, path)? } catch { e => fail Refusal { message: plain(e) } }
-    if bytes.len() > max {
-        fail Refusal { message: if max < 1024 * 1024 { "$name is larger than ${max / 1024} KiB" } else { "$name is larger than ${max / (1024 * 1024)} MiB" } }
-    }
+    if bytes.len() > max { fail Refusal { message: "$name is larger than $limit" } }
     bytes
 }
 
@@ -239,11 +259,13 @@ priv fn read_picture(dir: str) -> Picture needs { std.sys.Fs } fails { Refusal }
     let (width, height, size_bytes, sha256) = try { zonda.doc.probe_image_bytes(bytes, bytes.len(), name)? } catch {
         e => fail Refusal { message: "$name can't be used: ${plain(e)}" },
     }
-    let (_, _, ext) = try { zonda.picture.validate_raster_image_bytes(bytes)? } catch {
+    let (pixels, ext) = try { zonda.picture.decode_raster_image_bytes(bytes)? } catch {
         e => fail Refusal { message: "$name can't be used: ${e.message()}" },
     }
+    if pixels.width != width || pixels.height != height {
+        fail Refusal { message: "$name can't be used: its size is not the one it says it has" }
+    }
     let small = try {
-        let pixels = zonda.picture.decode_image_bytes_bounded(bytes)?
         zonda.picture.encode_preview(move pixels, zonda.doc.MAX_LIBRARY_THUMBNAIL_BYTES, THUMBNAIL_SIDE)?
     } catch {
         e => fail Refusal { message: "$name can't be used: ${e.message()}" },
