@@ -30,13 +30,11 @@ harness/soak/run check out/zondad
 
 ## Agents that edit at the same time (`apps/zondad/edit/seen.blood`)
 
-- No locks: `Session.changed` stages an edit, `Watch.check` compares it thing by thing (`apps/zondad/edit/objects.blood`) with what the calling agent's session (its `Seat`) has seen, and only then is it written. A conflict refuses the whole edit and shows the things as they are now. The user is never refused.
-- Comparing two states finds what an edit touches, so a new command needs nothing here. A new kind of thing in the document, or a new Zonda extension, belongs in `things_beside` (and `ext_owner`).
-- Commit through `Desk.apply` (media tools: `Desk.commit_media`), never through `s.store.commit`, and take files back that were written for a commit that is refused.
-- A new tool that shows an agent the project's values belongs in `Watch.saw_answer`. What `ext` and the Variable bindings say of a thing is seen apart from the thing (`BESIDE`, `BOUND`).
-- What an agent's job made is paid for, so it always gets into the project. Only a layer that others changed is left as it is: `Refuses.Layers` refuses that, and the job then adds just its asset (`MediaJobSpec.set_aside`). Transcriptions, recordings and the user's jobs are never refused.
-- Files under `<project>/plugins/` (`create_brand_kit`) are not part of the document and not watched: one that is there is only replaced with `overwrite`.
-- A `ChangeLog` exists only while an agent has a token for the project, and everything in it is bounded.
+- `Session.changed` stages an edit, `Watch.check` compares it thing by thing with what the calling agent's `Seat` has seen, and only then is it written. The user is never refused.
+- New commands need nothing. A new kind of thing or Zonda extension belongs in `things_beside` (`ext_owner`), and a tool that shows values in `Watch.saw_answer`.
+- Commit through `Desk.apply` or `Desk.commit_media`, and take back files written for a refused commit.
+- An agent's job always adds its asset, but not to a layer that others changed (`Refuses.Layers`, `MediaJobSpec.set_aside`). Transcriptions, recordings and the user's jobs are never refused.
+- `<project>/plugins/` (`create_brand_kit`) is not in the document, so not watched: `overwrite` guards it.
 
 ## MCP server conventions (`apps/zondad/mcp/`)
 
