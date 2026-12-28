@@ -81,6 +81,11 @@ const
   WIN_ERROR_CANCELLED = 1223;
   MSI_ERROR_PRODUCT_VERSION = 1638;
   MSI_ERROR_SUCCESS_REBOOT_REQUIRED = 3010;
+  PROCESS_STILL_ACTIVE = 259;
+
+var
+  // Setup discards PrepareToInstall's NeedsRestart when it returns '', so NeedRestart reports this.
+  VcRedistNeedsRestart: Boolean;
 
 function IsVcRedistInstalled(): Boolean;
 var
@@ -116,7 +121,6 @@ var
   RedistPath: string;
   RedistParams: string;
   ResultCode: Integer;
-  ErrorCode: Integer;
 begin
   Result := '';
   if not NeedsVcRedist() then
@@ -147,29 +151,13 @@ begin
           'Then run Zonda Setup again.';
         Exit;
       end;
-
-      Log('vc_redist.x64.exe exited with code ' + IntToStr(ResultCode));
-      if ResultCode = MSI_ERROR_SUCCESS_REBOOT_REQUIRED then
-      begin
-        NeedsRestart := True;
-      end
-      else if (ResultCode <> 0) and (ResultCode <> MSI_ERROR_PRODUCT_VERSION) then
-      begin
-        Result :=
-          'The Microsoft Visual C++ x64 Redistributable installer failed with exit code ' +
-          IntToStr(ResultCode) + '.' + #13#10 + #13#10 +
-          'Zonda requires the x64 Visual C++ runtime to launch. Please install it manually from:' + #13#10 +
-          VC_REDIST_URL + #13#10 + #13#10 +
-          'Then run Zonda Setup again.';
-        Exit;
-      end;
     end
     else
     begin
       // Per-user install (PrivilegesRequired=lowest): elevate only for vc_redist.x64.exe.
-      if not ShellExec('runas', RedistPath, RedistParams, '', SW_SHOW, ewWaitUntilTerminated, ErrorCode) then
+      if not ShellExec('runas', RedistPath, RedistParams, '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then
       begin
-        if ErrorCode = WIN_ERROR_CANCELLED then
+        if ResultCode = WIN_ERROR_CANCELLED then
         begin
           Result :=
             'Administrator approval was declined while installing the required Microsoft Visual C++ x64 Redistributable.' + #13#10 + #13#10 +
@@ -180,13 +168,33 @@ begin
         begin
           Result :=
             'Failed to launch the bundled Microsoft Visual C++ x64 Redistributable installer with elevation (' +
-            SysErrorMessage(ErrorCode) + ').' + #13#10 + #13#10 +
+            SysErrorMessage(ResultCode) + ').' + #13#10 + #13#10 +
             'Please install the Microsoft Visual C++ Redistributable (x64) manually from:' + #13#10 +
             VC_REDIST_URL + #13#10 + #13#10 +
             'Then run Zonda Setup again.';
         end;
         Exit;
       end;
+    end;
+
+    // With ewWaitUntilTerminated, ShellExec returns the child's exit code just like Exec. It leaves
+    // PROCESS_STILL_ACTIVE when Windows gives it no process handle; the check below then decides.
+    Log('vc_redist.x64.exe exited with code ' + IntToStr(ResultCode));
+    if ResultCode = MSI_ERROR_SUCCESS_REBOOT_REQUIRED then
+    begin
+      VcRedistNeedsRestart := True;
+      NeedsRestart := True;
+    end
+    else if (ResultCode <> 0) and (ResultCode <> MSI_ERROR_PRODUCT_VERSION) and
+      (ResultCode <> PROCESS_STILL_ACTIVE) then
+    begin
+      Result :=
+        'The Microsoft Visual C++ x64 Redistributable installer failed with exit code ' +
+        IntToStr(ResultCode) + '.' + #13#10 + #13#10 +
+        'Zonda requires the x64 Visual C++ runtime to launch. Please install it manually from:' + #13#10 +
+        VC_REDIST_URL + #13#10 + #13#10 +
+        'Then run Zonda Setup again.';
+      Exit;
     end;
 
     if not IsVcRedistInstalled() then
@@ -203,6 +211,11 @@ begin
   finally
     DeleteFile(RedistPath);
   end;
+end;
+
+function NeedRestart(): Boolean;
+begin
+  Result := VcRedistNeedsRestart;
 end;
 
 function NormalizePathEntry(const Entry: string): string;

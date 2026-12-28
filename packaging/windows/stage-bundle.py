@@ -904,6 +904,8 @@ def verify_stage_delayload(
     """Verify all staged executables delay-load FFmpeg/libcurl via `llvm-readobj --coff-imports`."""
     verifier = _load_verify_delayload_module()
     bin_dir = stage_dir / "bin"
+    # `dll_names` holds only the DLLs that must be delay-loaded; bin/ may stage others.
+    bundled_dlls = tuple(sorted(p.name for p in bin_dir.iterdir() if p.suffix.lower() == ".dll"))
     try:
         tool = readobj or verifier.find_llvm_readobj()
         for staged_name, _, _ in PROGRAMS:
@@ -913,7 +915,7 @@ def verify_stage_delayload(
                 readobj=tool,
                 forbid_eager_dlls=tuple(dll_names),
                 check_runtime_deps=True,
-                bundled_dlls=tuple(dll_names),
+                bundled_dlls=bundled_dlls,
                 allow_vcredist=True,
             )
             print(

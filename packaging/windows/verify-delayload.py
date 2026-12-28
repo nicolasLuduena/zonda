@@ -120,9 +120,43 @@ WINDOWS_CLEAN_OS_DLLS: frozenset[str] = frozenset(
     }
 )
 
-WINDOWS_CLEAN_OS_PREFIXES: tuple[str, ...] = (
-    "api-ms-win-",
-    "ext-ms-win-",
+# API-set contracts (virtual DLL names) resolvable on every supported Windows 10/11 x64.
+# Matched exactly: the loader fails on an unknown contract or a newer version, so the
+# `api-ms-win-` prefix alone proves nothing. `ext-ms-*` is deliberately absent, because
+# extension API sets are optional per Windows edition. Extend this list when a toolchain
+# upgrade imports a new contract, after confirming it exists on Windows 10.
+WINDOWS_CLEAN_OS_API_SETS: frozenset[str] = frozenset(
+    {
+        # Universal CRT, imported by MSVC, clang and Rust `*-pc-windows-msvc` binaries.
+        *(
+            f"api-ms-win-crt-{family}-l1-1-0.dll"
+            for family in (
+                "conio",
+                "convert",
+                "environment",
+                "filesystem",
+                "heap",
+                "locale",
+                "math",
+                "multibyte",
+                "private",
+                "process",
+                "runtime",
+                "stdio",
+                "string",
+                "time",
+                "utility",
+            )
+        ),
+        # Rust std (WaitOnAddress) and the `windows` crates used by wgpu-native.
+        "api-ms-win-core-path-l1-1-0.dll",
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "api-ms-win-core-winrt-l1-1-0.dll",
+        "api-ms-win-core-winrt-error-l1-1-0.dll",
+        "api-ms-win-core-winrt-error-l1-1-1.dll",
+        "api-ms-win-core-winrt-string-l1-1-0.dll",
+    }
 )
 
 # Visual C++ 2015-2022 Redistributable x64 runtime DLLs provisioned by vc_redist.x64.exe
@@ -249,7 +283,7 @@ def classify_import_dll(
 ) -> str:
     """Classify an imported Windows DLL name against clean OS, bundled, and VC++ redist sets."""
     dl = dll_name.lower()
-    if dl in WINDOWS_CLEAN_OS_DLLS or any(dl.startswith(pfx) for pfx in WINDOWS_CLEAN_OS_PREFIXES):
+    if dl in WINDOWS_CLEAN_OS_DLLS or dl in WINDOWS_CLEAN_OS_API_SETS:
         return "os"
     if dl in bundled_dlls:
         return "bundled"
@@ -266,10 +300,14 @@ def verify_imports(
     forbid_eager_dlls: tuple[str, ...] = (),
     require_delay_dlls: tuple[str, ...] = (),
     check_runtime_deps: bool = False,
-    bundled_dlls: tuple[str, ...] = (),
+    bundled_dlls: tuple[str, ...] | None = None,
     allow_vcredist: bool = False,
 ) -> list[str]:
-    """Validate parsed COFF import tables; return a list of violation descriptions."""
+    """Validate parsed COFF import tables; return a list of violation descriptions.
+
+    `bundled_dlls=None` means the bundle contents are unknown, so unbundled delay imports are
+    not reported. An empty tuple means a known bundle with no DLLs, so they are.
+    """
     errors: list[str] = []
     if not imports.eager and not imports.delay:
         return ["no COFF Import or DelayImport tables parsed from llvm-readobj output"]
@@ -310,7 +348,7 @@ def verify_imports(
         )
 
     if check_runtime_deps:
-        bundled_lower = frozenset(d.lower() for d in bundled_dlls)
+        bundled_lower = frozenset(d.lower() for d in bundled_dlls or ())
         disallowed_vc: list[str] = []
         unknown_eager: list[str] = []
         for dll in imports.eager:
@@ -335,7 +373,7 @@ def verify_imports(
                 f"{', '.join(unknown_eager)}"
             )
 
-        if bundled_lower:
+        if bundled_dlls is not None:
             missing_delay_bundle: list[str] = []
             for dll in imports.delay:
                 kind = classify_import_dll(
@@ -361,7 +399,7 @@ def verify_binary(
     forbid_eager_dlls: tuple[str, ...] = (),
     require_delay_dlls: tuple[str, ...] = (),
     check_runtime_deps: bool = False,
-    bundled_dlls: tuple[str, ...] = (),
+    bundled_dlls: tuple[str, ...] | None = None,
     allow_vcredist: bool = False,
 ) -> CoffImports:
     """Run `llvm-readobj --coff-imports` on `binary` and assert delay-load and runtime import invariants."""
@@ -550,7 +588,7 @@ def main(argv: list[str]) -> int:
         else None
     )
 
-    bundled_dlls: list[str] = []
+    bundled_dlls: tuple[str, ...] | None = None
     if args.bundle_dir is not None:
         if not args.bundle_dir.is_dir():
             print(
@@ -558,10 +596,12 @@ def main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             return 1
-        bundled_dlls = sorted(
-            p.name
-            for p in args.bundle_dir.iterdir()
-            if p.is_file() and p.suffix.lower() == ".dll"
+        bundled_dlls = tuple(
+            sorted(
+                p.name
+                for p in args.bundle_dir.iterdir()
+                if p.is_file() and p.suffix.lower() == ".dll"
+            )
         )
 
     try:
@@ -575,7 +615,7 @@ def main(argv: list[str]) -> int:
                 forbid_eager_dlls=tuple(args.delay_dll),
                 require_delay_dlls=tuple(args.require_delay_dll),
                 check_runtime_deps=args.check_runtime_deps,
-                bundled_dlls=tuple(bundled_dlls),
+                bundled_dlls=bundled_dlls,
                 allow_vcredist=args.allow_vcredist,
             )
             print(

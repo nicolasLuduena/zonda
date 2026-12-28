@@ -915,6 +915,85 @@ class WindowsDelayLoadAndStagingTests(unittest.TestCase):
         )
         self.assertTrue(any("unbundled-foo.dll" in e for e in errs_delay), errs_delay)
 
+    def test_verify_delayload_api_sets_match_exact_contracts(self):
+        for name in (
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "API-MS-WIN-CRT-PRIVATE-L1-1-0.dll",
+            "api-ms-win-core-synch-l1-2-0.dll",
+            "api-ms-win-core-winrt-error-l1-1-0.dll",
+        ):
+            self.assertEqual(self.vdl.classify_import_dll(name), "os", name)
+        for name in (
+            "api-ms-win-absent-review.dll",
+            "api-ms-win-crt-absent-l1-1-0.dll",
+            "api-ms-win-crt-runtime-l9-9-9.dll",
+            "api-ms-win-crt-runtime-l1-1-0.dll.evil.dll",
+            "api-ms-win-core-synch-l1-2-0",
+            "ext-ms-win-ntuser-window-l1-1-0.dll",
+        ):
+            self.assertEqual(self.vdl.classify_import_dll(name), "unknown", name)
+
+    def test_verify_delayload_empty_bundle_dir_still_checks_delay_imports(self):
+        exe = self.tmp / "zonda_cli.exe"
+        exe.write_bytes(b"MZ")
+        ff_dlls = ["avcodec-63.dll", "avformat-63.dll", "avutil-61.dll", "swscale-10.dll", "swresample-7.dll"]
+        output = self.tmp / "imports.txt"
+        output.write_text(self._sample_readobj(["KERNEL32.dll"], [*ff_dlls, "unbundled-foo.dll"]))
+        stub_bin = self.tmp / "readobj-stub"
+        stub_bin.mkdir()
+        write_exec(stub_bin / "llvm-readobj", f'#!/bin/sh\ncat "{output}"\n')
+        env = {**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+        bundle = self.tmp / "bundle"
+        bundle.mkdir()
+
+        def run(*extra: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-B", str(WIN_VERIFY_DELAYLOAD), "--check-runtime-deps", *extra, str(exe)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        omitted = run()
+        self.assertEqual(omitted.returncode, 0, omitted.stdout + omitted.stderr)
+        empty = run("--bundle-dir", str(bundle))
+        self.assertNotEqual(empty.returncode, 0)
+        self.assertIn("unbundled-foo.dll", empty.stdout + empty.stderr)
+        for dll in (*ff_dlls, "unbundled-foo.dll"):
+            (bundle / dll).write_bytes(b"MZ")
+        full = run("--bundle-dir", str(bundle))
+        self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+
+    def test_stage_delayload_check_counts_every_staged_dll_as_bundled(self):
+        stage = _load_py_module("zonda_win_stage_bundle_test", WIN_STAGE_BUNDLE)
+        restricted = [
+            "avcodec-63.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swscale-10.dll",
+            "swresample-7.dll",
+            "libcurl-x64.dll",
+        ]
+        bin_dir = self.tmp / "stage" / "bin"
+        bin_dir.mkdir(parents=True)
+        for name in ("zonda-ui.exe", "zondad.exe", "zonda.exe", *restricted):
+            (bin_dir / name).write_bytes(b"MZ")
+        output = self.tmp / "imports.txt"
+        output.write_text(self._sample_readobj(["KERNEL32.dll", "local-helper.dll"], restricted))
+        readobj = self.tmp / "llvm-readobj"
+        write_exec(readobj, f'#!/bin/sh\ncat "{output}"\n')
+
+        with self.assertRaises(SystemExit):
+            stage.verify_stage_delayload(self.tmp / "stage", restricted, readobj=readobj)
+        (bin_dir / "local-helper.dll").write_bytes(b"MZ")
+        stage.verify_stage_delayload(self.tmp / "stage", restricted, readobj=readobj)
+
+        # Bundling a restricted DLL never excuses importing it eagerly.
+        output.write_text(self._sample_readobj(["KERNEL32.dll", "avutil-61.dll"], restricted))
+        with self.assertRaises(SystemExit):
+            stage.verify_stage_delayload(self.tmp / "stage", restricted, readobj=readobj)
+
     def test_windows_installer_bundles_vc_redist_and_enforces_inno_invariants(self):
         iss_text = WIN_INNO_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("PrivilegesRequired=lowest", iss_text)
@@ -928,6 +1007,15 @@ class WindowsDelayLoadAndStagingTests(unittest.TestCase):
         self.assertIn("WIN_ERROR_CANCELLED = 1223", iss_text)
         self.assertIn("MSI_ERROR_PRODUCT_VERSION = 1638", iss_text)
         self.assertIn("MSI_ERROR_SUCCESS_REBOOT_REQUIRED = 3010", iss_text)
+        # Both launch paths share ResultCode, and a 3010 outlives PrepareToInstall via NeedRestart.
+        self.assertEqual(iss_text.count("ewWaitUntilTerminated, ResultCode)"), 2)
+        shell_exec_at = iss_text.index("ShellExec('runas'")
+        reboot_at = iss_text.index("if ResultCode = MSI_ERROR_SUCCESS_REBOOT_REQUIRED then")
+        self.assertLess(shell_exec_at, reboot_at)
+        self.assertIn("VcRedistNeedsRestart := True;", iss_text[reboot_at:])
+        self.assertIn(
+            "function NeedRestart(): Boolean;\nbegin\n  Result := VcRedistNeedsRestart;\nend;", iss_text
+        )
 
         bin_dir = self.tmp / "win-bins-inst"
         dll_dir = self.tmp / "win-dlls-inst"
@@ -1656,6 +1744,22 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("--verify-delayload", xp_build_text)
         self.assertIn("python tools/fetch-win-sdks.py --github-env\\nif ($LASTEXITCODE -ne 0)", xp_build_text)
         self.assertIn("python3 tools/test_fetch_win_sdks.py", self._job_text(ci_doc["jobs"]["tools-and-scripts"]))
+
+        # (f) Both Windows install smokes fail on a missing or no-op uninstaller, and decide that
+        # before the fallback directory cleanup can hide it.
+        ci_win_run = "\n".join(
+            str(step.get("run", "")) for step in ci_doc["jobs"]["cross-platform-build"]["steps"]
+        )
+        for label, run_text in (("ci.yml", ci_win_run), ("release-bundle.yml", win_verify_run)):
+            with self.subTest(workflow=label):
+                block = run_text[run_text.index("$uninst = Join-Path $installDir 'unins000.exe'") :]
+                idx_missing = block.index("Installed directory missing uninstaller unins000.exe")
+                idx_leftover = block.index("Get-ChildItem -LiteralPath $installDir -Recurse -Force -File")
+                idx_cleanup = block.index("Remove-Item -Recurse -Force $installDir")
+                idx_fail = block.index("if ($uninstError) {")
+                self.assertLess(idx_missing, idx_leftover)
+                self.assertLess(idx_leftover, idx_cleanup)
+                self.assertLess(idx_cleanup, idx_fail)
 
 
 if __name__ == "__main__":
