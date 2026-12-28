@@ -7,8 +7,10 @@ namespace zondad
 struct Thing {
     /// Its JSON, without the things in it. `""` when there is only something kept `beside` it.
     main: str = "",
-    /// What the document says of it elsewhere, such as a clip's movement in `ext`, by what that is.
+    /// What `ext` says of it, such as a clip's movement, by what that is.
     beside: Map<str, str> = Map.new(),
+    /// The Variables that a layer's properties are bound to, by property.
+    bound: Map<str, str> = Map.new(),
 }
 
 /// Things by [[thing_key]].
@@ -30,7 +32,8 @@ enum TouchKind {
     Shifted,
 }
 
-struct Touch { key: str, kind: TouchKind, beside: bool = false }
+/// `main`, `beside` and `bound` say which parts of the [[Thing]] differ.
+struct Touch { key: str, kind: TouchKind, main: bool = true, beside: bool = false, bound: bool = false }
 
 /// The name of a thing that no other has: its kind and the IDs that lead to it, as JSON.
 fn thing_key(parts: Vec<str>) -> str { std.json.encode(parts) }
@@ -52,40 +55,53 @@ fn Things.put_beside(mut t: Things, parts: Vec<str>, name: str, text: str) {
     t.all.insert(key, thing)
 }
 
+priv fn Things.put_bound(mut t: Things, parts: Vec<str>, property: str, variable: str) {
+    let key = thing_key(parts)
+    let thing = t.all.remove(key) ?? Thing {}
+    thing.bound.insert(property.clone(), quoted(variable))
+    t.all.insert(key, thing)
+}
+
 fn Things.put_order(mut t: Things, parts: Vec<str>, ids: Vec<str>) {
     let key = thing_key(parts)
     t.all.insert(key.clone(), Thing { main: std.json.encode(ids) })
     t.orders.insert(key, ids.clone())
 }
 
-/// Every thing in `project`.
-fn all_things(project: zonda.doc.Project, docs: Map<str, str>) -> Things {
+/// Everything that can be edited: the document, what its Copy Docs say, and the transcripts that are loaded.
+struct Contents { project: zonda.doc.Project, docs: Map<str, str>, transcripts: Map<str, zonda.doc.TranscriptDocument> = Map.new() }
+
+fn Session.contents(s: Session) -> Contents { Contents { project: s.store.project(), docs: s.store.copy_docs(), transcripts: s.store.transcript_docs() } }
+
+/// Every thing there is.
+fn all_things(c: Contents) -> Things {
+    let project = c.project
     let nothing = zonda.doc.Project {
         schema_version: project.schema_version, title: "", created_at: "", updated_at: "", media: Map.new(), transcripts: Map.new(),
         variables: Map.new(), variable_bindings: [], compositions: Map.new(), audio_tracks: Map.new(), timed_shapes: Map.new(),
         deliverables: Map.new(), ext: Map.new(),
     }
-    things_beside(project, docs, nothing, Map.new())
+    things_beside(c, Contents { project: nothing, docs: Map.new() })
 }
 
-/// The things in `project`, but for those in parts that `other` has just the same.
-fn things_beside(project: zonda.doc.Project, docs: Map<str, str>, other: zonda.doc.Project, other_docs: Map<str, str>) -> Things {
+/// The things in `c`, but for those in parts that `there` has just the same.
+fn things_beside(c: Contents, there: Contents) -> Things {
     let t = Things {}
-    if project.title != other.title { t.put(["project"], "{\"title\":${quoted(project.title)}}") }
-    for id in project.compositions.keys_view() {
-        let .Some(c) = project.compositions.get_view(id) else { continue }
-        if other.compositions.get_view(id) is .Some(there) && there == c { continue }
-        t.put_composition(c, other.compositions.lookup(id))
+    if c.project.title != there.project.title { t.put(["project"], "{\"title\":${quoted(c.project.title)}}") }
+    for id in c.project.compositions.keys_view() {
+        let .Some(c) = c.project.compositions.get_view(id) else { continue }
+        if there.project.compositions.get_view(id) is .Some(there) && there == c { continue }
+        t.put_composition(c, there.project.compositions.lookup(id))
     }
-    for id in project.audio_tracks.keys_view() {
-        let tracks = project.audio_tracks.lookup(id) ?? []
-        if (other.audio_tracks.lookup(id) ?? []) == tracks { continue }
+    for id in c.project.audio_tracks.keys_view() {
+        let tracks = c.project.audio_tracks.lookup(id) ?? []
+        if (there.project.audio_tracks.lookup(id) ?? []) == tracks { continue }
         t.put_order(["audio_track_order", id.clone()], [one.id.clone() for one in tracks])
         for track in tracks { t.put_audio_track(id, track) }
     }
-    for id in project.timed_shapes.keys_view() {
-        let shapes = project.timed_shapes.lookup(id) ?? []
-        if (other.timed_shapes.lookup(id) ?? []) == shapes { continue }
+    for id in c.project.timed_shapes.keys_view() {
+        let shapes = c.project.timed_shapes.lookup(id) ?? []
+        if (there.project.timed_shapes.lookup(id) ?? []) == shapes { continue }
         t.put_order(["timed_shape_order", id.clone()], [one.id.clone() for one in shapes])
         for shape in shapes {
             let w = std.json.Writer.new()
@@ -93,9 +109,9 @@ fn things_beside(project: zonda.doc.Project, docs: Map<str, str>, other: zonda.d
             t.put(["timed_shape", id.clone(), shape.id.clone()], w.finish())
         }
     }
-    for id in project.timed_texts.keys_view() {
-        let texts = project.timed_texts.lookup(id) ?? []
-        if (other.timed_texts.lookup(id) ?? []) == texts { continue }
+    for id in c.project.timed_texts.keys_view() {
+        let texts = c.project.timed_texts.lookup(id) ?? []
+        if (there.project.timed_texts.lookup(id) ?? []) == texts { continue }
         t.put_order(["timed_text_order", id.clone()], [one.id.clone() for one in texts])
         for text in texts {
             let w = std.json.Writer.new()
@@ -103,53 +119,60 @@ fn things_beside(project: zonda.doc.Project, docs: Map<str, str>, other: zonda.d
             t.put(["timed_text", id.clone(), text.id.clone()], w.finish())
         }
     }
-    for id in project.variables.keys_view() {
-        let .Some(it) = project.variables.get_view(id) else { continue }
-        if other.variables.get_view(id) is .Some(there) && there == it { continue }
+    for id in c.project.variables.keys_view() {
+        let .Some(it) = c.project.variables.get_view(id) else { continue }
+        if there.project.variables.get_view(id) is .Some(there) && there == it { continue }
         let w = std.json.Writer.new()
         let written = try zonda.doc.write_variable(it, mut w)
-        t.put(["variable", id.clone()], if written is .Ok(_) { w.finish() } else { std.text.show(it.value) })
+        t.put(["variable", id.clone()], if written is .Ok(_) { w.finish() } else { quoted(std.text.show(it.value)) })
     }
-    for id in project.deliverables.keys_view() {
-        let .Some(it) = project.deliverables.get_cloned(id) else { continue }
-        if other.deliverables.get_view(id) is .Some(there) && there == it { continue }
+    for id in c.project.deliverables.keys_view() {
+        let .Some(it) = c.project.deliverables.get_cloned(id) else { continue }
+        if there.project.deliverables.get_view(id) is .Some(there) && there == it { continue }
         let bare = it.clone()
         bare.copy_docs = []
         let w = std.json.Writer.new()
         zonda.doc.write_deliverable(bare, mut w)
-        t.put(["deliverable", id.clone()], without_empty(w.finish(), "copy_docs"))
+        t.put(["deliverable", id.clone()], w.finish())
         for doc in it.copy_docs {
             let w = std.json.Writer.new()
             zonda.doc.write_copy_doc(doc, mut w)
             t.put(["copy_doc_attachment", id.clone(), doc.id.clone()], w.finish())
         }
     }
-    for id in project.media.keys_view() {
-        let .Some(it) = project.media.get_view(id) else { continue }
-        if other.media.get_view(id) is .Some(there) && there == it { continue }
+    for id in c.project.media.keys_view() {
+        let .Some(it) = c.project.media.get_view(id) else { continue }
+        if there.project.media.get_view(id) is .Some(there) && there == it { continue }
         let w = std.json.Writer.new()
         zonda.doc.write_smart_media(it, mut w)
         t.put(["media", id.clone()], w.finish())
     }
-    for id in project.transcripts.keys_view() {
-        let .Some(it) = project.transcripts.get_view(id) else { continue }
-        if other.transcripts.get_view(id) is .Some(there) && there == it { continue }
+    for id in c.project.transcripts.keys_view() {
+        let .Some(it) = c.project.transcripts.get_view(id) else { continue }
+        if there.project.transcripts.get_view(id) is .Some(there) && there == it { continue }
         let w = std.json.Writer.new()
         zonda.doc.write_transcript_asset(it, mut w)
         t.put(["transcript", id.clone()], w.finish())
     }
-    if project.variable_bindings != other.variable_bindings {
-        for b in project.variable_bindings {
-            t.put_beside(["layer", b.composition_id.clone(), b.page_id.clone(), b.layer_id.clone()], "variable for ${b.property.as_str()}", quoted(b.variable_id.raw))
+    if c.project.variable_bindings != there.project.variable_bindings {
+        for b in c.project.variable_bindings {
+            t.put_bound(["layer", b.composition_id.clone(), b.page_id.clone(), b.layer_id.clone()], "variable for ${b.property.as_str()}", b.variable_id.raw)
         }
     }
-    for name in project.ext.keys_view() {
-        let raw = project.ext.lookup(name) ?? ""
-        if !other.ext.contains(name) || (other.ext.lookup(name) ?? "") != raw { t.put_ext(name, raw) }
+    for name in c.project.ext.keys_view() {
+        let raw = c.project.ext.lookup(name) ?? ""
+        if !there.project.ext.contains(name) || (there.project.ext.lookup(name) ?? "") != raw { t.put_ext(name, raw) }
     }
-    for path in docs.keys_view() {
-        let content = docs.lookup(path) ?? ""
-        if !other_docs.contains(path) || (other_docs.lookup(path) ?? "") != content { t.put(["copy_doc", path.clone()], quoted(content)) }
+    for path in c.docs.keys_view() {
+        let content = c.docs.lookup(path) ?? ""
+        if !there.docs.contains(path) || (there.docs.lookup(path) ?? "") != content { t.put(["copy_doc", path.clone()], quoted(content)) }
+    }
+    for id in c.transcripts.keys_view() {
+        let .Some(it) = c.transcripts.get_view(id) else { continue }
+        if there.transcripts.get_view(id) is .Some(same) && same == it { continue }
+        let w = std.json.Writer.new()
+        zonda.doc.write_transcript_document(it, mut w)
+        t.put(["transcript_doc", id.clone()], w.finish())
     }
     t
 }
@@ -233,12 +256,15 @@ const EXT_DEPTH: u64 = 3
 /// Names in an extension may be of any length. From here on they are kept as a checksum.
 const MAX_EXT_PATH_BYTES: u64 = 512
 
+/// The name of an extension in the key of a thing.
+fn ext_name(name: str) -> str { if name.len() > MAX_EXT_PATH_BYTES { "sha256:${zonda.doc.sha256_bytes(std.bytes.of_str(name))}" } else { name.clone() } }
+
 /// The entries of an extension. Those about a clip, a layer or a composition belong to that.
 priv fn Things.put_ext(mut t: Things, name: str, raw: str) {
     let read = try zonda.acp.parse_json_strict(raw)
     match move read {
         .Ok(value) => t.put_ext_value(name, [], value),
-        .Err(_) => t.put(["ext", name.clone()], quoted(raw)),
+        .Err(_) => t.put(["ext", ext_name(name)], quoted(raw)),
     }
 }
 
@@ -258,13 +284,14 @@ priv fn Things.put_ext_value(mut t: Things, name: str, path: Vec<str>, value: st
     if name == zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE && path.len() == 2 && path[0] == "transitions" && value is .List { items } {
         for i in 0..items.len() {
             let one = items[i]
-            let from = json_text_in(one, "from_clip_id")
-            t.put_beside(["clip", path[1].clone(), from], "transition ${json_text_in(one, "id")}", zonda.acp.encode_json_value_canonical(one))
+            for end in ["from_clip_id", "to_clip_id"] {
+                t.put_beside(["clip", path[1].clone(), json_text_in(one, end)], "transition ${json_text_in(one, "id")}", zonda.acp.encode_json_value_canonical(one))
+            }
         }
         return
     }
     if ext_owner(name, path) is .Some((owner, what)) { t.put_beside(owner, what, text); return }
-    let parts: Vec<str> = ["ext", name.clone()]
+    let parts: Vec<str> = ["ext", ext_name(name)]
     let size: u64 = 0
     for one in path { size += one.len() }
     if size > MAX_EXT_PATH_BYTES { parts.push("sha256:${zonda.doc.sha256_bytes(std.bytes.of_str(thing_key(path)))}") }
@@ -317,39 +344,59 @@ fn touched(old: Things, new: Things) -> Vec<Touch> {
     for key in new.all.keys_view() {
         let .Some(now) = new.all.get_view(key) else { continue }
         let .Some(was) = old.all.get_view(key) else {
-            // What is only said beside something is a change of that.
-            out.push(Touch { key: key.clone(), kind: if now.main == "" { .Changed } else { .Added }, beside: !now.beside.is_empty() })
+            // An order comes with its first item, and what is only said beside something is a change of that.
+            let kind: TouchKind = if new.orders.contains(key) && !lone_order(key, new, old) { .Listed } else if now.main == "" { .Changed } else { .Added }
+            out.push(Touch { key: key.clone(), kind, main: now.main != "", beside: !now.beside.is_empty(), bound: !now.bound.is_empty() })
             continue
         }
         if new.orders.get_view(key) is .Some(after) && old.orders.get_view(key) is .Some(before) {
             if before != after { touch_order(key, before, after, mut out) }
             continue
         }
-        let beside = was.beside != now.beside
-        if was.main == now.main && !beside { continue }
+        let (main, beside, bound) = (was.main != now.main, was.beside != now.beside, was.bound != now.bound)
+        if !main && !beside && !bound { continue }
         let kind: TouchKind = if was.main == "" && now.main != "" { .Added } else if was.main != "" && now.main == "" { .Removed } else { .Changed }
-        out.push(Touch { key: key.clone(), kind, beside })
+        out.push(Touch { key: key.clone(), kind, main, beside, bound })
     }
     for key in old.all.keys_view() {
         let .Some(was) = old.all.get_view(key) else { continue }
-        if !new.all.contains(key) { out.push(Touch { key: key.clone(), kind: if was.main == "" { .Changed } else { .Removed }, beside: !was.beside.is_empty() }) }
+        if new.all.contains(key) { continue }
+        let kind: TouchKind = if old.orders.contains(key) && !lone_order(key, old, new) { .Listed } else if was.main == "" { .Changed } else { .Removed }
+        out.push(Touch { key: key.clone(), kind, main: was.main != "", beside: !was.beside.is_empty(), bound: !was.bound.is_empty() })
     }
     out
 }
 
-/// What another order does to the order itself and to what stands in it.
+/// Whether an order that only `here` has is there because what it is in is only `here`, too. Otherwise its last item
+/// went, or its first one came.
+priv fn lone_order(key: str, here: Things, there: Things) -> bool {
+    let parts = key_parts(key)
+    if parts.len() < 2 { return true }
+    let owner = if parts[0] == "layer_order" && parts.len() > 2 { thing_key(["page", parts[1].clone(), parts[2].clone()]) } else { thing_key(["composition", parts[1].clone()]) }
+    here.all.contains(owner) && !there.all.contains(owner)
+}
+
+/// What another order does to the order itself and to what stands in it. An item is shifted when any other has gone
+/// to its other side, also when it is still the third of five.
 priv fn touch_order(key: str, before: Vec<str>, after: Vec<str>, mut out: Vec<Touch>) {
-    let (was, now): (Set<str>, Set<str>) = (Set.new(), Set.new())
-    for id in before { was.insert(id.clone()) }
-    for id in after { now.insert(id.clone()) }
-    let stayed = [id.clone() for id in before if now.contains(id)]
-    let stands = [id.clone() for id in after if was.contains(id)]
-    out.push(Touch { key: key.clone(), kind: if stayed == stands { .Listed } else { .Changed } })
+    let ranks: Map<str, u64> = Map.new()
+    for i in 0..before.len() { ranks.insert(before[i].clone(), i) }
+    let stands = [id.clone() for id in after if ranks.contains(id)]
+    let was = [ranks.lookup(id) ?? 0 for id in stands]
+    let shifted = [false for _ in stands]
+    let top: u64 = 0
+    for i in 0..was.len() { if was[i] < top { shifted[i] = true } else { top = was[i] } }
+    let low = before.len()
+    for i in 0..was.len() {
+        let k = was.len() - 1 - i
+        if was[k] > low { shifted[k] = true } else { low = was[k] }
+    }
+    out.push(Touch { key: key.clone(), kind: if shifted.contains(true) { .Changed } else { .Listed } })
     let parts = key_parts(key)
     if parts.is_empty() { return }
     let kind = parts[0].replace("_order", "")
-    for i in 0..stayed.len() {
-        if stayed[i] == stands[i] { continue }
+    for i in 0..stands.len() {
+        if !shifted[i] { continue }
         let one: Vec<str> = [kind.clone()]
         for at in 1..parts.len() { one.push(parts[at].clone()) }
         one.push(stands[i].clone())

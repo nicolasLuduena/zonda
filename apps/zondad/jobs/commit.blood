@@ -154,10 +154,14 @@ fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<Pr
     let now = zonda.secrets.now_rfc3339()
     let refused: Option<(str, JobError)> = .None
     let tries: u64 = 0
+    // An agent's job that was to change a layer still brings its asset when others changed that layer meanwhile.
+    let set_aside = spec.set_aside()
+    let spec = spec.clone()
     loop {
         // Where the asset goes depends on the project, which others may edit until the change is made.
         let project = load_job_project(spec.project_dir)?
         let read = provenance_of(project)?
+        if set_aside is .Some(alone) && (!spec.may_replace(project) || (try use_media(spec, project, media, video, secrets)) is .Err(_)) { spec = alone.clone() }
         let placing = use_media(spec, project, media, video, secrets)?
         let body = commit_body(spec, media, read, placing, secrets, now)?
         // The same change on the same project would only be refused again.
@@ -169,7 +173,10 @@ fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<Pr
                 restore_provenance(spec.project_dir, provenance_changes(read, replaced ?? read), own)
                 return .Yes { made: placing.made.at_revision(revision) }
             }
-            .Refused(e) => refused = .Some((body, e)),
+            .Refused(e) => {
+                if set_aside is .Some(alone) && e.status == 409 && e.message.starts_with(CONFLICT) { spec = alone.clone() }
+                refused = .Some((body, e))
+            }
             .Lost { reason } => {
                 // It may have changed the project all the same. The project itself knows.
                 let after = load_job_project(spec.project_dir) ?? return .Unknown { reason }
@@ -189,8 +196,9 @@ enum Posted {
 }
 
 /// Has the transaction in `body` carried out for the user, or for the agent with the token `agent`,
-/// so that the change is part of its turn in the chat. When that chat is over, the change is still
-/// made: the job was allowed when it started.
+/// so that the change is part of its turn in the chat, and is refused when it would change a layer that
+/// others changed since the agent last saw it. When that chat is over, the change is still made: the job
+/// was allowed when it started.
 fn post_change(body: str, agent: str, own: OwnDoor) -> Posted needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let sent = try own.post("/v1/projects/tx", body, COMMIT_MS, agent)
     match move sent {

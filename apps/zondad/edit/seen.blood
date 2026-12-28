@@ -8,24 +8,35 @@
 /// takes it along as a [[Watch]].
 namespace zondad
 
-/// The most things a [[ChangeLog]] knows apart, and the most that a [[Sight]] does. The older half goes when there are
-/// more. An agent may then be shown a thing once that nobody changed, but never overwrites one unseen.
+/// The most parts of things a [[ChangeLog]] knows apart, and the most that a [[Sight]] does. The older half goes when
+/// there are more. An agent may then be shown a thing once that nobody changed, but never overwrites one unseen.
 const MAX_SEEN_THINGS: u64 = 8192
-/// The most things that a refusal shows, and about how many bytes of them.
+/// The most things that a refusal shows, and the most bytes in it. The words around them get some of those.
 const MAX_CONFLICTS_SHOWN: u64 = 32
 const MAX_CONFLICT_BYTES: u64 = 65536
+const CONFLICT_WORDS_BYTES: u64 = 1024
+/// What is left free for the name of each thing that is still to come.
+const CONFLICT_NAME_BYTES: u64 = 160
+/// How a refusal starts, which is how a job knows it ([[send_commit]]).
+const CONFLICT: str = "edit conflict, nothing was changed: "
+
+/// The parts of a [[Thing]] that change apart, as they are added to its key: a tool may show one and not the others.
+const BESIDE: str = " beside"
+const BOUND: str = " bound"
 
 /// `by` is the room whose agent made the change, or 0 for the user and everyone else.
 @derive(Copy)
-struct ChangeAt { at: u64, by: u64, beside: bool }
+struct ChangeAt { at: u64, by: u64 }
 
 struct ChangeLog {
     project: str,
-    /// Goes up with every change.
+    /// Goes up with everything that is noted, so no two notes have the same time.
     clock: u64 = 0,
+    /// The last change of each part of a thing.
     last: Map<str, ChangeAt> = Map.new(),
-    /// Any thing that is not in `last` may have changed up to here.
-    forgotten: u64 = 0,
+    /// Any part that is not in `last` may have been changed here, or by somebody else than that up to `forgotten_too`.
+    forgotten: ChangeAt = ChangeAt { at: 0, by: 0 },
+    forgotten_too: u64 = 0,
     /// The project's files after the last change that is noted.
     files: Option<Hashes> = .None,
     /// A job has the log. This one is only here for its clock.
@@ -34,15 +45,25 @@ struct ChangeLog {
 
 /// What the session of one agent has seen, in times of the log's clock.
 struct Sight {
-    /// It knows everything up to here, but for what the Copy Docs say.
+    /// Its session began here, and it takes the project as it was then.
     since: u64,
-    docs_since: u64,
-    /// The things it has seen later than that.
+    /// When it last read a whole part of the project ([[section_with]]).
+    sections: Map<str, u64> = Map.new(),
+    /// When it last saw a part of a thing, or with [[inside]] all that belongs to a composition or a deliverable.
     seen: Map<str, u64> = Map.new(),
 }
 
 /// A project as a job found it.
-struct ProjectState { project: zonda.doc.Project, docs: Map<str, str>, revision: u64 }
+struct ProjectState { contents: Contents, revision: u64 }
+
+/// Which edits are refused that touch what the agent has not seen.
+@derive(Copy, Eq)
+enum Refuses {
+    Nothing,
+    /// Those that change a layer that is there. What an agent's job has made is paid for, so the rest goes through.
+    Layers,
+    Everything,
+}
 
 /// What a job on a project needs to keep its log.
 struct Watch {
@@ -52,12 +73,11 @@ struct Watch {
     /// That agent's token as in its [[Seat]], and what it has seen.
     digest: Option<[u8; 32]> = .None,
     sight: Option<Sight> = .None,
-    /// Whether an edit is refused that touches what the agent has not seen.
-    refuses: bool = false,
+    refuses: Refuses = Refuses.Nothing,
     before: Option<ProjectState> = .None,
 }
 
-fn state_of(s: Session) -> ProjectState { ProjectState { project: s.store.project().clone(), docs: s.store.copy_docs().clone(), revision: s.store.revision() } }
+fn state_of(s: Session) -> ProjectState { ProjectState { contents: s.contents(), revision: s.store.revision() } }
 
 // ---- In `Chats` ----
 
@@ -75,15 +95,15 @@ fn Chats.prune_logs(mut c: Chats) {
 }
 
 /// Takes the log of `project` for a job of the agent in `room`, or of nobody's with 0. `None` when no agent is there.
-fn Chats.take_watch(mut c: Chats, project: str, room: u64, refuses: bool) -> Option<Watch> {
+fn Chats.take_watch(mut c: Chats, project: str, room: u64, refuses: Refuses) -> Option<Watch> {
     for i in 0..c.logs.len() {
         if c.logs[i].project != project || c.logs[i].away { continue }
         let log = std.mem.replace(mut c.logs[i], ChangeLog { project: project.clone(), clock: c.logs[i].clock, away: true })
-        let watch = Watch { log: move log, room, refuses: refuses && room != 0 }
+        let watch = Watch { log: move log, room, refuses: if room == 0 { .Nothing } else { refuses } }
         for k in 0..c.seats.len() {
             if room == 0 || c.seats[k].room != room { continue }
             watch.digest = .Some(c.seats[k].digest)
-            watch.sight = .Some(std.mem.replace(mut c.seats[k].sight, Sight { since: 0, docs_since: 0 }))
+            watch.sight = .Some(std.mem.replace(mut c.seats[k].sight, Sight { since: 0 }))
         }
         return .Some(move watch)
     }
@@ -110,62 +130,125 @@ fn Chats.missed(mut c: Chats, project: str) {
 /// Anything may have changed.
 fn ChangeLog.forget(mut log: ChangeLog) {
     log.clock += 1
-    log.forgotten = log.clock
+    log.forgotten = ChangeAt { at: log.clock, by: 0 }
     log.last = Map.new()
+}
+
+/// Up to when room `room` cannot tell what others changed that is not in `last`.
+fn ChangeLog.forgotten_for(log: ChangeLog, room: u64) -> u64 { if log.forgotten.by == room { log.forgotten_too } else { log.forgotten.at } }
+
+/// Takes a change out of `last`.
+priv fn ChangeLog.drop_change(mut log: ChangeLog, old: ChangeAt) {
+    if old.by == log.forgotten.by { log.forgotten.at = std.num.max(log.forgotten.at, old.at) }
+    else if old.at > log.forgotten.at {
+        log.forgotten_too = log.forgotten.at
+        log.forgotten = old
+    } else { log.forgotten_too = std.num.max(log.forgotten_too, old.at) }
 }
 
 /// Notes what a change touched. It counts as `by`'s own only where that agent had seen what was there before.
 fn Watch.record(mut w: Watch, touches: Vec<Touch>, by: u64) {
-    if touches.is_empty() { return }
-    let own = [by != 0 && (t.kind is .Added || !w.is_stale(t.key)) for t in touches]
-    w.log.clock += 1
-    for i in 0..touches.len() {
-        if touches[i].kind is .Shifted { continue }
-        let was = if w.log.last.get_view(touches[i].key) is .Some(old) { old.beside } else { false }
-        w.log.last.insert(touches[i].key.clone(), ChangeAt { at: w.log.clock, by: if own[i] { by } else { 0 }, beside: was || touches[i].beside })
+    let changes: Vec<(str, u64)> = []
+    for t in touches {
+        if t.kind is .Shifted { continue }
+        for (part, touched) in [("", t.main), (BESIDE, t.beside), (BOUND, t.bound)] {
+            if !touched { continue }
+            let news = w.news(t.key, part)
+            let own = by != 0 && (news is .Nothing || (news is .Unknown && t.kind is .Added))
+            changes.push(("${t.key}${part}", if own { by } else { 0 }))
+        }
+    }
+    for (part, whose) in changes {
+        w.log.clock += 1
+        w.log.last.insert(part.clone(), ChangeAt { at: w.log.clock, by: whose })
     }
     if w.log.last.len() <= MAX_SEEN_THINGS { return }
     let cut = middle([change.at for change in w.log.last.values()])
-    w.log.last = later_changes(w.log.last, cut)
-    w.log.forgotten = std.num.max(w.log.forgotten, cut)
+    let kept: Map<str, ChangeAt> = Map.new()
+    for key in w.log.last.keys_view().to_vec() {
+        let .Some(change) = w.log.last.lookup(key) else { continue }
+        if change.at > cut { kept.insert(key.clone(), change) } else { w.log.drop_change(change) }
+    }
+    w.log.last = kept
 }
 
-/// The time that half of `times` are not later than.
+/// The time that half of `times`, which are all different, are not later than. At most [[MAX_SEEN_THINGS]] are.
 priv fn middle(times: Vec<u64>) -> u64 {
     let sorted = times.clone()
     sorted.sort()
-    sorted[sorted.len() / 2]
+    sorted[std.num.max(sorted.len() / 2, sorted.len().saturating_sub(MAX_SEEN_THINGS + 1))]
 }
 
-priv fn later_changes(all: Map<str, ChangeAt>, cut: u64) -> Map<str, ChangeAt> {
-    let kept: Map<str, ChangeAt> = Map.new()
-    for key in all.keys_view() { if all.lookup(key) is .Some(change) && change.at > cut { kept.insert(key.clone(), change) } }
-    kept
+/// What the log says of a part of a thing to an agent.
+@derive(Copy, Eq)
+enum News {
+    /// Nobody else changed it since the agent last saw it.
+    Nothing,
+    Changed,
+    /// Somebody may have.
+    Unknown,
 }
 
-/// Whether somebody else changed the thing since the agent last saw it.
-fn Watch.is_stale(w: Watch, key: str) -> bool {
-    if w.room == 0 { return false }
-    let floor: u64 = 0
-    if w.sight is .Some(sight) {
-        floor = if is_copy_doc(key) { sight.docs_since } else { sight.since }
-        if sight.seen.lookup(key) is .Some(at) && at > floor { floor = at }
+fn Watch.news(w: Watch, key: str, part: str) -> News {
+    if w.room == 0 { return .Nothing }
+    match w.log.last.lookup("${key}${part}") {
+        .Some(change) => if change.by == w.room || w.has_seen(key, part, change.at) { .Nothing } else { .Changed },
+        .None => {
+            let at = w.log.forgotten_for(w.room)
+            if at == 0 || w.has_seen(key, part, at) { .Nothing } else { .Unknown }
+        }
     }
-    match w.log.last.lookup(key) {
-        .Some(change) => change.at > floor && change.by != w.room,
-        .None => w.log.forgotten > floor,
-    }
 }
 
-priv fn is_copy_doc(key: str) -> bool { key.starts_with("[\"copy_doc\",") }
+/// Whether the agent has seen this part of a thing at `at` or later.
+priv fn Watch.has_seen(w: Watch, key: str, part: str, at: u64) -> bool {
+    let .Some(sight) = w.sight else { return false }
+    if sight.since >= at || (sight.seen.lookup("${key}${part}") ?? 0) >= at { return true }
+    let parts = key_parts(key)
+    if parts.is_empty() { return false }
+    let section = if part == BESIDE { "ext" } else if part == BOUND { "variable_bindings" } else { section_with(parts[0]) }
+    if (sight.sections.lookup(section) ?? 0) >= at { return true }
+    part == "" && parts.len() > 1 && (section == "compositions" || section == "deliverables") && (sight.seen.lookup(inside(section, parts[1])) ?? 0) >= at
+}
+
+/// Whether somebody else changed any part of the thing since the agent last saw it. `things` is what there is now:
+/// where the log does not reach, only what is said beside it can have changed unseen.
+fn Watch.is_stale(w: Watch, key: str, things: Things) -> bool {
+    if !(w.news(key, "") is .Nothing) { return true }
+    let (beside, bound) = (w.news(key, BESIDE), w.news(key, BOUND))
+    if beside is .Changed || bound is .Changed { return true }
+    if beside is .Nothing && bound is .Nothing { return false }
+    let .Some(it) = things.all.get_view(key) else { return false }
+    (beside is .Unknown && !it.beside.is_empty()) || (bound is .Unknown && !it.bound.is_empty())
+}
+
+/// Whether the log knows that somebody else changed or removed the thing since the agent last saw it.
+priv fn Watch.is_gone(w: Watch, key: str) -> bool { w.news(key, "") is .Changed || w.news(key, BESIDE) is .Changed || w.news(key, BOUND) is .Changed }
 
 // ---- What an agent reads ----
 
-/// Notes that the agent has the thing as it is now.
+/// Stands in [[Sight.seen]] for the things in composition or deliverable `id`, but not for what `ext` and the
+/// bindings say of them.
+priv fn inside(section: str, id: str) -> str { thing_key(["inside", section.clone(), id.clone()]) }
+
+/// Notes that the agent has the thing as it is now, with all that is said of it elsewhere.
 fn Watch.saw(mut w: Watch, key: str) {
-    let now = w.log.clock
+    let named = key_parts(key)
+    if named.is_empty() { return }
+    let parts: Vec<str> = match named[0] {
+        "layer" => ["", BESIDE, BOUND],
+        "composition" | "track" | "clip" | "timed_shape" | "timed_text" => ["", BESIDE],
+        _ => [""],
+    }
+    w.note_seen(["${key}${part}" for part in parts])
+}
+
+priv fn Watch.note_seen(mut w: Watch, keys: Vec<str>) {
     let .Some(sight) = std.mem.replace(mut w.sight, .None) else { return }
-    sight.seen.insert(key.clone(), now)
+    for key in keys {
+        w.log.clock += 1
+        sight.seen.insert(key.clone(), w.log.clock)
+    }
     if sight.seen.len() > MAX_SEEN_THINGS {
         let times: Vec<u64> = []
         for one in sight.seen.keys_view() { times.push(sight.seen.lookup(one) ?? 0) }
@@ -177,50 +260,47 @@ fn Watch.saw(mut w: Watch, key: str) {
     w.sight = .Some(sight)
 }
 
-/// Notes that the agent has read everything but what the Copy Docs say, or just that.
-priv fn Watch.saw_all(mut w: Watch, copy_docs: bool) {
+/// Notes that the agent has read these whole parts of the project.
+fn Watch.saw_sections(mut w: Watch, names: Vec<str>) {
     let now = w.log.clock
     let .Some(sight) = std.mem.replace(mut w.sight, .None) else { return }
-    if copy_docs { sight.docs_since = now } else { sight.since = now }
-    let kept: Map<str, u64> = Map.new()
-    for key in sight.seen.keys_view() { if is_copy_doc(key) != copy_docs { kept.insert(key.clone(), sight.seen.lookup(key) ?? 0) } }
-    sight.seen = kept
+    for name in names { sight.sections.insert(name.clone(), now) }
     w.sight = .Some(sight)
 }
 
-/// Notes what the answer to a tool that reads the project shows of it. A picture shows no values, so it doesn't count.
-fn Watch.saw_answer(mut w: Watch, work: ToolWork, project: zonda.doc.Project) {
+/// Notes what `answer`, that of a tool that reads the project, shows of it. A picture shows no values, so it doesn't count.
+fn Watch.saw_answer(mut w: Watch, work: ToolWork, project: zonda.doc.Project, answer: str) {
     if w.sight is .None { return }
     match work {
-        .Inspect_project { view: .Full } => w.saw_all(false),
+        .Inspect_project { view: .Full } => {
+            let all: Vec<str> = ["project"]
+            for (name, _) in PROJECT_SECTIONS { all.push(name.clone()) }
+            w.saw_sections(all)
+        }
         .Inspect_project { view: .Sections { names } } => {
-            // What is kept beside a thing is only there when these are.
-            let whole = names.contains("ext") && names.contains("variable_bindings")
-            for key in w.log.last.keys_view().to_vec() {
-                let parts = key_parts(key)
-                if parts.is_empty() { continue }
-                let kind = parts[0].clone()
-                let beside = if w.log.last.lookup(key) is .Some(change) { change.beside } else { true }
-                if kind == "project" || (names.contains(section_with(kind)) && (whole || !beside || kind == "ext")) { w.saw(key) }
-            }
+            // The title is always there. The summary is none of the document's parts.
+            let shown: Vec<str> = ["project"]
+            for (name, _) in PROJECT_SECTIONS { if names.contains(name) { shown.push(name.clone()) } }
+            w.saw_sections(shown)
         }
         .Inspect_deliverable { deliverable } => {
             let .Some(it) = project.deliverables.get_view(deliverable) else { return }
-            for key in w.log.last.keys_view().to_vec() {
-                let parts = key_parts(key)
-                if parts.len() < 2 { continue }
-                if w.log.last.lookup(key) is .Some(change) && change.beside { continue }
-                let shown = match section_with(parts[0]) { "deliverables" => parts[1] == deliverable, "compositions" => parts[1] == it.composition_id, _ => false }
-                if shown { w.saw(key) }
-            }
+            w.note_seen([inside("deliverables", deliverable), inside("compositions", it.composition_id)])
         }
         .Inspect_copy_docs { path: .Some(path) } => if (try zonda.doc.validate_copy_doc_path(path)) is .Ok(name) { w.saw(thing_key(["copy_doc", name])) },
-        .Inspect_copy_docs { path: .None } => w.saw_all(true),
+        .Inspect_copy_docs { path: .None } => w.saw_sections(["copy_docs"]),
+        .Inspect_transcript { .. } => {
+            // In the text of a transcript the quotes would be escaped.
+            for id in project.transcripts.keys_view() {
+                if project.transcripts.get_view(id) is .Some(it) && answer.contains("{\"path\":${quoted(it.asset_path)},") { w.saw(thing_key(["transcript_doc", id.clone()])) }
+            }
+        }
+        .Probe_media { media: .Some(id) } => w.saw(thing_key(["media", id.clone()])),
         _ => (),
     }
 }
 
-/// The part of the document ([[PROJECT_SECTIONS]]) that things of this kind are in.
+/// The part of the project that things of this kind are in: one of [[PROJECT_SECTIONS]], or what those leave out.
 priv fn section_with(kind: str) -> str {
     match kind {
         "composition" | "page" | "page_order" | "layer" | "layer_order" | "track" | "track_order" | "clip" => "compositions",
@@ -232,49 +312,107 @@ priv fn section_with(kind: str) -> str {
         "media" => "media",
         "transcript" => "transcripts",
         "ext" => "ext",
-        _ => "",
+        "copy_doc" => "copy_docs",
+        "transcript_doc" => "transcript_docs",
+        _ => "project",
     }
 }
 
 // ---- Edits ----
 
+/// Whether a refusal for the sake of this thing is wanted.
+priv fn Watch.guards(w: Watch, key: str) -> bool {
+    match w.refuses { .Nothing => false, .Layers => key.starts_with("[\"layer\","), .Everything => true }
+}
+
 /// Refuses a staged change of an agent that touches what the agent has not seen. `goes_back` is for undo, redo and
 /// going back to a snapshot, which also bring things back.
 fn Watch.check(mut w: Watch, s: Session, staged: zonda.engine.StagedChange, goes_back: bool) fails { EditError } {
-    if !w.refuses { return }
-    let (project, docs) = (s.store.project(), s.store.copy_docs())
-    let (next, next_docs) = (staged.project(), staged.copy_docs())
-    let touches = touched(things_beside(project, docs, next, next_docs), things_beside(next, next_docs, project, docs))
+    if w.refuses is .Nothing { return }
+    let now = s.contents()
+    let next = Contents { project: staged.project(), docs: staged.copy_docs(), transcripts: staged.transcript_docs() }
+    let things = all_things(now)
     let stale: Vec<str> = []
-    for t in touches {
-        let checked = match t.kind { .Added => goes_back, .Listed => false, _ => true }
-        if checked && w.is_stale(t.key) { stale.push(t.key.clone()) }
+    for t in touched(things_beside(now, next), things_beside(next, now)) {
+        if !w.guards(t.key) { continue }
+        let refused = match t.kind {
+            .Listed => false,
+            // Something new is nobody's, unless it is what others just took away.
+            .Added => w.is_gone(t.key) || (goes_back && w.is_stale(t.key, things)),
+            _ => w.is_stale(t.key, things),
+        }
+        if refused { stale.push(t.key.clone()) }
     }
-    if !stale.is_empty() { fail w.conflict(s, stale, goes_back) }
+    if !stale.is_empty() { fail w.conflict(things, stale, goes_back) }
 }
 
-/// What to say instead of `because` when an edit fails only since others removed or changed what it is about.
+/// What to say instead of `because` when an edit fails only since others added, removed or changed what it is about.
 fn Watch.explain(mut w: Watch, s: Session, tx: zonda.proto.Transaction, because: EditError) -> EditError {
-    if !w.refuses { return because.clone() }
-    let things = all_things(s.store.project(), s.store.copy_docs())
-    let stale: Vec<str> = []
+    let (targets, around): (Vec<str>, Vec<str>) = ([], [])
     for command in tx.commands {
-        let (targets, around) = aims(command)
-        for key in targets { if (things.all.contains(key) || w.log.last.contains(key)) && w.is_stale(key) && !stale.contains(key) { stale.push(key.clone()) } }
-        for key in around { if !things.all.contains(key) && w.log.last.contains(key) && w.is_stale(key) && !stale.contains(key) { stale.push(key.clone()) } }
+        let (these, beside) = aims(command)
+        for key in these { targets.push(key.clone()) }
+        for key in beside { around.push(key.clone()) }
+        if command is .SetProjectExt { r#namespace: name, .. } {
+            let whole = thing_key(["ext", ext_name(name)])
+            let entries = "${whole[0..whole.len() - 1]},"
+            for key in w.log.last.keys_view() { if key == whole || key.starts_with(entries) { targets.push(key.clone()) } }
+        }
     }
-    if stale.is_empty() { because.clone() } else { w.conflict(s, stale, false) }
+    w.explain_things(s, targets, around, because)
 }
 
-/// The things that a command names: what it edits, and what that is in.
-priv fn aims(command: zonda.proto.Command) -> (Vec<str>, Vec<str>) {
+/// The same for an edit that fails before there is a transaction. `targets` are what it edits or adds, and `around`
+/// what has to be there for that.
+fn Watch.explain_things(mut w: Watch, s: Session, targets: Vec<str>, around: Vec<str>, because: EditError) -> EditError {
+    if w.refuses is .Nothing { return because.clone() }
+    let things = all_things(s.contents())
+    let stale: Vec<str> = []
+    for key in targets { if w.guards(key) && !stale.contains(key) && (w.is_gone(key) || (things.all.contains(key) && w.is_stale(key, things))) { stale.push(key.clone()) } }
+    for key in around { if w.guards(key) && !stale.contains(key) && !things.all.contains(key) && w.is_gone(key) { stale.push(key.clone()) } }
+    if stale.is_empty() { because.clone() } else { w.conflict(things, stale, false) }
+}
+
+/// What a command adds is in a member of its own: the kind of thing, and that member.
+const ADDED: [(str, str); 13] = [
+    ("composition", "composition"), ("deliverable", "deliverable"), ("page", "page"), ("layer", "layer"), ("track", "track"), ("clip", "clip"),
+    ("timed_shape", "shape_layer"), ("timed_text", "text_layer"), ("variable", "variable"), ("media", "media"), ("transcript", "transcript"),
+    ("copy_doc_attachment", "copy_doc"), ("copy_doc", "copy_doc"),
+]
+
+/// The things that a command names: what it edits or adds, and what that is in or uses.
+fn aims(command: zonda.proto.Command) -> (Vec<str>, Vec<str>) {
     let w = std.json.Writer.new()
     let (targets, around): (Vec<str>, Vec<str>) = ([], [])
     if (try zonda.proto.write_command(command, mut w)) is .Err(_) { return (targets, around) }
     let .Ok(said) = (try zonda.acp.parse_json_strict(w.finish())) else { return (targets, around) }
+    let tag = json_text_in(said, "type")
+    let nothing = std.json.Value.Null
+    let places: Vec<str> = ["page", "track", "audio_track", "deliverable", "composition"]
+    let uses: Vec<str> = ["media", "transcript"]
+    let adds = tag.starts_with("add_") || tag.starts_with("create_") || tag.starts_with("define_") || tag.starts_with("register_") || tag == "update_smart_media"
+    if adds {
+        for (kind, name) in ADDED {
+            let .Some(it) = json_member(said, name) else { continue }
+            let kind = if tag.starts_with("add_audio_") { "audio_${kind}" } else { kind.clone() }
+            if key_of_new(said, it, kind) is .Some(key) { targets.push(key) }
+            for place in places { if place != kind && named_in(said, it, place) is .Some(key) { around.push(key) } }
+            for use in uses { if use != kind && named_in(it, nothing, use) is .Some(key) { around.push(key) } }
+        }
+        // A shape gets its layer's ID directly.
+        if tag == "add_shape_layer" {
+            if named_in(said, nothing, "layer") is .Some(key) { targets.push(key) }
+            for place in ["page", "composition"] { if named_in(said, nothing, place) is .Some(key) { around.push(key) } }
+        }
+        return (targets, around)
+    }
     let inner = json_member(said, "target") ?? std.json.Value.Null
     for kind in ["layer", "clip", "audio_clip", "timed_shape", "timed_text", "variable", "copy_doc", "copy_doc_attachment"] {
         if named_in(said, inner, kind) is .Some(key) { targets.push(key) }
+    }
+    if tag == "set_motion" {
+        let kind = match json_text_in(said, "item_kind") { "shape" => "timed_shape", "text" => "timed_text", _ => "clip" }
+        targets.push(thing_key([kind, json_text_in(said, "composition_id"), json_text_in(said, "item_id")]))
     }
     // Without anything smaller, the command is about these themselves.
     for level in 0..2u64 {
@@ -284,10 +422,25 @@ priv fn aims(command: zonda.proto.Command) -> (Vec<str>, Vec<str>) {
             if named_in(said, inner, kind) is .Some(key) { if whole { targets.push(key) } else { around.push(key) } }
         }
     }
-    for kind in ["media", "transcript"] { if named_in(said, inner, kind) is .Some(key) { around.push(key) } }
-    let order = match json_text_in(said, "type") { "reorder_page" => "page_order", "reorder_layer" => "layer_order", "reorder_track" => "track_order", _ => "" }
+    for use in uses { if named_in(said, inner, use) is .Some(key) { around.push(key) } }
+    let onto = json_text_in(said, "target_track_id")
+    if onto != "" { around.push(thing_key(["track", json_text_in(said, "composition_id"), onto])) }
+    let order = match tag { "reorder_page" => "page_order", "reorder_layer" => "layer_order", "reorder_track" => "track_order", "reorder_timed_text" => "timed_text_order", _ => "" }
     if order != "" && named_in(said, inner, order) is .Some(key) { targets.push(key) }
     (targets, around)
+}
+
+/// The key that the new thing `it` gets from a command.
+priv fn key_of_new(said: std.json.Value, it: std.json.Value, kind: str) -> Option<str> {
+    if kind == "copy_doc" { return named_in(it, std.json.Value.Null, kind) }
+    let parts: Vec<str> = [kind.clone()]
+    let names = id_names(kind)
+    for i in 0..names.len() {
+        let id = if i + 1 == names.len() { json_text_in(it, "id") } else { json_text_in(said, names[i]) }
+        if id == "" { return .None }
+        parts.push(id)
+    }
+    .Some(thing_key(parts))
 }
 
 /// The key of the thing of this kind that a command gives the IDs of, itself or in its `target`.
@@ -317,43 +470,49 @@ priv fn id_names(kind: str) -> Vec<str> {
         "copy_doc_attachment" => ["deliverable_id", "copy_doc_id"],
         "copy_doc" => ["path"],
         "media" => ["media_id"],
-        "transcript" => ["transcript_id"],
+        "transcript" | "transcript_doc" => ["transcript_id"],
         "ext" => ["namespace"],
         _ => [],
     }
 }
 
-/// The refusal that shows the things as they are now, which the agent has seen with that.
-priv fn Watch.conflict(mut w: Watch, s: Session, keys: Vec<str>, goes_back: bool) -> EditError {
-    let things = all_things(s.store.project(), s.store.copy_docs())
+/// The refusal that shows the things as they are now, which the agent has seen with that. A job shows nobody its own.
+fn Watch.conflict(mut w: Watch, things: Things, keys: Vec<str>, goes_back: bool) -> EditError {
     let shown: Vec<str> = []
     let left = false
-    let bytes: u64 = 0
+    let bytes: u64 = CONFLICT_WORDS_BYTES
     for key in keys {
         if shown.len() >= MAX_CONFLICTS_SHOWN { break }
-        let (name, thing) = (thing_name(key), things.all.get_cloned(key))
+        let (name, thing) = (thing_name(key), things.all.get_view(key))
+        let now = if thing is .Some(_) { "changed" } else { "removed" }
         let text = match thing {
             .Some(it) => {
                 let also = [("${quoted(one)}:${it.beside.lookup(one) ?? "null"}") for one in zonda.doc.sorted_keys(it.beside)]
+                for one in zonda.doc.sorted_keys(it.bound) { also.push("${quoted(one)}:${it.bound.lookup(one) ?? "null"}") }
                 let more = if also.is_empty() { "" } else { ",\"also\":{${std.text.join(also, ",")}}" }
-                "{${name},\"now\":\"changed\",\"current\":${if it.main == "" { "null" } else { it.main }}${more}}"
+                "{${name},\"now\":\"${now}\",\"current\":${if it.main == "" { "null" } else { it.main }}${more}}"
             }
-            .None => "{${name},\"now\":\"removed\",\"current\":null}",
+            .None => "{${name},\"now\":\"${now}\",\"current\":null}",
         }
-        if bytes + text.len() > MAX_CONFLICT_BYTES {
-            left = true
-            shown.push("{${name},\"now\":\"changed\"}")
+        let to_come = std.num.min(keys.len(), MAX_CONFLICTS_SHOWN).saturating_sub(shown.len() + 1)
+        if bytes + text.len() + to_come * CONFLICT_NAME_BYTES < MAX_CONFLICT_BYTES {
+            bytes += text.len() + 1
+            shown.push(text)
+            if w.refuses is .Everything { w.saw(key) }
             continue
         }
-        bytes += text.len()
-        shown.push(text)
-        w.saw(key)
+        // Its name alone, if there is room for that. What is not listed is only counted.
+        let short = "{${name},\"now\":\"${now}\"}"
+        if bytes + short.len() >= MAX_CONFLICT_BYTES { continue }
+        left = true
+        bytes += short.len() + 1
+        shown.push(short)
     }
     let what = if goes_back { "this would take back changes that others made" } else { "someone else changed or removed what it touches" }
     let next = if goes_back { "Leave their work alone, or call it again if it has to go." } else { "Adjust your edit to `current` and send it again. There is no need to read these first." }
     let rest = if keys.len() > shown.len() { " ${keys.len() - shown.len()} more are not listed: read them with `inspect_project` (`full`)." } else { "" }
-    let long = if left { " Those without `current` are too long to show: read them with `inspect_project` (`full`) or `inspect_copy_docs`." } else { "" }
-    EditError.Refused { status: 409, message: "edit conflict, nothing was changed: ${what} since you last saw it. ${next}${long}${rest} conflicts: [${std.text.join(shown, ",")}]" }
+    let long = if left { " Those without `current` are too long to show: read them with `inspect_project` (`full`), `inspect_copy_docs` or `inspect_transcript`." } else { "" }
+    EditError.Refused { status: 409, message: "${CONFLICT}${what} since you last saw it. ${next}${long}${rest} conflicts: [${std.text.join(shown, ",")}]" }
 }
 
 /// The members of a JSON object that name a thing, with the names that commands use.
@@ -385,7 +544,7 @@ fn Watch.opened(mut w: Watch, was: Option<ProjectState>, s: Session) {
 }
 
 priv fn Watch.compare(mut w: Watch, old: ProjectState, new: ProjectState, by: u64) {
-    w.record(touched(things_beside(old.project, old.docs, new.project, new.docs), things_beside(new.project, new.docs, old.project, old.docs)), by)
+    w.record(touched(things_beside(old.contents, new.contents), things_beside(new.contents, old.contents)), by)
 }
 
 /// Notes what the job changed, and gives the log back.

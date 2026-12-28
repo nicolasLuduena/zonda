@@ -46,7 +46,7 @@ fn work_edits(
         let EditJob { project, session, work } = move job
         // The chat room whose turn the change belongs to.
         let room = work.room(chats)
-        let watch = chats.with({ mut c => c.take_watch(project, if work.tool is .Some(call) { call.room } else { room }, work.tool is .Some(_) && work.heard is .None) })
+        let watch = chats.with({ mut c => c.take_watch(project, if work.tool is .Some(call) { call.room } else { room }, work.refuses()) })
         let desk = Desk { project: project.clone(), session: move session, watch: move watch }
         if work.transcribes() && work.heard is .None {
             // Listening to the audio takes long, so nobody waits for it here (`transcripts/listen.blood`).
@@ -115,6 +115,12 @@ fn work_edits(
 fn may_keep_state(path: str, tool: Option<ToolCall>) -> bool {
     if tool is .Some(call) { return call.work is .Restore_snapshot { .. } }
     match path { "/v1/projects/snapshots/create" | "/v1/projects/snapshots/restore" | "/v1/chats/undo-turn" => true, _ => false }
+}
+
+/// What an agent is refused that it has not seen. A transcription has been worked out on the project as it is.
+fn EditWork.refuses(w: EditWork) -> Refuses {
+    if w.tool is .Some(_) { return if w.heard is .None { .Everything } else { .Nothing } }
+    if w.agent != "" && w.request.path == "/v1/projects/tx" { .Layers } else { .Nothing }
 }
 
 /// The chat room whose agent the work is done for, if it may change the project, or 0.
@@ -304,6 +310,20 @@ fn not_open() -> EditError { EditError.Busy { reason: "the project is not open" 
 /// The ways to change a project.
 enum ChangeWork { Commit { tx: zonda.proto.Transaction }, Undo, Redo, Restore { id: str } }
 
+/// Whether the change puts an earlier state back, which a transaction can do too.
+fn ChangeWork.goes_back(w: ChangeWork) -> bool {
+    let .Commit { tx } = w else { return true }
+    tx.commands.any(|c| c is .RestoreDocument { .. } || c is .RestoreTranscriptDocs { .. })
+}
+
+/// What to say instead of `because` when others added or removed what a tool is about since its agent last saw it.
+fn Desk.explained(mut d: Desk, targets: Vec<str>, because: EditError) -> EditError {
+    let .Some(w) = std.mem.replace(mut d.watch, .None) else { return because.clone() }
+    let told = if d.session is .Some(s) { w.explain_things(s, targets, [], because) } else { because.clone() }
+    d.watch = .Some(move w)
+    told
+}
+
 /// Changes the open project, and answers as the `/v1/projects` requests do (`TxResponse`).
 fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let diff = d.apply(work)?
@@ -332,10 +352,7 @@ fn snapshot_before_turn(project: str, thread: str, turn: str) -> str needs { std
         let .Some(link) = t.snapshot_link else {
             fail EditError.Chat(.HostRejected { reason: "chat turn `${turn}` has no pre-turn snapshot link to undo" })
         }
-        let checked = zonda.snapshots.TurnSnapshotLink {
-            pre_snapshot_id: link.pre_snapshot_id.clone(), post_snapshot_id: link.post_snapshot_id.clone(),
-            pre_revision: link.pre_revision, post_revision: link.post_revision, with_others: link.with_others,
-        }
+        let checked = snapshot_link(link)
         try { checked.validate()? } catch { e => fail EditError.Snapshot(e) }
         return checked.pre_snapshot_id
     }

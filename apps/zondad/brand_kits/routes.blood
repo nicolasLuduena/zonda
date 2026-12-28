@@ -163,13 +163,15 @@ pub fn read_create_brand_kit_body(body: [u8]) -> CreateBrandKitAsk fails { EditE
 /// Builds the single atomic `Transaction` applying `brand_kit_id` onto the currently open project,
 /// materializing any built-in Brand Kit PNG logo into `<project>/assets/` and registering its
 /// `SmartMedia` entry inside the same transaction so a single Undo reverts everything cleanly.
-pub fn build_apply_brand_kit_tx(
+/// Also answers what it wrote for that, which has to go again when the transaction is refused
+/// ([[Desk.apply_brand_kit]]).
+fn build_apply_brand_kit_tx(
     d: Desk,
     brand_kit_id: str,
     config_dir: Option<str>,
     facts: Facts,
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> zonda.proto.Transaction needs { std.sys.Fs } fails { EditError } {
+) -> (zonda.proto.Transaction, WrittenLogo) needs { std.sys.Fs } fails { EditError } {
     let registry = style_registry_for(d, config_dir, facts, cache)?
     let project = match d.session {
         .Some(open) => open.store.project(),
@@ -223,10 +225,29 @@ pub fn build_apply_brand_kit_tx(
     }
 
     // Only materialize the bundled PNG logo after the entire transaction has been validated.
-    if builtin_logo is .Some(logo) {
-        materialize_builtin_brand_logo(d.project, logo)?
+    let written = if builtin_logo is .Some(logo) { materialize_builtin_brand_logo(d.project, logo)? } else { WrittenLogo {} }
+    (tx, written)
+}
+
+/// The file that a built-in logo was written to, and the folder that was made for it.
+struct WrittenLogo { file: Option<str> = .None, folder: Option<str> = .None }
+
+/// Applies a Brand Kit to the open project. When that is refused, no logo stays behind.
+fn Desk.apply_brand_kit(
+    mut d: Desk,
+    brand_kit_id: str,
+    config_dir: Option<str>,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let (tx, written) = build_apply_brand_kit_tx(d, brand_kit_id, config_dir, facts, cache)?
+    let made = try d.apply(.Commit { tx })
+    if made is .Err(_) {
+        if written.file is .Some(file) { rollback_imported_asset_file(d.project, file) }
+        // It goes only when it is empty.
+        if written.folder is .Some(folder) { let _ = try std.sys.Fs.remove(folder) }
     }
-    tx
+    made?
 }
 
 priv fn project_has_image_asset(project: zonda.doc.Project, asset_path: str) -> bool {
@@ -250,7 +271,7 @@ priv fn free_logo_media_id(project: zonda.doc.Project, base: str) -> str {
 priv fn materialize_builtin_brand_logo(
     canonical_project: str,
     logo: zonda.data.BuiltinBrandKitLogo,
-) needs { std.sys.Fs } fails { EditError } {
+) -> WrittenLogo needs { std.sys.Fs } fails { EditError } {
     try {
         zonda.plugins.validate_optional_brand_logo_within_root(canonical_project, logo.asset_path)?
     } catch {
@@ -258,12 +279,12 @@ priv fn materialize_builtin_brand_logo(
     }
     let parts = logo.asset_path.split("/")
     if parts.len() != 2u64 || parts[0] != zonda.doc.ASSETS_DIR_NAME {
-        return ()
+        return WrittenLogo {}
     }
     let file_name = parts[1]
-    let (assets_dir, _) = ensure_checked_non_symlink_subdir(canonical_project, zonda.doc.ASSETS_DIR_NAME)?
+    let (assets_dir, is_new) = ensure_checked_non_symlink_subdir(canonical_project, zonda.doc.ASSETS_DIR_NAME)?
     if check_existing_non_symlink_entry(assets_dir, file_name, false)?.is_some() {
-        return ()
+        return WrittenLogo {}
     }
     let .Some(bytes) = zonda.data.decode_builtin_base64(logo.png_base64) else {
         fail EditError.Plugin(.InvalidField {
@@ -272,7 +293,7 @@ priv fn materialize_builtin_brand_logo(
         })
     }
     let _ = try { zonda.doc.write_atomic(assets_dir, file_name, bytes.view_of())? } catch { e => fail EditError.Doc(e) }
-    ()
+    WrittenLogo { file: .Some(std.path.join(assets_dir, file_name)), folder: if is_new { .Some(assets_dir) } else { .None } }
 }
 
 /// Builds, validates, and serializes a `CreateBrandKitAsk` into a `BrandKitManifest` and its
@@ -667,8 +688,9 @@ pub fn answer_brand_kits_in_desk(
         "/v1/plugins/brand-kits/apply" => {
             let asked = read_apply_brand_kit_body(body)?
             d.open(asked.project_dir)?
-            let tx = build_apply_brand_kit_tx(d, asked.brand_kit_id, asked.config_dir, facts, cache)?
-            d.change(.Commit { tx })?
+            let diff = d.apply_brand_kit(asked.brand_kit_id, asked.config_dir, facts, cache)?
+            let (reply, change) = Change.of(d.project, diff)?
+            (reply, .Some(change))
         },
         "/v1/plugins/brand-kits/create" => {
             let asked = read_create_brand_kit_body(body)?

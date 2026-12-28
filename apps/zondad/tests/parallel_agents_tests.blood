@@ -37,8 +37,10 @@ fn Desk.call_from(mut d: Desk, chats: std.sync.Mutex<Chats>, room: u64, tool: st
 } fails { Failure } {
     let lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move lock) }
-    d.watch = chats.with { mut c => c.take_watch(d.project, room, true) }
-    let (text, change) = d.called_beside(tool, args, .Agent { project: d.project.clone(), room }, Facts { pid: 1, stopping: false }, lock, chats)?
+    d.watch = chats.with { mut c => c.take_watch(d.project, room, .Everything) }
+    let (text, change) = d.called_beside(tool, args, .Agent { project: d.project.clone(), room }, Facts { pid: 1, stopping: false, config_dir: std.path.join(std.path.parent(d.project) ?? "", "cfg") }, lock, chats)?
+    // Followers hear of a change through this, so a refused edit has none.
+    if text.starts_with("refused: ") && change is .Some(_) { fail Failure { message: "an event for a refused edit: ${text}" } }
     let project = d.project.clone()
     d.settle(chats, project, change is .Some(_))
     text
@@ -63,15 +65,29 @@ fn conflicts(text: str, parts: Vec<str>) fails { Failure } {
 fn made(text: str) fails { Failure } { if text.starts_with("refused: ") { fail Failure { message: text.clone() } } }
 
 @derive(Copy)
-enum Together { Layers, User, Orders, Clips, Removed, Undo, Reads, Things, Bounds, Outside }
+enum Together { Layers, User, Orders, Clips, Removed, Undo, Reads, Things, Bounds, Outside, Media, Revived, Jobs, Kit, Large, Parts, Named }
+
+/// Plays a scene, and tells what went wrong.
+fn act_out(scene: Together) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure, EditError, std.sys.IoError, std.NotFound, zonda.doc.DocError, zonda.mask.MaskError } {
+    try { play_together(scene)? } catch {
+        Failure { message } => { std.sys.Stdio.eprintln(message); fail Failure { message } }
+        EditError.Refused { message, .. } => { std.sys.Stdio.eprintln(message); fail Failure { message } }
+        e => fail e,
+    }
+}
 
 fn play_together(scene: Together) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
     media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
-} fails { Failure, EditError, std.sys.IoError, std.NotFound } {
+} fails { Failure, EditError, std.sys.IoError, std.NotFound, zonda.doc.DocError, zonda.mask.MaskError } {
     let td = zondad_test_temp_dir("zondad_parallel_")?
     defer std.test.TempDir.close_quiet(move td)
-    let folder = shared_project(std.sys.Fs.resolve(td.path())?)?
+    let root = std.sys.Fs.resolve(td.path())?
+    let folder = shared_project(root)?
+    std.sys.Fs.make_dir_all("${root}/cfg")?
     let chats = std.sync.Mutex.new(Chats.new())
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
     let d = desk_for(folder)?
@@ -166,27 +182,51 @@ fn play_together(scene: Together) needs {
             let next = saved_project(folder)?
             next.ext.insert("zonda.motion", "{\"schema_version\":1,\"clips\":{\"c\":{\"k1\":{\"opacity\":[]}}}}")
             next.ext.insert("other.tool", "{\"a\":{\"b\":{\"c\":{\"d\":1}}},\"e\":2}")
-            let found = touched(things_beside(old, Map.new(), next, Map.new()), things_beside(next, Map.new(), old, Map.new()))
+            let (was, new) = (Contents { project: old, docs: Map.new() }, Contents { project: next.clone(), docs: Map.new() })
+            let found = touched(things_beside(was, new), things_beside(new, was))
             let keys = [t.key.clone() for t in found]
             keys.sort()
             sure(keys == ["[\"clip\",\"c\",\"k1\"]", "[\"ext\",\"other.tool\",\"a\",\"b\",\"c\"]", "[\"ext\",\"other.tool\",\"e\"]"], "${keys}")?
-            sure(touched(all_things(old, Map.new()), all_things(old, Map.new())).is_empty(), "nothing is touched")?
+            sure(touched(all_things(was), all_things(was)).is_empty(), "nothing is touched")?
+            // The one in the middle has both others on its other side now.
+            let turned = [t.key.clone() for t in touched(layers_in(["a", "b", "c"]), layers_in(["c", "b", "a"])) if t.kind is .Shifted]
+            sure(turned.len() == 3 && turned.contains(thing_key(["layer", "still", "p1", "b"])), "${turned}")?
+            let passed = [t.key.clone() for t in touched(layers_in(["a", "b", "c", "d"]), layers_in(["a", "c", "b", "d", "e"])) if t.kind is .Shifted]
+            sure(passed.len() == 2 && !passed.contains(thing_key(["layer", "still", "p1", "a"])), "${passed}")?
+            // An order goes with its last item, but the composition stays.
+            let texts = Things {}
+            texts.put_order(["timed_text_order", "c"], ["x"])
+            texts.put(["timed_text", "c", "x"], "{}")
+            sure([t.kind for t in touched(texts, Things {})] == [TouchKind.Listed, .Removed], "the last text is removed")?
+            sure([t.kind for t in touched(Things {}, texts)] == [TouchKind.Listed, .Added], "the first one is added")?
+            texts.put(["composition", "c"], "{}")
+            sure(touched(texts, Things {})[0].kind is .Removed, "all of it goes")?
+            // A transition is of both its clips, and a transcript's words are not in the document.
+            next.ext = Map.new()
+            next.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), "{\"schema_version\":1,\"transitions\":{\"c\":[{\"id\":\"x\",\"from_clip_id\":\"k1\",\"to_clip_id\":\"k2\"}]}}")
+            let said = zonda.doc.TranscriptDocument { schema_version: zonda.doc.TRANSCRIPT_SCHEMA_VERSION, id: "words", source_media_id: .None, language: "en", words: [] }
+            let words: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+            words.insert("words", said)
+            let after = Contents { project: next, docs: Map.new(), transcripts: words }
+            let joined = [t.key.clone() for t in touched(things_beside(was, after), things_beside(after, was))]
+            joined.sort()
+            sure(joined == ["[\"clip\",\"c\",\"k1\"]", "[\"clip\",\"c\",\"k2\"]", "[\"transcript_doc\",\"words\"]"], "${joined}")?
         }
         .Bounds => {
-            let w = chats.with { mut c => c.take_watch(folder, one, true) } ?? fail not_open()
+            let w = chats.with { mut c => c.take_watch(folder, one, .Everything) } ?? fail not_open()
             for i in 0..MAX_SEEN_THINGS + 10 {
                 w.record([Touch { key: thing_key(["variable", "x${i}"]), kind: .Changed }], 0)
                 w.saw(thing_key(["variable", "x${i}"]))
             }
             let .Some(sight) = w.sight.clone() else { fail not_open() }
             sure(w.log.last.len() <= MAX_SEEN_THINGS && sight.seen.len() <= MAX_SEEN_THINGS, "both are bounded")?
-            sure(w.log.forgotten > 0 && w.is_stale(thing_key(["variable", "x0"])) && !w.is_stale(thing_key(["variable", "x${MAX_SEEN_THINGS + 9}"])), "what is forgotten counts as unseen")?
+            sure(w.log.forgotten.at > 0 && w.is_stale(thing_key(["variable", "x0"]), Things {}) && !w.is_stale(thing_key(["variable", "x${MAX_SEEN_THINGS + 9}"]), Things {}), "what is forgotten counts as unseen")?
             chats.with { mut c => c.keep_watch(move w) }
             sure(chats.with { mut c => c.logs.len() == 1 && !c.logs[0].away }, "the log is back")?
             chats.with { mut c => c.revoke(one) }
             sure(chats.with { mut c => c.logs.len() == 1 && c.seats.len() == 1 }, "another agent is still there")?
             // The last one leaves while a job has the log.
-            let w = chats.with { mut c => c.take_watch(folder, two, true) } ?? fail not_open()
+            let w = chats.with { mut c => c.take_watch(folder, two, .Everything) } ?? fail not_open()
             chats.with { mut c => c.revoke(two) }
             chats.with { mut c => c.keep_watch(move w) }
             sure(chats.with { mut c => c.logs.is_empty() && c.seats.is_empty() }, "and nothing is left of them")?
@@ -198,6 +238,7 @@ fn play_together(scene: Together) needs {
             let refused = d.edit_from(chats, three, std.text.join(docs, ",").replace("xxx", "y"))?
             conflicts(refused, ["8 more are not listed", "too long to show"])?
             sure(refused.len() < 2 * MAX_CONFLICT_BYTES, "${refused.len()}")?
+            d.play_large_change(chats, three)?
         }
         .Outside => {
             made(d.edit_from(chats, one, fade("b", "0.5"))?)?
@@ -215,7 +256,192 @@ fn play_together(scene: Together) needs {
             let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
             conflicts(d.edit_from(chats, one, fade("a", "0.7"))?, ["\"layer_id\":\"a\""])?
         }
+        .Media => d.play_media(chats, one, two, "${folder}/pictures")?,
+        .Revived => {
+            let first = saved_project(folder)?.to_json_pretty()?
+            let write = "{\"type\":\"upsert_copy_doc\",\"path\":\"docs/post.md\",\"content\":\"One\"}"
+            made(d.edit_from(chats, one, write)?)?
+            made(d.call_from(chats, two, "inspect_copy_docs", here)?)?
+            made(d.edit_from(chats, one, "{\"type\":\"delete_copy_doc\",\"path\":\"docs/post.md\"},{\"type\":\"remove_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"b\"}")?)?
+            conflicts(d.edit_from(chats, two, write.replace("One", "Two"))?, ["\"object\":\"copy_doc\",\"path\":\"docs/post.md\",\"now\":\"removed\""])?
+            made(d.edit_from(chats, two, write.replace("One", "Two"))?)?
+            // A transaction can put a whole document back, too.
+            let restore = "{\"type\":\"restore_document\",\"document\":${first},\"copy_docs\":{\"docs/post.md\":\"Two\"}}"
+            conflicts(d.edit_from(chats, two, restore)?, ["take back changes that others made", "\"layer_id\":\"b\",\"now\":\"removed\""])?
+            made(d.edit_from(chats, two, restore)?)?
+        }
+        .Jobs => {
+            // What a worker does for an agent goes through the same door as the window's edits.
+            let work = EditWork { who: 0, turn: 0, request: posted("/v1/projects/tx", "{}"), facts: Facts { pid: 1, stopping: false }, agent: "token-one" }
+            sure(work.refuses() is .Layers && work.room(chats) == one, "an agent's job")?
+            work.agent = ""
+            sure(work.refuses() is .Nothing, "a user's")?
+            made(d.edit_from(chats, two, "${fade("a", "0.5")},{\"type\":\"remove_page\",\"composition_id\":\"still\",\"page_id\":\"p2\"}")?)?
+            let new_layer = "{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer\":${plain_layer("above")},\"index\":1}"
+            sure(d.job_commit(chats, one, new_layer)? == "", "what is only added goes through")?
+            let refused = d.job_commit(chats, one, "${fade("a", "0.1")}")?
+            sure(refused.starts_with(CONFLICT) && refused.contains("\"layer_id\":\"a\""), "${refused}")?
+            // The agent has not read that, so its own edit is refused as well.
+            conflicts(d.edit_from(chats, one, fade("a", "0.1"))?, ["\"opacity\":0.5"])?
+            sure(d.job_commit(chats, one, fade("a", "0.1"))? == "", "it has seen the layer now")?
+            sure(d.job_commit(chats, 0, fade("a", "0.2"))? == "", "and the user is never refused")?
+        }
+        .Kit => {
+            let paint = "{\"type\":\"define_variable\",\"variable\":{\"id\":\"color.primary\",\"value\":{\"type\":\"color\",\"value\":{\"r\":1.0,\"g\":0.0,\"b\":0.0,\"a\":1.0}}}}"
+            made(d.edit_from(chats, one, paint)?)?
+            let apply = "{\"project_dir\":${quoted(folder)},\"brand_kit_id\":\"zonda.brand.cobalt-signal\"}"
+            let files = count_files("${folder}/assets")
+            let there = std.sys.Fs.exists("${folder}/assets")?
+            conflicts(d.call_from(chats, two, "apply_brand_kit", apply)?, ["\"variable_id\":\"color.primary\""])?
+            sure(count_files("${folder}/assets") == files && std.sys.Fs.exists("${folder}/assets")? == there, "no logo is left")?
+            made(d.call_from(chats, two, "apply_brand_kit", apply)?)?
+            sure(std.sys.Fs.exists("${folder}/assets/brand-cobalt-logo.png")?, "the logo is there")?
+        }
+        .Large => {
+            let w = chats.with { mut c => c.take_watch(folder, one, .Everything) } ?? fail not_open()
+            // Names count as well as what is shown.
+            let long = [thing_key(["variable", "${"x".repeat(5000)}${i}"]) for i in 0u64..32]
+            let .Refused { message, .. } = w.conflict(Things {}, long, false) else { fail not_open() }
+            sure(message.len() <= MAX_CONFLICT_BYTES && message.contains("more are not listed") && message.contains("\"now\":\"removed\""), "${message.len()}")?
+            let things = Things {}
+            things.put(["variable", "big"], quoted("x".repeat(MAX_CONFLICT_BYTES)))
+            let .Refused { message: told, .. } = w.conflict(things, [thing_key(["variable", "big"]), thing_key(["variable", "gone"])], false) else { fail not_open() }
+            sure(told.contains("{\"object\":\"variable\",\"variable_id\":\"big\",\"now\":\"changed\"}") && told.contains("\"variable_id\":\"gone\",\"now\":\"removed\",\"current\":null"), "${told}")?
+            // A document from elsewhere may have extensions of any name. In a key they are short.
+            let project = saved_project(folder)?
+            for i in 0u64..40 { project.ext.insert("${"n".repeat(40000)}${i}", "{\"a\":1}") }
+            let there = all_things(Contents { project, docs: Map.new() })
+            let keys = [key.clone() for key in there.all.keys_view() if key.starts_with("[\"ext\"")]
+            sure(keys.len() == 40, "${keys.len()}")?
+            let .Refused { message: names, .. } = w.conflict(there, keys, false) else { fail not_open() }
+            sure(names.len() <= MAX_CONFLICT_BYTES && names.contains("8 more are not listed") && names.contains("\"namespace\":\"sha256:"), "${names.len()}")?
+            chats.with { mut c => c.keep_watch(move w) }
+        }
+        .Parts => {
+            let motion = "{\"type\":\"set_motion\",\"composition_id\":\"c\",\"item_kind\":\"clip\",\"item_id\":\"k1\",\"motion\":{\"while\":{\"move\":\"zoom_in\"}}}"
+            made(d.edit_from(chats, 0, "{\"type\":\"create_deliverable\",\"deliverable\":{\"id\":\"film\",\"name\":\"Film\",\"composition_id\":\"c\",\"format\":\"mp4\",\"width\":128,\"height\":96,\"copy_docs\":[]}}")?)?
+            // Nobody knows what changed: only what is read afterwards counts.
+            chats.with { mut c => c.missed(folder) }
+            conflicts(d.edit_from(chats, one, shift("k2", 500))?, ["\"clip_id\":\"k2\""])?
+            made(d.call_from(chats, one, "inspect_project", reading(folder, "\"compositions\""))?)?
+            made(d.edit_from(chats, one, "${fade("a", "0.3")},${shift("k3", 700)}")?)?
+            made(d.call_from(chats, two, "inspect_deliverable", "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"film\"}")?)?
+            made(d.edit_from(chats, two, shift("k3", 800))?)?
+            conflicts(d.edit_from(chats, two, fade("b", "0.3"))?, ["\"layer_id\":\"b\""])?
+            // A movement is in `ext`. Clips are not bound to Variables, so those need not be read.
+            made(d.edit_from(chats, 0, motion)?)?
+            made(d.call_from(chats, two, "inspect_project", reading(folder, "\"compositions\""))?)?
+            conflicts(d.edit_from(chats, two, shift("k1", 900))?, ["\"clip_id\":\"k1\"", "\"also\":{\"motion\":"])?
+            made(d.call_from(chats, one, "inspect_project", reading(folder, "\"compositions\",\"ext\""))?)?
+            made(d.edit_from(chats, one, shift("k1", 900))?)?
+            // Later changes of the clip alone don't need `ext` read again.
+            made(d.edit_from(chats, 0, shift("k1", 1000))?)?
+            made(d.call_from(chats, one, "inspect_deliverable", "{\"project_dir\":${quoted(folder)},\"deliverable_id\":\"film\"}")?)?
+            made(d.edit_from(chats, one, shift("k1", 1100))?)?
+        }
+        .Named => d.play_named(chats, one, two)?,
     }
+}
+
+/// Commits for an agent's job, as its worker asks for it. Answers why not, or `""`.
+fn Desk.job_commit(mut d: Desk, chats: std.sync.Mutex<Chats>, room: u64, commands: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    d.watch = chats.with { mut c => c.take_watch(d.project, room, .Layers) }
+    let tx = try { zonda.proto.Transaction.from_json_bytes(std.bytes.of_str("{\"label\":\"Job\",\"commands\":[${commands}]}"))? } catch { e => fail Failure { message: e.message() } }
+    let made: Result<(Reply, Option<Change>), EditError> = try {
+        d.open(d.project.clone())?
+        d.change(.Commit { tx })?
+    }
+    let project = d.project.clone()
+    d.settle(chats, project, made is .Ok(_))
+    match made { .Ok(_) => "", .Err(.Refused { message, .. }) => message.clone(), .Err(e) => tool_error(e) }
+}
+
+/// More things change at once than are remembered.
+fn Desk.play_large_change(mut d: Desk, chats: std.sync.Mutex<Chats>, room: u64) fails { Failure, EditError } {
+    let w = chats.with { mut c => c.take_watch(d.project, room, .Everything) } ?? fail not_open()
+    let many = [Touch { key: thing_key(["variable", "y${i}"]), kind: .Changed } for i in 0..2 * MAX_SEEN_THINGS]
+    let names = [t.key.clone() for t in many]
+    w.saw_sections(["variables"])
+    w.record(many, room)
+    sure(!w.log.last.is_empty() && w.log.last.len() <= MAX_SEEN_THINGS, "some are kept: ${w.log.last.len()}")?
+    sure(!names.any(|key| w.is_stale(key, Things {})), "an agent's own changes never stop it, also those that are forgotten")?
+    w.room += 1000
+    sure(names.all(|key| w.is_stale(key, Things {})), "but they do stop others")?
+    w.room = room
+    w.record(many, 0)
+    for key in names { w.saw(key) }
+    let .Some(sight) = w.sight.clone() else { fail not_open() }
+    sure(!sight.seen.is_empty() && sight.seen.len() <= MAX_SEEN_THINGS && !w.is_stale(names[names.len() - 1], Things {}), "what was seen last is kept")?
+    chats.with { mut c => c.keep_watch(move w) }
+}
+
+fn reading(folder: str, names: str) -> str { "{\"project_dir\":${quoted(folder)},\"sections\":[${names}]}" }
+
+fn layers_in(ids: Vec<str>) -> Things {
+    let t = Things {}
+    t.put_order(["layer_order", "still", "p1"], ids)
+    t
+}
+
+fn path_media(root: str, id: str, name: str, width: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let path = "${root}/${name}.png"
+    "\"media\":{\"id\":\"${id}\",\"kind\":\"image\",\"storage\":\"path_reference\",\"asset_path\":${quoted(path)},\"sha256\":\"${zonda.doc.sha256_file(path)?}\",\"size_bytes\":${std.sys.Fs.stat(path)?.len},\"width\":${width},\"height\":4}"
+}
+
+fn Desk.play_media(mut d: Desk, chats: std.sync.Mutex<Chats>, one: u64, two: u64, root: str) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure, EditError, std.sys.IoError, zonda.mask.MaskError, zonda.doc.DocError } {
+    let head = "{\"project_dir\":${quoted(d.project)}"
+    let assets = "${d.project}/assets"
+    // An agent only gets at files of its project.
+    std.sys.Fs.make_dir_all(root)?
+    for (name, shade) in [("a", 10u8), ("b", 90u8), ("c", 200u8)] { std.sys.Fs.write("${root}/${name}.png", gray_png(8, 4, shade)?)? }
+    made(d.call_from(chats, one, "import_media", "${head},\"source_path\":${quoted("${root}/a.png")},\"media_id\":\"pic\"}")?)?
+    let files = count_files(assets)
+    conflicts(d.call_from(chats, two, "import_media", "${head},\"source_path\":${quoted("${root}/b.png")},\"media_id\":\"pic\"}")?, ["\"object\":\"media\",\"media_id\":\"pic\",\"now\":\"changed\""])?
+    let again = d.call_from(chats, two, "import_media", "${head},\"source_path\":${quoted("${root}/b.png")},\"media_id\":\"pic\"}")?
+    sure(again.starts_with("refused: ") && again.contains("already exists") && count_files(assets) == files, "${again}")?
+
+    // A file that is only referred to, which is copied into the project, and another one that has moved.
+    made(d.edit_from(chats, 0, "{\"type\":\"add_smart_media\",${path_media(root, "near", "b", "8")?}},{\"type\":\"add_smart_media\",${path_media(root, "far", "c", "8")?}}")?)?
+    made(d.call_from(chats, one, "inspect_project", "${head},\"full\":true}")?)?
+    made(d.edit_from(chats, 0, "{\"type\":\"update_smart_media\",${path_media(root, "near", "b", "9")?}},{\"type\":\"update_smart_media\",${path_media(root, "far", "c", "9")?}}")?)?
+    let copy = "${head},\"media_id\":\"near\"}"
+    conflicts(d.call_from(chats, one, "consolidate_media", copy)?, ["\"media_id\":\"near\"", "\"width\":9"])?
+    sure(count_files(assets) == files, "no copy is left")?
+    made(d.call_from(chats, one, "consolidate_media", copy)?)?
+    sure(count_files(assets) == files + 1, "the copy is there")?
+
+    std.sys.Fs.rename("${root}/c.png", "${root}/moved.png")?
+    let relink = "${head},\"media_id\":\"far\",\"new_source_path\":${quoted("${root}/moved.png")}}"
+    conflicts(d.call_from(chats, one, "relink_media", relink)?, ["\"media_id\":\"far\"", "\"width\":9"])?
+    made(d.call_from(chats, one, "relink_media", relink)?)?
+
+    // Looking at one shows all that is known of it.
+    made(d.edit_from(chats, 0, "{\"type\":\"update_smart_media\",${path_media(root, "far", "moved", "10")?}}")?)?
+    made(d.call_from(chats, one, "run_media_tool", "${head},\"tool_name\":\"probe_media\",\"args\":{\"media_id\":\"far\"}}")?)?
+    made(d.edit_from(chats, one, "{\"type\":\"update_smart_media\",${path_media(root, "far", "moved", "11")?}}")?)?
+}
+
+/// Which things an edit is about.
+fn Desk.play_named(mut d: Desk, chats: std.sync.Mutex<Chats>, one: u64, two: u64) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure, EditError } {
+    made(d.edit_from(chats, one, "{\"type\":\"rename_page\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"name\":\"Renamed\"},{\"type\":\"remove_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"k3\"}")?)?
+    // The page has another name, but that is not why.
+    let twice = d.edit_from(chats, two, "{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer\":${plain_layer("a")}}")?
+    sure(twice.starts_with("refused: ") && !twice.contains("edit conflict"), "${twice}")?
+    conflicts(d.edit_from(chats, two, "{\"type\":\"set_motion\",\"composition_id\":\"c\",\"item_kind\":\"clip\",\"item_id\":\"k3\",\"motion\":null}")?, ["\"clip_id\":\"k3\",\"now\":\"removed\""])?
+    // Somebody else took the name first.
+    made(d.edit_from(chats, one, "{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer\":${plain_layer("z")}}")?)?
+    conflicts(d.edit_from(chats, two, "{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer\":${plain_layer("z")}}")?, ["\"layer_id\":\"z\",\"now\":\"changed\""])?
+
+    let (_, around) = aims(.MoveClip { composition_id: "c", track_id: "t", clip_id: "k1", target_track_id: .Some("u"), new_timeline_in: zonda.time.ZERO })
+    sure(around.contains(thing_key(["track", "c", "u"])), "${around}")?
+    let (targets, _) = aims(.ReorderTimedText { composition_id: "c", text_id: "x", to_index: 0 })
+    sure(targets.contains(thing_key(["timed_text_order", "c"])) && targets.contains(thing_key(["timed_text", "c", "x"])), "${targets}")?
 }
 
 fn zonda_snapshots(folder: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { EditError } { try { zonda.snapshots.list_snapshots(folder)?.len() } catch { e => fail EditError.Snapshot(e) } }
@@ -224,70 +450,119 @@ test "two agents edit different layers, and the second one to edit the same laye
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Layers)? }
+    } { act_out(.Layers)? }
 }
 
 test "an edit of the user between an agent's look and its edit is not overwritten" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.User)? }
+    } { act_out(.User)? }
 }
 
 test "a new order is checked against all that it moves" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Orders)? }
+    } { act_out(.Orders)? }
 }
 
 test "ripple delete and moving clips are checked against all that they shift" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Clips)? }
+    } { act_out(.Clips)? }
 }
 
 test "an edit of something that is gone says so" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Removed)? }
+    } { act_out(.Removed)? }
 }
 
 test "an agent does not undo what others did unseen" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Undo)? }
+    } { act_out(.Undo)? }
 }
 
 test "what a tool shows counts as seen, and nothing else" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Reads)? }
+    } { act_out(.Reads)? }
 }
 
 test "an extension's entries belong to what they are about" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Things)? }
+    } { act_out(.Things)? }
 }
 
 test "what is remembered is bounded and goes with the agents" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Bounds)? }
+    } { act_out(.Bounds)? }
 }
 
 test "a change by another program counts too" {
     provide {
         Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
         text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
-    } { play_together(.Outside)? }
+    } { act_out(.Outside)? }
+}
+
+test "importing, copying and relinking media are refused like other edits, and leave no file" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Media)? }
+}
+
+test "what others removed does not come back unseen" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Revived)? }
+}
+
+test "an agent's job adds what it made, but changes no layer that others changed" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Jobs)? }
+}
+
+test "a refused Brand Kit leaves no logo" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Kit)? }
+}
+
+test "a refusal is never longer than its limit" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Large)? }
+}
+
+test "reading a part of the project shows that part, however little is remembered" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Parts)? }
+}
+
+test "a failed edit is a conflict only over what it is about" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Named)? }
 }
 
 /// Reads the chat `thread` until its last turn has the state `wanted`, and answers it.

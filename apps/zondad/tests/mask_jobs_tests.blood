@@ -233,6 +233,32 @@ test "a layer that changed while the tool ran is left alone" {
     }
 }
 
+test "an agent's picture is kept when its layer is another one by now" {
+    let shown = stage_project()?
+    set_layers(mut shown, [picture_layer("pic", "photo")])
+    let other = stage_project()?
+    set_layers(mut other, [picture_layer("pic", "other")])
+    for purpose in [MediaUse.Inpaint { job: edit_job(.ReplaceLayerAsset) }, cutout(.ReplaceLayerAsset)] {
+        let spec = job_spec("/p")
+        spec.purpose = purpose.clone()
+        spec.media_id = .Some("photo")
+        spec.recorded = .Some(text_params([("apply_mode", "replace_layer_asset")]))
+        // The user sees why a job of their own failed.
+        assert spec.set_aside() is .None
+        spec.agent = "token"
+        assert spec.may_replace(shown) && !spec.may_replace(other) && !spec.may_replace(stage_project()?)
+        let .Some(alone) = spec.set_aside() else { assert false; return }
+        let placing = use_media(alone, other, picture_media("new", 8, 4), .None, [])?
+        assert placing.commands.is_empty()
+        if placing.made is .Matte(result) { assert result.apply_mode is .ImportOnly && result.target_layer_id is .None }
+        assert alone.recorded is .Some(kept) && kept.lookup("apply_mode") == .Some(text_param("import_only"))
+        assert alone.set_aside() is .None && alone.may_replace(other)
+    }
+    let picture = image_spec(.None)
+    picture.agent = "token"
+    assert picture.set_aside() is .None && picture.may_replace(other)
+}
+
 // ---- Running ----
 
 /// Copies its picture to its output when the mask is as large and only half of it is white, and
@@ -300,6 +326,54 @@ test "an edit gets a copy of the picture and its mask, and leaves only the new a
 }
 
 /// Lets a job go on for as many looks as `left` says, and then stops it for good.
+/// Runs an agent's edit of `photo` that is to go on its layer, against a front door that gives these answers.
+fn agent_edit(root: str, answers: Vec<(str, str)>) -> (JobOutcome, Vec<str>, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { JobError, std.Malformed, std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError, zonda.mask.MaskError } {
+    std.sys.Fs.make_dir_all(root)?
+    let p = mask_project(root)?
+    put_text(std.path.join(root, "edit.py"), "import sys\nopen(sys.argv[2], 'wb').write(open(sys.argv[1], 'rb').read())\n")?
+    let spec = inpaint_spec(p, inpaint_like(whole_picture(), .ReplaceLayerAsset))?
+    let turns = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move turns) }
+    measure_inpaint(mut spec, mask_settings(root), turns)?
+    spec.tool = job_tool(.InpaintEdit, PYTHON, [std.path.join(root, "edit.py"), "{input_path}", "{output_path}"])
+    if spec.tool.backend is .Some(.Subprocess(cfg)) {
+        let plain = cfg.clone()
+        plain.env = Map.new()
+        spec.tool.backend = .Some(.Subprocess(plain))
+    }
+    spec.agent = "token"
+    let lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move lock) }
+    let _ = lock.send(())
+    let listener = any_port()?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let (outcome, asked) = scope {
+        let server = fork {
+            let heard: Vec<str> = []
+            for (status, body) in answers { heard.push(stand_in(listener, status, body)) }
+            heard
+        }
+        let (outcome, _) = run_media_job_full(spec, OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
+        (outcome, std.tasks.Task.join_ok(move server))
+    }
+    (outcome, asked, count_files(std.path.join(p, "assets")))
+}
+
+test "an agent's edit that comes too late for its layer still brings the picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_mask_late_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (outcome, asked, assets) = agent_edit(std.path.join(td.path(), "late"), [("409 Conflict", "{\"error\":\"${CONFLICT}someone else\"}"), ("200 OK", "{\"revision\":7}")])?
+        assert outcome is .Succeeded { .. } && assets == 2
+        assert asked[0].contains("\"update_layer\"") && asked[0].contains("${AGENT_HEADER}: token")
+        assert asked[1].contains("\"add_smart_media\"") && !asked[1].contains("\"update_layer\"") && asked[1].contains("\"apply_mode\":\"import_only\"")
+        // Any other refusal is one.
+        let (refused, _, left) = agent_edit(std.path.join(td.path(), "refused"), [("409 Conflict", "{\"error\":\"no\"}")])?
+        assert refused == .Failed { reason: "no" } && left == 1
+    }
+}
+
 fn stop_after(left: Vec<std.sync.Atomic<u64>>) -> bool {
     let cells = left.view_of()
     let n = cells[0].load(.Acquire)

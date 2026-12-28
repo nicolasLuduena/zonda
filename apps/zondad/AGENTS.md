@@ -32,8 +32,10 @@ harness/soak/run check out/zondad
 
 - No locks: `Session.changed` stages an edit, `Watch.check` compares it thing by thing (`apps/zondad/edit/objects.blood`) with what the calling agent's session (its `Seat`) has seen, and only then is it written. A conflict refuses the whole edit and shows the things as they are now. The user is never refused.
 - Comparing two states finds what an edit touches, so a new command needs nothing here. A new kind of thing in the document, or a new Zonda extension, belongs in `things_beside` (and `ext_owner`).
-- A new tool that shows an agent the project's values belongs in `Watch.saw_answer`.
-- Results of jobs and recordings are never refused, only noted: they are worked out on the project as it is.
+- Commit through `Desk.apply` (media tools: `Desk.commit_media`), never through `s.store.commit`, and take files back that were written for a commit that is refused.
+- A new tool that shows an agent the project's values belongs in `Watch.saw_answer`. What `ext` and the Variable bindings say of a thing is seen apart from the thing (`BESIDE`, `BOUND`).
+- What an agent's job made is paid for, so it always gets into the project. Only a layer that others changed is left as it is: `Refuses.Layers` refuses that, and the job then adds just its asset (`MediaJobSpec.set_aside`). Transcriptions, recordings and the user's jobs are never refused.
+- Files under `<project>/plugins/` (`create_brand_kit`) are not part of the document and not watched: one that is there is only replaced with `overwrite`.
 - A `ChangeLog` exists only while an agent has a token for the project, and everything in it is bounded.
 
 ## MCP server conventions (`apps/zondad/mcp/`)
