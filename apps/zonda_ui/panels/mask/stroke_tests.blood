@@ -1,0 +1,78 @@
+namespace zonda_ui.panels.mask
+
+/// Whether the parts cover this pixel, and how often.
+priv fn times_covered(parts: [StrokePart], x: f64, y: f64) -> u64 {
+    let n: u64 = 0
+    for p in parts {
+        if y < p.y0 || y >= p.y1 { continue }
+        let k = (y - p.y0) / (p.y1 - p.y0)
+        if x >= p.x0 + (p.x2 - p.x0) * k && x < p.x1 + (p.x3 - p.x1) * k { n += 1 }
+    }
+    n
+}
+
+/// How far this is from the line through the points.
+priv fn far_from(line: [(f64, f64)], x: f64, y: f64) -> f64 {
+    let best = std.f64.INFINITY
+    for i in 0u64..std.num.max(line.len - 1u64, 1u64) {
+        let a = line[i]
+        let b = line[std.num.min(i + 1u64, line.len - 1u64)]
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+        let len = dx * dx + dy * dy
+        let t = if len > 0.0 { std.f64.clamp(((x - a.0) * dx + (y - a.1) * dy) / len, 0.0, 1.0) } else { 0.0 }
+        best = std.num.min(best, std.f64.hypot(x - a.0 - t * dx, y - a.1 - t * dy))
+    }
+    best
+}
+
+test "a stroke covers what lies within its radius of the line, once, and nothing else" {
+    let (w, h) = (300.0f64, 200.0f64)
+    let lines: [[(f64, f64)]; 5] = [
+        [(150.0, 100.0)],
+        [(60.0, 100.0), (240.0, 100.0)],
+        [(60.0, 40.0), (240.0, 160.0)],
+        // Bent like a V, and one that crosses itself.
+        [(60.0, 40.0), (150.0, 160.0), (240.0, 40.0)],
+        [(60.0, 40.0), (240.0, 160.0), (240.0, 40.0), (60.0, 160.0)],
+    ]
+    for line in lines {
+        let points: Vec<NormalizedMaskPoint> = []
+        for p in line { points.push(NormalizedMaskPoint { x: (p.0 / w).to_f32(), y: (p.1 / h).to_f32() }) }
+        let parts = stroke_parts(points.view_of(), 0.1, [300.0f32, 200.0f32], 1.0)
+        assert !parts.is_empty()
+        let y: f64 = 0.31
+        while y < h {
+            let x: f64 = 0.37
+            while x < w {
+                let d = far_from(line, x, y)
+                let n = times_covered(parts.view_of(), x, y)
+                assert n <= 1
+                // The radius is a tenth of the shorter side. At the very edge a row may be off by its height.
+                if d < 18.5 { assert n == 1 }
+                if d > 21.5 { assert n == 0 }
+                x += 3.0
+            }
+            y += 3.0
+        }
+    }
+}
+
+test "a stroke ends where the picture ends, and has at least the radius of a pixel" {
+    let edge = [NormalizedMaskPoint { x: 0.0, y: 0.0 }, NormalizedMaskPoint { x: 0.0, y: 1.0 }]
+    let parts = stroke_parts(edge, 0.1, [300.0f32, 200.0f32], 1.0)
+    for p in parts { assert p.y0 >= 0.0 && p.y1 <= 200.0001 && p.x0 >= 0.0 && p.x2 >= 0.0 && p.x1 <= 20.001 && p.x3 <= 20.001 }
+    assert times_covered(parts.view_of(), 19.0, 100.0) == 1 && times_covered(parts.view_of(), 21.0, 100.0) == 0
+    let fine = stroke_parts([NormalizedMaskPoint { x: 0.5, y: 0.5 }], 0.0001, [300.0f32, 200.0f32], 0.25)
+    assert times_covered(fine.view_of(), 150.5, 100.0) == 1 && times_covered(fine.view_of(), 151.5, 100.0) == 0
+    assert stroke_parts([], 0.1, [300.0f32, 200.0f32], 1.0).is_empty()
+    assert stroke_parts(edge, 0.1, [0.0f32, 200.0f32], 1.0).is_empty()
+}
+
+test "a long stroke stays cheap to draw" {
+    let points: Vec<NormalizedMaskPoint> = []
+    for i in 0u64..MAX_INPAINT_STROKE_POINTS {
+        let a = i.to_f32() * 0.05
+        points.push(NormalizedMaskPoint { x: 0.5 + 0.4 * std.f32.cos(a), y: 0.5 + 0.4 * std.f32.sin(a * 1.3) })
+    }
+    assert stroke_parts(points.view_of(), 0.01, [6000.0f32, 4000.0f32], 0.5).len() < 40000
+}

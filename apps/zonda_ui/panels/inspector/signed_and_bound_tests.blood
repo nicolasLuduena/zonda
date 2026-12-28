@@ -1,0 +1,176 @@
+/// Issue #178: a flipped layer stays flipped, what follows a brand variable shows its value and says so, and no
+/// step goes the other way when a value lies outside the slider.
+namespace zonda_ui.panels.inspector
+
+priv const HERO: str = "layer-text"
+
+/// Edit with `layer-text` picked, after `change`, and with these properties following a variable.
+fn changed_stage(binds: [(zonda.doc.LayerProperty, zonda.doc.VariableValue)], change: |mut zonda.doc.Layer| -> ()) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = make_stage("en", false, true)?
+    let project = zonda.doc.Project.from_json_str(RICH_PROJECT_JSON)?
+    if project.compositions.lookup("comp-still") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        for i in 0u64..all[0].layers.len() { if all[0].layers[i].id == HERO { change(mut all[0].layers[i]) } }
+        project.compositions.insert("comp-still", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    for i in 0u64..binds.len {
+        let (property, value) = binds[i]
+        let id = zonda.doc.VariableId.new("brand.v$i")?
+        project.variables.insert(id.as_str(), zonda.doc.Variable { id: id.clone(), name: .Some("Kit $i"), value: value.clone(), ext: Map.new() })
+        let _ = project.set_layer_binding("comp-still", "page-1", HERO, property, .Some(id))
+    }
+    let json = project.to_json_pretty()?
+    s.app.desk.mirror = .Some(zonda_ui.Mirror { project_dir: SAMPLE_DIR, revision: 4, can_undo: true, project: move project, project_json: move json })
+    s.app.desk.layout.selection.selected_layer_id = .Some(HERO)
+    s.app.panels.inspector.more = true
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn hero() -> Picked { .Layer(LayerRef { composition_id: "comp-still", page_id: "page-1", layer_id: HERO }) }
+
+/// Where the layer is after a press on `key`.
+priv fn placed(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) -> zonda.doc.Transform2D fails { probe.Refused, zonda.proto.ProtoError } {
+    s.play("[{\"key\": \"$key\"}]")?
+    let tx = take_single_edit_tx(mut s)?
+    let .TransformLayer { transform, .. } = tx.commands[0] else { return zonda.doc.Transform2D.identity() }
+    transform
+}
+
+/// The size of the letters after a press on `key`.
+priv fn sized(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) -> f32 fails { probe.Refused, zonda.proto.ProtoError } {
+    s.play("[{\"key\": \"$key\"}]")?
+    let tx = take_single_edit_tx(mut s)?
+    let .UpdateLayer { content: .Some(.Text { style, .. }), .. } = tx.commands[0] else { return -1.0 }
+    style.font_size
+}
+
+priv fn close_to(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 1e-4 }
+
+test "a flipped layer stays flipped when Edit moves, turns or scales it" {
+    let s = changed_stage([], { mut layer => layer.transform.scale_x = -1.0; layer.transform.scale_y = 2.0 })?
+    assert s.tree().warnings == []
+    assert text_inside(s.tree(), "inspector-scale-value") == "-100% × 200%"
+    for key in ["inspector-pos-x-inc", "inspector-pos-y-dec", "inspector-rotation-inc"] {
+        let to = placed(mut s, key)?
+        assert to.scale_x == -1.0 && to.scale_y == 2.0
+    }
+    // More is larger and less is smaller, also of what is flipped.
+    let larger = placed(mut s, "inspector-scale-inc")?
+    assert close_to(larger.scale_x, -1.1) && close_to(larger.scale_y, 2.2)
+    let smaller = placed(mut s, "inspector-scale-dec")?
+    assert close_to(smaller.scale_x, -0.9) && close_to(smaller.scale_y, 1.8)
+    // The slider says how large it is, and never flips it back.
+    let .Some(.Place(pulled)) = dial_change(.Scale, 0.5, hero(), s.app.desk) else { assert false; return }
+    assert close_to(pulled.scale_x, -0.5) && close_to(pulled.scale_y, 1.0)
+    // Reset is what does that.
+    assert placed(mut s, "inspector-transform-reset-btn")? == zonda.doc.Transform2D.identity()
+}
+
+test "a scale out of the usual range stays as it is until it is changed, and then goes the right way" {
+    let s = changed_stage([], { mut layer => layer.transform.scale_x = -100.0; layer.transform.scale_y = 0.01 })?
+    let moved = placed(mut s, "inspector-pos-x-inc")?
+    assert moved.scale_x == -100.0 && moved.scale_y == 0.01
+    // One side can't get larger and the other can't get smaller without leaving the range further.
+    assert s.get("inspector-scale-inc")?.disabled && s.get("inspector-scale-dec")?.disabled
+
+    let small = changed_stage([], { mut layer => layer.transform.scale_x = 0.02; layer.transform.scale_y = 0.02 })?
+    assert small.get("inspector-scale-dec")?.disabled
+    assert placed(mut small, "inspector-scale-inc")?.scale_x > 0.02
+    let large = changed_stage([], { mut layer => layer.transform.scale_x = 80.0; layer.transform.scale_y = 80.0 })?
+    assert large.get("inspector-scale-inc")?.disabled
+    let less = placed(mut large, "inspector-scale-dec")?.scale_x
+    assert less < 80.0 && less > 79.0
+    // A side without any width has no proportion to keep.
+    let flat = zonda.doc.Transform2D { scale_x: 0.0, scale_y: -2.0, ..zonda.doc.Transform2D.identity() }
+    assert scaled(flat, 0.5) == zonda.doc.Transform2D { scale_x: 0.5, scale_y: -2.0, ..flat }
+}
+
+test "the size of letters goes the way that is pressed, as far as the document lets it" {
+    for (now, less, more) in [(4.0f32, 1.0f32, 8.0f32), (400.0, 396.0, 404.0), (2.0, 1.0, 6.0), (1022.0, 1018.0, 1024.0)] {
+        let s = changed_stage([], { mut layer =>
+            let .Text { text, language, style } = layer.content else { return }
+            layer.content = .Text { text: text.clone(), language: language.clone(), style: zonda.doc.TextStyle { font_size: now, ..style.clone() } }
+        })?
+        assert sized(mut s, "inspector-font-size-dec")? == less
+        assert sized(mut s, "inspector-font-size-inc")? == more
+    }
+    for (now, end) in [(zonda.doc.MIN_FONT_SIZE, "dec"), (zonda.doc.MAX_FONT_SIZE, "inc")] {
+        // A bound size would come loose there for nothing.
+        let s = changed_stage([(.TextFontSize, .Scalar(now))], { mut _layer => })?
+        assert s.get("inspector-font-size-$end")?.disabled
+        s.play("[{\"key\": \"inspector-font-size-$end\"}]")?
+        assert s.app.errands.is_empty()
+    }
+}
+
+test "opacity, size and words that follow a variable show its value and say so, and an edit by hand ends that" {
+    let s = changed_stage([(.Opacity, .Scalar(0.4)), (.TextFontSize, .Scalar(90.0)), (.TextContent, .String("From the kit"))], { mut _layer => })?
+    let t = s.tree()
+    assert t.warnings == []
+    assert text_inside(t, "inspector-opacity-value") == "40%" && text_inside(t, "inspector-font-size-value") == "90 pt"
+    for (key, name) in [("inspector-opacity-var-row", "Kit 0"), ("inspector-font-size-var-row", "Kit 1"), ("edit-words-var-row", "Kit 2")] {
+        assert text_inside(t, key).contains(name) && text_inside(t, key).contains("Brand")
+    }
+    s.play("[{\"key\": \"inspector-opacity-inc\"}]")?
+    let tx = take_single_edit_tx(mut s)?
+    assert tx.commands[0] is .UpdateLayer { opacity: .Some(o), .. } && close_to(o, 0.5)
+    assert tx.commands[1] is .BindLayerVariable { property: .Opacity, variable_id: .None, .. }
+
+    let own = changed_stage([], { mut _layer => })?
+    let free = own.tree()
+    for key in ["inspector-opacity-var-row", "inspector-font-size-var-row", "edit-words-var-row"] { assert free.find(key) is .None }
+}
+
+test "words that are sent while others are on their way end what they followed too" {
+    let s = changed_stage([(.TextContent, .String("From the kit"))], { mut _layer => })?
+    let .Layer(at) = hero() else { assert false; return }
+    let .Some(choice) = put_words("Mine", at, s.app.desk) else { assert false; return }
+    let tx = zonda.proto.Transaction.from_json_str(choice.transaction)?
+    assert tx.commands.len() == 2
+    assert tx.commands[0] is .UpdateLayer { content: .Some(.Text { text: "Mine", .. }), .. }
+    assert tx.commands[1] is .BindLayerVariable { property: .TextContent, variable_id: .None, .. }
+}
+
+test "a shape whose fill follows a color is solid in Edit, whatever it had before" {
+    let s = make_shape_stage("en")?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let project = m.project.clone()
+    // The rect with a gradient follows a color now.
+    let at = LayerRef { composition_id: "comp-shapes", page_id: "page-1", layer_id: "layer-card" }
+    let .Some(before) = find_static_layer(project, at) else { assert false; return }
+    assert before.content is .Shape(one) && one.fill is .LinearGradient { .. }
+    let _ = project.set_layer_binding(at.composition_id, at.page_id, at.layer_id, .ShapeFillColor, .Some(zonda.doc.VariableId.new("brand.primary")?))
+    s.app.desk.mirror = .Some(zonda_ui.Mirror { project: move project, ..m.clone() })
+    s.app.desk.layout.selection.selected_layer_id = .Some(at.layer_id.clone())
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().find("inspector-shape-fill-var-row") is .Some(_)
+    assert s.tree().find("inspector-shape-gradient-angle-row") is .None
+    assert text_inside(s.tree(), "inspector-shape-fill-cycle") == s.app.desk.say("inspector-shape-fill-solid")
+    s.play("[{\"key\": \"inspector-shape-fill-swatch-amber\"}]")?
+    let tx = take_single_edit_tx(mut s)?
+    assert tx.commands[0] is .UpdateShapeLayer { fill: .Some(.Solid(_)), .. }
+    assert tx.commands[1] is .BindLayerVariable { property: .ShapeFillColor, variable_id: .None, .. }
+}
+
+test "the corners of a rect that are as round as can be go no further" {
+    let s = make_shape_stage("en")?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let project = m.project.clone()
+    if project.compositions.lookup("comp-shapes") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        for i in 0u64..all[0].layers.len() {
+            if all[0].layers[i].id != "layer-bound" { continue }
+            let .Shape(shape) = all[0].layers[i].content else { continue }
+            all[0].layers[i].content = .Shape(zonda.doc.ShapeLayer { geometry: .Rect { width: 40.0, height: 20.0, corner_radius: 10.0 }, ..shape.clone() })
+        }
+        project.compositions.insert("comp-shapes", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    s.app.desk.mirror = .Some(zonda_ui.Mirror { project: move project, ..m.clone() })
+    s.app.desk.layout.selection.selected_layer_id = .Some("layer-bound")
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get("inspector-shape-corner-radius-inc")?.disabled && !s.get("inspector-shape-corner-radius-dec")?.disabled
+}

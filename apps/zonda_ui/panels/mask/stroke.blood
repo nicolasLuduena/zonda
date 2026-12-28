@@ -1,0 +1,197 @@
+/// What a brush stroke covers, drawn as the daemon paints it into the mask: every point within the radius of the
+/// line, in the pixels of the picture, and nothing beside the picture.
+///
+/// The stroke is see-through, so it is drawn once and not as a chain of lines that lie over each other. It is cut
+/// into thin rows, and each row into the parts that are covered.
+namespace zonda_ui.panels.mask
+
+/// More rows than this no screen shows.
+priv const MAX_ROWS: f64 = 1024.0
+
+/// Part of a stroke between two rows of the picture: from `x0` to `x1` at `y0`, and from `x2` to `x3` at `y1`.
+@derive(Copy, Eq, Show)
+pub struct StrokePart { pub y0: f64, pub y1: f64, pub x0: f64, pub x1: f64, pub x2: f64, pub x3: f64 }
+
+@derive(Copy)
+priv struct Span { from: f64, to: f64 }
+
+/// The parts that a stroke covers of a picture with this many pixels, none over another. `radius` is a share of the
+/// picture's shorter side, and `row` is how high a row is, in its pixels.
+pub fn stroke_parts(points: [NormalizedMaskPoint], radius: f32, size: [f32; 2], row: f64) -> Vec<StrokePart> {
+    let parts: Vec<StrokePart> = []
+    let w = size[0].to_f64()
+    let h = size[1].to_f64()
+    if points.len == 0u64 || !(w > 0.0 && h > 0.0 && row > 0.0) || !std.f32.is_finite(radius) || radius <= 0.0 { return parts }
+    let r = std.num.max(radius.to_f64() * std.num.min(w, h), 1.0)
+
+    // Points closer than a row make no difference that can be seen.
+    let line: Vec<(f64, f64)> = []
+    let low = std.f64.INFINITY
+    let high = std.f64.NEG_INFINITY
+    for i in 0u64..points.len {
+        let p = (points[i].x.to_f64() * w, points[i].y.to_f64() * h)
+        if !std.f64.is_finite(p.0) || !std.f64.is_finite(p.1) { return parts }
+        if i > 0u64 && i + 1u64 < points.len {
+            let last = line[line.len() - 1u64]
+            if std.f64.hypot(p.0 - last.0, p.1 - last.1) < row { continue }
+        }
+        line.push(p)
+        low = std.num.min(low, p.1)
+        high = std.num.max(high, p.1)
+    }
+    let top = std.num.max(low - r, 0.0)
+    let bottom = std.num.min(high + r, h)
+    if bottom <= top { return parts }
+
+    // What is covered at the edge of each row and at its middle.
+    let count = std.f64.clamp(std.f64.ceil((bottom - top) / row), 1.0, MAX_ROWS).to_u64()
+    let half = (bottom - top) / (2u64 * count).to_f64()
+    let covered: Vec<Vec<Span>> = []
+    for _ in 0u64..2u64 * count + 1u64 { covered.push([]) }
+    for i in 0u64..std.num.max(line.len() - 1u64, 1u64) {
+        let a = line[i]
+        let b = line[std.num.min(i + 1u64, line.len() - 1u64)]
+        let first = std.f64.clamp(std.f64.floor((std.num.min(a.1, b.1) - r - top) / half), 0.0, (2u64 * count).to_f64()).to_u64()
+        let last = std.f64.clamp(std.f64.ceil((std.num.max(a.1, b.1) + r - top) / half), 0.0, (2u64 * count).to_f64()).to_u64()
+        for k in first..=last {
+            if span_at(a, b, r, top + k.to_f64() * half) is .Some(s) && s.to >= 0.0 && s.from <= w {
+                covered[k].push(Span { from: std.num.max(s.from, 0.0), to: std.num.min(s.to, w) })
+            }
+        }
+    }
+    for k in 0u64..covered.len() { covered[k] = joined(std.mem.replace(mut covered[k], [])) }
+
+    for i in 0u64..count {
+        let y0 = top + (2u64 * i).to_f64() * half
+        let y1 = y0 + 2.0 * half
+        let above = covered[2u64 * i].view_of()
+        let middle = covered[2u64 * i + 1u64].view_of()
+        let below = covered[2u64 * i + 2u64].view_of()
+        if goes_on(above, middle) && goes_on(middle, below) {
+            for k in 0u64..above.len { parts.push(StrokePart { y0, y1, x0: above[k].from, x1: above[k].to, x2: below[k].from, x3: below[k].to }) }
+        } else {
+            // Two parts meet in this row, or one ends.
+            for s in middle { parts.push(StrokePart { y0, y1, x0: s.from, x1: s.to, x2: s.from, x3: s.to }) }
+        }
+    }
+    parts
+}
+
+/// Whether each of `a` goes on as the one of `b` with the same number.
+priv fn goes_on(a: [Span], b: [Span]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len { if a[i].to < b[i].from || b[i].to < a[i].from { return false } }
+    true
+}
+
+/// These from left to right, with those that touch made one.
+priv fn joined(move spans: Vec<Span>) -> Vec<Span> {
+    if spans.len() < 2u64 { return spans }
+    spans.sort_by(|a, b| if a.from < b.from { .Less } else if a.from > b.from { .Greater } else { .Equal })
+    let out: Vec<Span> = [spans[0]]
+    for i in 1u64..spans.len() {
+        let last = out.len() - 1u64
+        if spans[i].from <= out[last].to { out[last].to = std.num.max(out[last].to, spans[i].to) } else { out.push(spans[i]) }
+    }
+    out
+}
+
+/// What lies within `r` of the line from `a` to `b`, at the height `y`.
+priv fn span_at(a: (f64, f64), b: (f64, f64), r: f64, y: f64) -> Option<Span> {
+    let from = std.f64.INFINITY
+    let to = std.f64.NEG_INFINITY
+    // The round ends. The highest and the lowest point of each count too, whatever was lost to rounding.
+    for end in [a, b] {
+        let dy = y - end.1
+        if std.f64.abs(dy) > r * (1.0 + 1.0e-9) { continue }
+        let dx = std.f64.sqrt(std.num.max(r * r - dy * dy, 0.0))
+        from = std.num.min(from, end.0 - dx)
+        to = std.num.max(to, end.0 + dx)
+    }
+    // The box between them.
+    let len = std.f64.hypot(b.0 - a.0, b.1 - a.1)
+    if len > 1.0e-9 {
+        let nx = (a.1 - b.1) / len * r
+        let ny = (b.0 - a.0) / len * r
+        let corners: [(f64, f64); 4] = [(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)]
+        for i in 0u64..4u64 {
+            let p = corners[i]
+            let q = corners[(i + 1u64) % 4u64]
+            if p.1 == q.1 || y < std.num.min(p.1, q.1) || y > std.num.max(p.1, q.1) { continue }
+            let x = p.0 + (q.0 - p.0) * (y - p.1) / (q.1 - p.1)
+            from = std.num.min(from, x)
+            to = std.num.max(to, x)
+        }
+    }
+    if from <= to { .Some(Span { from, to }) } else { .None }
+}
+
+/// The pixels of the target picture, and how they lie in the slot: where the pixel `(0, 0)` is, and how far one
+/// pixel to the right and one down lead. Turned, stretched and mirrored as the layer is.
+@derive(Copy)
+priv struct PictureInSlot { size: [f32; 2], origin: [f32; 2], right: [f32; 2], down: [f32; 2] }
+
+priv fn picture_in_slot(state: InpaintMaskOverlayState, project: zonda.doc.Project, comp_id: str, page_id: str, vp: zonda.canvas_math.CanvasViewportTransform) -> Option<PictureInSlot> {
+    let .Some(layer) = state.find_target_layer(project, comp_id, page_id) else { return .None }
+    let .Some(size) = zonda.canvas_math.layer_natural_size(project, layer) else { return .None }
+    if !(size[0] > 0.0 && size[1] > 0.0) { return .None }
+    let at: Vec<[f32; 2]> = []
+    for (x, y) in [(0.0f32, 0.0f32), (1.0f32, 0.0f32), (0.0f32, 1.0f32)] {
+        let .Some(on_canvas) = state.layer_uv_to_canvas_point(project, comp_id, page_id, NormalizedMaskPoint { x, y }) else { return .None }
+        let .Some(in_slot) = vp.canvas_to_slot_local(on_canvas) else { return .None }
+        at.push(in_slot)
+    }
+    .Some(PictureInSlot {
+        size
+        origin: at[0]
+        right: [(at[1][0] - at[0][0]) / size[0], (at[1][1] - at[0][1]) / size[0]]
+        down: [(at[2][0] - at[0][0]) / size[1], (at[2][1] - at[0][1]) / size[1]]
+    })
+}
+
+priv fn PictureInSlot.point(p: PictureInSlot, x: f64, y: f64) -> [f32; 2] {
+    let (px, py) = (x.to_f32(), y.to_f32())
+    [p.origin[0] + p.right[0] * px + p.down[0] * py, p.origin[1] + p.right[1] * px + p.down[1] * py]
+}
+
+/// How many pixels of the picture are as high as one point of the slot, where it is drawn largest.
+priv fn PictureInSlot.per_point(p: PictureInSlot) -> f64 {
+    let largest = std.num.max(std.f32.hypot(p.right[0], p.right[1]), std.f32.hypot(p.down[0], p.down[1]))
+    if largest > 0.0 && std.f32.is_finite(largest) { 1.0 / largest.to_f64() } else { 1.0 }
+}
+
+/// Draws what `points` cover, in a box that goes by the name `key`.
+priv fn view_stroke(mut v: ui.View<Msg>, key: str, points: [NormalizedMaskPoint], radius: f32, picture: PictureInSlot, ink: ui.Color) {
+    let parts = stroke_parts(points, radius, picture.size, picture.per_point())
+    if parts.is_empty() { return }
+    let corners: Vec<[[f32; 2]; 4]> = []
+    let (left, top, right, bottom) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    for part in parts {
+        let four: [[f32; 2]; 4] = [picture.point(part.x0, part.y0), picture.point(part.x1, part.y0), picture.point(part.x3, part.y1), picture.point(part.x2, part.y1)]
+        for at in four {
+            left = std.num.min(left, at[0])
+            top = std.num.min(top, at[1])
+            right = std.num.max(right, at[0])
+            bottom = std.num.max(bottom, at[1])
+        }
+        corners.push(four)
+    }
+    view_positioned_box(mut v, key, left, top, right - left, bottom - top) { mut v =>
+        v.col(key, ui.Box { w: .Fixed { pt: right - left }, h: .Fixed { pt: bottom - top } }) { mut v =>
+            let tris: Vec<ui.engine.TriInst> = []
+            for c in corners {
+                // Where two parts touch, neither may be soft, or the seam would show.
+                push_tri(mut tris, c[0], c[1], c[2], [left, top], ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+                push_tri(mut tris, c[0], c[2], c[3], [left, top], ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC)
+            }
+            v.tris(tris.view_of())
+            probe.name(mut v, key)
+        }
+    }
+}
+
+priv fn push_tri(mut tris: Vec<ui.engine.TriInst>, a: [f32; 2], b: [f32; 2], c: [f32; 2], corner: [f32; 2], ink: ui.Color, flags: u32) {
+    // One without an area is nothing, as at the very top of a round end.
+    if std.f32.abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) < 1.0e-4 { return }
+    tris.push(ui.engine.tri_solid(a[0] - corner[0], a[1] - corner[1], b[0] - corner[0], b[1] - corner[1], c[0] - corner[0], c[1] - corner[1], ink, 1.0, ui.engine.NO_CLIP, flags))
+}

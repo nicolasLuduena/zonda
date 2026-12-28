@@ -11,6 +11,10 @@ pub const TAG_INPAINT_EDIT: str = "mask-inpaint-edit"
 /// Private state owned by the Mask Overlay panel.
 pub struct State {
     pub overlay: InpaintMaskOverlayState = InpaintMaskOverlayState.new()
+    /// The number of the edit that the daemon has and has not answered yet.
+    sent: Option<u64> = .None
+    /// How many edits were sent, so that an answer is only taken for the edit that it is about.
+    count: u64 = 0
 }
 
 /// Messages produced by the Mask Overlay toolbar and canvas drag routing.
@@ -25,6 +29,11 @@ pub enum Msg {
     Typing(bool)
     Nothing
 }
+
+/// Whether the daemon has this mask and hasn't answered yet.
+pub fn State.is_sending(s: State) -> bool { s.sent is .Some(_) }
+
+priv fn tag_of(number: u64) -> str { "$TAG_INPAINT_EDIT-$number" }
 
 pub fn State.is_active(s: State) -> bool { s.overlay.is_active() }
 
@@ -47,12 +56,14 @@ pub fn State.try_enter(
     let .Some((comp_id, page_id, _, _)) = resolve_active_static_page_dims(desk, active_static) else {
         return .Err(.NoSelectedLayer)
     }
+    s.sent = .None
     s.overlay.enter_for_selected_layer(m.project, comp_id, page_id, sel_id)
 }
 
 /// Cancels Mask Overlay Mode and resets local mask/prompt state.
 /// Mirrors `ShellState::cancel_inpaint_mask_overlay` (`crates/zonda-ui/src/shell.rs:3896-3899`).
 pub fn State.cancel_overlay(mut s: State) {
+    s.sent = .None
     s.overlay.cancel()
 }
 
@@ -91,7 +102,7 @@ pub fn State.handle_viewport_drag(
     desk: zonda_ui.Desk,
     canvas: zonda_ui.panels.canvas.State,
 ) {
-    if !s.overlay.is_active() { return }
+    if !s.overlay.is_active() || s.is_sending() { return }
     let .Some(m) = desk.mirror else { return }
     let .Some((comp_id, page_id, canvas_w, canvas_h)) = resolve_active_static_page_dims(desk, canvas.active_static) else { return }
     if !std.f32.is_finite(ev.rect.w) || !std.f32.is_finite(ev.rect.h) || ev.rect.w <= 0.0 || ev.rect.h <= 0.0 {
@@ -121,7 +132,8 @@ pub fn State.handle_viewport_drag(
     let .Some(uv) = s.overlay.canvas_point_to_layer_uv(m.project, comp_id, page_id, canvas_pt) else { return }
 
     match ev.kind {
-        .Start => s.overlay.begin_drag(uv)
+        // A box can be pulled over an edge of the picture from outside. A brush paints only where it is put down.
+        .Start => if s.overlay.tool() == .Rect || s.overlay.is_on_layer(m.project, comp_id, page_id, canvas_pt) { s.overlay.begin_drag(uv) }
         .Move => s.overlay.update_drag(uv)
         .End => {
             s.overlay.update_drag(uv)
@@ -134,14 +146,15 @@ pub fn State.handle_viewport_drag(
     }
 }
 
-/// Validates the mask/prompt and submits `POST /v1/media-jobs/inpaint` via `out`.
-/// Mirrors `ShellState::submit_inpaint_mask_edit` (`crates/zonda-ui/src/shell.rs:3927-3952`).
+/// Validates the mask/prompt and submits `POST /v1/media-jobs/inpaint` via `out`. The mask and the prompt stay
+/// until the daemon has taken them, so that nothing is lost when it doesn't.
 pub fn State.submit_edit(
     mut s: State,
     use_prompt: bool,
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
+    if s.is_sending() { return }
     let built = if use_prompt {
         s.overlay.build_fill_request(.None)
     } else {
@@ -149,14 +162,15 @@ pub fn State.submit_edit(
     }
     match move built {
         .Ok(request) => {
-            s.overlay.cancel()
-            out.ask(.Close)
             out.ask(.Say(""))
             let .Some(project_dir) = desk.project_dir() else { return }
             let encoded = try inpaint_edit_start_body(project_dir, request, desk.launch.config_dir)
             match move encoded {
                 .Ok(body) => {
-                    out.call_project_edit(desk, TAG_INPAINT_EDIT, "/v1/media-jobs/inpaint", .Some(move body))
+                    let _ = s.cancel_drag()
+                    s.count += 1
+                    s.sent = .Some(s.count)
+                    out.call_project_edit(desk, tag_of(s.count), "/v1/media-jobs/inpaint", .Some(move body))
                 }
                 .Err(err) => {
                     out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", err.message())))
@@ -171,6 +185,7 @@ pub fn State.submit_edit(
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
+        .SetTool(_) | .ClearMask | .PromptChanged(_) if s.is_sending() => {}
         .SetTool(tool) => s.overlay.set_tool(tool)
         .ClearMask => s.overlay.clear_mask()
         .PromptChanged(text) => s.overlay.set_prompt(text)
@@ -181,7 +196,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.submit_edit(use_prompt, desk, mut out)
         }
         .Cancel => {
-            s.overlay.cancel()
+            s.cancel_overlay()
             out.ask(.Close)
         }
         .Typing(yes) => out.ask(.Typing(yes))
@@ -191,14 +206,21 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
-        .ProjectChanged => s.overlay.cancel()
-        .Answer { tag, result } => {
-            if tag == TAG_INPAINT_EDIT {
-                if result is .Err(reason) {
+        .ProjectChanged => s.cancel_overlay()
+        .Answer { tag, result } if tag.starts_with(TAG_INPAINT_EDIT) => {
+            let ours = s.sent is .Some(number) && tag == tag_of(number)
+            match result {
+                // The shell takes what is over the canvas away once this is over.
+                .Ok(_) => if ours { s.cancel_overlay() }
+                .Err(reason) => {
+                    if ours { s.sent = .None }
                     out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", reason)))
                 }
             }
         }
+        // The shell says why.
+        .Refused { tag, .. } => if s.sent is .Some(number) && tag == tag_of(number) { s.sent = .None }
+        .Disconnected => s.sent = .None
         _ => {}
     }
 }
