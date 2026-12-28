@@ -47,7 +47,8 @@ fn work_edits(
         // The chat room whose turn the change belongs to.
         let room = work.room(chats)
         let watch = chats.with({ mut c => c.take_watch(project, if work.tool is .Some(call) { call.room } else { room }, work.refuses()) })
-        let desk = Desk { project: project.clone(), session: move session, watch: move watch }
+        let job: AgentJob = if work.agent == "" { .None } else if room != 0 { .InChat } else { .ChatOver }
+        let desk = Desk { project: project.clone(), session: move session, watch: move watch, job }
         if work.transcribes() && work.heard is .None {
             // Listening to the audio takes long, so nobody waits for it here (`transcripts/listen.blood`).
             let during = chats.with({ mut c => c.live_turn(room) }) ?? ""
@@ -120,7 +121,7 @@ fn may_keep_state(path: str, tool: Option<ToolCall>) -> bool {
 /// What an agent is refused that it has not seen. A transcription has been worked out on the project as it is.
 fn EditWork.refuses(w: EditWork) -> Refuses {
     if w.tool is .Some(_) { return if w.heard is .None { .Everything } else { .Nothing } }
-    if w.agent != "" && w.request.path == "/v1/projects/tx" { .Layers } else { .Nothing }
+    if w.agent != "" && w.request.path == "/v1/projects/tx" { .Placed } else { .Nothing }
 }
 
 /// The chat room whose agent the work is done for, if it may change the project, or 0.
@@ -132,6 +133,15 @@ fn EditWork.room(w: EditWork, chats: std.sync.Mutex<Chats>) -> u64 {
     }
 }
 
+/// Whether a request is made by one of our job workers for an agent, and whether that agent still has its token.
+@derive(Copy, Eq)
+enum AgentJob { None, InChat, ChatOver }
+
+/// What such a request says besides its transaction: the key of the thing that the transaction changes, and its
+/// checksum when the job began ([[thing_sha256]]).
+const JOB_TARGET: str = "job_target"
+const JOB_TARGET_SHA256: str = "job_target_sha256"
+
 /// A worker's view of the project it works on.
 struct Desk {
     project: str,
@@ -140,6 +150,7 @@ struct Desk {
     reread: Option<u64> = .None,
     /// What the agents of the project have seen of it, when it has any.
     watch: Option<Watch> = .None,
+    job: AgentJob = AgentJob.None,
 }
 
 /// Opens the project at `path`, or makes sure that the open one is what is on disk
@@ -242,9 +253,11 @@ fn Desk.answer(
             (Reply { status: 200, body: "{\"project_dir\":${quoted(d.project)},\"snapshot\":${taken.to_json()}}" }, .None)
         }
         "/v1/projects/tx" => {
-            let asked = read_edit_body(body, ["project_dir", TRANSACTION], [], request.limit)?
+            let more: Vec<str> = if d.job is .None { [] } else { [JOB_TARGET, JOB_TARGET_SHA256] }
+            let asked = read_edit_body(body, ["project_dir", TRANSACTION], more, request.limit)?
             let .Some(tx) = asked.transaction else { fail EditError.Refused { status: 400, message: "malformed JSON payload: missing field `transaction`" } }
             d.open(asked.text("project_dir"))?
+            if asked.texts.get_cloned(JOB_TARGET) is .Some(key) { d.check_job_target(key, asked.texts.get_cloned(JOB_TARGET_SHA256) ?? "")? }
             d.change(.Commit { tx: tx.clone() })?
         }
         path if path == PREVIEW_PATH => {
@@ -314,6 +327,13 @@ enum ChangeWork { Commit { tx: zonda.proto.Transaction }, Undo, Redo, Restore { 
 fn ChangeWork.goes_back(w: ChangeWork) -> bool {
     let .Commit { tx } = w else { return true }
     tx.commands.any(|c| c is .RestoreDocument { .. } || c is .RestoreTranscriptDocs { .. })
+}
+
+/// Refuses the change of a job whose chat is over when the thing it changes is not as it was when the job began. Until
+/// then [[Watch.check]] does better: it knows what the agent did itself.
+fn Desk.check_job_target(d: Desk, key: str, sha256: str) fails { EditError } {
+    if !(d.job is .ChatOver) { return }
+    if thing_sha256(d.open_project()?, key) != sha256 { fail EditError.Refused { status: 409, message: "${CONFLICT}what the job was to change is not as it was when the job began" } }
 }
 
 /// What to say instead of `because` when others added or removed what a tool is about since its agent last saw it.

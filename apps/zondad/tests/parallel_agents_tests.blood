@@ -65,7 +65,7 @@ fn conflicts(text: str, parts: Vec<str>) fails { Failure } {
 fn made(text: str) fails { Failure } { if text.starts_with("refused: ") { fail Failure { message: text.clone() } } }
 
 @derive(Copy)
-enum Together { Layers, User, Orders, Clips, Removed, Undo, Reads, Things, Bounds, Outside, Media, Revived, Jobs, Kit, Large, Parts, Named }
+enum Together { Layers, User, Orders, Clips, Removed, Undo, Reads, Things, Bounds, Outside, Media, Revived, Jobs, Kit, Large, Parts, Named, Forgotten, Own, Ended, Hashed }
 
 /// Plays a scene, and tells what went wrong.
 fn act_out(scene: Together) needs {
@@ -220,7 +220,7 @@ fn play_together(scene: Together) needs {
             }
             let .Some(sight) = w.sight.clone() else { fail not_open() }
             sure(w.log.last.len() <= MAX_SEEN_THINGS && sight.seen.len() <= MAX_SEEN_THINGS, "both are bounded")?
-            sure(w.log.forgotten.at > 0 && w.is_stale(thing_key(["variable", "x0"]), Things {}) && !w.is_stale(thing_key(["variable", "x${MAX_SEEN_THINGS + 9}"]), Things {}), "what is forgotten counts as unseen")?
+            sure(w.log.forgotten.at > 0 && w.is_stale(thing_key(["variable", "x0"])) && !w.is_stale(thing_key(["variable", "x${MAX_SEEN_THINGS + 9}"])), "what is forgotten counts as unseen")?
             chats.with { mut c => c.keep_watch(move w) }
             sure(chats.with { mut c => c.logs.len() == 1 && !c.logs[0].away }, "the log is back")?
             chats.with { mut c => c.revoke(one) }
@@ -273,7 +273,7 @@ fn play_together(scene: Together) needs {
         .Jobs => {
             // What a worker does for an agent goes through the same door as the window's edits.
             let work = EditWork { who: 0, turn: 0, request: posted("/v1/projects/tx", "{}"), facts: Facts { pid: 1, stopping: false }, agent: "token-one" }
-            sure(work.refuses() is .Layers && work.room(chats) == one, "an agent's job")?
+            sure(work.refuses() is .Placed && work.room(chats) == one, "an agent's job")?
             work.agent = ""
             sure(work.refuses() is .Nothing, "a user's")?
             made(d.edit_from(chats, two, "${fade("a", "0.5")},{\"type\":\"remove_page\",\"composition_id\":\"still\",\"page_id\":\"p2\"}")?)?
@@ -285,6 +285,10 @@ fn play_together(scene: Together) needs {
             conflicts(d.edit_from(chats, one, fade("a", "0.1"))?, ["\"opacity\":0.5"])?
             sure(d.job_commit(chats, one, fade("a", "0.1"))? == "", "it has seen the layer now")?
             sure(d.job_commit(chats, 0, fade("a", "0.2"))? == "", "and the user is never refused")?
+            // A video may make its timeline longer, but not when others changed that.
+            sure(d.job_commit(chats, 0, longer(2822400000))? == "", "the user makes the timeline longer")?
+            let late = d.job_commit(chats, one, longer(4233600000))?
+            sure(late.starts_with(CONFLICT) && late.contains("\"object\":\"composition\",\"composition_id\":\"c\""), "${late}")?
         }
         .Kit => {
             let paint = "{\"type\":\"define_variable\",\"variable\":{\"id\":\"color.primary\",\"value\":{\"type\":\"color\",\"value\":{\"r\":1.0,\"g\":0.0,\"b\":0.0,\"a\":1.0}}}}"
@@ -340,12 +344,30 @@ fn play_together(scene: Together) needs {
             made(d.edit_from(chats, one, shift("k1", 1100))?)?
         }
         .Named => d.play_named(chats, one, two)?,
+        .Forgotten => d.play_forgotten(chats, one, two)?,
+        .Own => d.play_own(chats, one, two)?,
+        .Ended => d.play_ended(chats)?,
+        .Hashed => {
+            // A name that looks like the checksum of a long one is another thing all the same.
+            let long = "x".repeat(MAX_EXT_PATH_BYTES + 1)
+            let (path, space) = (sum_of(thing_key([long.clone()])), sum_of(long))
+            let one = saved_project(folder)?
+            one.ext.insert("other.tool", "{\"${long}\":1,\"${path}\":2}")
+            one.ext.insert(long.clone(), "{\"a\":1}")
+            one.ext.insert(space.clone(), "{\"a\":2}")
+            let next = one.clone()
+            next.ext.insert("other.tool", "{\"${long}\":3,\"${path}\":2}")
+            next.ext.insert(long.clone(), "{\"a\":3}")
+            let (was, new) = (Contents { project: one, docs: Map.new() }, Contents { project: next, docs: Map.new() })
+            sure([key.clone() for key in all_things(was).all.keys_view() if key.starts_with("[\"ext\"")].len() == 4, "each has its own key")?
+            sure(touched(things_beside(was, new), things_beside(new, was)).len() == 2, "and a change of the long ones is seen")?
+        }
     }
 }
 
 /// Commits for an agent's job, as its worker asks for it. Answers why not, or `""`.
 fn Desk.job_commit(mut d: Desk, chats: std.sync.Mutex<Chats>, room: u64, commands: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
-    d.watch = chats.with { mut c => c.take_watch(d.project, room, .Layers) }
+    d.watch = chats.with { mut c => c.take_watch(d.project, room, .Placed) }
     let tx = try { zonda.proto.Transaction.from_json_bytes(std.bytes.of_str("{\"label\":\"Job\",\"commands\":[${commands}]}"))? } catch { e => fail Failure { message: e.message() } }
     let made: Result<(Reply, Option<Change>), EditError> = try {
         d.open(d.project.clone())?
@@ -364,14 +386,14 @@ fn Desk.play_large_change(mut d: Desk, chats: std.sync.Mutex<Chats>, room: u64) 
     w.saw_sections(["variables"])
     w.record(many, room)
     sure(!w.log.last.is_empty() && w.log.last.len() <= MAX_SEEN_THINGS, "some are kept: ${w.log.last.len()}")?
-    sure(!names.any(|key| w.is_stale(key, Things {})), "an agent's own changes never stop it, also those that are forgotten")?
+    sure(!names.any(|key| w.is_stale(key)), "an agent's own changes never stop it, also those that are forgotten")?
     w.room += 1000
-    sure(names.all(|key| w.is_stale(key, Things {})), "but they do stop others")?
+    sure(names.all(|key| w.is_stale(key)), "but they do stop others")?
     w.room = room
     w.record(many, 0)
     for key in names { w.saw(key) }
     let .Some(sight) = w.sight.clone() else { fail not_open() }
-    sure(!sight.seen.is_empty() && sight.seen.len() <= MAX_SEEN_THINGS && !w.is_stale(names[names.len() - 1], Things {}), "what was seen last is kept")?
+    sure(!sight.seen.is_empty() && sight.seen.len() <= MAX_SEEN_THINGS && !w.is_stale(names[names.len() - 1]), "what was seen last is kept")?
     chats.with { mut c => c.keep_watch(move w) }
 }
 
@@ -417,6 +439,20 @@ fn Desk.play_media(mut d: Desk, chats: std.sync.Mutex<Chats>, one: u64, two: u64
     let relink = "${head},\"media_id\":\"far\",\"new_source_path\":${quoted("${root}/moved.png")}}"
     conflicts(d.call_from(chats, one, "relink_media", relink)?, ["\"media_id\":\"far\"", "\"width\":9"])?
     made(d.call_from(chats, one, "relink_media", relink)?)?
+
+    // A file that does not match only since others changed what is known of it.
+    let other = path_media(root, "far", "moved", "9")?
+    let wrong = other.replace(zonda.doc.sha256_file("${root}/moved.png")?, "e".repeat(64))
+    made(d.edit_from(chats, 0, "{\"type\":\"update_smart_media\",${wrong}}")?)?
+    conflicts(d.call_from(chats, one, "relink_media", relink)?, ["\"media_id\":\"far\"", "e".repeat(64)])?
+    let told = d.call_from(chats, one, "relink_media", relink)?
+    sure(told.starts_with("refused: ") && !told.contains("edit conflict"), "${told}")?
+    // Without a name, copying is about every such file.
+    let all = "${head}}"
+    made(d.edit_from(chats, 0, "{\"type\":\"update_smart_media\",${wrong.replace("\"width\":9", "\"width\":7")}}")?)?
+    conflicts(d.call_from(chats, one, "consolidate_media", all)?, ["\"media_id\":\"far\"", "\"width\":7"])?
+    let why = d.call_from(chats, one, "consolidate_media", all)?
+    sure(why.starts_with("refused: ") && !why.contains("edit conflict"), "${why}")?
 
     // Looking at one shows all that is known of it.
     made(d.edit_from(chats, 0, "{\"type\":\"update_smart_media\",${path_media(root, "far", "moved", "10")?}}")?)?
@@ -636,7 +672,7 @@ test "every tool that edits a project tells what becomes of an edit that others 
     let .Ok(.List { items }) = (try std.json.Value.parse(zonda.data.tool_descriptors())) else { assert false; return }
     let edits: Vec<str> = [
         "dispatch_transaction", "apply_brand_kit", "apply_platform_preset", "apply_caption_style", "apply_shader_filter", "apply_clip_transition",
-        "instantiate_copy_template", "import_media", "relink_media", "consolidate_media", "undo", "redo", "restore_snapshot", "matte_segment", "inpaint_edit",
+        "instantiate_copy_template", "import_media", "relink_media", "consolidate_media", "undo", "redo", "restore_snapshot", "matte_segment", "inpaint_edit", "video_gen",
     ]
     let told: u64 = 0
     for i in 0..items.len() {

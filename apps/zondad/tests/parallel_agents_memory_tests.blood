@@ -1,0 +1,162 @@
+/// What the log of who changed what still knows when it has forgotten most, and jobs that outlive their chat (#145).
+/// The scenes are played by `act_out` (`parallel_agents_tests.blood`).
+namespace zondad
+
+fn moving(clip: str, motion: str) -> str { "{\"type\":\"set_motion\",\"composition_id\":\"c\",\"item_kind\":\"clip\",\"item_id\":\"${clip}\",\"motion\":${motion}}" }
+fn bind(layer: str, variable: str) -> str { "{\"type\":\"bind_layer_variable\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"${layer}\",\"property\":\"opacity\",\"variable_id\":${variable}}" }
+fn longer(to: i64) -> str { "{\"type\":\"update_timeline\",\"composition_id\":\"c\",\"duration\":${to}}" }
+fn sum_of(name: str) -> str { "sha256:${zonda.doc.sha256_bytes(std.bytes.of_str(name))}" }
+
+fn job_request(project: str, target: JobTarget, commands: str) -> str {
+    "{\"project_dir\":${quoted(project)},\"job_target\":${quoted(target.key)},\"job_target_sha256\":\"${target.sha256}\",\"transaction\":{\"label\":\"Job\",\"commands\":[${commands}]}}"
+}
+
+/// Has the user do `commands`, and then makes the log forget all it can.
+fn Desk.forget_after(mut d: Desk, chats: std.sync.Mutex<Chats>, commands: str, evict: bool) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure, EditError } {
+    made(d.edit_from(chats, 0, commands)?)?
+    if !evict { chats.with { mut c => c.missed(d.project) }; return }
+    let w = chats.with { mut c => c.take_watch(d.project, 0, .Nothing) } ?? fail not_open()
+    w.record([Touch { key: thing_key(["media", "z${i}"]), kind: .Changed } for i in 0..2 * MAX_SEEN_THINGS], 0)
+    sure(!w.log.last.keys_view().to_vec().any(|key| !key.starts_with("[\"media\",\"z")), "nothing else is left")?
+    chats.with { mut c => c.keep_watch(move w) }
+}
+
+/// What others removed stays refused, however little the log remembers. What is new does not.
+fn Desk.play_forgotten(mut d: Desk, chats: std.sync.Mutex<Chats>, one: u64, two: u64) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure, EditError } {
+    for (evict, n) in [(false, "1"), (true, "2")] {
+        let layer = "{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer\":${plain_layer("old${n}")}}"
+        let variable = "{\"type\":\"define_variable\",\"variable\":{\"id\":\"old${n}\",\"value\":{\"type\":\"scalar\",\"value\":1.0}}}"
+        let doc = "{\"type\":\"upsert_copy_doc\",\"path\":\"docs/old${n}.md\",\"content\":\"One\"}"
+        made(d.edit_from(chats, one, "${layer},${variable},${doc}")?)?
+        d.forget_after(chats, "{\"type\":\"remove_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"old${n}\"},{\"type\":\"delete_variable\",\"variable_id\":\"old${n}\"},{\"type\":\"delete_copy_doc\",\"path\":\"docs/old${n}.md\"}", evict)?
+        conflicts(d.edit_from(chats, two, layer)?, ["\"layer_id\":\"old${n}\",\"now\":\"removed\""])?
+        conflicts(d.edit_from(chats, two, variable)?, ["\"variable_id\":\"old${n}\",\"now\":\"removed\""])?
+        conflicts(d.edit_from(chats, two, doc)?, ["\"path\":\"docs/old${n}.md\",\"now\":\"removed\""])?
+        made(d.edit_from(chats, two, "${layer},${variable},${doc}".replace("old", "new"))?)?
+        // It knows now.
+        made(d.edit_from(chats, two, "${layer},${variable},${doc}")?)?
+    }
+}
+
+/// The same for what is said beside a thing, and an agent's first movement is its own.
+fn Desk.play_own(mut d: Desk, chats: std.sync.Mutex<Chats>, one: u64, two: u64) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure, EditError } {
+    let zoom = "{\"while\":{\"move\":\"zoom_in\"}}"
+    let v = "\"v\""
+    for (evict, clip, layer) in [(false, "k1", "a"), (true, "k2", "b")] {
+        made(d.edit_from(chats, 0, "${moving(clip, zoom)},${bind(layer, v)}")?)?
+        d.forget_after(chats, "${moving(clip, "null")},${bind(layer, "null")}", evict)?
+        // `compositions` shows neither.
+        for room in [one, two] { made(d.call_from(chats, room, "inspect_project", reading(d.project, "\"compositions\",\"variables\""))?)? }
+        conflicts(d.edit_from(chats, one, moving(clip, zoom))?, ["\"clip_id\":\"${clip}\""])?
+        conflicts(d.edit_from(chats, one, bind(layer, v))?, ["\"layer_id\":\"${layer}\""])?
+        // The other clip and layer never had any, so nobody stands in the way, also not the agent itself.
+        if evict { continue }
+        made(d.edit_from(chats, two, "${moving("k3", zoom)},${bind("c", v)}")?)?
+        made(d.edit_from(chats, two, "${moving("k3", "null")},${bind("c", "null")}")?)?
+    }
+}
+
+/// Sends a transaction the way the front door does. Answers why not, or `""`.
+fn Desk.asked_to(mut d: Desk, body: str, lock: view std.sync.Shared<std.sync.Mutex<u8>>) -> str needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} {
+    let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+    let answer: Result<(Reply, Option<Change>), EditError> = try d.answer(posted("/v1/projects/tx", body), Facts { pid: 1, stopping: false }, lock, lock, cache)
+    match answer { .Ok(_) => "", .Err(.Refused { message, .. }) => message.clone(), .Err(e) => tool_error(e) }
+}
+
+/// A job whose chat is over changes only what is as it was when it began.
+fn Desk.play_ended(mut d: Desk, chats: std.sync.Mutex<Chats>) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure, EditError } {
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    let key = thing_key(["layer", "still", "p1", "a"])
+    let vars = "\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"a\""
+    for change in [
+        fade("a", "0.5"), "{\"type\":\"update_layer\",${vars},\"name\":\"Mine\"}", "{\"type\":\"update_layer\",${vars},\"blend_mode\":\"multiply\"}",
+        "{\"type\":\"update_layer\",${vars},\"transform\":{\"x\":9.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}",
+        "{\"type\":\"bind_layer_variable\",${vars},\"property\":\"opacity\",\"variable_id\":\"v\"}",
+    ] {
+        d.job = .None
+        d.open(d.project.clone())?
+        let began = job_target(d.open_project()?, key)
+        let sent = job_request(d.project, began, fade("a", "0.9"))
+        // Something else may change.
+        made(d.edit_from(chats, 0, fade("b", "0.${change.len() % 9 + 1}"))?)?
+        d.job = .ChatOver
+        d.watch = .None
+        sure(d.asked_to(sent, lock) == "", "it is as it was")?
+        // The job that comes after that one finds another layer.
+        let late = d.asked_to(sent, lock)
+        sure(late.starts_with(CONFLICT), "after its own change: ${late}")?
+        d.job = .None
+        d.open(d.project.clone())?
+        let again = job_target(d.open_project()?, key)
+        let sent = job_request(d.project, again, fade("a", "0.95"))
+        made(d.edit_from(chats, 0, change)?)?
+        d.job = .ChatOver
+        d.watch = .None
+        let refused = d.asked_to(sent, lock)
+        sure(refused.starts_with(CONFLICT), "${change}: ${refused}")?
+        // While the chat is there, `Watch.check` decides.
+        d.job = .InChat
+        sure(d.asked_to(sent, lock) == "", "the chat is there")?
+        d.job = .None
+        sure(d.asked_to(sent, lock).contains("unknown field `job_target`"), "nobody else says such a thing")?
+    }
+}
+
+test "what others removed is refused also when the log has forgotten it" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Forgotten)? }
+}
+
+test "a removed movement or binding is noticed, and an agent's first one is its own" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Own)? }
+}
+
+test "a job whose chat is over changes a layer only if it is as it was" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Ended)? }
+}
+
+test "a name that looks like a checksum is no other thing" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { act_out(.Hashed)? }
+}
+
+test "what is missed while a job has the log is not lost" {
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let room = agent_in(chats, "/p", "one")
+    let .Some(w) = chats.with { mut c => c.take_watch("/p", room, .Everything) } else { assert false; return }
+    let key = thing_key(["variable", "v"])
+    w.log.know(key)
+    assert !w.is_stale(key)
+    chats.with { mut c => c.missed("/p") }
+    chats.with { mut c => c.keep_watch(move w) }
+    let .Some(after) = chats.with { mut c => c.take_watch("/p", room, .Everything) } else { assert false; return }
+    assert after.is_stale(key) && !after.log.filled && !after.is_stale(thing_key(["variable", "new"]))
+}

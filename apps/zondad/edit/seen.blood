@@ -17,6 +17,9 @@ const MAX_CONFLICT_BYTES: u64 = 65536
 const CONFLICT_WORDS_BYTES: u64 = 1024
 /// What is left free for the name of each thing that is still to come.
 const CONFLICT_NAME_BYTES: u64 = 160
+/// How large [[ChangeLog.known]] is, and how many bits in it stand for a part.
+const KNOWN_WORDS: u64 = 16384
+const KNOWN_BITS: u64 = 6
 /// How a refusal starts, which is how a job knows it ([[send_commit]]).
 const CONFLICT: str = "edit conflict, nothing was changed: "
 
@@ -37,6 +40,11 @@ struct ChangeLog {
     /// Any part that is not in `last` may have been changed here, or by somebody else than that up to `forgotten_too`.
     forgotten: ChangeAt = ChangeAt { at: 0, by: 0 },
     forgotten_too: u64 = 0,
+    /// A Bloom filter of every part there ever was, so that something new can be told from what is forgotten. It is
+    /// never wrong about what it has. It may take something new for old, which is then refused once.
+    known: Vec<u64> = [],
+    /// `known` has all that was there at `forgotten`, too.
+    filled: bool = false,
     /// The project's files after the last change that is noted.
     files: Option<Hashes> = .None,
     /// A job has the log. This one is only here for its clock.
@@ -60,8 +68,9 @@ struct ProjectState { contents: Contents, revision: u64 }
 @derive(Copy, Eq)
 enum Refuses {
     Nothing,
-    /// Those that change a layer that is there. What an agent's job has made is paid for, so the rest goes through.
-    Layers,
+    /// Those that change a layer or a composition itself, such as the length of its timeline. What an agent's job has
+    /// made is paid for, so the rest goes through.
+    Placed,
     Everything,
 }
 
@@ -113,6 +122,8 @@ fn Chats.take_watch(mut c: Chats, project: str, room: u64, refuses: Refuses) -> 
 /// Puts back what [[Chats.take_watch]] took.
 fn Chats.keep_watch(mut c: Chats, move watch: Watch) {
     let Watch { log, digest, sight, .. } = move watch
+    // What was missed meanwhile is noted on the one that stood in for it.
+    if c.logs.any(|one| one.project == log.project && one.away && one.forgotten.at > 0) { log.forget() }
     for i in 0..c.logs.len() { if c.logs[i].project == log.project { c.logs[i] = move log; break } }
     if digest is .Some(d) && sight is .Some(seen) {
         for k in 0..c.seats.len() { if std.crypto.ct_eq(d, c.seats[k].digest) { c.seats[k].sight = seen; break } }
@@ -132,6 +143,35 @@ fn ChangeLog.forget(mut log: ChangeLog) {
     log.clock += 1
     log.forgotten = ChangeAt { at: log.clock, by: 0 }
     log.last = Map.new()
+    log.filled = false
+}
+
+/// The word and the bit in it of each bit that stands for a part.
+priv fn known_bits(part: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for seed in 0..KNOWN_BITS {
+        let hash = std.hash.xxh64(std.bytes.of_str(part), seed)
+        out.push(((hash >> 6) % KNOWN_WORDS, 1u64 << (hash & 63)))
+    }
+    out
+}
+
+/// Notes that there is or was such a part.
+fn ChangeLog.know(mut log: ChangeLog, part: str) {
+    if log.known.is_empty() { log.known = [0u64 for _ in 0..KNOWN_WORDS] }
+    for (word, bit) in known_bits(part) { log.known[word] = log.known[word] | bit }
+}
+
+priv fn ChangeLog.knows(log: ChangeLog, part: str) -> bool { !log.known.is_empty() && known_bits(part).all(|at| (log.known[at.0] & at.1) != 0) }
+
+priv fn ChangeLog.know_all(mut log: ChangeLog, things: Things) {
+    for key in things.all.keys_view() {
+        let .Some(it) = things.all.get_view(key) else { continue }
+        if it.main != "" { log.know(key) }
+        if !it.beside.is_empty() { log.know("${key}${BESIDE}") }
+        if !it.bound.is_empty() { log.know("${key}${BOUND}") }
+    }
+    log.filled = true
 }
 
 /// Up to when room `room` cannot tell what others changed that is not in `last`.
@@ -153,13 +193,13 @@ fn Watch.record(mut w: Watch, touches: Vec<Touch>, by: u64) {
         if t.kind is .Shifted { continue }
         for (part, touched) in [("", t.main), (BESIDE, t.beside), (BOUND, t.bound)] {
             if !touched { continue }
-            let news = w.news(t.key, part)
-            let own = by != 0 && (news is .Nothing || (news is .Unknown && t.kind is .Added))
+            let own = by != 0 && w.news(t.key, part) is .Nothing
             changes.push(("${t.key}${part}", if own { by } else { 0 }))
         }
     }
     for (part, whose) in changes {
         w.log.clock += 1
+        w.log.know(part)
         w.log.last.insert(part.clone(), ChangeAt { at: w.log.clock, by: whose })
     }
     if w.log.last.len() <= MAX_SEEN_THINGS { return }
@@ -182,11 +222,10 @@ priv fn middle(times: Vec<u64>) -> u64 {
 /// What the log says of a part of a thing to an agent.
 @derive(Copy, Eq)
 enum News {
-    /// Nobody else changed it since the agent last saw it.
+    /// Nobody else changed it since the agent last saw it, or there never was one.
     Nothing,
+    /// Somebody changed or removed it, or may have.
     Changed,
-    /// Somebody may have.
-    Unknown,
 }
 
 fn Watch.news(w: Watch, key: str, part: str) -> News {
@@ -195,7 +234,7 @@ fn Watch.news(w: Watch, key: str, part: str) -> News {
         .Some(change) => if change.by == w.room || w.has_seen(key, part, change.at) { .Nothing } else { .Changed },
         .None => {
             let at = w.log.forgotten_for(w.room)
-            if at == 0 || w.has_seen(key, part, at) { .Nothing } else { .Unknown }
+            if at == 0 || w.has_seen(key, part, at) || !w.log.knows("${key}${part}") { .Nothing } else { .Changed }
         }
     }
 }
@@ -211,19 +250,19 @@ priv fn Watch.has_seen(w: Watch, key: str, part: str, at: u64) -> bool {
     part == "" && parts.len() > 1 && (section == "compositions" || section == "deliverables") && (sight.seen.lookup(inside(section, parts[1])) ?? 0) >= at
 }
 
-/// Whether somebody else changed any part of the thing since the agent last saw it. `things` is what there is now:
-/// where the log does not reach, only what is said beside it can have changed unseen.
-fn Watch.is_stale(w: Watch, key: str, things: Things) -> bool {
-    if !(w.news(key, "") is .Nothing) { return true }
-    let (beside, bound) = (w.news(key, BESIDE), w.news(key, BOUND))
-    if beside is .Changed || bound is .Changed { return true }
-    if beside is .Nothing && bound is .Nothing { return false }
-    let .Some(it) = things.all.get_view(key) else { return false }
-    (beside is .Unknown && !it.beside.is_empty()) || (bound is .Unknown && !it.bound.is_empty())
-}
+/// Whether somebody else changed any part of the thing since the agent last saw it, or removed it.
+fn Watch.is_stale(w: Watch, key: str) -> bool { parts_of(key).any(|part| w.news(key, part) is .Changed) }
 
-/// Whether the log knows that somebody else changed or removed the thing since the agent last saw it.
-priv fn Watch.is_gone(w: Watch, key: str) -> bool { w.news(key, "") is .Changed || w.news(key, BESIDE) is .Changed || w.news(key, BOUND) is .Changed }
+/// The parts that a thing of this kind can have.
+priv fn parts_of(key: str) -> Vec<str> {
+    let named = key_parts(key)
+    if named.is_empty() { return [] }
+    match named[0] {
+        "layer" => ["", BESIDE, BOUND],
+        "composition" | "track" | "clip" | "timed_shape" | "timed_text" => ["", BESIDE],
+        _ => [""],
+    }
+}
 
 // ---- What an agent reads ----
 
@@ -232,16 +271,7 @@ priv fn Watch.is_gone(w: Watch, key: str) -> bool { w.news(key, "") is .Changed 
 priv fn inside(section: str, id: str) -> str { thing_key(["inside", section.clone(), id.clone()]) }
 
 /// Notes that the agent has the thing as it is now, with all that is said of it elsewhere.
-fn Watch.saw(mut w: Watch, key: str) {
-    let named = key_parts(key)
-    if named.is_empty() { return }
-    let parts: Vec<str> = match named[0] {
-        "layer" => ["", BESIDE, BOUND],
-        "composition" | "track" | "clip" | "timed_shape" | "timed_text" => ["", BESIDE],
-        _ => [""],
-    }
-    w.note_seen(["${key}${part}" for part in parts])
-}
+fn Watch.saw(mut w: Watch, key: str) { w.note_seen(["${key}${part}" for part in parts_of(key)]) }
 
 priv fn Watch.note_seen(mut w: Watch, keys: Vec<str>) {
     let .Some(sight) = std.mem.replace(mut w.sight, .None) else { return }
@@ -322,7 +352,7 @@ priv fn section_with(kind: str) -> str {
 
 /// Whether a refusal for the sake of this thing is wanted.
 priv fn Watch.guards(w: Watch, key: str) -> bool {
-    match w.refuses { .Nothing => false, .Layers => key.starts_with("[\"layer\","), .Everything => true }
+    match w.refuses { .Nothing => false, .Placed => key.starts_with("[\"layer\",") || key.starts_with("[\"composition\","), .Everything => true }
 }
 
 /// Refuses a staged change of an agent that touches what the agent has not seen. `goes_back` is for undo, redo and
@@ -331,19 +361,13 @@ fn Watch.check(mut w: Watch, s: Session, staged: zonda.engine.StagedChange, goes
     if w.refuses is .Nothing { return }
     let now = s.contents()
     let next = Contents { project: staged.project(), docs: staged.copy_docs(), transcripts: staged.transcript_docs() }
-    let things = all_things(now)
     let stale: Vec<str> = []
     for t in touched(things_beside(now, next), things_beside(next, now)) {
-        if !w.guards(t.key) { continue }
-        let refused = match t.kind {
-            .Listed => false,
-            // Something new is nobody's, unless it is what others just took away.
-            .Added => w.is_gone(t.key) || (goes_back && w.is_stale(t.key, things)),
-            _ => w.is_stale(t.key, things),
-        }
-        if refused { stale.push(t.key.clone()) }
+        // An order that something came into or left is still the one the agent knows. Something new is nobody's,
+        // unless it is what others took away.
+        if !(t.kind is .Listed) && w.guards(t.key) && w.is_stale(t.key) { stale.push(t.key.clone()) }
     }
-    if !stale.is_empty() { fail w.conflict(things, stale, goes_back) }
+    if !stale.is_empty() { fail w.conflict(all_things(now), stale, goes_back) }
 }
 
 /// What to say instead of `because` when an edit fails only since others added, removed or changed what it is about.
@@ -368,8 +392,8 @@ fn Watch.explain_things(mut w: Watch, s: Session, targets: Vec<str>, around: Vec
     if w.refuses is .Nothing { return because.clone() }
     let things = all_things(s.contents())
     let stale: Vec<str> = []
-    for key in targets { if w.guards(key) && !stale.contains(key) && (w.is_gone(key) || (things.all.contains(key) && w.is_stale(key, things))) { stale.push(key.clone()) } }
-    for key in around { if w.guards(key) && !stale.contains(key) && !things.all.contains(key) && w.is_gone(key) { stale.push(key.clone()) } }
+    for key in targets { if w.guards(key) && !stale.contains(key) && w.is_stale(key) { stale.push(key.clone()) } }
+    for key in around { if w.guards(key) && !stale.contains(key) && !things.all.contains(key) && w.is_stale(key) { stale.push(key.clone()) } }
     if stale.is_empty() { because.clone() } else { w.conflict(things, stale, false) }
 }
 
@@ -540,6 +564,7 @@ fn Watch.opened(mut w: Watch, was: Option<ProjectState>, s: Session) {
         // Nobody had the project open to compare it with.
         w.log.forget()
     }
+    if !w.log.filled { w.log.know_all(all_things(now.contents)) }
     w.before = .Some(move now)
 }
 

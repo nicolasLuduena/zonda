@@ -314,54 +314,43 @@ pub fn Desk.handle_media_relink(
     }
 
     d.open(req.project_dir)?
-    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
-    let before = s.seen.clone()
+    let project = d.open_project()?
     let options = media_import.RelinkOptions { require_checksum_match: req.require_checksum_match }
 
-    let outcomes_res: Result<Vec<media_import.RelinkOutcome>, EditError> = try {
-        if req.candidate_path is .Some(raw_candidate) {
-            let .Some(media_id) = req.media_id else {
-                fail EditError.Refused { status: 400, message: "invalid media request: media_id is required when candidate_path is provided" }
-            }
-            try { zonda.doc.validate_no_traversal_str(raw_candidate)? } catch { e => fail EditError.Doc(e) }
-            if !std.path.is_abs_in(std.path.host_flavor(), raw_candidate) {
-                fail EditError.Refused { status: 400, message: "invalid media request: candidate_path must be an absolute path" }
-            }
-            let .Some(existing) = s.store.project().media.get_cloned(media_id) else {
-                fail EditError.Media(.MediaNotFound { media_id })
-            }
-            let outcome = try {
-                media_import.relink_smart_media(d.project, existing, raw_candidate, options)?
-            } catch {
-                e => fail EditError.Media(e),
-            }
-            [outcome]
-        } else if req.search_dir is .Some(raw_search_dir) {
-            try { zonda.doc.validate_no_traversal_str(raw_search_dir)? } catch { e => fail EditError.Doc(e) }
-            if !std.path.is_abs_in(std.path.host_flavor(), raw_search_dir) {
-                fail EditError.Refused { status: 400, message: "invalid media request: search_dir must be an absolute path" }
-            }
-            try {
-                media_import.relink_missing_media_from_dir(d.project, s.store.project(), raw_search_dir, req.media_id, options)?
-            } catch {
-                e => fail EditError.Media(e),
-            }
-        } else {
-            []
+    let outcomes: Vec<media_import.RelinkOutcome> = if req.candidate_path is .Some(raw_candidate) {
+        let .Some(media_id) = req.media_id else {
+            fail EditError.Refused { status: 400, message: "invalid media request: media_id is required when candidate_path is provided" }
         }
-    }
-    let outcomes = match outcomes_res {
-        .Ok(o) => o,
-        .Err(err) => {
-            d.session = .Some(move s)
-            fail err
+        try { zonda.doc.validate_no_traversal_str(raw_candidate)? } catch { e => fail EditError.Doc(e) }
+        if !std.path.is_abs_in(std.path.host_flavor(), raw_candidate) {
+            fail EditError.Refused { status: 400, message: "invalid media request: candidate_path must be an absolute path" }
         }
+        let .Some(existing) = project.media.get_cloned(media_id) else {
+            fail EditError.Media(.MediaNotFound { media_id })
+        }
+        let outcome = try {
+            media_import.relink_smart_media(d.project, existing, raw_candidate, options)?
+        } catch {
+            e => fail EditError.Media(e),
+        }
+        [outcome]
+    } else if req.search_dir is .Some(raw_search_dir) {
+        try { zonda.doc.validate_no_traversal_str(raw_search_dir)? } catch { e => fail EditError.Doc(e) }
+        if !std.path.is_abs_in(std.path.host_flavor(), raw_search_dir) {
+            fail EditError.Refused { status: 400, message: "invalid media request: search_dir must be an absolute path" }
+        }
+        try {
+            media_import.relink_missing_media_from_dir(d.project, project, raw_search_dir, req.media_id, options)?
+        } catch {
+            e => fail EditError.Media(e),
+        }
+    } else {
+        []
     }
 
     if outcomes.is_empty() {
+        let .Some(s) = d.session else { fail not_open() }
         let rev = s.store.revision()
-        let project = s.store.project()
-        d.session = .Some(move s)
         let missing = missing_media(d.project, project)?
         let json = relink_media_json(d.project, [], missing, rev, rev, .None)?
         return (Reply { status: 200, body: json }, .None)
@@ -376,30 +365,18 @@ pub fn Desk.handle_media_relink(
     for o in outcomes {
         commands.push(zonda.proto.Command.UpdateSmartMedia { media: o.media.clone() })
     }
-    let made: Result<zonda.proto.DocumentDiff, EditError> = try {
+    let made = try {
         let tx = try { zonda.proto.Transaction.new(label, move commands)? } catch { e => fail EditError.Proto(e) }
-        try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail EditError.Engine(move e) }
+        d.commit_media(tx)?
     }
-    if made is .Err(_) {
-        media_import.rollback_relinked_files(outcomes, d.project)
-    }
-    let kept = try s.wrote()
-    match made {
-        .Err(err) => {
-            if kept is .Ok(_) && s.seen == before { d.session = .Some(move s) }
-            fail err
-        }
-        .Ok(diff) => {
-            let project = s.store.project()
-            if kept is .Ok(_) { d.session = .Some(move s) }
-            let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
-            let base_revision = diff.base_revision
-            let revision = diff.revision
-            let (_, change) = Change.of(d.project, diff)?
-            let json = relink_media_json(d.project, outcomes, missing, base_revision, revision, .Some(diff))?
-            (Reply { status: 200, body: json }, .Some(change))
-        }
-    }
+    if made is .Err(_) { media_import.rollback_relinked_files(outcomes, d.project) }
+    let (diff, after) = made?
+    let missing = (try zonda.doc.inspect_missing_media(d.project, after)).ok() ?? []
+    let base_revision = diff.base_revision
+    let revision = diff.revision
+    let (_, change) = Change.of(d.project, diff)?
+    let json = relink_media_json(d.project, outcomes, missing, base_revision, revision, .Some(diff))?
+    (Reply { status: 200, body: json }, .Some(change))
 }
 
 /// `POST /v1/projects/media/consolidate`.

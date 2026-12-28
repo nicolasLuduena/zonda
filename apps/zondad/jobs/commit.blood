@@ -154,15 +154,23 @@ fn send_commit(job: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<Pro
     let now = zonda.secrets.now_rfc3339()
     let refused: Option<(str, JobError)> = .None
     let tries: u64 = 0
-    // An agent's job that was to change a layer still brings its asset when others changed that layer meanwhile.
+    // An agent's job that was to go into a layer or a timeline still brings its asset when others changed that meanwhile.
     let set_aside = job.set_aside()
     let spec = job.clone()
     loop {
         // Where the asset goes depends on the project, which others may edit until the change is made.
         let project = load_job_project(spec.project_dir)?
         let read = provenance_of(project)?
-        if set_aside is .Some(alone) && (!spec.may_replace(project) || (try use_media(spec, project, media, video, secrets)) is .Err(_)) { spec = alone.clone() }
-        let placing = use_media(spec, project, media, video, secrets)?
+        if set_aside is .Some(alone) && !spec.may_replace(project) { spec = alone.clone() }
+        let placed = try use_media(spec, project, media, video, secrets)
+        let placing = match move placed {
+            .Ok(it) => it,
+            .Err(e) => {
+                let .Some(alone) = set_aside else { fail e }
+                spec = alone.clone()
+                use_media(spec, project, media, video, secrets)?
+            }
+        }
         let body = commit_body(spec, media, read, placing, secrets, now)?
         // The same change on the same project would only be refused again.
         if refused is .Some((before, e)) && (body == before || tries == MAX_COMMIT_TRIES) { fail e }
@@ -196,9 +204,9 @@ enum Posted {
 }
 
 /// Has the transaction in `body` carried out for the user, or for the agent with the token `agent`,
-/// so that the change is part of its turn in the chat, and is refused when it would change a layer that
-/// others changed since the agent last saw it. When that chat is over, the change is still made: the job
-/// was allowed when it started.
+/// so that the change is part of its turn in the chat, and is refused when it would change a layer or a
+/// timeline that others changed since the agent last saw it. When that chat is over, the change is still made
+/// if that is as it was when the job started.
 fn post_change(body: str, agent: str, own: OwnDoor) -> Posted needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let sent = try own.post("/v1/projects/tx", body, COMMIT_MS, agent)
     match move sent {
@@ -305,15 +313,21 @@ fn commit_body(spec: MediaJobSpec, media: zonda.doc.SmartMedia, record: zonda.to
     })
     let commands: Vec<zonda.proto.Command> = [.AddSmartMedia { media: media.clone() }, record_command(added)?]
     for command in placing.commands { commands.push(command.clone()) }
-    tx_body(spec.project_dir, placing.label, commands)?
+    // What is only added changes nothing that others could have changed.
+    let changes = placing.commands.any(|c| c is .UpdateLayer { .. } || c is .UpdateTimeline { .. })
+    tx_body(spec.project_dir, placing.label, commands, if changes && spec.agent != "" { spec.target.clone() } else { .None })?
 }
 
-fn tx_body(project_dir: str, label: str, move commands: Vec<zonda.proto.Command>) -> str fails { JobError } {
+fn tx_body(project_dir: str, label: str, move commands: Vec<zonda.proto.Command>, target: Option<JobTarget> = .None) -> str fails { JobError } {
     try {
         let tx = zonda.proto.Transaction.new(label, move commands)?
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("project_dir", project_dir)
+        if target is .Some(it) {
+            w.field_str(JOB_TARGET, it.key)
+            w.field_str(JOB_TARGET_SHA256, it.sha256)
+        }
         w.key("transaction")
         w.begin_object()
         w.field_str("label", tx.label)
