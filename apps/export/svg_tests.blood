@@ -1,7 +1,18 @@
-/// An SVG shown at ten times its size: as sharp in PNG and MP4 as `render-frame` draws it.
+/// An SVG shown at ten times its size: as sharp in PNG and MP4 as the preview and `render-frame`
+/// draw it.
 namespace export
 
-test "an SVG at ten times its size is sharp in a PNG and an MP4, as render-frame draws it" {
+const LOGO: str = "<svg viewBox=\"0 0 16 8\"><path d=\"M0 0h8v8H0z\" fill=\"#c02020\"/><path d=\"M8 0h8v6H8z\" fill=\"#2020c0\" opacity=\".5\"/></svg>"
+
+priv fn add_logo(mut project: zonda.doc.Project, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+    std.sys.write_text(std.path.join(dir, "assets/logo.svg"), LOGO)?
+    project.media.insert("logo", zonda.doc.SmartMedia {
+        id: "logo", kind: .Image, storage: .CopiedAsset, asset_path: "assets/logo.svg", sha256: zonda.doc.sha256_bytes(LOGO), size_bytes: LOGO.len(), width: 16, height: 8, duration: .None
+    })
+}
+
+test "an SVG at ten times its size is sharp in an MP4, as render-frame draws it" {
     provide {
         NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi
         render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
@@ -10,12 +21,7 @@ test "an SVG at ten times its size is sharp in a PNG and an MP4, as render-frame
         let dir = std.r#test.TempDir.with_prefix("x0_svg")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Logo")?
-        let logo = "<svg viewBox=\"0 0 16 8\"><path d=\"M0 0h8v8H0z\" fill=\"#c02020\"/><path d=\"M8 0h8v6H8z\" fill=\"#2020c0\" opacity=\".5\"/></svg>"
-        std.sys.Fs.make_dir_all(std.path.join(canon, "assets"))?
-        std.sys.write_text(std.path.join(canon, "assets/logo.svg"), logo)?
-        proj.media.insert("logo", zonda.doc.SmartMedia {
-            id: "logo", kind: .Image, storage: .CopiedAsset, asset_path: "assets/logo.svg", sha256: zonda.doc.sha256_bytes(logo), size_bytes: logo.len(), width: 16, height: 8, duration: .None
-        })
+        add_logo(mut proj, canon)?
         let second = zonda.time.Ticks.from_seconds(1)?
         proj.compositions.insert("film", zonda.doc.Composition { id: "film", name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
             width: 192, height: 128, background: zonda.doc.ColorRgba.from_u8(240, 240, 240, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: second
@@ -41,10 +47,72 @@ test "an SVG at ten times its size is sharp in a PNG and an MP4, as render-frame
             let got = frames.decode_frame_at(done.encode_report.output_path, zonda.time.ZERO)?
             let film = render.RgbaImageBuffer.new(got.width, got.height, got.to_rgba8()?)?
             if times == 1 { assert render.compare_rgba_images(want.image, film)?.psnr_db >= 32.0 }
+            // What the player shows of it is what the encoder was given, and what `render-frame` draws.
+            let shown = previewed(mut gpu, canon, proj, film.width, film.height)?
+            if times == 1 { assert render.compare_rgba_images(shown, want.image)?.max_channel_delta <= 2 }
+            assert render.compare_rgba_images(shown, film)?.psnr_db >= 32.0
             // A blurred edge would be ten pixels wide, or twenty.
             assert close_to(film, 94 * times, 32 * times, red, 24) && close_to(film, 97 * times, 32 * times, [136u8, 136, 216, 255], 24) && close_to(film, 13 * times, 64 * times, grey, 24)
         }
-        assert std.sys.Fs.read_text(std.path.join(canon, "assets/logo.svg"))? == logo
+        assert std.sys.Fs.read_text(std.path.join(canon, "assets/logo.svg"))? == LOGO
+    }
+}
+
+/// The first frame of the film as the window draws it: with a renderer that lives on, into a texture for the screen.
+priv fn previewed(mut gpu: render.OffscreenGpu, dir: str, project: zonda.doc.Project, width: u32, height: u32) -> render.RgbaImageBuffer
+    needs { render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { render.RenderError, zonda.doc.DocError } {
+    let seen = zonda.doc.ValidatedProject.check(project)?.eval_with_policy("film", zonda.time.ZERO, .Built_in)?.frame
+    drawn_live(mut gpu, dir, render.EvaluatedFrame.from_doc(seen), width, height)?
+}
+
+priv fn drawn_live(mut gpu: render.OffscreenGpu, dir: str, frame: render.EvaluatedFrame, width: u32, height: u32) -> render.RgbaImageBuffer
+    needs { render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { render.RenderError } {
+    let r = render.SceneRenderer.new()
+    let _ = r.ensure_device(gpu.device_key(), gpu.device())
+    let target = r.create_render_target(gpu.queue(), width, height, render.FORMAT_BGRA8_UNORM)?
+    r.render_frame_to_target(gpu.queue(), target, dir, frame, render.ViewportDrawParams.full_target(width, height, render.FORMAT_BGRA8_UNORM, true), .None)?
+    let pixels = gpu.readback_texture_bgra8_premul(target.texture, width, height)?
+    for i in 0..pixels.len() / 4 { let blue = pixels[i * 4]; pixels[i * 4] = pixels[i * 4 + 2]; pixels[i * 4 + 2] = blue }
+    target.close()
+    r.release_gpu()
+    render.RgbaImageBuffer.new(width, height, move pixels)?
+}
+
+test "an SVG at ten times its size is sharp in an exported PNG, which is what the canvas shows" {
+    provide {
+        NoopExportControl(), render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("x0_svg_png")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "Logo")?
+        add_logo(mut proj, canon)?
+        proj.compositions.insert("page", zonda.doc.Composition { id: "page", name: "Page", body: .Static { pages: [zonda.doc.Page {
+            id: "p", name: "P", width: 192, height: 128, background: zonda.doc.ColorRgba.from_u8(240, 240, 240, 255), layers: [zonda.doc.Layer {
+                id: "l", name: "L", visible: true, opacity: 1.0f32, content: .Image { media_id: "logo" }
+                transform: zonda.doc.Transform2D { x: 96.0f32, y: 64.0f32, scale_x: 10.0f32, scale_y: 10.0f32, rotation_deg: 0.0f32 }
+            }]
+        }] } })
+        // The second output is three times as large as the page.
+        for times in [1u32, 3] { proj.deliverables.insert("d$times", zonda.doc.Deliverable { id: "d$times", name: "D", composition_id: "page", format: .Png, width: 192 * times, height: 128 * times }) }
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        for times in [1u32, 3] {
+            let .Completed(done) = run_static_export(mut gpu, StaticExportRequest { project_dir: canon.clone(), project: proj.clone(), deliverable_id: .Some("d$times"), format: .Png })? else { assert false; return }
+            assert done.output_paths.len() == 1
+            let got = zonda.picture.decode_image_bytes_bounded(std.sys.Fs.read(done.output_paths[0])?)?
+            let png = render.RgbaImageBuffer.new(got.width, got.height, got.pixels.clone())?
+            assert png.width == 192 * times && png.height == 128 * times
+            // The colors meet without anything between them: red and blue at 96, red and the page at 16 and 104.
+            let (red, grey, blue): ([u8; 4], [u8; 4], [u8; 4]) = ([192u8, 32, 32, 255], [240u8, 240, 240, 255], [136u8, 136, 216, 255])
+            for (x, y, color) in [(96 * times - 1, 64 * times, red), (96 * times, 64 * times, blue), (16 * times, 64 * times, red), (16 * times - 1, 64 * times, grey), (95 * times, 104 * times - 1, red), (95 * times, 104 * times, grey)] {
+                assert close_to(png, x, y, color, 1)
+            }
+            let scene = zonda.doc.eval_deliverable_page_with_policy(proj, "d$times", 0, .Built_in)?
+            let shown = drawn_live(mut gpu, canon, render.EvaluatedFrame.from_scene(render.EvaluatedScene.from_doc(scene)), png.width, png.height)?
+            assert render.compare_rgba_images(shown, png)?.max_channel_delta <= 2
+        }
     }
 }
 
