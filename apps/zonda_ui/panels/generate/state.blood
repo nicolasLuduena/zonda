@@ -695,12 +695,24 @@ pub fn is_matte_segment_job_active(in_flight: bool, jobs: zonda_ui.panels.provid
 
 // --- What a drawer started ---
 
+/// The jobs that were there before a request: those of its kind, and when the newest of any kind was made. Without
+/// a list from the daemon there is no saying when, and a job that has ended may be an old one.
+@derive(Show)
+pub struct GenBefore { pub known: Vec<str> = [], pub newest: Option<str> = .None }
+
+/// Whether this job can be the one that a request started.
+priv fn GenBefore.may_start(b: GenBefore, job: zonda_ui.panels.providers.MediaJobRecord) -> bool {
+    if b.known.any(|id| id == job.job_id) { return false }
+    if !job.state.is_terminal() { return true }
+    if b.newest is .Some(at) { job.created_at >= at } else { false }
+}
+
 /// A request to start a job. Once it is in doubt, nobody knows whether the daemon started one.
 @derive(Show)
 priv struct GenAsk {
+    id: u64
     dir: str
-    /// The jobs of this kind that were there before it.
-    known: Vec<str>
+    before: GenBefore
     /// In doubt since this many lists of jobs were asked for.
     in_doubt: Option<u64> = .None
 }
@@ -717,16 +729,26 @@ pub struct GenRun {
     started: Vec<GenJob> = []
     /// Why the last start failed, by project, while nobody has read it.
     faults: Vec<(str, str)> = []
+    /// How many requests there were. Each has its number, for a late answer to one says nothing of the next.
+    count: u64 = 0
 }
 
-pub fn GenRun.ask(mut r: GenRun, dir: str, move known: Vec<str>) { r.asks.push(GenAsk { dir: dir.clone(), known: move known }) }
+/// Says the number of the request.
+pub fn GenRun.ask(mut r: GenRun, dir: str, move before: GenBefore) -> u64 {
+    r.count += 1
+    r.asks.push(GenAsk { id: r.count, dir: dir.clone(), before: move before })
+    r.count
+}
+
+/// Whether this request still waits for its answer.
+pub fn GenRun.waits_for(r: GenRun, id: u64) -> bool { r.asks.any(|a| a.id == id) }
 
 /// The request came to nothing.
-pub fn GenRun.failed(mut r: GenRun, dir: str) { r.asks.retain(|a| a.dir != dir) }
+pub fn GenRun.failed(mut r: GenRun, id: u64) { r.asks.retain(|a| a.id != id) }
 
 /// The next list of jobs has to say what became of the request.
-pub fn GenRun.doubt(mut r: GenRun, dir: str, lists: u64) {
-    for i in 0u64..r.asks.len() { if r.asks[i].dir == dir { r.asks[i].in_doubt = .Some(lists) } }
+pub fn GenRun.doubt(mut r: GenRun, id: u64, lists: u64) {
+    for i in 0u64..r.asks.len() { if r.asks[i].id == id { r.asks[i].in_doubt = .Some(lists) } }
 }
 
 pub fn GenRun.doubt_all(mut r: GenRun, lists: u64) {
@@ -735,10 +757,11 @@ pub fn GenRun.doubt_all(mut r: GenRun, lists: u64) {
 
 pub fn GenRun.is_in_doubt(r: GenRun, dir: str) -> bool { r.asks.any(|a| a.dir == dir && a.in_doubt is .Some(_)) }
 
-/// The request started this job.
+/// The request started this job, whatever was said of it before.
 pub fn GenRun.follow(mut r: GenRun, job: zonda_ui.panels.providers.MediaJobRecord, lists: u64) {
     let dir = job.project_dir.clone()
-    r.failed(dir)
+    r.asks.retain(|a| a.dir != dir)
+    r.faults.retain(|one| one.0 != dir)
     r.started.retain(|one| one.job.project_dir != dir)
     r.started.push(GenJob { job: job.clone(), since: lists })
 }
@@ -754,7 +777,7 @@ pub fn GenRun.hear(mut r: GenRun, job: zonda_ui.panels.providers.MediaJobRecord)
 }
 
 /// Takes the daemon's list number `n` of the jobs in the open project. A job that isn't in it is gone, and a request in
-/// doubt started the newest one of its kind that runs and wasn't there before, or none. A list that was asked for
+/// doubt started the newest one of its kind that wasn't there before, one that runs if there is any, or none. A list that was asked for
 /// before the job was started, or before the doubt, can say neither.
 pub fn GenRun.settle(mut r: GenRun, jobs: Vec<zonda_ui.panels.providers.MediaJobRecord>, kind: str, n: u64, desk: zonda_ui.Desk) {
     for job in jobs { let _ = r.hear(job) }
@@ -766,8 +789,11 @@ pub fn GenRun.settle(mut r: GenRun, jobs: Vec<zonda_ui.panels.providers.MediaJob
         if !desk.is_open(a.dir) || n <= since { continue }
         is_settled = true
         for job in jobs {
-            if job.tool_kind != kind || job.state.is_terminal() || a.known.any(|id| id == job.job_id) { continue }
-            if found is .Some(best) && best.created_at >= job.created_at { continue }
+            if job.tool_kind != kind || !a.before.may_start(job) { continue }
+            if found is .Some(best) {
+                let (was_running, runs) = (!best.state.is_terminal(), !job.state.is_terminal())
+                if was_running && !runs || was_running == runs && best.created_at >= job.created_at { continue }
+            }
             found = .Some(job.clone())
         }
     }

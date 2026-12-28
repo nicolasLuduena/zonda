@@ -17,6 +17,8 @@ pub struct State {
     jobs_list_in_flight: bool = false
     /// How many lists of jobs were asked for. The tag of each ends with its number.
     lists: u64 = 0
+    /// Whether `jobs` began with a list from the daemon.
+    has_list: bool = false
     /// FIFO queue of expected project directories for in-flight `GET /v1/plugins` refreshes,
     /// matching `ShellState::media_tools_pending_projects` in `crates/zonda-ui/src/shell.rs`.
     media_tools_pending_projects: Vec<Option<str>> = []
@@ -128,7 +130,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 s.image_gen.open()
                 if desk.is_connected() {
                     request_media_tools_refresh(mut s, desk, mut out)
-                    if s.image_run.is_busy(desk) && !s.jobs_list_in_flight { request_media_jobs(mut s, desk, mut out) }
+                    if (s.image_run.is_busy(desk) || !s.has_list) && !s.jobs_list_in_flight && desk.mirror is .Some(_) { request_media_jobs(mut s, desk, mut out) }
                 }
             } else if now == .Some(.VideoGen) && was != .Some(.VideoGen) {
                 match resolve_video_gen_timed_deliverable(desk) {
@@ -194,7 +196,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Answer { tag, result } => handle_answer(mut s, tag, result, desk, mut out)
-        .Refused { tag, project_dir } => handle_refused(mut s, tag, project_dir)
+        .Refused { tag, .. } => handle_refused(mut s, tag)
         _ => {}
     }
 }
@@ -207,6 +209,7 @@ priv fn reset_for_project_switch(mut s: State) {
     s.video_track_input = ""
     s.jobs.clear_for_project_switch()
     s.jobs_list_in_flight = false
+    s.has_list = false
 }
 
 /// Keeps what is new about a job, and says it in the drawer that started it.
@@ -225,22 +228,23 @@ priv fn take_jobs(mut s: State, move jobs: Vec<zonda_ui.panels.providers.MediaJo
         for i in 0u64..jobs.len() { if jobs[i].job_id == job.job_id { jobs[i] = job.clone() } }
     }
     s.jobs.replace_jobs(move jobs)
+    s.has_list = true
     tell_image_run(mut s, desk)
     tell_video_run(mut s, desk)
 }
 
 priv fn tell_image_run(mut s: State, desk: zonda_ui.Desk) {
-    let .Some(job) = s.image_run.job(desk) else { return }
+    let .Some(job) = s.image_run.job(desk) else { s.image_gen.set_status_message(.None); return }
     let (says, fault) = run_words(.Image, job, desk)
     s.image_gen.set_status_message(move says)
-    if job.state.is_terminal() { s.image_gen.set_error_message(move fault) }
+    s.image_gen.set_error_message(move fault)
 }
 
 priv fn tell_video_run(mut s: State, desk: zonda_ui.Desk) {
-    let .Some(job) = s.video_run.job(desk) else { return }
+    let .Some(job) = s.video_run.job(desk) else { s.video_gen.set_status_message(.None); return }
     let (says, fault) = run_words(.Video, job, desk)
     s.video_gen.set_status_message(move says)
-    if job.state.is_terminal() { s.video_gen.set_error_message(move fault) }
+    s.video_gen.set_error_message(move fault)
 }
 
 @derive(Copy)
@@ -270,8 +274,25 @@ priv fn run_words(drawer: Drawer, job: zonda_ui.panels.providers.MediaJobRecord,
     }
 }
 
-/// The tag of a request to start a job says for which project it is, so that its answer can't be taken for another's.
-priv fn start_tag(tag: str, dir: str) -> str { "$tag:$dir" }
+/// The tag of a request to start a job says which one it is and for which project, so that its answer can't be taken
+/// for another's.
+priv fn start_tag(tag: str, id: u64, dir: str) -> str { "$tag:$id:$dir" }
+
+/// The request that an answer with this tag is for: its number and its project.
+priv fn started_by(whole: str, tag: str) -> Option<(u64, str)> {
+    let .Some(rest) = tag_rest(whole, tag) else { return .None }
+    let at = try rest.find(":")
+    let .Ok(i) = at else { return .Some((0, "")) }
+    .Some((std.text.parse_u64(rest[..i]) ?? 0, "${rest[i + 1..]}"))
+}
+
+/// What a request is compared with, should nobody say what became of it.
+priv fn jobs_before(s: State, kind: str) -> GenBefore {
+    let jobs = s.jobs.jobs()
+    let newest = ""
+    for j in jobs { if j.created_at > newest { newest = j.created_at.clone() } }
+    GenBefore { known: [j.job_id.clone() for j in jobs if j.tool_kind == kind], newest: if s.has_list { .Some(move newest) } else { .None } }
+}
 
 /// What stands behind `tag` in the tag of an answer.
 priv fn tag_rest(whole: str, tag: str) -> Option<str> {
@@ -279,20 +300,22 @@ priv fn tag_rest(whole: str, tag: str) -> Option<str> {
     if whole.starts_with("$tag:") { .Some("${whole[tag.len() + 1..]}") } else { .None }
 }
 
-/// Takes the answer to a request to start a job in `dir`. Says why there is none to follow.
-priv fn start_answered(mut run: GenRun, dir: str, result: Result<str, str>, lists: u64) -> Option<str> {
+/// Takes the answer to request `id` to start a job in `dir`. Says why there is none to follow.
+priv fn start_answered(mut run: GenRun, id: u64, dir: str, result: Result<str, str>, lists: u64) -> Option<str> {
+    // It was given up, and what was asked for since has its own answer.
+    if !run.waits_for(id) { return .None }
     match result {
         .Ok(body) => match try decode_media_job_envelope(body) {
             .Ok((resp_dir, job)) => {
                 if resp_dir == dir && job.project_dir == dir { run.follow(job, lists); return .None }
-                run.doubt(dir, lists)
+                run.doubt(id, lists)
                 .Some(bad_field("project_dir", "is of another project").message())
             }
-            .Err(err) => { run.doubt(dir, lists); .Some(err.message()) }
+            .Err(err) => { run.doubt(id, lists); .Some(err.message()) }
         }
         .Err(reason) => {
             // Without an answer from the daemon the job may run all the same.
-            if zonda.client.is_connection_trouble(reason) { run.doubt(dir, lists) } else { run.failed(dir) }
+            if zonda.client.is_connection_trouble(reason) { run.doubt(id, lists) } else { run.failed(id) }
             .Some(reason.clone())
         }
     }
@@ -343,8 +366,8 @@ priv fn trigger_start_image_gen(mut s: State, desk: zonda_ui.Desk, mut out: zond
             let built = try image_gen_start_body(dir, req, desk.launch.config_dir)
             match move built {
                 .Ok(body) => {
-                    s.image_run.ask(dir, [j.job_id.clone() for j in s.jobs.jobs() if j.tool_kind == "image_gen"])
-                    out.call_project_edit(desk, start_tag(TAG_START_IMAGE_GEN, dir), "/v1/media-jobs/image-gen", .Some(move body))
+                    let id = s.image_run.ask(dir, jobs_before(s, "image_gen"))
+                    out.call_project_edit(desk, start_tag(TAG_START_IMAGE_GEN, id, dir), "/v1/media-jobs/image-gen", .Some(move body))
                 }
                 .Err(err) => {
                     let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
@@ -380,8 +403,8 @@ priv fn trigger_start_video_gen(mut s: State, desk: zonda_ui.Desk, mut out: zond
             let built = try video_gen_start_body(dir, req, desk.launch.config_dir)
             match move built {
                 .Ok(body) => {
-                    s.video_run.ask(dir, [j.job_id.clone() for j in s.jobs.jobs() if j.tool_kind == "video_gen"])
-                    out.call_project_edit(desk, start_tag(TAG_START_VIDEO_GEN, dir), "/v1/media-jobs/video-gen", .Some(move body))
+                    let id = s.video_run.ask(dir, jobs_before(s, "video_gen"))
+                    out.call_project_edit(desk, start_tag(TAG_START_VIDEO_GEN, id, dir), "/v1/media-jobs/video-gen", .Some(move body))
                 }
                 .Err(err) => {
                     let msg = desk.say_about("media-jobs-action-failed", "reason", err.message())
@@ -417,15 +440,15 @@ priv fn trigger_cancel_job(mut s: State, job_id: str, desk: zonda_ui.Desk, mut o
     }
 }
 
-priv fn handle_refused(mut s: State, tag: str, project_dir: str) {
+priv fn handle_refused(mut s: State, tag: str) {
     if tag == TAG_LIST_TOOLS {
         let _ = s.media_tools_pending_projects.try_remove(0u64)
     } else if tag_rest(tag, TAG_LIST_JOBS) is .Some(_) {
         s.jobs_list_in_flight = false
-    } else if tag_rest(tag, TAG_START_IMAGE_GEN) is .Some(_) {
-        s.image_run.failed(project_dir)
-    } else if tag_rest(tag, TAG_START_VIDEO_GEN) is .Some(_) {
-        s.video_run.failed(project_dir)
+    } else if started_by(tag, TAG_START_IMAGE_GEN) is .Some((id, _)) {
+        s.image_run.failed(id)
+    } else if started_by(tag, TAG_START_VIDEO_GEN) is .Some((id, _)) {
+        s.video_run.failed(id)
     }
 }
 
@@ -473,10 +496,10 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
         return
     }
 
-    if tag_rest(tag, TAG_START_IMAGE_GEN) is .Some(dir) {
-        let fault = start_answered(mut s.image_run, dir, result, s.lists)
+    if started_by(tag, TAG_START_IMAGE_GEN) is .Some((id, dir)) {
+        let fault = start_answered(mut s.image_run, id, dir, result, s.lists)
         if fault is .Some(reason) {
-            if desk.is_open(dir) && desk.overlay == .Some(.ImageGen) { show_image_gen_error(mut s, desk, reason) } else if dir != "" { s.image_run.keep_fault(dir, reason) }
+            if desk.is_open(dir) && desk.overlay == .Some(.ImageGen) { show_image_gen_error(mut s, desk, reason) } else { s.image_run.keep_fault(dir, reason) }
             if desk.is_open(dir) && desk.is_connected() && s.image_run.is_in_doubt(dir) { request_media_jobs(mut s, desk, mut out) }
         } else if desk.is_open(dir) && s.image_run.job(desk) is .Some(job) {
             s.image_gen.set_error_message(.None)
@@ -487,10 +510,10 @@ priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zo
         return
     }
 
-    if tag_rest(tag, TAG_START_VIDEO_GEN) is .Some(dir) {
-        let fault = start_answered(mut s.video_run, dir, result, s.lists)
+    if started_by(tag, TAG_START_VIDEO_GEN) is .Some((id, dir)) {
+        let fault = start_answered(mut s.video_run, id, dir, result, s.lists)
         if fault is .Some(reason) {
-            if desk.is_open(dir) && desk.overlay == .Some(.VideoGen) { show_video_gen_error(mut s, desk, reason) } else if dir != "" { s.video_run.keep_fault(dir, reason) }
+            if desk.is_open(dir) && desk.overlay == .Some(.VideoGen) { show_video_gen_error(mut s, desk, reason) } else { s.video_run.keep_fault(dir, reason) }
             if desk.is_open(dir) && desk.is_connected() && s.video_run.is_in_doubt(dir) { request_media_jobs(mut s, desk, mut out) }
         } else if desk.is_open(dir) && s.video_run.job(desk) is .Some(job) {
             s.video_gen.set_error_message(.None)
