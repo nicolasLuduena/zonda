@@ -146,3 +146,37 @@ test "a frame draws with as many custom shaders as may be installed, and all bui
         rm_tree(dir)
     }
 }
+
+test "a forged digest cannot reuse a cached installed module and cache size stays within cap" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = is_stage("installed-forged")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let good_wgsl = is_filter("vec4<f32>(px.b, px.r, px.g, px.a)")
+        let good_sha = sha256_str(good_wgsl)
+        let good_pass = is_pass("swap", .Filter, good_wgsl)
+        // Warm cache with genuine shader.
+        let green = gpu.render_frame_rgba(mut renderer, dir, is_filtered([clone_shader_pass(good_pass)]))?
+        assert px_at(green, 16, 16) == [40u8, 200u8, 40u8, 255u8]
+        // Forge a pass reusing the cached shader's digest with tampered WGSL.
+        let forged = EvaluatedShaderPass {
+            binding_id: "forged-b", shader_id: "forged", kind: .Filter,
+            source: .Installed { wgsl: is_filter("vec4<f32>(0.0, 0.0, 0.0, 1.0)"), sha256: good_sha.clone() },
+            uniform_params: zero_effect_params(),
+        }
+        assert (try resolve_shader_pass(clone_shader_pass(forged))) is .Err(.ShaderHashMismatch { .. })
+        let plain = gpu.render_frame_rgba(mut renderer, dir, is_frame([.Image(is_image("red", 16.0)), .Image(is_image("green", 48.0))]))?
+        assert gpu.render_frame_rgba(mut renderer, dir, is_filtered([move forged]))?.pixels == plain.pixels
+        assert renderer.effect_faults().len() == 1 && renderer.effect_faults()[0].reason.contains("SHA-256 mismatch")
+        // Cycling beyond MAX_CACHED_RUNTIME_MODULES across frames never leaks past the cap.
+        for n in 0u64..(MAX_CACHED_RUNTIME_MODULES + 8u64) {
+            let p = is_pass("c$n", .Filter, is_filter("vec4<f32>(px.b, px.r, px.g, px.a) + vec4<f32>(${n}.0 * 0.0)"))
+            let _ = gpu.render_frame_rgba(mut renderer, dir, is_filtered([move p]))?
+            assert renderer.effects_slot.runtime_modules.len() <= MAX_CACHED_RUNTIME_MODULES
+            assert renderer.effects_slot.runtime_pipelines.len() <= MAX_CACHED_RUNTIME_PIPELINES
+        }
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}

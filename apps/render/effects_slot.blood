@@ -31,6 +31,9 @@ struct PreparedFilteredDraw {
     final_params: [[f32; 4]; 4]
     /// The bind group of the color table of `cube-lut`, or 0. The cache owns it.
     final_lut: u64
+    final_installed: bool = false
+    final_binding_id: str = ""
+    final_shader_id: str = ""
     intermediate: Option<IntermediateTarget>
     source_width: u32
     source_height: u32
@@ -49,6 +52,9 @@ struct PreparedTransitionDraw {
     shader_hash: str
     uniform_params: [[f32; 4]; 4]
     progress: f32
+    installed: bool = false
+    binding_id: str = ""
+    shader_id: str = ""
     from_tex: u64
     from_view: u64
     to_tex: u64
@@ -362,7 +368,7 @@ priv fn compile_runtime_module_checked(
     let module = Wgpu.shader(device, ShaderModuleDesc { next: scratch.put(ShaderSourceWgsl { code }) })
     scratch.reset()
 
-    let check_res = try pop_two_error_scopes(device, mut scratch, "runtime shader module")
+    let check_res = try pop_two_error_scopes(device, "runtime shader module")
     if check_res is .Err(err) {
         if module != 0u64 { Wgpu.drop_shader(module) }
         fail err
@@ -399,7 +405,7 @@ priv fn compile_runtime_pipeline_checked(
     })
     scratch.reset()
 
-    let check_res = try pop_two_error_scopes(device, mut scratch, "runtime render pipeline")
+    let check_res = try pop_two_error_scopes(device, "runtime render pipeline")
     if check_res is .Err(err) {
         if pipeline != 0u64 { Wgpu.drop_pipeline(pipeline) }
         fail err
@@ -1092,6 +1098,7 @@ struct NeededPipeSpec {
     hash: str
     kind: ShaderKind
     format: u32
+    installed: bool = false
 }
 
 struct ResolvedFilteredEntry {
@@ -1147,6 +1154,8 @@ pub fn EffectsSlotState.prepare_frame_effects(
     let luts: Set<str> = Set.new()
     let needed_prepass_pipes: Map<str, NeededPipeSpec> = Map.new()
     let needed_prepass_pipe_keys: Map<str, bool> = Map.new()
+    let vetted_modules: Map<str, bool> = Map.new()
+    let vetted_pipelines: Map<str, bool> = Map.new()
 
     let prepass_vertex_slots: u32 = 0u32
     let prepass_effect_slots: u32 = 0u32
@@ -1158,7 +1167,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
         match layer {
             .Filtered(fl) => {
                 let (src, filters) = resolve_filtered_layer_data(fl)?
-                for f in mut filters { s.vet_installed(mut gpu, queue, mut f)? }
+                for f in mut filters { s.vet_installed(mut gpu, queue, mut f, mut vetted_modules, mut vetted_pipelines)? }
                 if filters.is_empty() {
                     fail RenderError.InvalidShaderSyntax { message: "filtered layer must declare at least one filter pass" }
                 }
@@ -1205,9 +1214,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
             },
             .Transition(tr) => {
                 let (from_in, to_in, shader, progress) = resolve_transition_layer_data(tr)?
-                s.vet_installed(mut gpu, queue, mut shader)?
-                for f in mut from_in.filters { s.vet_installed(mut gpu, queue, mut f)? }
-                for f in mut to_in.filters { s.vet_installed(mut gpu, queue, mut f)? }
+                s.vet_installed(mut gpu, queue, mut shader, mut vetted_modules, mut vetted_pipelines)?
+                for f in mut from_in.filters { s.vet_installed(mut gpu, queue, mut f, mut vetted_modules, mut vetted_pipelines)? }
+                for f in mut to_in.filters { s.vet_installed(mut gpu, queue, mut f, mut vetted_modules, mut vetted_pipelines)? }
                 s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(from_in.source), flags)?
                 s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(to_in.source), flags)?
 
@@ -1283,8 +1292,12 @@ pub fn EffectsSlotState.prepare_frame_effects(
         while fi_idx < filtered_entries.len() {
             let entry = filtered_entries[fi_idx]
             let last_idx = entry.filters.len() - 1u64
-            let final_params = entry.filters[last_idx].uniform_params
+            let final_pass = entry.filters[last_idx]
+            let final_params = final_pass.uniform_params
             let final_hash = entry.hashes[last_idx].clone()
+            let final_installed = final_pass.source is .Installed { .. }
+            let final_binding_id = final_pass.binding_id.clone()
+            let final_shader_id = final_pass.shader_id.clone()
             let entry_luts = s.lut_bind_groups(project_dir, entry.filters, entry.hashes)?
             let final_lut = entry_luts[last_idx]
 
@@ -1297,6 +1310,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
                         final_shader_hash: move final_hash,
                         final_params,
                         final_lut,
+                        final_installed,
+                        final_binding_id: move final_binding_id,
+                        final_shader_id: move final_shader_id,
                         intermediate: .None,
                         source_width: img.source_width,
                         source_height: img.source_height,
@@ -1356,6 +1372,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 final_shader_hash: move final_hash,
                 final_params,
                 final_lut,
+                final_installed,
+                final_binding_id: move final_binding_id,
+                final_shader_id: move final_shader_id,
                 intermediate: .Some(move cur),
                 source_width: src_w,
                 source_height: src_h,
@@ -1407,6 +1426,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 shader_hash: tr.tr_hash.clone(),
                 uniform_params: tr.shader.uniform_params,
                 progress: tr.progress,
+                installed: tr.shader.source is .Installed { .. },
+                binding_id: tr.shader.binding_id.clone(),
+                shader_id: tr.shader.shader_id.clone(),
                 from_tex: from_t.texture,
                 from_view: from_t.view,
                 to_tex: to_t.texture,
@@ -1464,7 +1486,7 @@ pub fn EffectsSlotState.prepare_pass_effects(
                 if !prep.is_empty {
                     let pk = runtime_pipeline_key(prep.final_shader_hash, .Filter, params.format)
                     if !needed_pipes.contains(pk) {
-                        needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.final_shader_hash.clone(), kind: .Filter, format: params.format })
+                        needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.final_shader_hash.clone(), kind: .Filter, format: params.format, installed: prep.final_installed })
                     }
                     needed_pipe_keys.insert(pk, true)
                 }
@@ -1476,7 +1498,7 @@ pub fn EffectsSlotState.prepare_pass_effects(
                 }
                 let pk = runtime_pipeline_key(prep.shader_hash, .Transition, params.format)
                 if !needed_pipes.contains(pk) {
-                    needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.shader_hash.clone(), kind: .Transition, format: params.format })
+                    needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.shader_hash.clone(), kind: .Transition, format: params.format, installed: prep.installed })
                 }
                 needed_pipe_keys.insert(pk, true)
             },
@@ -1488,11 +1510,7 @@ pub fn EffectsSlotState.prepare_pass_effects(
     if effect_draws_needed == 0u32 { return }
     s.ensure_effect_uniform_slots(mut gpu, s.next_effect_uniform_slot + effect_draws_needed)?
     s.reserve_runtime_pipelines(needed_pipe_keys)?
-    for k in needed_pipes.keys_view() {
-        if needed_pipes.get_view(k) is .Some(p) {
-            s.ensure_runtime_pipeline(mut gpu, p.hash, p.kind, p.format)?
-        }
-    }
+    s.compile_pass_pipelines(mut gpu, needed_pipes, needed_pipe_keys)?
 }
 
 pub fn EffectsSlotState.draw_filtered(

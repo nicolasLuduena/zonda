@@ -2103,3 +2103,4 @@ beats-tx-cut = Cortar al ritmo
 settings-shortcut-tap = Marcar un golpe, al seguir el ritmo
 settings-shortcut-several = Elegir los clips hasta otro, al pulsarlo
 settings-shortcut-no-snap = Arrastrar sin ajuste, mientras se mantiene
+effects-not-drawn = Efectos personalizados sin dibujar: { $names }

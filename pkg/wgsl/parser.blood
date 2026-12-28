@@ -4,6 +4,9 @@ namespace zonda.wgsl
 @derive(Copy, Eq, Show)
 enum DeclKind { Function, Struct, Alias, Const, Var }
 
+@derive(Copy, Eq)
+enum ReadState { Unread, Reading, Read }
+
 /// Something that the whole shader can name.
 struct Decl {
     name: str
@@ -11,6 +14,7 @@ struct Decl {
     /// Where it begins, with its attributes, and on which line.
     at: u64
     line: u64
+    state: ReadState = .Unread
     /// The type of a constant or variable, what an alias stands for, and what a function returns.
     ty: Option<u64> = .None
     value: Option<Number> = .None
@@ -74,6 +78,7 @@ struct Parser {
     operations: u64 = 0
     statements: u64 = 0
     local_bytes: u64 = 0
+    const_bytes: u64 = 0
 }
 
 fn Parser.tok(p: Parser) -> Token { p.toks[p.i] }
@@ -245,14 +250,64 @@ priv fn Parser.mark_number(mut p: Parser) -> u32 fails { Refusal } {
 
 // --- What each declaration says ---
 
-/// Constants first, since arrays may be as long as one of them says, and functions last.
+/// Constants and types resolve lazily (so forward references and alias-typed constants work), and functions last.
 fn Parser.read_module(mut p: Parser) fails { Refusal } {
-    for k in 0..p.decls.len() { if p.decls[k].kind is .Const { p.read_const(k)? } }
-    for k in 0..p.decls.len() { if p.decls[k].kind is .Struct | .Alias { p.read_type_decl(k)? } }
+    for k in 0..p.decls.len() { if p.decls[k].kind is .Const { p.ensure_const(k)? } }
+    for k in 0..p.decls.len() { if p.decls[k].kind is .Struct | .Alias { p.ensure_type_decl(k)? } }
     for k in 0..p.decls.len() { if p.decls[k].kind is .Var { p.read_global(k)? } }
     for k in 0..p.decls.len() { if p.decls[k].kind is .Function { p.read_signature(k)? } }
+    for k in 0..p.decls.len() {
+        if p.decls[k].kind is .Struct | .Alias {
+            let t = p.add_type(.Declared(k))
+            let _ = p.layout_of(t, 0)?
+        }
+    }
     for k in 0..p.types.len() { let _ = p.layout_of(k, 0)? }
+    // Charge `const` and `var<private>` memory once all layouts are known.
+    for k in 0..p.decls.len() {
+        if p.decls[k].kind is .Const {
+            let bytes = if p.decls[k].ty is .Some(t) { p.layout_of(t, 0)?.0 } else { 16 }
+            p.const_bytes += bytes
+            if p.const_bytes > MAX_CONST_BYTES { fail Refusal { line: p.decls[k].line, reason: "the constants of the shader hold more than $MAX_CONST_BYTES bytes" } }
+        } else if p.decls[k].kind is .Var && p.decls[k].space == "private" {
+            let bytes = if p.decls[k].ty is .Some(t) { p.layout_of(t, 0)?.0 } else { 16 }
+            p.local_bytes += bytes
+            if p.local_bytes > MAX_LOCAL_BYTES { fail Refusal { line: p.decls[k].line, reason: "the variables of the shader hold more than $MAX_LOCAL_BYTES bytes" } }
+        }
+    }
     for k in 0..p.decls.len() { if p.decls[k].kind is .Function { p.read_body(k)? } }
+}
+
+/// Resolves constant `k` at most once, saving and restoring the token cursor.
+fn Parser.ensure_const(mut p: Parser, k: u64) fails { Refusal } {
+    match p.decls[k].state {
+        .Read => return
+        .Reading => fail Refusal { line: p.decls[k].line, reason: "the constant `${p.decls[k].name}` depends on itself" }
+        .Unread => {}
+    }
+    p.enter()?
+    let saved = p.i
+    p.decls[k].state = .Reading
+    p.read_const(k)?
+    p.decls[k].state = .Read
+    p.i = saved
+    p.leave()
+}
+
+/// Resolves struct or alias `k` at most once, saving and restoring the token cursor.
+fn Parser.ensure_type_decl(mut p: Parser, k: u64) fails { Refusal } {
+    match p.decls[k].state {
+        .Read => return
+        .Reading => fail Refusal { line: p.decls[k].line, reason: "the type `${p.decls[k].name}` holds itself" }
+        .Unread => {}
+    }
+    p.enter()?
+    let saved = p.i
+    p.decls[k].state = .Reading
+    p.read_type_decl(k)?
+    p.decls[k].state = .Read
+    p.i = saved
+    p.leave()
 }
 
 /// Goes to the declaration and past its attributes, its word and its name.

@@ -78,3 +78,75 @@ test "a film is played with the shaders of installed packs as render-frame draws
         sh.close()
     }
 }
+
+const IP_TRANSITION_HEAD: str = r##"struct EffectUniforms { control: vec4<f32>, resolution: vec4<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>, p3: vec4<f32>, }
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+@group(1) @binding(0) var from_tex: texture_2d<f32>;
+@group(1) @binding(1) var to_tex: texture_2d<f32>;
+@group(1) @binding(2) var input_sampler: sampler;
+@fragment fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+"##
+const IP_WIPE_Y: str = "$IP_TRANSITION_HEAD let a = textureSample(from_tex, input_sampler, uv); let b = textureSample(to_tex, input_sampler, uv); let c = select(a, b, uv.y < params.control.x); return vec4<f32>(c.rgb * c.a, c.a); }\n"
+const IP_BAD_TR: str = "$IP_TRANSITION_HEAD let x: f32 = textureSample(from_tex, input_sampler, uv); return vec4<f32>(x); }\n"
+
+fn ip_installed_transitions(shaders: Vec<(str, str)>) -> zonda.doc.EffectPolicy {
+    let all = zonda.doc.InstalledShaders {}
+    for (id, wgsl) in shaders { all.shaders.push(zonda.doc.InstalledShader { id: id.clone(), name: id.clone(), kind: .Transition, sha256: zonda.doc.sha256_bytes(wgsl), wgsl: wgsl.clone() }) }
+    .Installed(all)
+}
+
+test "a custom transition plays as render-frame draws it, and a GPU-refused one falls back to crossfade" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_installed_tr")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("InstalledTr", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        let clip_a = clip("a", "quads", 0, 700, 0, 1, 1)?
+        clip_a.transform.x = 64.0f32
+        clip_a.transform.y = 48.0f32
+        let clip_b = clip("b", "quads", 300, 700, 0, 1, 1)?
+        clip_b.transform.x = 64.0f32
+        clip_b.transform.y = 48.0f32
+        clip_b.transform.rotation_deg = 180.0f32
+        add_timed(mut p, "show", 128, 96, 1000, [
+            track("v1", .Video, [move clip_a])
+            track("v2", .Video, [move clip_b])
+        ])?
+        let fx = zonda.doc.AppliedShaderEffectsExt.default()
+        fx.shaders.insert("wipe-y", zonda.doc.ShaderAsset { id: "wipe-y", name: "Wipe Y", kind: .Transition, source: .Inline { wgsl: IP_WIPE_Y } })
+        fx.shaders.insert("bad-tr", zonda.doc.ShaderAsset { id: "bad-tr", name: "Bad Tr", kind: .Transition, source: .Inline { wgsl: IP_BAD_TR } })
+        fx.transitions.insert("show", [zonda.doc.ClipTransitionBinding { id: "tr-1", from_track_id: "v1", from_clip_id: "a", to_track_id: "v2", to_clip_id: "b", shader_id: "wipe-y" }])
+        zonda.doc.write_shader_effects_ext(mut p, fx)?
+        p.validate()?
+
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(128, 96)
+        let good_policy = ip_installed_transitions([("wipe-y", IP_WIPE_Y)])
+        let f = Film.open(p, dir, "show", SLOT, .Off, true, good_policy)?
+        f.seek(ms(500))
+        f.pump(p, view, mut sh, START, HZ120)
+        let want = reference.at(dir, p, "show", ms(500), view, good_policy)?
+        let bare = reference.at(dir, p, "show", ms(500), view, .Built_in)?
+        assert render.compare_rgba_images(on_screen(mut f, sh)?, want)?.max_channel_delta == 0
+        assert render.compare_rgba_images(bare, want)?.max_channel_delta > 20
+        assert f.effect_faults().is_empty()
+
+        // Switch transition to GPU-refused shader: falls back cleanly to crossfade and reports fault.
+        fx.transitions.insert("show", [zonda.doc.ClipTransitionBinding { id: "tr-1", from_track_id: "v1", from_clip_id: "a", to_track_id: "v2", to_clip_id: "b", shader_id: "bad-tr" }])
+        zonda.doc.write_shader_effects_ext(mut p, fx)?
+        f.draw_with(ip_installed_transitions([("bad-tr", IP_BAD_TR)]))
+        let _ = f.edit(p)?
+        f.seek(ms(500))
+        f.pump(p, view, mut sh, START + HZ120, HZ120)
+        assert f.fault() is .None
+        assert [e.shader_id.clone() for e in f.effect_faults()] == ["bad-tr"]
+        f.close(mut sh)
+        reference.close()
+        sh.close()
+    }
+}

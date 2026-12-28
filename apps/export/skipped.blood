@@ -1,13 +1,25 @@
 /// Which shaders a picture lacks, each named once however many frames or pages it is missing from.
 namespace export
 
-/// Adds those of `items` that aren't there yet.
+/// Hard upper bounds so a hostile project with many failing bindings cannot amplify export records or WS frames.
+pub const MAX_SKIPPED_EFFECTS: u64 = 64u64
+pub const MAX_SKIPPED_REASON_BYTES: u64 = 256u64
+
+priv fn clamp_reason(reason: Option<str>) -> Option<str> {
+    let .Some(s) = reason else { return .None }
+    if s.len() <= MAX_SKIPPED_REASON_BYTES { return .Some(s.clone()) }
+    let cut = s.floor_char_boundary(MAX_SKIPPED_REASON_BYTES)
+    .Some("${s[..cut]}")
+}
+
+/// Adds those of `items` that aren't there yet, up to `MAX_SKIPPED_EFFECTS`.
 fn push_unique_skipped(
     mut acc: Vec<zonda.doc.SkippedEffect>,
     mut seen: Set<str>,
     items: [zonda.doc.SkippedEffect],
 ) {
     for item in items {
+        if acc.len() >= MAX_SKIPPED_EFFECTS { return }
         let role_tag = match item.role {
             .LayerFilter => "lf",
             .ClipFilter => "cf",
@@ -15,12 +27,19 @@ fn push_unique_skipped(
         }
         let key = "${role_tag}:${item.shader_id}:${item.binding_id}"
         if seen.insert(move key) {
-            acc.push(item.clone())
+            acc.push(zonda.doc.SkippedEffect {
+                role: item.role,
+                binding_id: item.binding_id.clone(),
+                shader_id: item.shader_id.clone(),
+                kind: item.kind,
+                reason: clamp_reason(item.reason),
+            })
         }
     }
 }
 
-/// Adds the installed shaders that `renderer` could not draw in the frame it drew last. `filters` says what they are on there.
+/// Adds the installed shaders that `renderer` could not draw in the frame it drew last, deduplicated by `(kind, shader_id)`
+/// and bounded by `MAX_SKIPPED_EFFECTS`. `filters` says what role filters have on this frame.
 fn push_faults(
     mut acc: Vec<zonda.doc.SkippedEffect>,
     mut seen: Set<str>,
@@ -28,13 +47,15 @@ fn push_faults(
     filters: zonda.doc.SkippedEffectRole,
 ) {
     for fault in renderer.effect_faults() {
-        let (role, kind): (zonda.doc.SkippedEffectRole, zonda.doc.ShaderKind) = match fault.kind {
-            .Filter => (filters, .Filter),
-            .Transition => (.Transition, .Transition),
+        if acc.len() >= MAX_SKIPPED_EFFECTS { return }
+        let (role, kind, kind_tag): (zonda.doc.SkippedEffectRole, zonda.doc.ShaderKind, str) = match fault.kind {
+            .Filter => (filters, .Filter, "f"),
+            .Transition => (.Transition, .Transition, "t"),
         }
         let one = zonda.doc.SkippedEffect {
-            role, binding_id: fault.binding_id.clone(), shader_id: fault.shader_id.clone(), kind, reason: .Some(fault.reason.clone()),
+            role, binding_id: fault.binding_id.clone(), shader_id: fault.shader_id.clone(), kind,
+            reason: clamp_reason(.Some(fault.reason.clone())),
         }
-        if seen.insert("gpu:${one.shader_id}:${one.binding_id}") { acc.push(move one) }
+        if seen.insert("gpu:${kind_tag}:${one.shader_id}") { acc.push(move one) }
     }
 }

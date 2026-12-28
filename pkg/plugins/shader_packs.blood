@@ -21,8 +21,10 @@ priv fn entry_file(folder: str, manifest_path: str, wgsl_file: Option<str>) -> s
 /// may still use them.
 pub fn PluginRegistry.installed_shaders(reg: PluginRegistry) -> zonda.doc.InstalledShaders { zonda.doc.InstalledShaders { shaders: reg.installed_list.clone() } }
 
-/// Reads the pack in `bytes`. Its files lie in the folder of the manifest.
-fn PluginRegistry.register_shader_pack(mut reg: PluginRegistry, manifest_path: str, bytes: [u8], project_root: Option<str>, source: PluginSource, limits: PluginParseLimits) needs { std.sys.Fs } {
+/// Reads the pack in `bytes`. Its files lie in the folder of the manifest when `allow_wgsl_file` is true
+/// (a pack subfolder `<plugins>/<pack>/shaders.json`); loose top-level `<plugins>/*.json` manifests may not
+/// read `wgsl_file` paths from sibling packs.
+fn PluginRegistry.register_shader_pack(mut reg: PluginRegistry, manifest_path: str, bytes: [u8], project_root: Option<str>, source: PluginSource, limits: PluginParseLimits, allow_wgsl_file: bool) needs { std.sys.Fs } {
     let pack = match (try zonda.presets.ShaderPackManifest.from_json_bytes_with_limits(bytes, limits.to_presets())) {
         .Ok(p) => p
         .Err(e) => { reg.push_manifest_warning(manifest_path, source, from_presets_error(e)); return }
@@ -35,6 +37,18 @@ fn PluginRegistry.register_shader_pack(mut reg: PluginRegistry, manifest_path: s
                 reg.push_manifest_warning(entry_file(folder, manifest_path, entry.wgsl_file), source, .InvalidShader { reason: "there are too many custom shaders, so this one and those after it were skipped (at most $MAX_CUSTOM_SHADERS, with $MAX_CUSTOM_SHADER_BYTES bytes in all)" })
             }
             return
+        }
+        if reg.shader_effects_map.get_view(entry.id) is .Some(old) && old.source == .BuiltIn {
+            reg.push_manifest_warning(entry_file(folder, manifest_path, entry.wgsl_file), source, .InvalidShader {
+                reason: "custom shader id `${entry.id}` cannot shadow built-in shader",
+            })
+            continue
+        }
+        if !allow_wgsl_file && entry.wgsl_file is .Some(rel) {
+            reg.push_manifest_warning(manifest_path, source, .PathTraversal {
+                path: rel.clone(),
+            })
+            continue
         }
         match (try reg.load_shader(entry, folder, project_root, source)) {
             .Ok(one) => {
@@ -71,7 +85,7 @@ priv fn PluginRegistry.load_shader(mut reg: PluginRegistry, entry: zonda.presets
         reg.shader_tally.bytes += inline.len()
         inline
     }
-    let sha256 = try { zonda.presets.validate_wgsl_source(text, entry.kind, zonda.doc.MAX_WGSL_SHADER_BYTES)? } catch { e => fail from_presets_error(e) }
+    let sha256 = try { zonda.presets.validate_custom_wgsl_source(text, entry.kind, zonda.doc.MAX_WGSL_SHADER_BYTES)? } catch { e => fail from_presets_error(e) }
     zonda.doc.InstalledShader { id: entry.id.clone(), name: entry.name.clone(), kind: entry.kind, sha256, wgsl: text, project_path }
 }
 

@@ -85,6 +85,7 @@ fn evaluate_target(
     project: zonda.doc.Project,
     deliverable_id: str,
     target: zonda.acp.RenderFrameTarget,
+    policy: zonda.doc.EffectPolicy = .Built_in,
 ) -> (str, FrameTargetEval) fails { EditError } {
     let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
         fail EditError.Chat(.HostNotFound { reason: "deliverable `${deliverable_id}` not found" })
@@ -102,15 +103,10 @@ fn evaluate_target(
                     reason: "page_index ${page_index} out of range for static composition `${composition_id}` (${pages.len()} page(s))",
                 })
             }
-            let scenes = try { zonda.doc.eval_deliverable_pages(project, deliverable_id)? } catch {
+            let scene = try { zonda.doc.eval_deliverable_page_with_policy(project, deliverable_id, page_index, policy)? } catch {
                 e => fail EditError.Chat(.HostRejected { reason: e.message() })
             }
-            if page_index >= scenes.len() {
-                fail EditError.Chat(.HostRejected {
-                    reason: "page_index ${page_index} missing from evaluated static composition `${composition_id}`",
-                })
-            }
-            (composition_id, .Scene(scenes[page_index].clone()))
+            (composition_id, .Scene(move scene))
         }
         (.Static { .. }, .Tick { .. }) => {
             fail EditError.Chat(.HostRejected {
@@ -123,12 +119,12 @@ fn evaluate_target(
                     reason: "tick ${ticks} out of range for timed composition `${composition_id}` duration [0, ${timeline.duration.as_i64()})",
                 })
             }
-            let frame = try {
-                zonda.doc.eval_deliverable_at(project, deliverable_id, zonda.time.Ticks.new(ticks))?
+            let eval_res = try {
+                zonda.doc.eval_deliverable_at_with_policy(project, deliverable_id, zonda.time.Ticks.new(ticks), policy)?
             } catch {
                 e => fail EditError.Chat(.HostRejected { reason: e.message() })
             }
-            (composition_id, .Frame(frame))
+            (composition_id, .Frame(eval_res.frame))
         }
         (.Timed { .. }, .Page { .. }) => {
             fail EditError.Chat(.HostRejected {
@@ -215,6 +211,7 @@ fn snapshot_qa_png_filename(
     target: zonda.acp.RenderFrameTarget,
     show_safe_zones: bool,
     fonts: text.ProjectFonts,
+    policy: zonda.doc.EffectPolicy = .Built_in,
 ) -> str {
     let snap_slug = qa_slug(snapshot_id)
     let deliv_slug = qa_slug(deliverable_id)
@@ -235,6 +232,22 @@ fn snapshot_qa_png_filename(
     for sha256 in fonts.content_hashes() {
         material.push_byte(0u8)
         material.push_str(sha256)
+    }
+    if policy is .Installed(all) {
+        material.push_byte(0u8)
+        material.push_str("installed-shaders-v1")
+        for s in all.shaders {
+            material.push_byte(0u8)
+            material.push_str(s.id)
+            material.push_byte(0u8)
+            material.push_str(s.kind.as_str())
+            material.push_byte(0u8)
+            material.push_str(s.sha256)
+            if s.project_path is .Some(p) {
+                material.push_byte(0u8)
+                material.push_str(p)
+            }
+        }
     }
     let digest = zonda.doc.sha256_bytes(material.view_of())
     let short = "${digest[0..12]}"
@@ -397,10 +410,11 @@ fn render_one(
     folder: str,
     live_project: zonda.doc.Project,
     ask: RenderFrameAsk,
+    policy: zonda.doc.EffectPolicy = .Built_in,
 ) -> RenderedFrame needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
     let deliverable_id = validated_deliverable_id(ask.deliverable_id)?
     let (project, snapshot_key) = resolve_project(folder, live_project, ask.snapshot_id)?
-    let (composition_id, target) = evaluate_target(project, deliverable_id, ask.target)?
+    let (composition_id, target) = evaluate_target(project, deliverable_id, ask.target, policy)?
     let guides = frame_guides(project, composition_id, ask.show_safe_zones)?
     let (expected_width, expected_height) = match target {
         .Scene(scene) => (scene.output_width, scene.output_height),
@@ -416,6 +430,7 @@ fn render_one(
             ask.target,
             ask.show_safe_zones,
             fonts,
+            policy,
         )),
         .None => .None,
     }
@@ -507,8 +522,9 @@ pub fn render_frame_tool_answer(
     folder: str,
     project: zonda.doc.Project,
     ask: RenderFrameAsk,
+    policy: zonda.doc.EffectPolicy = .Built_in,
 ) -> FrameToolAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
-    let rendered = render_one(folder, project, ask)?
+    let rendered = render_one(folder, project, ask, policy)?
     let (image, preview) = inline_png(rendered.png_bytes, mut rendered.image)
     FrameToolAnswer {
         structured: rendered_structured_json(folder, ask.deliverable_id, ask, rendered, image is .Some(_), preview),
@@ -521,8 +537,9 @@ pub fn render_frame_http_answer(
     folder: str,
     project: zonda.doc.Project,
     ask: RenderFrameAsk,
+    policy: zonda.doc.EffectPolicy = .Built_in,
 ) -> zonda.acp.RenderFrameResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
-    let rendered = render_one(folder, project, ask)?
+    let rendered = render_one(folder, project, ask, policy)?
     zonda.acp.RenderFrameResult {
         project_dir: folder.clone(),
         deliverable_id: ask.deliverable_id.clone(),

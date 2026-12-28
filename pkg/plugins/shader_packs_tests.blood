@@ -151,3 +151,31 @@ test "many packs can't make Zonda read without an end" {
         assert reg.warnings().len() == 1 && reg.warnings()[0].message.contains("too many custom shaders")
     }
 }
+
+test "custom packs cannot shadow built-ins, bypass cube-lut checks, or read sibling packs from loose json" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-shader-guards")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        // 1. Shadowing built-in id `vignette` is refused; built-in remains intact.
+        let _ = put_pack(project, "shadow", pack_json("film.shadow", inline_entry("vignette", good_wgsl(" * 0.2"))))?
+        // 2. Putting built-in cube-lut WGSL (which uses storage buffers) in a custom pack is refused at discovery.
+        let cube_wgsl = zonda.data.builtin_effect_wgsl_by_digest(zonda.doc.BUILTIN_CUBE_LUT_SHA256, "filter") ?? ""
+        assert !cube_wgsl.is_empty()
+        let _ = put_pack(project, "lutpack", pack_json("film.lutpack", inline_entry("fake-lut", cube_wgsl)))?
+        // 3. Loose top-level `<plugins>/loose.json` cannot read `wgsl_file` from sibling pack folder.
+        let sibling = std.path.join(project, "plugins/sibling")
+        std.sys.Fs.make_dir_all(sibling)?
+        test_write_text(std.path.join(sibling, "secret.wgsl"), good_wgsl(""))?
+        test_write_text(std.path.join(project, "plugins/loose.json"), pack_json("film.loose", file_entry("stolen", "sibling/secret.wgsl")))?
+
+        let reg = PluginRegistry.discover(.None, .Some(project))?
+        assert reg.installed_shaders().shaders.is_empty()
+        assert reg.shader_effect("vignette") is .Some(v) && v.source == .BuiltIn
+        assert reg.shader_effect("fake-lut") is .None
+        assert reg.shader_effect("stolen") is .None
+        assert reg.warnings().any(|w| w.code == .InvalidShader && w.message.contains("cannot shadow built-in"))
+        assert reg.warnings().any(|w| w.code == .InvalidShader && w.path.contains("lutpack"))
+        assert reg.warnings().any(|w| w.code == .PathTraversal && w.path.ends_with("loose.json"))
+    }
+}

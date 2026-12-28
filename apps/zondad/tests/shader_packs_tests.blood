@@ -147,3 +147,47 @@ test "an export is drawn with the packs there are when it begins, and its record
 
 @derive(std.Json)
 struct SpRecord { skipped_effects: Vec<zonda.doc.SkippedEffect> }
+
+test "daemon render_frame draws installed custom shaders, skips missing ones, and keys snapshot cache by installed shaders" {
+    provide {
+        Machine, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_rf_packs_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let folder = sp_page(td.path(), [("swap", SP_SWAP), ("gone", "$SP_SWAP// absent\n")])?
+        sp_put(folder, "swap", SP_SWAP)?
+        sp_manifest(folder, "looks", ["swap"])?
+        let project = zonda.doc.load_project_dir(folder)?
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+
+        let installed = installed_shaders_of(cache, folder, cfg)
+        let policy = zonda.doc.EffectPolicy.Installed(installed)
+        let ask = RenderFrameAsk {
+            deliverable_id: "deliv",
+            target: .Page { page_index: 0u64 },
+            show_safe_zones: false,
+            snapshot_id: .None,
+            project_dir: folder.clone(),
+        }
+        // With installed pack: `swap` turns red -> green and missing `gone` does not fail render_frame.
+        let with_pack = render_frame_http_answer(folder, project, ask, policy)?
+        let pic = zonda.picture.decode_image_bytes_bounded(std.sys.Fs.read(with_pack.output_path)?.view_of())?
+        let at = (32 * 64 + 32) * 4
+        assert pic.pixels[at..at + 4] == [40u8, 200u8, 40u8, 255u8]
+
+        // Without installed pack (Built_in): red box stays intact, no UnsupportedBuiltinEffect failure.
+        let without_pack = render_frame_http_answer(folder, project, ask, .Built_in)?
+        let bare = zonda.picture.decode_image_bytes_bounded(std.sys.Fs.read(without_pack.output_path)?.view_of())?
+        assert bare.pixels[at..at + 4] == [200u8, 40u8, 40u8, 255u8]
+
+        // Snapshot QA cache filename varies when installed shaders change.
+        let (fonts, _) = load_project_fonts(folder, project)
+        let name_a = snapshot_qa_png_filename("snap-1", "a".repeat(64), "deliv", .Page { page_index: 0u64 }, false, fonts, .Built_in)
+        let name_b = snapshot_qa_png_filename("snap-1", "a".repeat(64), "deliv", .Page { page_index: 0u64 }, false, fonts, policy)
+        assert name_a != name_b
+    }
+}
