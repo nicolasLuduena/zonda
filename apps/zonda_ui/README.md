@@ -153,7 +153,7 @@ A program that runs without a window looks for agents only with `--check-agents`
 | `canvas` | the middle (`slot-canvas-viewport`), and `view_strip` below it for a still composition |
 | `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas, in Developer Mode only; the film below the comparison. Only for a timed composition. `room_for` in `view.blood` says what gives way when the middle is narrow |
 | `timeline` | `slot-video-transport`, below the player. What a clip allows comes from `clip_edits`, for its own buttons and for the command bar; the buttons are signs where the words don't fit; which part of the film shows is `scale.blood` |
-| `mask` | over the canvas pane (Ctrl+Shift+M). The mask and its words stay until the daemon has taken the edit |
+| `mask` | over the canvas pane (Ctrl+Shift+M). The mask and its words stay until the daemon has taken the edit. What the brush covers is cut once per change (`State.keep_drawn`), never while drawing a frame |
 | `compare` | `view_bar` and `view_overlay`, both drawn by `panels/canvas/view.blood` |
 | `palette` | the command bar's menu, over the window (Ctrl+K) |
 | `export` | over the window (Ctrl+E). Every export is a new file: the daemon picks the name. What a program says went wrong gets a sentence of its own in `words.blood`. Folder and quality are those of `desk.preferences` unless the drawer chooses others, which holds until it closes |

@@ -84,6 +84,7 @@ test "a scale out of the usual range stays as it is until it is changed, and the
     assert less < 80.0 && less > 79.0
     // A side without any width has no proportion to keep.
     let flat = zonda.doc.Transform2D { scale_x: 0.0, scale_y: -2.0, ..zonda.doc.Transform2D.identity() }
+    assert scaled(flat, 0.0) == flat && scaled(flat, -0.1) == flat
     assert scaled(flat, 0.5) == zonda.doc.Transform2D { scale_x: 0.5, scale_y: -2.0, ..flat }
 }
 
@@ -173,4 +174,77 @@ test "the corners of a rect that are as round as can be go no further" {
     s.scene.invalidate()
     s.pass(0.1)
     assert s.get("inspector-shape-corner-radius-inc")?.disabled && !s.get("inspector-shape-corner-radius-dec")?.disabled
+}
+
+test "a place that comes out where the layer is already is no edit" {
+    let s = changed_stage([], { mut layer => layer.transform.scale_x = 64.0; layer.transform.scale_y = 64.0; layer.transform.rotation_deg = 10.0 })?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let .Layer(at) = hero() else { assert false; return }
+    let .Some(layer) = find_static_layer(m.project, at) else { assert false; return }
+    let now = layer.transform
+    for to in [now, zonda.doc.Transform2D { scale_x: 90.0, scale_y: 70.0, ..now }, zonda.doc.Transform2D { rotation_deg: 370.0, ..now }, zonda.doc.Transform2D { x: std.f32.NAN, ..now }] { assert make(.Place(to), hero(), s.app.desk) is .None }
+    assert make(.Place(zonda.doc.Transform2D { x: now.x + 1.0, ..now }), hero(), s.app.desk) is .Some(_)
+}
+
+/// How many commands this change of what is picked makes: none, the change, or that and the end of the variable.
+priv fn commands_of(change: Change, on: Picked, desk: zonda_ui.Desk) -> u64 fails { zonda.proto.ProtoError } {
+    let .Some(choice) = make(change, on, desk) else { return 0 }
+    zonda.proto.Transaction.from_json_str(choice.transaction)?.commands.len()
+}
+
+test "for all that follows a variable, what it shows is no change and all else ends that, also the value under it" {
+    let blue = zonda.doc.ColorRgba.from_u8(1u8, 2u8, 200u8, 255u8)
+    let s = changed_stage([(.Opacity, .Scalar(0.4)), (.TextFontSize, .Scalar(90.0)), (.TextContent, .String("From the kit")), (.TextColor, .Color(blue)), (.TextFontFamily, .Font("Kit Sans"))], { mut _layer => })?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let .Layer(at) = hero() else { assert false; return }
+    let .Some(layer) = find_static_layer(m.project, at) else { assert false; return }
+    let .Text { text, style, .. } = layer.content else { assert false; return }
+    for same in [Change.Opacity(0.4), .FontSize(90.0), .Words("From the kit"), .TextColor(blue), .Font("Kit Sans")] { assert commands_of(same, hero(), s.app.desk)? == 0 }
+    for other in [Change.Opacity(layer.opacity), .FontSize(style.font_size), .Words(text.clone()), .TextColor(style.color), .Font(style.font_family.clone())] { assert commands_of(other, hero(), s.app.desk)? == 2 }
+    // The words that Edit shows are the variable's, and not those under them.
+    let t = s.tree()
+    assert t.elements.any(|e| e.text == .Some("From the kit")) && !t.elements.any(|e| e.text == .Some(text.clone()))
+
+    let shapes = make_shape_stage("en")?
+    let .Some(all) = shapes.app.desk.mirror else { assert false; return }
+    let card = LayerRef { composition_id: "comp-shapes", page_id: "page-1", layer_id: "layer-bound" }
+    let .Some(it) = find_static_layer(all.project, card) else { assert false; return }
+    let .Shape(own) = it.content else { assert false; return }
+    let shown = shown_shape(all.project, card, own)
+    assert shown.fill != own.fill && shown.stroke != own.stroke
+    let (.Some(line), .Some(under)) = (shown.stroke, own.stroke) else { assert false; return }
+    assert commands_of(.Fill(shown.fill), .Layer(card.clone()), shapes.app.desk)? == 0 && commands_of(.Fill(own.fill), .Layer(card.clone()), shapes.app.desk)? == 2
+    assert commands_of(.Stroke(.Set { stroke: line }), .Layer(card.clone()), shapes.app.desk)? == 0 && commands_of(.Stroke(.Set { stroke: under }), .Layer(card.clone()), shapes.app.desk)? == 2
+    // The slider of the width leaves the color alone.
+    let .Some(wider) = dial_change(.StrokeWidth, line.width + 3.0, .Layer(card.clone()), shapes.app.desk) else { assert false; return }
+    assert commands_of(wider, .Layer(card.clone()), shapes.app.desk)? == 1
+}
+
+test "opacity and the width of a stroke go no further than their ends" {
+    for (now, end, other) in [(0.0f32, "dec", "inc"), (1.0, "inc", "dec")] {
+        let s = changed_stage([], { mut layer => layer.opacity = now })?
+        assert s.get("inspector-opacity-$end")?.disabled && !s.get("inspector-opacity-$other")?.disabled
+        let bound = changed_stage([(.Opacity, .Scalar(now))], { mut layer => layer.opacity = 0.5 })?
+        assert bound.get("inspector-opacity-$end")?.disabled && !bound.get("inspector-opacity-$other")?.disabled
+    }
+    for (width, end) in [(0.25f32, "dec"), (0.1, "dec"), (zonda.doc.MAX_SHAPE_STROKE_WIDTH, "inc"), (2.0, "")] {
+        let s = make_shape_stage("en")?
+        let .Some(m) = s.app.desk.mirror else { assert false; return }
+        let project = m.project.clone()
+        if project.compositions.lookup("comp-shapes") is .Some(c) && c.body is .Static { pages } {
+            let all = pages.clone()
+            for i in 0u64..all[0].layers.len() {
+                if all[0].layers[i].id != "layer-bound" { continue }
+                let .Shape(shape) = all[0].layers[i].content else { continue }
+                let .Some(stroke) = shape.stroke else { continue }
+                all[0].layers[i].content = .Shape(zonda.doc.ShapeLayer { stroke: .Some(zonda.doc.ShapeStroke { color: stroke.color, width }), ..shape.clone() })
+            }
+            project.compositions.insert("comp-shapes", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+        }
+        s.app.desk.mirror = .Some(zonda_ui.Mirror { project: move project, ..m.clone() })
+        s.app.desk.layout.selection.selected_layer_id = .Some("layer-bound")
+        s.scene.invalidate()
+        s.pass(0.1)
+        for one in ["dec", "inc"] { assert s.get("inspector-shape-stroke-width-$one")?.disabled == (one == end) }
+    }
 }

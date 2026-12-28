@@ -15,6 +15,10 @@ pub struct State {
     sent: Option<u64> = .None
     /// How many edits were sent, so that an answer is only taken for the edit that it is about.
     count: u64 = 0
+    /// What the strokes cover, cut into the parts that are drawn.
+    drawn: DrawnStrokes = DrawnStrokes {}
+    /// Where the brush is while it is held, as a share of the picture. It can be beside it.
+    brush_at: Option<(f64, f64)> = .None
 }
 
 /// Messages produced by the Mask Overlay toolbar and canvas drag routing.
@@ -57,6 +61,8 @@ pub fn State.try_enter(
         return .Err(.NoSelectedLayer)
     }
     s.sent = .None
+    s.drawn = DrawnStrokes {}
+    s.brush_at = .None
     s.overlay.enter_for_selected_layer(m.project, comp_id, page_id, sel_id)
 }
 
@@ -64,6 +70,8 @@ pub fn State.try_enter(
 /// Mirrors `ShellState::cancel_inpaint_mask_overlay` (`crates/zonda-ui/src/shell.rs:3896-3899`).
 pub fn State.cancel_overlay(mut s: State) {
     s.sent = .None
+    s.drawn = DrawnStrokes {}
+    s.brush_at = .None
     s.overlay.cancel()
 }
 
@@ -89,7 +97,8 @@ pub fn State.is_still_valid(
 
 /// Drops the box or the stroke that is being drawn, and says whether there was one.
 pub fn State.cancel_drag(mut s: State) -> bool {
-    if !s.overlay.is_dragging() { return false }
+    if !s.overlay.is_dragging() && s.brush_at is .None { return false }
+    s.brush_at = .None
     s.overlay.set_tool(s.overlay.tool())
     true
 }
@@ -131,19 +140,67 @@ pub fn State.handle_viewport_drag(
     let .Some(canvas_pt) = vp.slot_local_to_canvas(local_pt) else { return }
     let .Some(uv) = s.overlay.canvas_point_to_layer_uv(m.project, comp_id, page_id, canvas_pt) else { return }
 
-    match ev.kind {
-        // A box can be pulled over an edge of the picture from outside. A brush paints only where it is put down.
-        .Start => if s.overlay.tool() == .Rect || s.overlay.is_on_layer(m.project, comp_id, page_id, canvas_pt) { s.overlay.begin_drag(uv) }
-        .Move => s.overlay.update_drag(uv)
-        .End => {
-            s.overlay.update_drag(uv)
-            s.overlay.end_drag()
-        }
-        .Cancel => {
-            // Drop any in-flight drag preview without committing.
-            s.overlay.set_tool(s.overlay.tool())
-        }
+    if ev.kind is .Cancel {
+        // Drop any in-flight drag preview without committing.
+        let _ = s.cancel_drag()
+    } else if s.overlay.tool() == .Brush {
+        let .Some(to) = s.overlay.layer_uv_of(m.project, comp_id, page_id, canvas_pt) else { return }
+        if ev.kind is .Start { s.brush_at = .Some(to) }
+        s.paint_to(to, m.project)
+    } else if ev.kind is .Start { s.overlay.begin_drag(uv) } else { s.overlay.update_drag(uv) }
+    if ev.kind is .End {
+        s.brush_at = .None
+        s.overlay.end_drag()
     }
+    s.keep_drawn(desk)
+}
+
+/// How many pixels the target picture has.
+priv fn State.picture_size(s: State, project: zonda.doc.Project) -> Option<[f32; 2]> {
+    let .Some(comp_id) = s.overlay.target_composition_id() else { return .None }
+    let .Some(page_id) = s.overlay.target_page_id() else { return .None }
+    let .Some(layer) = s.overlay.find_target_layer(project, comp_id, page_id) else { return .None }
+    zonda.canvas_math.layer_natural_size(project, layer)
+}
+
+/// Pulls the brush on. It paints while it reaches the picture, and its middle stays on it: a stroke begins where the
+/// brush comes near, ends where it goes away, and another one begins when it comes back.
+priv fn State.paint_to(mut s: State, to: (f64, f64), project: zonda.doc.Project) {
+    let .Some(from) = s.brush_at else { return }
+    s.brush_at = .Some(to)
+    let .Some(size) = s.picture_size(project) else { return }
+    if !(size[0] > 0.0 && size[1] > 0.0) { return }
+    let r = brush_reach(s.overlay.brush_radius(), size)
+    let .Some((a, b)) = way_near(from, to, (r / size[0].to_f64(), r / size[1].to_f64())) else { s.overlay.end_drag(); return }
+    if !s.overlay.is_dragging() { s.overlay.begin_drag(NormalizedMaskPoint { x: a.0.to_f32(), y: a.1.to_f32() }) }
+    s.overlay.update_drag(NormalizedMaskPoint { x: b.0.to_f32(), y: b.1.to_f32() })
+    if b != to { s.overlay.end_drag() }
+}
+
+/// The piece of the way from `a` to `b` that is no farther than `reach` from the box between `(0, 0)` and `(1, 1)`.
+pub fn way_near(a: (f64, f64), b: (f64, f64), reach: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+    let (first, last) = (0.0f64, 1.0f64)
+    for (from, to, out) in [(a.0, b.0, reach.0), (a.1, b.1, reach.1)] {
+        let way = to - from
+        if way == 0.0 {
+            if from < -out || from > 1.0 + out { return .None }
+            continue
+        }
+        let (one, other) = ((-out - from) / way, (1.0 + out - from) / way)
+        first = std.num.max(first, std.num.min(one, other))
+        last = std.num.min(last, std.num.max(one, other))
+    }
+    if first > last { return .None }
+    let start = if first == 0.0 { a } else { (a.0 + (b.0 - a.0) * first, a.1 + (b.1 - a.1) * first) }
+    let end = if last == 1.0 { b } else { (a.0 + (b.0 - a.0) * last, a.1 + (b.1 - a.1) * last) }
+    .Some((start, end))
+}
+
+/// Cuts what was painted since the last time. Called after whatever can change the strokes or the picture.
+pub fn State.keep_drawn(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(size) = s.picture_size(m.project) else { return }
+    s.drawn.keep_up(s.overlay.strokes, s.overlay.active_stroke, s.overlay.brush_radius(), size)
 }
 
 /// Validates the mask/prompt and submits `POST /v1/media-jobs/inpaint` via `out`. The mask and the prompt stay
@@ -202,6 +259,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Typing(yes) => out.ask(.Typing(yes))
         .Nothing => {}
     }
+    s.keep_drawn(desk)
 }
 
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -213,7 +271,9 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 // The shell takes what is over the canvas away once this is over.
                 .Ok(_) => if ours { s.cancel_overlay() }
                 .Err(reason) => {
-                    if ours { s.sent = .None }
+                    // Who left that mask, or sent it again, has other things on the screen now.
+                    if !ours { return }
+                    s.sent = .None
                     out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", reason)))
                 }
             }
