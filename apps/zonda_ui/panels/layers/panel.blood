@@ -74,7 +74,12 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Reorder { target, direction } => trigger_reorder_layer(target, direction, desk, mut out)
         .DragLayer { target, rank, count, locked, ev } => {
             // What can be dragged hears no click of the pointer, so a press that went nowhere is the click.
-            if ev.kind is .End && s.drag is .None && !s.given_up { select_layer_from_tree(target.page_id, target.layer_id, desk, mut out); return }
+            if ev.kind is .Start { s.drag = .None; s.given_up = false; return }
+            if ev.kind is .End && s.drag is .None && !s.given_up {
+                // A locked row follows no pull, so one that ends beside it was a pull and no click.
+                if !locked || ev.rect.contains(ev.x, ev.y) { select_layer_from_tree(target.page_id, target.layer_id, desk, mut out) }
+                return
+            }
             if !locked { drag_layer(mut s, target, rank, count, ev, desk, mut out) }
         }
         .CancelDrag => { s.drag = .None; s.given_up = true }
@@ -124,7 +129,7 @@ priv fn drag_layer(mut s: State, target: LayerTarget, rank: u64, count: u64, ev:
     let scroll = if desk.seen is .Some((from, _)) { from } else { 0.0 }
     let began = if s.drag is .Some(d) { d.scrolled } else { scroll }
     match ev.kind {
-        .Start => { s.drag = .None; s.given_up = false }
+        .Start => {}
         .Move | .End => {
             if s.given_up { return }
             let by = ev.y - ev.start_y + scroll - began
@@ -148,10 +153,21 @@ priv fn drag_layer(mut s: State, target: LayerTarget, rank: u64, count: u64, ev:
     }
 }
 
+/// The page of the active still composition that shows: the one that was chosen, or else the first.
+priv fn shown_page_id(desk: zonda_ui.Desk) -> Option<str> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    if pages.is_empty() { return .None }
+    .Some(pages[zonda_ui.panels.canvas.active_page_index_in(pages.view_of(), desk.page_id)].id.clone())
+}
+
 /// Switches to `page_id` on the active static composition, clearing any selected layer
-/// and dismissing any active inpaint mask overlay (matching `select_layer_page_from_tree`).
+/// and dismissing any active inpaint mask overlay. The page that shows already stays as it is.
 priv fn select_layer_page_from_tree(page_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(comp_id) = desk.active_composition_id() else { return }
+    if shown_page_id(desk) == .Some(page_id.clone()) { return }
     if desk.over_canvas == .Some(.Mask) && desk.overlay is .None {
         out.ask(.Close)
     }
@@ -159,24 +175,14 @@ priv fn select_layer_page_from_tree(page_id: str, desk: zonda_ui.Desk, mut out: 
     out.ask(.SelectComposition { id: .Some(comp_id), page_id: .Some(page_id.clone()) })
 }
 
-/// Selects a static `Layer` from the tree, switching pages if necessary and enforcing
-/// visibility/lock/transform validity (matching `select_layer_from_tree` in `shell.rs`).
+/// Selects a static `Layer` from the tree, switching pages if necessary.
 priv fn select_layer_from_tree(page_id: str, layer_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(m) = desk.mirror else { return }
     let .Some(comp_id) = desk.active_composition_id() else { return }
     let .Some(comp) = m.project.compositions.get_view(comp_id) else { return }
     let .Static { pages } = comp.body else { return }
 
-    let current_page_id: Option<str> = if desk.page_id is .Some(pid) {
-        let exists = for p in pages { if p.id == pid { break true } } else { false }
-        if exists { .Some(pid.clone()) } else if !pages.is_empty() { .Some(pages[0].id.clone()) } else { .None }
-    } else if !pages.is_empty() {
-        .Some(pages[0].id.clone())
-    } else {
-        .None
-    }
-
-    let switching_page = current_page_id != .Some(page_id.clone())
+    let switching_page = shown_page_id(desk) != .Some(page_id.clone())
     if desk.over_canvas == .Some(.Mask)
         && desk.overlay is .None
         && (switching_page || desk.layout.selection.selected_layer_id != .Some(layer_id.clone()))
@@ -197,15 +203,7 @@ priv fn select_layer_from_tree(page_id: str, layer_id: str, desk: zonda_ui.Desk,
         }
     }
     let .Some(page) = target_page else { return }
-
-    let visible_and_unlocked = for l in page.layers {
-        if l.id == layer_id { break l.visible && !l.locked }
-    } else {
-        false
-    }
-    if visible_and_unlocked {
-        out.ask(.SelectLayer(select_static_layer_on_page(page, layer_id)))
-    }
+    if select_static_layer_on_page(page, layer_id) is .Some(id) { out.ask(.SelectLayer(.Some(id))) }
 }
 
 priv fn trigger_toggle_layer_visibility(
@@ -308,7 +306,7 @@ priv fn reconcile_panel_and_selection(mut s: State, desk: zonda_ui.Desk, mut out
     let active_comp = desk.active_composition_id()
     s.panel.reconcile_with_project(m.project, active_comp)
 
-    // Clear stale, hidden, or locked static layer selection (matching `CanvasManipulationState::sync_with_page`).
+    // A layer that is gone is no longer picked. One that got locked or hidden stays, so that Edit can undo that.
     let .Some(sel_id) = desk.layout.selection.selected_layer_id else { return }
     let .Some(comp_id) = active_comp else {
         out.ask(.SelectLayer(.None))
@@ -336,12 +334,7 @@ priv fn reconcile_panel_and_selection(mut s: State, desk: zonda_ui.Desk, mut out
             }
         }
     }
-    let valid = for l in active_page.layers {
-        if l.id == sel_id { break l.visible && !l.locked }
-    } else {
-        false
-    }
-    if !valid {
+    if !active_page.layers.any(|l| l.id == sel_id) {
         out.ask(.SelectLayer(.None))
     }
 }

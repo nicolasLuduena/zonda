@@ -226,6 +226,14 @@ pub fn shown_words(project: zonda.doc.Project, at: LayerRef, text: str) -> str {
     if bound(project, at, .TextContent) is .Some(.String(words)) { words } else { text.clone() }
 }
 
+/// The shape as it is on the page: one whose fill follows a color is solid, whatever it had before.
+pub fn shown_shape(project: zonda.doc.Project, at: LayerRef, shape: zonda.doc.ShapeLayer) -> zonda.doc.ShapeLayer {
+    let now = shape.clone()
+    if bound(project, at, .ShapeFillColor) is .Some(.Color(c)) { now.fill = .Solid(c) }
+    if now.stroke is .Some(st) && bound(project, at, .ShapeStrokeColor) is .Some(.Color(color)) { now.stroke = .Some(zonda.doc.ShapeStroke { color, width: st.width }) }
+    now
+}
+
 pub fn shown_opacity(project: zonda.doc.Project, at: LayerRef, opacity: f32) -> f32 {
     if bound(project, at, .Opacity) is .Some(.Scalar(o)) { o } else { opacity }
 }
@@ -246,7 +254,11 @@ priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.
         }
     }
     match change {
-        .Place(to) => if to == layer.transform { .None } else { build_inspector_transform_tx(at, to, desk.say("inspector-tx-transform-layer")) }
+        .Place(to) => {
+            // Also what the document's limits leave of it can be where the layer is already.
+            if to == layer.transform || allowed_place(to, layer.transform) == .Some(layer.transform) { return .None }
+            build_inspector_transform_tx(at, to, desk.say("inspector-tx-transform-layer"), layer.transform)
+        }
         .Opacity(o) => {
             if percent(o) == percent(shown_opacity(project, at, layer.opacity)) { return .None }
             by_hand(build_inspector_layer_opacity_tx(at, o, desk.say("inspector-tx-layer-opacity")), at, .Opacity, project)
@@ -255,20 +267,21 @@ priv fn change_layer(change: Change, on: Picked, at: LayerRef, layer: zonda.doc.
         .Fill(fill) => {
             let .Shape(shape) = layer.content else { return .None }
             if shape.geometry is .Line { .. } { return .None }
-            let is_bound = tie(project, at, .ShapeFillColor) is .Some(_)
-            if fill == shape.fill && !is_bound { return .None }
+            if fill == shown_shape(project, at, shape).fill { return .None }
             let tx = build_inspector_shape_fill_tx(at.composition_id, at.page_id, at.layer_id, fill, desk.say("inspector-tx-shape-fill"))
             by_hand(tx, at, .ShapeFillColor, project)
         }
         .Stroke(stroke) => {
             let .Shape(shape) = layer.content else { return .None }
-            let is_bound = tie(project, at, .ShapeStrokeColor) is .Some(_)
-            let same = match stroke { .Clear => shape.stroke is .None, .Set { stroke: next } => shape.stroke == .Some(next) }
-            if same && !is_bound { return .None }
-            let tx = build_inspector_shape_stroke_tx(at.composition_id, at.page_id, at.layer_id, stroke, desk.say("inspector-tx-shape-stroke"))
-            // Another width keeps the brand's color.
-            if is_bound && stroke is .Set { stroke: next } && shape.stroke is .Some(was) && next.color == was.color { return if next.width == was.width { .None } else { move tx } }
-            by_hand(move tx, at, .ShapeStrokeColor, project)
+            let shown = shown_shape(project, at, shape).stroke
+            let says = desk.say("inspector-tx-shape-stroke")
+            if stroke is .Set { stroke: next } && shown is .Some(now) && next.color == now.color && shape.stroke is .Some(own) {
+                if next.width == now.width { return .None }
+                // Another width keeps the brand's color, and the one under it.
+                return build_inspector_shape_stroke_tx(at.composition_id, at.page_id, at.layer_id, .Set { stroke: zonda.doc.ShapeStroke { color: own.color, width: next.width } }, says)
+            }
+            if stroke is .Clear && shown is .None { return .None }
+            by_hand(build_inspector_shape_stroke_tx(at.composition_id, at.page_id, at.layer_id, stroke, says), at, .ShapeStrokeColor, project)
         }
         .Radius(r) => {
             let .Shape(shape) = layer.content else { return .None }
@@ -311,7 +324,9 @@ pub fn binding(at: LayerRef, property: zonda.doc.LayerProperty, move variable_id
     .BindLayerVariable { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), property, variable_id }
 }
 
-/// What is set by hand follows the brand no more, or nothing would be seen of it.
+/// What is set by hand follows the brand no more, or nothing would be seen of it. That goes for every property: what
+/// it shows already is no change and keeps the brand's variable, and all else ends that, also the value under it.
+/// Only a font is offered twice, as the brand's and as a family of its own: that one ends it with the same letters.
 priv fn by_hand(move tx: Option<zonda.proto.Transaction>, at: LayerRef, property: zonda.doc.LayerProperty, project: zonda.doc.Project) -> Option<zonda.proto.Transaction> {
     if tie(project, at, property) is .None { return move tx }
     let .Some(made) = tx else { return .None }
@@ -355,25 +370,26 @@ priv fn change_text(change: Change, at: LayerRef, layer: zonda.doc.Layer, projec
     let next = style.clone()
     let property: Option<zonda.doc.LayerProperty> = .None
     let label = desk.say("edit-tx-text")
+    let shown = shown_text_style(project, at, style)
     match change {
-        .Words(now) => { words = now.clone(); property = .Some(.TextContent); label = desk.say("edit-tx-words") }
+        .Words(now) => { if now == shown_words(project, at, text) { return .None }; words = now.clone(); property = .Some(.TextContent); label = desk.say("edit-tx-words") }
         .FontSize(pt) => {
-            let .Some(size) = font_size_for(pt, shown_text_style(project, at, style).font_size) else { return .None }
+            let .Some(size) = font_size_for(pt) else { return .None }
+            if size == shown.font_size { return .None }
             next.font_size = size
             property = .Some(.TextFontSize)
             label = desk.say("inspector-tx-text-font-size")
         }
-        .Font(family) => { next.font_family = family.clone(); property = .Some(.TextFontFamily) }
+        .Font(family) => { if family == shown.font_family && tie(project, at, .TextFontFamily) is .None { return .None }; next.font_family = family.clone(); property = .Some(.TextFontFamily) }
         .Weight(w) => next.font_weight = w
         .Align(a) => {
             if align_key(a) == align_key(style.alignment) { return .None }
             next.alignment = a
         }
-        .TextColor(c) => { next.color = c; property = .Some(.TextColor) }
+        .TextColor(c) => { if c == shown.color { return .None }; next.color = c; property = .Some(.TextColor) }
         _ => return .None
     }
-    let is_bound = property is .Some(p) && tie(project, at, p) is .Some(_)
-    if words == text && next == style && !is_bound { return .None }
+    if property is .None && next == style { return .None }
     let tx = one(label, write_text(at, words, language, next))
     if property is .Some(p) { by_hand(move tx, at, p, project) } else { move tx }
 }
@@ -384,7 +400,7 @@ pub fn put_words(words: str, at: LayerRef, desk: zonda_ui.Desk) -> Option<zonda_
     let .Some(layer) = find_static_layer(m.project, at) else { return .None }
     let .Text { language, style, .. } = layer.content else { return .None }
     if layer.locked { return .None }
-    let tx = one(desk.say("edit-tx-words"), write_text(at, words, language, style))
+    let tx = by_hand(one(desk.say("edit-tx-words"), write_text(at, words, language, style)), at, .TextContent, m.project)
     zonda_ui.Choice.of("inspector-edit", desk.say("edit-words"), tx)
 }
 
@@ -530,7 +546,7 @@ pub fn dial_change(dial: Dial, value: f32, on: Picked, desk: zonda_ui.Desk) -> O
         .Radius => .Some(.Radius(value))
         .StrokeWidth => {
             let .Shape(shape) = layer.content else { return .None }
-            let .Some(stroke) = shape.stroke else { return .None }
+            let .Some(stroke) = shown_shape(m.project, at, shape).stroke else { return .None }
             .Some(.Stroke(.Set { stroke: zonda.doc.ShapeStroke { color: stroke.color, width: value } }))
         }
         .Angle => {
@@ -541,10 +557,16 @@ pub fn dial_change(dial: Dial, value: f32, on: Picked, desk: zonda_ui.Desk) -> O
     }
 }
 
-/// As wide as `to` says. The sides keep how long they are to each other.
+/// As wide as `to` says, flipped or not. The sides keep how long they are to each other.
 pub fn scaled(place: zonda.doc.Transform2D, to: f32) -> zonda.doc.Transform2D {
-    let by = if place.scale_x > 0.0 { std.f32.clamp(to, MIN_SCALE, MAX_SCALE) / place.scale_x } else { 1.0f32 }
-    zonda.doc.Transform2D { scale_x: place.scale_x * by, scale_y: place.scale_y * by, ..place }
+    let wide = std.f32.abs(place.scale_x)
+    if wide == 0.0 {
+        if !(to > 0.0) { return place }
+        let side = std.f32.clamp(to, MIN_SCALE, MAX_SCALE)
+        return zonda.doc.Transform2D { scale_x: side, scale_y: if place.scale_y == 0.0 { side } else { place.scale_y }, ..place }
+    }
+    let by = zonda.canvas_math.allowed_factor(place, std.num.max(to, 0.0f32).to_f64() / wide.to_f64())
+    zonda.doc.Transform2D { scale_x: (place.scale_x.to_f64() * by).to_f32(), scale_y: (place.scale_y.to_f64() * by).to_f32(), ..place }
 }
 
 /// Where the middle of the page is for this layer.

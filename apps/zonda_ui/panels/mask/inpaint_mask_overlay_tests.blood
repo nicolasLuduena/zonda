@@ -280,7 +280,7 @@ test "inpaint_mask_overlay_state_validates_target_maps_uv_draws_rects_brushes_an
     state.begin_drag(NormalizedMaskPoint { x: 0.2, y: 0.3 })
     state.update_drag(NormalizedMaskPoint { x: 0.5, y: 0.4 })
     state.end_drag()
-    assert state.strokes().len() == 1u64
+    assert state.strokes.len() == 1u64
 
     state.set_prompt("clean matte ceramic tabletop")
     state.apply_mode = .AddLayerAbove
@@ -406,9 +406,9 @@ test "headless_stage_inpaint_mask_overlay_enter_draw_cancel_and_submit_flow" {
     assert s.app.desk.over_canvas is .None
     assert s.app.errands.is_empty()
 
-    // 6. Re-enter, draw rect, click Erase -> closes overlay and dispatches `POST /v1/media-jobs/inpaint`.
+    // 6. Re-enter, draw rect, click Erase -> dispatches `POST /v1/media-jobs/inpaint`; the overlay stays until it is taken.
     s.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"m\", \"cmd\": true, \"shift\": true}, {\"t\": 0.12, \"type\": \"drag\", \"x\": ${drag_start[0]}, \"y\": ${drag_start[1]}, \"dx\": $drag_dx, \"dy\": $drag_dy, \"dur\": 0.08}, {\"t\": 0.26, \"type\": \"tap\", \"key\": \"$INPAINT_MASK_ERASE_BTN_KEY\", \"hold\": 0.02}]")?
-    assert s.tree().find(INPAINT_MASK_OVERLAY_KEY) is .None
+    assert s.tree().find(INPAINT_MASK_OVERLAY_KEY) is .Some(_)
     assert s.app.errands.len() == 1u64
     let errands = std.mem.replace(mut s.app.errands, [])
     match errands[0].ask {
@@ -422,6 +422,92 @@ test "headless_stage_inpaint_mask_overlay_enter_draw_cancel_and_submit_flow" {
             assert !b.contains("\"prompt\"")
         }
         _ => assert false
+    }
+}
+
+/// The window with the picture picked and this tool of the mask in hand.
+fn masking(tool: str) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let s = stage_with_inpaint_project("en", .EditorFirst)?
+    s.app.do_ask(.Layers, .SelectLayer(.Some("layer-hero")))
+    s.play("[{\"type\": \"key\", \"name\": \"m\", \"cmd\": true, \"shift\": true}, {\"t\": 0.1, \"key\": \"$tool\"}]")?
+    s
+}
+
+/// Pulls the pointer over the canvas along these points of the page.
+fn pull(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, way: [(f32, f32)], lets_go: bool = true) fails { probe.Refused } {
+    let r = s.get("canvas-gpu-viewport")?.rect
+    let .Some(vp) = zonda.canvas_math.CanvasViewportTransform.fit([r[0].to_f32(), r[1].to_f32(), r[2].to_f32(), r[3].to_f32()], 320u32, 240u32) else { return }
+    for i in 0u64..way.len {
+        let .Some(at) = vp.canvas_to_viewport([way[i].0, way[i].1]) else { return }
+        s.scene.input(mut s.app, .Move { x: at[0], y: at[1] })
+        if i == 0u64 { s.scene.input(mut s.app, .Down { x: at[0], y: at[1] }) }
+        if i + 1u64 == way.len && lets_go { s.scene.input(mut s.app, .Up { x: at[0], y: at[1] }) }
+    }
+    s.pass(0.05)
+}
+
+/// The edits that are on their way, and none of them any more. Each is as if the daemon had it now.
+fn sent_edits(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: u64) -> u64 {
+    let n: u64 = 0
+    for e in std.mem.replace(mut s.app.errands, []) {
+        if e.ask is .Call { tag, route: "/v1/media-jobs/inpaint", .. } {
+            s.app.awaited.push(zonda_ui.Awaited { id, from: e.from, tag: tag.clone(), route: "/v1/media-jobs/inpaint", edits: true, is_copy_doc_save: false })
+            n += 1
+        }
+    }
+    n
+}
+
+fn answer(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: u64, move outcome: zonda_ui.Outcome) {
+    s.app.take_in(.Done { id, outcome: move outcome })
+    s.scene.invalidate()
+    s.pass(0.05)
+}
+
+test "a mask and its words stay when the edit fails, and go once it is taken" {
+    let s = masking(INPAINT_MASK_TOOL_BRUSH_BTN_KEY)?
+    pull(mut s, [(85.0, 80.0), (110.0, 110.0), (135.0, 90.0)])?
+    s.play("[{\"key\": \"$INPAINT_MASK_PROMPT_INPUT_KEY\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"a cup\"}, {\"t\": 0.2, \"key\": \"$INPAINT_MASK_FILL_BTN_KEY\"}]")?
+    assert sent_edits(mut s, 1) == 1
+    let drawn = s.app.panels.mask.overlay.strokes.clone()
+    // Until it is answered nothing changes it, and it isn't sent twice.
+    for key in [INPAINT_MASK_FILL_BTN_KEY, INPAINT_MASK_ERASE_BTN_KEY, INPAINT_MASK_CLEAR_BTN_KEY, INPAINT_MASK_TOOL_RECT_BTN_KEY] { assert s.get(key)?.disabled }
+    pull(mut s, [(90.0, 80.0), (130.0, 120.0)])?
+    s.play("[{\"key\": \"$INPAINT_MASK_PROMPT_INPUT_KEY\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \" more\"}, {\"t\": 0.2, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.get(INPAINT_MASK_PROMPT_INPUT_KEY)?.disabled && !s.app.desk.typing && s.app.panels.mask.overlay.prompt() == "a cup"
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(.Panel(.Canvas(.Mask(.SubmitAuto))), mut cmds)
+    assert sent_edits(mut s, 9) == 0 && s.app.panels.mask.overlay.strokes == drawn
+
+    answer(mut s, 1, .Err { key: "", reason: "no tool" })
+    assert s.app.desk.over_canvas == .Some(.Mask) && s.app.panels.mask.overlay.strokes == drawn && s.app.panels.mask.overlay.prompt() == "a cup"
+    assert s.app.desk.notice is .Some(n) && n.text.contains("no tool")
+    assert !s.get(INPAINT_MASK_FILL_BTN_KEY)?.disabled && !s.get(INPAINT_MASK_PROMPT_INPUT_KEY)?.disabled
+
+    // The same when another project got in between, and then it is taken.
+    s.play("[{\"key\": \"$INPAINT_MASK_FILL_BTN_KEY\"}]")?
+    assert sent_edits(mut s, 2) == 1
+    answer(mut s, 2, .Refused { project_dir: "/elsewhere" })
+    assert s.app.panels.mask.overlay.strokes == drawn && !s.app.panels.mask.is_sending()
+    s.play("[{\"key\": \"$INPAINT_MASK_FILL_BTN_KEY\"}]")?
+    assert sent_edits(mut s, 3) == 1
+    answer(mut s, 3, .Ok("{}"))
+    assert s.app.desk.over_canvas is .None && !s.app.panels.mask.is_active()
+    assert s.tree().find(INPAINT_MASK_OVERLAY_KEY) is .None
+}
+
+test "an answer to an edit that was left doesn't touch the next mask, nor what the window says" {
+    for fails in [false, true] {
+        let s = masking(INPAINT_MASK_TOOL_RECT_BTN_KEY)?
+        pull(mut s, [(85.0, 80.0), (135.0, 120.0)])?
+        s.play("[{\"key\": \"$INPAINT_MASK_ERASE_BTN_KEY\"}]")?
+        assert sent_edits(mut s, 1) == 1
+        s.play("[{\"key\": \"$INPAINT_MASK_CANCEL_BTN_KEY\"}, {\"t\": 0.2, \"type\": \"key\", \"name\": \"m\", \"cmd\": true, \"shift\": true}]")?
+        pull(mut s, [(90.0, 80.0), (120.0, 120.0)])?
+        s.app.do_ask(.Media, .Say("Something newer"))
+        answer(mut s, 1, if fails { .Err { key: "", reason: "no tool" } } else { .Ok("{}") })
+        assert s.app.desk.over_canvas == .Some(.Mask) && s.app.panels.mask.overlay.rects().len() == 1
+        assert s.app.desk.notice is .Some(n) && n.text == "Something newer"
     }
 }
 

@@ -1,0 +1,308 @@
+namespace zonda_ui.panels.mask
+
+/// Whether the parts cover this pixel, and how often.
+priv fn times_covered(parts: [StrokePart], x: f64, y: f64) -> u64 {
+    let n: u64 = 0
+    for p in parts {
+        if y < p.y0 || y >= p.y1 { continue }
+        let k = (y - p.y0) / (p.y1 - p.y0)
+        if x >= p.x0 + (p.x2 - p.x0) * k && x < p.x1 + (p.x3 - p.x1) * k { n += 1 }
+    }
+    n
+}
+
+/// How far this is from the line through the points.
+priv fn far_from(line: [(f64, f64)], x: f64, y: f64) -> f64 {
+    let best = std.f64.INFINITY
+    for i in 0u64..std.num.max(line.len - 1u64, 1u64) {
+        let a = line[i]
+        let b = line[std.num.min(i + 1u64, line.len - 1u64)]
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+        let len = dx * dx + dy * dy
+        let t = if len > 0.0 { std.f64.clamp(((x - a.0) * dx + (y - a.1) * dy) / len, 0.0, 1.0) } else { 0.0 }
+        best = std.num.min(best, std.f64.hypot(x - a.0 - t * dx, y - a.1 - t * dy))
+    }
+    best
+}
+
+/// The parts of a stroke through these points of a picture with this many pixels.
+priv fn cut(line: [(f64, f64)], radius: f32, size: [f32; 2], most: u64 = 100_000) -> Vec<StrokePart> {
+    let .Some(c) = StrokeCover.new(radius, size) else { return [] }
+    for p in line { c.add(NormalizedMaskPoint { x: (p.0 / size[0].to_f64()).to_f32(), y: (p.1 / size[1].to_f64()).to_f32() }) }
+    c.parts(most)
+}
+
+test "a stroke covers what lies within its radius of the line, once, and nothing else" {
+    let (w, h) = (300.0f64, 200.0f64)
+    let lines: [[(f64, f64)]; 6] = [
+        [(150.0, 100.0)],
+        [(60.0, 100.0), (240.0, 100.0)],
+        [(60.0, 40.0), (240.0, 160.0)],
+        // Bent like a V, and two that cross themselves.
+        [(60.0, 40.0), (150.0, 160.0), (240.0, 40.0)],
+        [(60.0, 40.0), (240.0, 160.0), (240.0, 40.0), (60.0, 160.0)],
+        [(40.0, 100.0), (260.0, 130.0), (260.0, 60.0), (40.0, 95.0), (150.0, 30.0), (150.0, 170.0)],
+    ]
+    for line in lines {
+        let parts = cut(line, 0.1, [300.0f32, 200.0f32])
+        assert !parts.is_empty() && parts.len() < 120
+        let y: f64 = 0.31
+        while y < h {
+            let x: f64 = 0.37
+            while x < w {
+                let d = far_from(line, x, y)
+                let n = times_covered(parts.view_of(), x, y)
+                assert n <= 1
+                // The radius is a tenth of the shorter side. At the very edge a row may be off by its height.
+                if d < 18.5 { assert n == 1 }
+                if d > 21.5 { assert n == 0 }
+                x += 3.0
+            }
+            y += 3.0
+        }
+    }
+}
+
+test "a stroke ends where the picture ends, and has at least the radius of a pixel" {
+    let edge: [(f64, f64)] = [(0.0, 0.0), (0.0, 200.0)]
+    let parts = cut(edge, 0.1, [300.0f32, 200.0f32])
+    for p in parts { assert p.y0 >= 0.0 && p.y1 <= 200.0001 && p.x0 >= 0.0 && p.x2 >= 0.0 && p.x1 <= 20.001 && p.x3 <= 20.001 }
+    assert times_covered(parts.view_of(), 19.0, 100.0) == 1 && times_covered(parts.view_of(), 21.0, 100.0) == 0
+    let fine = cut([(150.0, 100.0)], 0.0001, [300.0f32, 200.0f32])
+    assert times_covered(fine.view_of(), 150.5, 100.0) == 1 && times_covered(fine.view_of(), 151.5, 100.0) == 0
+    // Also a flat line on a picture that is far higher than wide isn't lost between two rows.
+    let flat = cut([(50.0, 10_000.0), (150.0, 10_000.0)], 0.06, [200.0f32, 20_000.0f32])
+    assert times_covered(flat.view_of(), 100.0, 10_000.0) == 1
+    assert cut([], 0.1, [300.0f32, 200.0f32]).is_empty()
+    assert StrokeCover.new(0.1, [0.0f32, 200.0f32]) is .None && StrokeCover.new(std.f32.NAN, [300.0f32, 200.0f32]) is .None
+}
+
+/// How many triangles these are.
+priv fn triangles(d: DrawnStrokes) -> u64 {
+    let n: u64 = 0
+    for one in d.done { n += 2u64 * one.parts.len() }
+    if d.live is .Some(one) { n += 2u64 * one.parts.len() }
+    n
+}
+
+/// Up and down, or to and fro, over the whole picture, with as many points as a stroke can have.
+priv fn zig_zag(is_upright: bool) -> Vec<NormalizedMaskPoint> {
+    let points: Vec<NormalizedMaskPoint> = []
+    for i in 0u64..MAX_INPAINT_STROKE_POINTS {
+        let along = i.to_f32() / (MAX_INPAINT_STROKE_POINTS - 1u64).to_f32()
+        let across: f32 = if i % 2u64 == 0u64 { 0.0 } else { 1.0 }
+        points.push(if is_upright { NormalizedMaskPoint { x: along, y: across } } else { NormalizedMaskPoint { x: across, y: along } })
+    }
+    points
+}
+
+/// Round and round with waves, so that it crosses itself all over.
+priv fn scribble() -> Vec<NormalizedMaskPoint> {
+    let points: Vec<NormalizedMaskPoint> = []
+    for i in 0u64..MAX_INPAINT_STROKE_POINTS {
+        let a = i.to_f32() * 0.05
+        points.push(NormalizedMaskPoint { x: 0.5 + 0.4 * std.f32.cos(a), y: 0.5 + 0.4 * std.f32.sin(a * 1.3) })
+    }
+    points
+}
+
+test "the longest strokes stay within what a window can show" {
+    for (points, radius) in [(zig_zag(true), DEFAULT_MASK_BRUSH_RADIUS), (zig_zag(false), DEFAULT_MASK_BRUSH_RADIUS), (scribble(), DEFAULT_MASK_BRUSH_RADIUS), (zig_zag(true), MIN_MASK_BRUSH_RADIUS), (scribble(), MIN_MASK_BRUSH_RADIUS)] {
+        let size = [6000.0f32, 4000.0f32]
+        let d = DrawnStrokes {}
+        // Painted point by point, as the pointer moves.
+        let painted: Vec<NormalizedMaskPoint> = []
+        for i in 0u64..points.len() {
+            painted.push(points[i])
+            // Some of them, for the last ones have the most.
+            if i % 64u64 == 0u64 || i + 8u64 > points.len() {
+                d.keep_up([], .Some(painted.clone()), radius, size)
+                assert triangles(d) > 0 && triangles(d) <= 2u64 * MAX_LIVE_PARTS
+            }
+        }
+        // And as many strokes as a mask has points for.
+        let strokes: Vec<InpaintBrushStroke> = []
+        for _ in 0u64..MAX_INPAINT_TOTAL_BRUSH_POINTS / MAX_INPAINT_STROKE_POINTS {
+            strokes.push(InpaintBrushStroke { points: points.clone(), radius })
+            d.keep_up(strokes.view_of(), .None, radius, size)
+            assert triangles(d) > 0 && triangles(d) <= 2u64 * MAX_DONE_PARTS
+        }
+    }
+}
+
+test "strokes with fewer parts still cover what was painted" {
+    let line: [(f64, f64)] = [(20.0, 20.0), (280.0, 40.0), (20.0, 100.0), (280.0, 120.0), (20.0, 180.0)]
+    let all = cut(line, 0.06, [300.0f32, 200.0f32])
+    let few = cut(line, 0.06, [300.0f32, 200.0f32], 24)
+    assert few.len() <= 24 && all.len() > 24
+    let y: f64 = 1.3
+    while y < 200.0 {
+        let x: f64 = 1.7
+        while x < 300.0 {
+            let d = far_from(line, x, y)
+            let n = times_covered(few.view_of(), x, y)
+            assert n <= 1
+            if d < 6.0 { assert n == 1 }
+            x += 4.0
+        }
+        y += 4.0
+    }
+    // Many strokes share the parts, and each has some.
+    let strokes: Vec<InpaintBrushStroke> = []
+    let size = [300.0f32, 200.0f32]
+    let d = DrawnStrokes {}
+    for i in 0u64..MAX_INPAINT_BRUSH_STROKES {
+        let x = i.to_f32() / 600.0
+        strokes.push(InpaintBrushStroke { points: [NormalizedMaskPoint { x, y: 0.1 }, NormalizedMaskPoint { x: x + 0.1, y: 0.9 }], radius: 0.06 })
+        if i % 50u64 == 0u64 { d.keep_up(strokes.view_of(), .None, 0.06, size) }
+    }
+    d.keep_up(strokes.view_of(), .None, 0.06, size)
+    assert triangles(d) <= 2u64 * MAX_DONE_PARTS && d.done.len() == MAX_INPAINT_BRUSH_STROKES
+    for one in d.done { assert !one.parts.is_empty() }
+}
+
+/// The parts of the stroke that is painted, when nothing was known before.
+priv fn anew(points: [NormalizedMaskPoint], size: [f32; 2]) -> Vec<StrokePart> {
+    let d = DrawnStrokes {}
+    let all: Vec<NormalizedMaskPoint> = []
+    for p in points { all.push(p) }
+    d.keep_up([], .Some(move all), 0.06, size)
+    if d.live is .Some(one) { one.parts.clone() } else { [] }
+}
+
+test "what is kept of the strokes is what they are now" {
+    let size = [300.0f32, 200.0f32]
+    let (a, b, c) = (NormalizedMaskPoint { x: 0.2, y: 0.2 }, NormalizedMaskPoint { x: 0.8, y: 0.3 }, NormalizedMaskPoint { x: 0.4, y: 0.9 })
+    let d = DrawnStrokes {}
+    d.keep_up([], .Some([a, b]), 0.06, size)
+    // It goes on, another one begins, it is done, and the picture gets another size.
+    d.keep_up([], .Some([a, b, c]), 0.06, size)
+    assert d.live is .Some(one) && one.parts == anew([a, b, c], size)
+    d.keep_up([], .Some([c, a]), 0.06, size)
+    assert d.live is .Some(one) && one.parts == anew([c, a], size)
+    d.keep_up([InpaintBrushStroke { points: [c, a, b], radius: 0.06 }], .None, 0.06, size)
+    assert d.live is .None && d.done.len() == 1 && d.done[0].parts == anew([c, a, b], size)
+    d.keep_up([InpaintBrushStroke { points: [c, a, b], radius: 0.06 }], .None, 0.06, [200.0f32, 300.0f32])
+    assert d.done.len() == 1 && d.done[0].parts == anew([c, a, b], [200.0f32, 300.0f32])
+    d.keep_up([], .None, 0.06, [200.0f32, 300.0f32])
+    assert d.done.is_empty() && triangles(d) == 0
+}
+
+/// Pictures that are far wider or higher than the other way too, and how many turns a stroke makes there.
+priv fn hard_ones() -> Vec<([f32; 2], u64, bool, f32)> {
+    let all: Vec<([f32; 2], u64, bool, f32)> = []
+    for (size, turns) in [([4000.0f32, 400.0f32], 256u64), ([20_000.0f32, 200.0f32], 256u64), ([20_000.0f32, 200.0f32], 2048u64), ([100.0f32, 65_536.0f32], 2048u64), ([6000.0f32, 4000.0f32], 2048u64)] {
+        for radius in [DEFAULT_MASK_BRUSH_RADIUS, MIN_MASK_BRUSH_RADIUS] { for is_upright in [true, false] { all.push((size, turns, is_upright, radius)) } }
+    }
+    all
+}
+
+priv fn turning(turns: u64, is_upright: bool) -> Vec<NormalizedMaskPoint> {
+    let points: Vec<NormalizedMaskPoint> = []
+    for i in 0u64..turns {
+        let along = i.to_f32() / turns.to_f32()
+        let across: f32 = if i % 2u64 == 0u64 { 0.0 } else { 1.0 }
+        points.push(if is_upright { NormalizedMaskPoint { x: along, y: across } } else { NormalizedMaskPoint { x: across, y: along } })
+    }
+    points
+}
+
+test "however many turns a stroke makes and whatever the picture's sides are, what is kept of it stays small" {
+    for (size, turns, is_upright, radius) in hard_ones() {
+        let .Some(c) = StrokeCover.new(radius, size) else { assert false; return }
+        assert c.rows.len() <= 515
+        for p in turning(turns, is_upright) { c.add(p) }
+        for row in c.rows { assert row.len() <= MAX_SPANS }
+        for most in [MAX_LIVE_PARTS, MAX_DONE_PARTS] { let parts = c.parts(most); assert !parts.is_empty() && parts.len() <= most }
+    }
+}
+
+@tag("realtime")
+test "a stroke with many turns is cut before anybody notices, whatever the picture's sides are" {
+    provide { std.sys.Clock.Live } {
+        for (size, turns, is_upright, radius) in hard_ones() {
+            let points = turning(turns, is_upright)
+            let d = DrawnStrokes {}
+            // All of it at once, as when the picture changed its size, and then one more point.
+            let began = std.sys.Clock.now()
+            d.keep_up([], .Some(points.clone()), radius, size)
+            let whole = std.sys.Clock.now()
+            points.push(NormalizedMaskPoint { x: 1.0, y: 1.0 })
+            d.keep_up([], .Some(points.clone()), radius, size)
+            let more = std.sys.Clock.now()
+            d.keep_up([InpaintBrushStroke { points: points.clone(), radius }], .None, radius, size)
+            let done = std.sys.Clock.now()
+            // Many times what they take, for a busy machine. It was seconds for each.
+            assert whole - began < 1_000_000_000u64 && more - whole < 100_000_000u64 && done - more < 250_000_000u64
+        }
+    }
+}
+
+test "on a picture that is far higher than wide even the thinnest stroke is seen" {
+    let size = [100.0f32, 65_536.0f32]
+    for y in [0.0f64, 1.0, 64.0, 100.0, 256.0, 30_000.0, 32_768.0, 65_535.0] {
+        let parts = cut([(20.0, y), (80.0, y)], 0.01, size)
+        assert times_covered(parts.view_of(), 50.0, y) == 1
+        for p in parts { assert p.y0 >= y - 1.01 && p.y1 <= y + 1.01 && p.x0 >= 18.0 && p.x1 <= 82.0 }
+    }
+    // A long one is as long as it was painted, and no wider than one step to the side.
+    let long = cut([(50.0, 1000.0), (50.0, 60_000.0)], 0.01, size)
+    assert times_covered(long.view_of(), 50.0, 30_000.0) == 1 && times_covered(long.view_of(), 53.0, 30_000.0) == 0 && times_covered(long.view_of(), 50.0, 60_010.0) == 0
+}
+
+test "a slanted stroke is no wider than it was painted where rows are far apart" {
+    // The radius is 10, and there are almost 6 from one row to the next. Level with it, a line at 45 degrees reaches
+    // 14.1 to either side.
+    let parts = cut([(100.0, 1000.0), (900.0, 1800.0)], 0.01, [1000.0f32, 3000.0f32])
+    assert !parts.is_empty()
+    let y: f64 = 1050.3
+    while y < 1750.0 {
+        let x = y - 900.0
+        for aside in [-12.5f64, 0.0, 12.5] { assert times_covered(parts.view_of(), x + aside, y) == 1 }
+        for aside in [-17.0f64, 17.0] { assert times_covered(parts.view_of(), x + aside, y) == 0 }
+        y += 3.7
+    }
+}
+
+test "a short stroke stays as high as it is, however few parts it gets" {
+    let size = [3000.0f32, 2000.0f32]
+    let .Some(c) = StrokeCover.new(0.01, size) else { assert false; return }
+    // From 990 to 1010, with a radius of 20.
+    for (x, y) in [(0.2f32, 0.495f32), (0.25, 0.505), (0.3, 0.495), (0.6, 0.505)] { c.add(NormalizedMaskPoint { x, y }) }
+    for most in [1u64, 2, 3, 5, 9, 1000] {
+        let parts = c.parts(most)
+        assert !parts.is_empty() && parts.len() <= most
+        let (top, bottom) = (std.f64.INFINITY, 0.0f64)
+        for p in parts { top = std.num.min(top, p.y0); bottom = std.num.max(bottom, p.y1); assert p.y1 > p.y0 }
+        assert top >= 969.9 && top < 972.0 && bottom > 1028.0 && bottom <= 1030.1
+    }
+    // Also when many of them share the parts.
+    let strokes: Vec<InpaintBrushStroke> = []
+    for i in 0u64..MAX_INPAINT_BRUSH_STROKES {
+        let y = 0.05 + 0.9 * i.to_f32() / 512.0
+        strokes.push(InpaintBrushStroke { points: [NormalizedMaskPoint { x: 0.2, y }, NormalizedMaskPoint { x: 0.4, y }], radius: 0.01 })
+    }
+    let d = DrawnStrokes {}
+    d.keep_up(strokes.view_of(), .None, 0.01, size)
+    for one in d.done { for p in one.parts { assert p.y1 - p.y0 <= 40.1 } }
+}
+
+test "a stroke with another radius or another beginning is cut anew" {
+    let size = [300.0f32, 200.0f32]
+    let (a, b, c) = (NormalizedMaskPoint { x: 0.2, y: 0.2 }, NormalizedMaskPoint { x: 0.8, y: 0.3 }, NormalizedMaskPoint { x: 0.4, y: 0.9 })
+    let d = DrawnStrokes {}
+    d.keep_up([], .Some([a, b]), 0.06, size)
+    // The same last point after another one.
+    d.keep_up([], .Some([c, b]), 0.06, size)
+    assert d.live is .Some(one) && one.parts == anew([c, b], size)
+    let thin = one_parts(d)
+    d.keep_up([], .Some([c, b]), 0.12, size)
+    assert one_parts(d) != thin
+    // What was painted thick is done thin, and then it is another stroke altogether.
+    d.keep_up([InpaintBrushStroke { points: [c, b], radius: 0.06 }], .None, 0.06, size)
+    assert d.done[0].parts == thin
+    d.keep_up([InpaintBrushStroke { points: [a, b], radius: 0.06 }], .None, 0.06, size)
+    assert d.done.len() == 1 && d.done[0].parts == anew([a, b], size)
+}
+
+priv fn one_parts(d: DrawnStrokes) -> Vec<StrokePart> { if d.live is .Some(one) { one.parts.clone() } else { [] } }

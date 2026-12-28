@@ -1,0 +1,168 @@
+/// What a cut to the beat does with sound that isn't cut as its video is, with names that are taken, and with videos
+/// whose length or speed is unusual. The film and the helpers are those of `cut_to_beats_tests`.
+namespace zonda.engine
+
+priv fn cbs_edit(mut bus: CommandBus, commands: Vec<zonda.proto.Command>) fails { EngineError, zonda.proto.ProtoError } { let _ = bus.commit(cb_tx(commands)?, CB_AT)? }
+
+/// Takes "b" and its sound away and puts these clips of its video, and one sound of it, in their place.
+priv fn cbs_film(clips: Vec<zonda.doc.Clip>, sound: zonda.doc.AudioClip, media: Option<zonda.doc.SmartMedia> = .None) -> CommandBus fails { EngineError, zonda.doc.DocError, zonda.time.TimeError, zonda.proto.ProtoError } {
+    let p = cb_bus(30, 1)?.project().clone()
+    if media is .Some(one) { p.media.insert(one.id.clone(), one.clone()) }
+    let bus = CommandBus.new(p)?
+    let commands: Vec<zonda.proto.Command> = [.RemoveClip { composition_id: "reel", track_id: "v1", clip_id: "b" }, .RemoveAudioClip { composition_id: "reel", track_id: "a1", clip_id: "b-sound" }]
+    for c in clips { commands.push(.AddClip { composition_id: "reel", track_id: "v1", clip: c.clone() }) }
+    commands.push(.AddAudioClip { composition_id: "reel", track_id: "a1", clip: sound.clone() })
+    cbs_edit(mut bus, commands)?
+    bus
+}
+
+/// `cb_clip` that shows its video from `source` ms on.
+priv fn cbs_from(id: str, media_id: str, from: i64, long: i64, source: i64) -> zonda.doc.Clip fails { zonda.time.TimeError } { zonda.doc.Clip { source_in: cb_ms(source), ..cb_clip(id, media_id, from, long)? } }
+
+/// The sounds with where in their file they start, in the order of the film.
+priv fn cbs_heard(bus: CommandBus) -> str {
+    let unit = zonda.time.TICKS_PER_SECOND / 1_000
+    let all: Vec<(i64, str)> = []
+    for t in bus.project().audio_tracks_for("reel") { for c in t.clips { all.push((c.timeline_in.value, "${t.id}@${c.timeline_in.value / unit}+${c.duration.value / unit}<${c.source_in.value / unit}")) } }
+    all.sort_by(|a, b| a.0.cmp(b.0))
+    std.text.join([one.1.clone() for one in all], " ")
+}
+
+test "a sound that needs a track of its own gets one whose name neither the guide nor a video track has" {
+    for guide in [true, false] {
+        let bus = cb_bus(30, 1)?
+        if guide {
+            cbs_edit(mut bus, [.AddAudioTrack { composition_id: "reel", track: zonda.doc.AudioTrack { id: "a1-2", name: "Song", gain: 1.0f32, clips: [] } }])?
+            let ext = zonda.doc.SoundExt {}
+            ext.set_guide_track("reel", .Some("a1-2"))
+            cbs_edit(mut bus, [.SetProjectExt { r#namespace: zonda.doc.SOUND_EXT_NAMESPACE.clone(), value: ext.to_ext_value()? }])?
+        } else {
+            cbs_edit(mut bus, [.AddTrack { composition_id: "reel", track: zonda.doc.Track { id: "a1-2", name: "Over", kind: .Overlay, visible: true, clips: [] }, index: .None }])?
+        }
+        // A voice is in the way of the sound once that is as long as its video.
+        cbs_edit(mut bus, [.AddAudioClip { composition_id: "reel", track_id: "a1", clip: cb_sound("voice", "m-short", 4_050, 500)? }])?
+        cb_beats(mut bus, 500, 24)?
+        cb_cut(mut bus, ["b"], 5)?
+        assert cb_sounds(bus).contains("a1-3/b-sound@3000+1200") && cb_sounds(bus).contains("a1/voice@")
+    }
+}
+
+test "one sound under a video that was split stays with each part of it" {
+    let long = cb_media("m-long", .Video, 6_000)
+    let bus = cbs_film([cbs_from("v1a", "m-long", 2_000, 1_000, 0)?, cbs_from("v1b", "m-long", 3_000, 1_000, 1_000)?], cb_sound("both", "m-long", 2_000, 2_000)?, .Some(long))?
+    cb_beats(mut bus, 500, 24)?
+    cb_cut(mut bus, ["v1a", "v1b"], 3)?
+    assert cb_places(bus)?.contains("v1a@2000+1500 v1b@3500+1500")
+    assert cbs_heard(bus) == "a1@2000+1500<0 a1@3500+1500<1000"
+}
+
+test "the part of a sound under a clip that isn't cut goes where that clip goes" {
+    let long = cb_media("m-long", .Video, 6_000)
+    let clips: Vec<zonda.doc.Clip> = [cbs_from("v1a", "m-long", 2_000, 1_000, 0)?, cbs_from("v1b", "m-long", 3_000, 1_000, 1_000)?]
+    let after = cbs_film(clips, cb_sound("both", "m-long", 2_000, 2_000)?, .Some(long.clone()))?
+    cb_beats(mut after, 500, 24)?
+    cb_cut(mut after, ["v1a"], 4)?
+    assert cb_places(after)?.contains("v1a@2000+2000 v1b@4000+1000")
+    assert cbs_heard(after) == "a1@2000+2000<0 a1@4000+1000<1000"
+    let before = cbs_film(clips, cb_sound("both", "m-long", 2_000, 2_000)?, .Some(long))?
+    cb_beats(mut before, 500, 24)?
+    cb_cut(mut before, ["v1b"], 1)?
+    assert cb_places(before)?.contains("v1a@2000+1000 v1b@3000+500")
+    assert cbs_heard(before) == "a1@2000+1000<0 a1@3000+500<1000"
+}
+
+test "a sound that comes in before its video, or goes on after it, still does" {
+    let long = cb_media("m-long", .Video, 6_000)
+    let bus = cbs_film([cbs_from("late", "m-long", 3_000, 1_000, 1_000)?], cb_sound("early", "m-long", 2_500, 1_700)?, .Some(long))?
+    // It is in time with the picture: 500 ms before it, and 200 ms after.
+    cbs_edit(mut bus, [.RemoveAudioClip { composition_id: "reel", track_id: "a1", clip_id: "early" }, .AddAudioClip { composition_id: "reel", track_id: "a1", clip: zonda.doc.AudioClip { source_in: cb_ms(500), ..cb_sound("early", "m-long", 2_500, 1_700)? } }])?
+    cb_beats(mut bus, 500, 24)?
+    cb_cut(mut bus, ["late"], 3)?
+    assert cb_places(bus)?.contains("late@3000+1500") && cbs_heard(bus) == "a1@2500+2200<500"
+}
+
+/// A video of unknown length at 3 s, of which 1 s is shown, and a beat every 500 ms.
+priv fn cbs_unknown() -> CommandBus fails { EngineError, zonda.doc.DocError, zonda.time.TimeError, zonda.proto.ProtoError } {
+    let bus = cbs_film([cb_clip("n", "m-none", 3_000, 1_000)?], cb_sound("n-sound", "m-none", 3_000, 1_000)?, .Some(cb_media("m-none", .Video, 0)))?
+    cb_beats(mut bus, 500, 24)?
+    bus
+}
+
+test "a video that doesn't say how long it is moves and plays again, and is only refused when it would be shorter" {
+    // One that only makes room.
+    let bus = cbs_unknown()?
+    cb_cut(mut bus, ["a"], 8)?
+    assert cb_places(bus)?.starts_with("a@0+4000 n@4000+1000")
+    // As long as it is, and more than twice that.
+    let bus = cbs_unknown()?
+    cb_cut(mut bus, ["a", "n"], 2)?
+    assert cb_places(bus)?.starts_with("a@0+1000 n@1000+1000")
+    let bus = cbs_unknown()?
+    cb_cut(mut bus, ["n"], 5)?
+    assert cb_places(bus)?.contains("n@3000+1000 n-2@4000+1000 n-3@5000+500")
+    let bus = cbs_unknown()?
+    assert (try zonda.proto.plan_cut_to_beats(bus.project(), "reel", cb_timeline(bus)?, ["n"], 1)) is .Err(.LengthUnknown { .. })
+}
+
+test "a slow video whose last time would show nothing of it isn't played that time" {
+    // At a quarter of its speed 1 201 ms and a tick more are a tick too much for a video of 300.25 ms.
+    let short = zonda.doc.SmartMedia { duration: .Some(zonda.time.Ticks.new((cb_ms(500).value - 4) / 4)), ..cb_media("m-slow", .Video, 1_000) }
+    let slow = zonda.doc.Clip { duration: cb_ms(400), playback_rate: zonda.time.Rational.new(1, 4)?, ..cb_clip("slow", "m-slow", 3_000, 400)? }
+    let sound = zonda.doc.AudioClip { duration: cb_ms(400), playback_rate: zonda.time.Rational.new(1, 4)?, ..cb_sound("slow-sound", "m-slow", 3_000, 400)? }
+    let bus = cbs_film([slow], sound, .Some(short))?
+    // The cut is three ticks after what there is to see.
+    let end = zonda.time.Ticks.new(cb_ms(3_500).value - 1)
+    let film = cb_timeline(bus)?
+    film.duration = cb_ms(12_000)
+    cbs_edit(mut bus, [zonda.proto.set_beats_command(bus.project(), "reel", [cb_ms(3_000), end])?])?
+    film.frame_rate = zonda.time.FrameRate.new(705_600_000, 1)?
+    let commands = zonda.proto.plan_cut_to_beats(bus.project(), "reel", film, ["slow"], 1)?
+    cbs_edit(mut bus, commands)?
+    assert !cb_places(bus)?.contains("slow-2") && !cb_sounds(bus).contains("slow-sound-2")
+}
+
+test "a clip that is named twice is cut once, and more names than a cut can have are refused" {
+    let bus = cb_bus(30, 1)?
+    cb_beats(mut bus, 1_000, 12)?
+    let film = cb_timeline(bus)?
+    assert zonda.proto.plan_cut_to_beats(bus.project(), "reel", film, ["a", "c", "a", "a"], 2)? == zonda.proto.plan_cut_to_beats(bus.project(), "reel", film, ["a", "c"], 2)?
+    let many: Vec<str> = ["a" for _ in 0u64..100_000]
+    assert (try zonda.proto.plan_cut_to_beats(bus.project(), "reel", film, many, 1)) is .Err(.TooMuchAtOnce)
+}
+
+test "clips are cut whatever tick the last beat is on" {
+    let bus = cb_bus(30, 1)?
+    cbs_edit(mut bus, [zonda.proto.set_beats_command(bus.project(), "reel", [zonda.time.ZERO, zonda.time.Ticks.new(std.i64.MAX)])?])?
+    let film = cb_timeline(bus)?
+    film.frame_rate = zonda.time.FrameRate.new(705_600_000, 1)?
+    // Refused or not, it comes back.
+    let _ = try zonda.proto.plan_cut_to_beats(bus.project(), "reel", film, ["a"], 1)
+}
+
+test "a slow clip whose place is too short for one tick of its video is refused" {
+    let quarter = zonda.time.Rational.new(1, 4)?
+    let from = zonda.time.Ticks.new(cb_ms(3_000).value - 2)
+    let slow = zonda.doc.Clip { timeline_in: from, playback_rate: quarter, ..cb_clip("slow", "m-slow", 0, 400)? }
+    let sound = zonda.doc.AudioClip { timeline_in: from, playback_rate: quarter, ..cb_sound("slow-sound", "m-slow", 0, 400)? }
+    let bus = cbs_film([slow], sound, .Some(cb_media("m-slow", .Video, 1_000)))?
+    // The second beat is two ticks after the clip's start, which at this speed is half a tick of the video.
+    cbs_edit(mut bus, [zonda.proto.set_beats_command(bus.project(), "reel", [zonda.time.Ticks.new(from.value - 1), cb_ms(3_000)])?])?
+    assert (try zonda.proto.plan_cut_to_beats(bus.project(), "reel", cb_timeline(bus)?, ["slow"], 1)) is .Err(.BeatsTooClose)
+}
+
+test "the sound of a slow clip that isn't cut stays in time with it, wherever the clip before it ends" {
+    let third = zonda.time.Rational.new(1, 3)?
+    // The first clip ends at a tick that no tick of the video falls on, and there is a gap after it.
+    let first = zonda.doc.Clip { duration: zonda.time.Ticks.new(cb_ms(600).value + 1), playback_rate: third, ..cb_clip("s1", "m-long", 2_100, 600)? }
+    let second = zonda.doc.Clip { source_in: cb_ms(300), playback_rate: third, ..cb_clip("s2", "m-long", 3_000, 900)? }
+    let sound = zonda.doc.AudioClip { playback_rate: third, ..cb_sound("both", "m-long", 2_100, 1_800)? }
+    let bus = cbs_film([first, second], sound, .Some(cb_media("m-long", .Video, 6_000)))?
+    cb_beats(mut bus, 500, 24)?
+    cb_cut(mut bus, ["s1"], 4)?
+    let film = cb_timeline(bus)?
+    let .Some(moved) = film.tracks[0].clips.find(|c| c.id == "s2") else { assert false; return }
+    assert moved.timeline_in > cb_ms(3_000)
+    let kept = false
+    for t in bus.project().audio_tracks_for("reel") { for one in t.clips { if zonda.proto.is_sound_of(one, moved) && one.timeline_in <= moved.timeline_in && one.timeline_in.checked_add(one.duration)? == moved.timeline_in.checked_add(moved.duration)? { kept = true } } }
+    assert kept
+}

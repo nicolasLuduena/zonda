@@ -1,0 +1,71 @@
+/// What a refresh of the window does for the film that plays, and for the beats that are tapped along with it.
+namespace zonda_ui
+
+/// Lets the player, and the canvas, do their part of a refresh: `now_ns` is the time of it, `size` the window's in points.
+/// Says what changed. Not part of `pump`, for a test without media needs none of this.
+pub fn Shell.tend_player(mut s: Shell, mut sh: ui.Window, size: ui.Size, now_ns: u64) -> zonda_ui.panels.player.Tended
+    needs { player.Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    // One of them at a time: unmuting hover pauses an already-playing timeline, while starting timeline play mutes hover.
+    if s.panels.settings.has_sample() || s.panels.media.take_just_unmuted() { s.panels.player.pause() }
+    if s.panels.player.playing { let _ = s.panels.media.mute_hover() }
+    let volume = if s.panels.player.is_silent() { 1.0f32 } else { s.panels.player.volume }
+    let heard = zonda_ui.panels.settings.tend_sample(mut s.panels.settings, volume, !s.desk.headless)
+    let was_playing = s.panels.player.playing
+    let ended = s.panels.canvas.tend_film(s.desk, s.panels.player.playing)
+    if s.time_taps(now_ns) { ended = true }
+    let tended = zonda_ui.panels.player.tend(mut s.panels.player, s.desk, s.panels.canvas, s.panels.compare, mut sh, size, now_ns)
+    if ended || heard { tended.redraw = true }
+    // The film came to its end by itself.
+    if was_playing != s.panels.player.playing { s.forget_film_part(); tended.redraw = true }
+    // Whatever stopped the film, what was tapped until then counts.
+    if s.panels.timeline.is_tapping() && !s.panels.player.playing {
+        s.out.speak_for(.Timeline)
+        s.panels.timeline.finish_taps(s.desk, mut s.out)
+        tended.redraw = true
+    }
+    s.desk.playhead = s.panels.player.position()
+    if s.panels.timeline.follow_playhead(s.desk) { tended.redraw = true }
+    if s.panels.timeline.fit_window(size.w, sh.pixel_size().w.to_f32() / std.num.max(size.w, 1.0)) { tended.redraw = true }
+    s.panels.canvas.learn_text(s.desk)
+    // In the same refresh as the move or the press, so that the layer stays under the pointer and another page is there at once.
+    if s.panels.canvas.tend_live(s.desk, mut sh) { tended.redraw = true }
+    s.tend_kept()
+    if s.learn_health(sh) { tended.redraw = true }
+    tended
+}
+
+/// Notes what only the window's own events tell: which modifiers are down, and when the key for a beat was pressed.
+/// They are known once the window has done what the events ask for, so a press counts with the keys of the refresh before.
+/// `events` may hold older ones behind those of the last poll.
+pub fn Shell.note_events(mut s: Shell, events: [ui.engine.HostEvent]) {
+    let since = s.noted_ns
+    let presses: Vec<u64> = []
+    if s.key_presses is .Some(known) { for ns in known { presses.push(ns) } }
+    for ev in events {
+        if ev.t_ns <= since { continue }
+        s.noted_ns = std.num.max(s.noted_ns, ev.t_ns)
+        match ev.kind {
+            ui.engine.EV_BLUR => s.desk.held = ui.Mods {}
+            ui.engine.EV_MODS | ui.engine.EV_KEY | ui.engine.EV_DOWN | ui.engine.EV_UP | ui.engine.EV_MOVE => s.desk.held = ui.engine.mac_mods(ev.mods)
+            // Held down, the key goes on sending. With another key it is no tap: the timeline has it alone.
+            ui.engine.EV_TEXT => if (ev.b == 116 || ev.b == 84) && ev.mods == 0 { presses.push(ev.t_ns) }
+            _ => {}
+        }
+    }
+    s.key_presses = .Some(presses)
+}
+
+/// Tells the timeline what was heard at each tap since the last refresh. Says whether there was one.
+priv fn Shell.time_taps(mut s: Shell, now_ns: u64) -> bool needs { player.Media } {
+    let count = s.panels.timeline.waiting_taps()
+    let times = s.panels.timeline.take_pad_presses()
+    // Without a window no event says when, and a refresh is as exact as its clock.
+    if s.key_presses is .Some(known) {
+        // Those before the last `count` went to something else.
+        for i in 0..known.len() { if i + count >= known.len() { times.push(known[i]) } }
+    } else { for _ in 0..count { times.push(now_ns) } }
+    if s.key_presses is .Some(_) { s.key_presses = .Some([]) }
+    for ns in times { s.panels.timeline.tapped(s.panels.player.heard_at(ns)) }
+    s.panels.timeline.taps_told()
+    !times.is_empty()
+}

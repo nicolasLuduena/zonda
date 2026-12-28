@@ -1,0 +1,446 @@
+/// The beats in the window: tapped, pulled, evened out and taken away, snapped to, and cut to.
+namespace zonda_ui.panels.timeline
+
+priv fn bt(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * zonda.time.TICKS_PER_SECOND / 1_000) }
+
+priv fn bt_all(ms: Vec<i64>) -> Vec<zonda.time.Ticks> { [bt(m) for m in ms] }
+
+/// A five second film at 30 fps: three photos of one second each, a second apart, and a guide song for its first 4 s.
+priv fn beat_film(beats: Vec<i64>) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = guide_test_project(true)?
+    let one = try { zonda.time.Rational.new(1, 1)? } catch { e => fail .Time(e) }
+    let clips: Vec<zonda.doc.Clip> = []
+    for i in 0i64..3 {
+        clips.push(zonda.doc.Clip {
+            id: "clip-${i + 1}", name: "Photo ${i + 1}", media_id: "m-photo", timeline_in: bt(i * 1_500), duration: bt(1_000)
+            source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32
+            transform: zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        })
+    }
+    let .Some(comp) = p.compositions.get_cloned("comp-reel") else { return p }
+    if comp.body is .Timed { timeline } {
+        let film = timeline.clone()
+        film.tracks[0].clips = move clips
+        comp.body = .Timed { timeline: move film }
+    }
+    p.compositions.insert("comp-reel", move comp)
+    let ext = zonda.doc.read_sound_ext(p)? ?? zonda.doc.SoundExt {}
+    ext.set_beats("comp-reel", bt_all(beats))
+    zonda.doc.write_sound_ext(mut p, ext)?
+    p
+}
+
+priv fn beat_stage(beats: Vec<i64>, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.doc.DocError, zonda.i18n.Error } {
+    make_stage_with_json(beat_film(beats)?.to_json_pretty()?, "/tmp/beats-ui", locale, .Some("deliv-reel"))?
+}
+
+/// The project comes back from the daemon with these beats.
+priv fn beats_synced(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, beats: Vec<i64>, ours: bool = true, history: bool = false) fails { zonda.doc.DocError } {
+    let p = beat_film(beats)?
+    s.app.take_in(.Synced { ours, history, picture: zonda_ui.Picture {
+        recent: [], mirror: .Some(zonda_ui.Mirror { project_dir: "/tmp/beats-ui", revision: 1, can_undo: true, project: p.clone(), project_json: p.to_json_pretty()? })
+        ws_live: true, commands_json: "", enabled_commands: []
+    } })
+    s.scene.invalidate()
+    s.pass(0.05)
+}
+
+/// What a command writes about the sound.
+priv fn sound_in(raw: str) -> zonda.doc.SoundExt fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.new("Sound", "2026-12-27T06:00:00Z")?
+    p.ext.insert(zonda.doc.SOUND_EXT_NAMESPACE.clone(), raw.clone())
+    zonda.doc.read_sound_ext(p)? ?? zonda.doc.SoundExt {}
+}
+
+/// The beats, in ms, that the one edit asked for makes, and what it is called. A second edit would be a second step to undo.
+priv fn beats_asked(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> (str, Vec<i64>) fails { zonda.proto.ProtoError, zonda.doc.DocError } {
+    let txs = take_edit_transactions(mut s)?
+    assert txs.len() == 1 && txs[0].commands.len() == 1
+    let .SetProjectExt { r#namespace, value } = txs[0].commands[0] else { assert false; return ("", []) }
+    assert r#namespace == zonda.doc.SOUND_EXT_NAMESPACE
+    let out: Vec<i64> = []
+    if value is .Some(raw) {
+        let ext = sound_in(raw)?
+        // The guide song stays the guide.
+        assert ext.is_guide_track("comp-reel", "track-guide")
+        for b in ext.beats("comp-reel") { out.push((b.value * 1_000 + zonda.time.TICKS_PER_SECOND / 2) / zonda.time.TICKS_PER_SECOND) }
+    }
+    (txs[0].label.clone(), out)
+}
+
+priv fn press(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) fails { probe.Refused } { s.play("[{\"key\": \"$key\"}]")? }
+
+priv fn press_key(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, name: str) fails { probe.Refused } { s.play("[{\"type\": \"key\", \"name\": \"$name\"}]")? }
+
+/// Presses the row of marks at this moment of the film and pulls it `dx` points.
+priv fn pull_mark(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, ms: i64, dx: f64) fails { probe.Refused } {
+    let r = s.get("timeline-beats")?.rect
+    let (x, y) = (r[0] + r[2] * ms.to_f64() / 5_000.0, r[1] + r[3] / 2.0)
+    s.play(if dx == 0.0 { "[{\"x\": $x, \"y\": $y}]" } else { "[{\"type\": \"drag\", \"x\": $x, \"y\": $y, \"dx\": $dx}]" })?
+}
+
+test "taps are evened out to the end of the film, or kept as they were tapped" {
+    let old = bt_all([200, 700, 1_200])
+    assert beats_with_taps(old, [], true, bt(5_000)) == old
+    // The beat at 1.2 s was tapped again a little early, and is still one beat.
+    assert beats_with_taps(old, bt_all([1_190, 1_700, 2_200]), false, bt(5_000)) == bt_all([200, 700, 1_190, 1_700, 2_200])
+    let even = beats_with_taps([], bt_all([0, 500, 1_000, 1_500]), true, bt(3_100))
+    assert even == bt_all([0, 500, 1_000, 1_500, 2_000, 2_500, 3_000])
+    assert beats_with_taps(old, bt_all([1_300]), true, bt(5_000)).contains(bt(1_300))
+}
+
+test "Tap the beat plays the film, T marks what is heard, and Done keeps it as one step" {
+    let s = beat_stage([])?
+    assert s.tree().find("timeline-beats") is .None
+    press(mut s, "btn-timeline-tap-beat")?
+    assert s.app.panels.timeline.is_tapping() && s.app.panels.player.playing
+    assert s.get("btn-beats-even")?.selected
+    // The key waits for the player to say what was heard, and the pad says itself when it was pressed.
+    press_key(mut s, "t")?
+    assert s.app.panels.timeline.waiting_taps() == 1
+    press(mut s, "btn-beats-pad")?
+    assert s.app.panels.timeline.take_pad_presses().len() == 1
+    s.app.panels.timeline.taps_told()
+    for at in [0i64, 510, 990, 1_500] { s.app.panels.timeline.tapped(bt(at)) }
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert (s.get("beats-tapping-words")?.text ?? "").contains("4 beats") || collect_all_texts(s.tree()).contains("4 beats")
+    press(mut s, "btn-beats-even")?
+    assert !s.get("btn-beats-even")?.selected
+    press(mut s, "btn-beats-done")?
+    assert beats_asked(mut s)? == ("Tap the beat", [0, 510, 990, 1_500])
+    assert !s.app.panels.timeline.is_tapping() && !s.app.panels.player.playing
+    beats_synced(mut s, [0, 510, 990, 1_500])?
+    assert (s.get("timeline-beats")?.label ?? "").contains("4 beats")
+}
+
+test "Escape and Cancel keep nothing of what was tapped" {
+    for by_key in [true, false] {
+        let s = beat_stage([1_000])?
+        press(mut s, "btn-timeline-tap-beat")?
+        s.app.panels.timeline.tapped(bt(300))
+        if by_key { press_key(mut s, "Escape")? } else { press(mut s, "btn-beats-cancel")? }
+        assert !s.app.panels.timeline.is_tapping() && !s.app.panels.player.playing
+        assert take_edit_transactions(mut s)?.is_empty()
+        // T is no shortcut otherwise.
+        press_key(mut s, "t")?
+        assert s.app.panels.timeline.waiting_taps() == 0
+    }
+}
+
+test "one mark is pulled, nudged and removed, and all are evened out or cleared, each as one step" {
+    let s = beat_stage([500, 1_100, 1_500, 2_000])?
+    // Five seconds are as wide as the row.
+    let second = s.get("timeline-beats")?.rect[2] / 5.0
+    s.app.desk.held.opt = true
+    pull_mark(mut s, 1_100, 0.2 * second)?
+    let (says, moved) = beats_asked(mut s)?
+    assert says == "Move beat" && moved.len() == 4 && moved[0] == 500 && (moved[1] - 1_300).abs() <= 2 && moved[2] == 1_500
+    s.app.desk.held.opt = false
+    beats_synced(mut s, [500, 1_100, 1_500, 2_000])?
+    // It can't be pulled past the one beside it.
+    pull_mark(mut s, 1_100, 2.0 * second)?
+    assert beats_asked(mut s)?.1 == [500, 1_500, 1_500, 2_000]
+    beats_synced(mut s, [500, 1_100, 1_500, 2_000])?
+
+    assert s.get("btn-beats-remove")?.disabled
+    pull_mark(mut s, 1_100, 0.0)?
+    assert s.app.panels.timeline.picked_beat == .Some(bt(1_100)) && !s.get("btn-beats-remove")?.disabled
+    press_key(mut s, ".")?
+    assert beats_asked(mut s)? == ("Move beat", [500, 1_133, 1_500, 2_000])
+    beats_synced(mut s, [500, 1_100, 1_500, 2_000])?
+    pull_mark(mut s, 1_100, 0.0)?
+    press_key(mut s, "Delete")?
+    assert beats_asked(mut s)? == ("Remove beat", [500, 1_500, 2_000])
+    pull_mark(mut s, 1_100, 0.0)?
+    press(mut s, "btn-beats-remove")?
+    assert beats_asked(mut s)? == ("Remove beat", [500, 1_500, 2_000])
+    press(mut s, "btn-beats-even-out")?
+    let (even_says, even) = beats_asked(mut s)?
+    assert even_says == "Even out beats" && even.len() > 4
+    for i in 2..even.len() { assert ((even[i] - even[i - 1]) - (even[1] - even[0])).abs() <= 1 }
+    press(mut s, "btn-beats-clear")?
+    assert beats_asked(mut s)? == ("Clear beats", [])
+}
+
+test "clips and the playhead snap to the frame of a beat, and Alt lets them go between" {
+    // 2.71 s is nearest to frame 81, which is 2.7 s.
+    let p = beat_film([2_710])?
+    for (id, kind, dx, field) in [("clip-3", ClipDragKind.Move, -32.0f32, 0u8), ("clip-2", ClipDragKind.TrimOut, 22.0f32, 1u8)] {
+        for snaps in [true, false] {
+            let .Some(drag) = start_clip_drag(p, "comp-reel", "track-v1", id, kind, 500.0f32, false) else { assert false; return }
+            update_clip_drag(mut drag, p, "comp-reel", zonda.time.ZERO, dx, snaps, bt_all([2_710]))
+            let at = if field == 0 { drag.preview_timeline_in } else { zonda.time.Ticks.new(drag.preview_timeline_in.value + drag.preview_duration.value) }
+            assert (at == bt(2_700)) == snaps
+        }
+    }
+    let s = beat_stage([2_710])?
+    let r = s.get("video-playhead-track")?.rect
+    for opt in [false, true] {
+        s.app.desk.held.opt = opt
+        s.play("[{\"x\": ${r[0] + r[2] * 2_725.0 / 5_000.0}, \"y\": ${r[1] + r[3] / 2.0}}]")?
+        assert (s.app.desk.playhead == bt(2_700)) == !opt
+    }
+}
+
+test "Shift picks several clips, and Cut to the beat shows a choice before it keeps it" {
+    let s = beat_stage([0, 500, 1_000, 1_500, 2_000, 2_500, 3_000, 3_500, 4_000, 4_500])?
+    assert s.tree().find("btn-timeline-cut-to-beat") is .None
+    press(mut s, "timeline-clip-clip-1")?
+    s.app.desk.held.shift = true
+    press(mut s, "timeline-clip-clip-3")?
+    s.app.desk.held.shift = false
+    assert s.app.panels.timeline.also_picked == ["clip-2", "clip-3"]
+    // What is for one clip leaves several alone.
+    assert s.get("btn-timeline-ripple-delete")?.disabled && s.get("btn-timeline-trim-in")?.disabled
+    press_key(mut s, "Delete")?
+    assert take_edit_transactions(mut s)?.is_empty()
+    press(mut s, "btn-timeline-cut-to-beat")?
+    assert !s.get("btn-beats-cut-1")?.disabled && !s.get("btn-beats-cut-2")?.disabled
+    // Three clips of eight beats need more than there are.
+    assert s.get("btn-beats-cut-8")?.disabled
+    s.play("[{\"type\": \"move\", \"key\": \"btn-beats-cut-2\"}]")?
+    assert s.app.previews.is_from(.Timeline) && take_edit_transactions(mut s)?.is_empty()
+    press(mut s, "btn-beats-cut-2")?
+    let txs = take_edit_transactions(mut s)?
+    assert txs.len() == 1 && txs[0].label == "Cut to the beat"
+    let ends: Map<str, i64> = Map.new<str, i64>()
+    // They are as long as two beats already, so they are only moved.
+    for c in txs[0].commands { if c is .MoveClip { clip_id, new_timeline_in: at, .. } { ends.insert(clip_id.clone(), at.value) } }
+    assert ends.get_cloned("clip-2") == .Some(bt(1_000).value) && ends.get_cloned("clip-3") == .Some(bt(2_000).value)
+}
+
+/// The film with its clips in another order than they are seen in, and a caption track of as many.
+priv fn mixed_up() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let p = beat_film([0, 500, 1_000])?
+    let .Some(comp) = p.compositions.get_cloned("comp-reel") else { return p }
+    if comp.body is .Timed { timeline } {
+        let film = timeline.clone()
+        let c = film.tracks[0].clips.clone()
+        film.tracks[0].clips = [c[2].clone(), c[0].clone(), c[1].clone()]
+        comp.body = .Timed { timeline: move film }
+    }
+    p.compositions.insert("comp-reel", move comp)
+    p
+}
+
+test "Shift picks the clips that are seen between two, whatever order the project has them in" {
+    let s = make_stage_with_json(mixed_up()?.to_json_pretty()?, "/tmp/beats-ui", "en", .Some("deliv-reel"))?
+    press(mut s, "timeline-clip-clip-1")?
+    s.app.desk.held.shift = true
+    press(mut s, "timeline-clip-clip-2")?
+    // The third one is first in the project, and isn't between them.
+    assert s.app.panels.timeline.also_picked == ["clip-2"]
+    s.app.desk.held.shift = false
+}
+
+test "Shift picks one caption at a time, for nothing can be done to several" {
+    let s = make_stage_with_json(MULTITRACK_PROJECT_JSON, "/tmp/beats-ui", "en", .Some("deliv-reel"))?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let .Some(film) = get_timed_timeline(m.project, "comp-reel") else { assert false; return }
+    let found = false
+    for t in film.tracks {
+        if !(t.kind is .Caption) || t.clips.is_empty() { continue }
+        found = true
+        s.app.panels.timeline.select_timeline_clip(t.id, "another", false)
+        pick_through(mut s.app.panels.timeline, t.id, t.clips[0].id, false, s.app.desk)
+        assert s.app.panels.timeline.also_picked.is_empty()
+        assert s.app.panels.timeline.selected_clip is .Some(sel) && sel.clip_id == t.clips[0].id
+    }
+    assert found
+}
+
+test "Shift can be let go before the button, and several clips stay picked" {
+    let s = beat_stage([0, 500, 1_000])?
+    press(mut s, "timeline-clip-clip-1")?
+    let r = s.get("timeline-clip-clip-3")?.rect
+    let (x, y) = ((r[0] + r[2] / 2.0).to_f32(), (r[1] + r[3] / 2.0).to_f32())
+    s.app.desk.held.shift = true
+    s.scene.input(mut s.app, ui.Input.Move { x, y })
+    s.scene.input(mut s.app, ui.Input.Down { x, y })
+    assert s.app.panels.timeline.also_picked == ["clip-2", "clip-3"]
+    s.app.desk.held.shift = false
+    s.scene.input(mut s.app, ui.Input.Up { x, y })
+    s.pass(0.05)
+    assert s.app.panels.timeline.also_picked == ["clip-2", "clip-3"]
+    // The next press is one of its own.
+    press(mut s, "timeline-clip-clip-3")?
+    assert s.app.panels.timeline.also_picked.is_empty()
+}
+
+test "moving the guide song offers to move its beats as far" {
+    let s = beat_stage([500, 1_000])?
+    press(mut s, "timeline-clip-aclip-guide")?
+    press(mut s, "btn-timeline-move-right")?
+    let moved = take_edit_transactions(mut s)?
+    assert moved.len() == 1
+    let .UpdateAudioClip { timeline_in: .Some(to), .. } = moved[0].commands[0] else { assert false; return }
+    // It started with the film.
+    let by = (to.value * 1_000 + zonda.time.TICKS_PER_SECOND / 2) / zonda.time.TICKS_PER_SECOND
+    assert by > 0
+    assert s.tree().find("beats-song-moved") is .Some(_)
+    press(mut s, "btn-beats-follow")?
+    assert beats_asked(mut s)? == ("Move beats with the song", [500 + by, 1_000 + by])
+    assert s.tree().find("beats-song-moved") is .None
+
+    press(mut s, "btn-timeline-move-right")?
+    let _ = take_edit_transactions(mut s)?
+    press(mut s, "btn-beats-stay")?
+    assert take_edit_transactions(mut s)?.is_empty() && s.tree().find("beats-song-moved") is .None
+}
+
+test "the offer to move the beats ends when the song's move is undone, or somebody else changes the project" {
+    for (ours, history, stays) in [(true, false, true), (true, true, false), (false, false, false)] {
+        let s = beat_stage([500, 1_000])?
+        press(mut s, "timeline-clip-aclip-guide")?
+        press(mut s, "btn-timeline-move-right")?
+        let _ = take_edit_transactions(mut s)?
+        beats_synced(mut s, [500, 1_000], ours, history)?
+        assert s.tree().find("beats-song-moved") is .Some(_) == stays
+    }
+}
+
+/// An event of the window. In `mods`, 1 is Shift and 4 is Alt.
+priv fn event_at(kind: u32, mods: u32, letter: i32, t_ns: u64) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a: 0, b: letter, t_ns } }
+
+test "the window's own events say which keys are held and when T was pressed" {
+    let s = beat_stage([])?
+    let down = event_at(ui.engine.EV_MODS, 4, 0, 10)
+    s.app.note_events([down])
+    assert s.app.desk.held.opt
+    s.app.note_events([down, event_at(ui.engine.EV_BLUR, 0, 0, 20)])
+    assert !s.app.desk.held.opt
+}
+
+test "a tap counts from when the key went down, once however long it is held" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let s = beat_stage([])?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "beats-tap", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer { s.app.shut_down(mut sh); sh.close() }
+        press(mut s, "btn-timeline-tap-beat")?
+        press_key(mut s, "t")?
+        press_key(mut s, "t")?
+        assert s.app.panels.timeline.waiting_taps() == 2
+        // The second was only the key repeating itself.
+        s.app.note_events([event_at(ui.engine.EV_TEXT, 0, 116, 100), event_at(ui.engine.EV_TEXT, ui.engine.MOD_REPEAT, 116, 200)])
+        let _ = s.app.tend_player(mut sh, ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }, 1_000)
+        assert s.app.panels.timeline.waiting_taps() == 0
+        let .Some(now) = s.app.panels.timeline.tapping else { assert false; return }
+        assert now.taps == [zonda.time.ZERO]
+    }
+}
+
+test "only T alone is a tap, and only as often as the timeline had it" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        for (events, waiting, taps) in [
+            ([event_at(ui.engine.EV_TEXT, 4, 116, 100), event_at(ui.engine.EV_TEXT, 1, 84, 200), event_at(ui.engine.EV_TEXT, 0, 116, 300)], 1u64, 1u64)
+            ([event_at(ui.engine.EV_TEXT, 0, 116, 100), event_at(ui.engine.EV_TEXT, 0, 116, 200), event_at(ui.engine.EV_TEXT, 0, 116, 300)], 2u64, 2u64)
+        ] {
+            let s = beat_stage([])?
+            let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "beats-only-t", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+            defer { s.app.shut_down(mut sh); sh.close() }
+            press(mut s, "btn-timeline-tap-beat")?
+            for _ in 0..waiting { press_key(mut s, "t")? }
+            s.app.note_events(events)
+            let _ = s.app.tend_player(mut sh, ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }, 1_000)
+            let .Some(now) = s.app.panels.timeline.tapping else { assert false; return }
+            assert now.taps.len() == taps && s.app.panels.timeline.waiting_taps() == 0
+        }
+    }
+}
+
+test "a mark at the last tick there is can be pulled and nudged like any other" {
+    let s = beat_stage([500])?
+    let p = beat_film([500])?
+    let ext = zonda.doc.read_sound_ext(p)? ?? zonda.doc.SoundExt {}
+    ext.set_beats("comp-reel", [bt(500), zonda.time.Ticks.new(std.i64.MAX)])
+    zonda.doc.write_sound_ext(mut p, ext)?
+    s.app.take_in(.Synced { ours: true, history: false, picture: zonda_ui.Picture {
+        recent: [], mirror: .Some(zonda_ui.Mirror { project_dir: "/tmp/beats-ui", revision: 1, project: p.clone(), project_json: p.to_json_pretty()? }), ws_live: true, commands_json: "", enabled_commands: []
+    } })
+    let last = zonda.time.Ticks.new(std.i64.MAX)
+    s.app.panels.timeline.beats_open = true
+    s.app.panels.timeline.picked_beat = .Some(last)
+    press_key(mut s, ".")?
+    assert take_edit_transactions(mut s)?.len() <= 1
+    for dx in [400.0f32, -400.0] {
+        s.app.panels.timeline.beat_drag = .Some(BeatDrag { from: last, to: last })
+        for kind in [ui.DragKind.Move, ui.DragKind.End] { drag_beat(mut s.app.panels.timeline, 0.5, dx, 500.0, kind, s.app.desk, mut s.app.out) }
+    }
+}
+
+test "beats of a preview are read anew, and those of the open project are not asked for again" {
+    let s = beat_stage([500, 1_000])?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    assert s.app.desk.facts.sound.beats("comp-reel") == bt_all([500, 1_000])
+    assert s.app.desk.sound_of(m.project).beats("comp-reel") == bt_all([500, 1_000])
+    assert s.app.desk.sound_of(beat_film([700])?).beats("comp-reel") == bt_all([700])
+    beats_synced(mut s, [900])?
+    assert s.app.desk.facts.sound.beats("comp-reel") == bt_all([900])
+}
+
+/// How many marks are drawn in the row, which must be there.
+priv fn marks_drawn(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> u64 {
+    let ink = s.app.desk.theme.text_secondary
+    let count = 0u64
+    for one in s.scene.slab.v.decl.paints { if one.mark.at.w == BEAT_W && one.mark.at.h == BEAT_ROW_H - 2.0 * kit.SPACE_HAIR && one.mark.fill == ink { count += 1 } }
+    count
+}
+
+test "marks close together are drawn as fewer, and those out of sight not at all" {
+    let few = beat_stage([500, 1_000, 1_500])?
+    assert marks_drawn(few) == 3
+    // Two thousand in 4 s, on a row that has room for a mark every three points.
+    let s = beat_stage([i * 2 + 1 for i in 0i64..2_000])?
+    let rail_w = s.get("timeline-beats")?.rect[2]
+    let whole = marks_drawn(s)
+    assert whole > 50 && whole <= (rail_w / LEAST_BEAT_GAP.to_f64()).ceil().to_u64()
+    // Of these a view of the last second, in which none is, draws none; one of 20 ms draws each of the ten in it.
+    s.app.panels.timeline.show_part(bt(4_500).value, bt(500).value, bt(5_000))
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert marks_drawn(s) == 0
+    s.app.panels.timeline.show_part(bt(1_000).value, bt(200).value, bt(5_000))
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert marks_drawn(s) <= 101 && marks_drawn(s) >= 99
+}
+
+/// Needs a computer of its own for a moment, which a CPU-only CI runner full of tests is not.
+@tag("gpu")
+test "two thousand marks are drawn in one frame of 120 Hz" {
+    let many: Vec<i64> = [i * 2 + 1 for i in 0i64..2_000]
+    let s = beat_stage(many)?
+    s.pass(0.5)
+    assert (s.get("timeline-beats")?.label ?? "").contains("2,000 beats") || (s.get("timeline-beats")?.label ?? "").contains("2000 beats")
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let took: Vec<u64> = []
+        for _ in 0..60 {
+            let t0 = std.sys.Clock.now()
+            s.scene.invalidate()
+            s.pass(0.0)
+            took.push(std.sys.Clock.now() - t0)
+        }
+        took.sort()
+        std.sys.Stdio.eprintln("two thousand marks: median ${took[30] / 1_000} us, slowest ${took[59] / 1_000} us")
+        assert took[30] < 8_333_000
+    }
+}
+
+test "in Spanish and in a narrow window the actions stay inside the timeline" {
+    let s = beat_stage([500, 1_000, 1_500, 2_000], "es")?
+    pull_mark(mut s, 1_000, 0.0)?
+    for key in ["btn-beats-remove", "btn-beats-even-out", "btn-beats-again", "btn-beats-clear"] {
+        let (b, rail) = (s.get(key)?.rect, s.get("timeline-beats")?.rect)
+        assert b[0] >= 0.0 && b[0] + b[2] <= rail[0] + rail[2] + 1.0
+    }
+    assert collect_all_texts(s.tree()).contains("Quitar")
+}

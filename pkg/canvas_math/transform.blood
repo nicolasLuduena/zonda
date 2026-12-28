@@ -1023,6 +1023,28 @@ pub fn hit_test_layer_at_canvas_point(
     )
 }
 
+/// Whether a point is on a rectangle or an ellipse as it is drawn, with its round corners and the outer half of its
+/// stroke. `x` and `y` are how far it is from the center, before the layer's scale.
+priv fn is_on_closed_shape(shape: zonda.doc.ShapeLayer, x: f64, y: f64) -> bool {
+    let out: f64 = if shape.stroke is .Some(st) && std.f32.is_finite(st.width) && st.width > 0.0 { 0.5 * st.width.to_f64() } else { 0.0 }
+    match shape.geometry {
+        .Rect { width, height, corner_radius } => {
+            let (half_w, half_h) = (0.5 * width.to_f64(), 0.5 * height.to_f64())
+            let r = if std.f32.is_nan(corner_radius) { 0.0 } else { std.f64.clamp(corner_radius.to_f64(), 0.0, std.num.max(std.num.min(half_w, half_h), 0.0)) }
+            // How far it is beyond the box that the centers of the round corners span.
+            let dx = std.num.max(x - (half_w - r), 0.0)
+            let dy = std.num.max(y - (half_h - r), 0.0)
+            std.f64.hypot(dx, dy) <= r + out
+        }
+        .Ellipse { width, height } => {
+            let dx = x / (0.5 * width.to_f64() + out)
+            let dy = y / (0.5 * height.to_f64() + out)
+            dx * dx + dy * dy <= 1.0
+        }
+        .Line { .. } => false
+    }
+}
+
 /// Hit-tests all `Layer`s on `page` in front-to-back order with an explicit `composition_id`
 /// and custom text measurer callback.
 pub fn hit_test_layer_at_canvas_point_in_composition_with_text(
@@ -1100,6 +1122,11 @@ pub fn hit_test_layer_at_canvas_point_in_composition_with_text(
             if world_dist <= 4.0 {
                 return .Some(layer.id.clone())
             }
+            continue
+        }
+
+        if layer.content is .Shape(shape) {
+            if is_on_closed_shape(shape, std.f64.abs(lx / tr.scale_x.to_f64()), std.f64.abs(ly / tr.scale_y.to_f64())) { return .Some(layer.id.clone()) }
             continue
         }
 
@@ -1263,7 +1290,7 @@ pub fn compute_scaled_transform(
         let diagonal = w0 * w0 + h0 * h0
         if diagonal <= 0.0 { return .None }
         // As far as the pointer is along the diagonal.
-        let by = std.f64.clamp((raw_w * w0 + raw_h * h0) / diagonal, least_factor(sx0, sy0), most_factor(sx0, sy0))
+        let by = allowed_factor(start, (raw_w * w0 + raw_h * h0) / diagonal)
         (sx0 * by, sy0 * by)
     } else {
         (if sx_sign == 0.0 { sx0 } else { clamp_scale(raw_w / nw, sx0) }, if sy_sign == 0.0 { sy0 } else { clamp_scale(raw_h / nh, sy0) })
@@ -1300,6 +1327,23 @@ priv fn with_sign(scale: f64, like: f32) -> f32 { if like < 0.0 { -scale.to_f32(
 
 priv fn clamp_scale(scale: f64, was: f64) -> f64 {
     std.f64.clamp(scale, std.num.min(MIN_LAYER_SCALE.to_f64(), was), std.num.max(MAX_LAYER_SCALE.to_f64(), was))
+}
+
+/// `scale` within what a layer may have, on the side where it is: a flipped one stays flipped. One that was outside of
+/// that before may stay there, but goes no further. One that was 0 or no number has nothing that it could keep, and
+/// what is no number itself changes nothing.
+pub fn clamp_layer_scale(scale: f32, was: f32) -> f32 {
+    if scale == was { return scale }
+    let from: f32 = if std.f32.is_finite(was) && was != 0.0 { was } else { 1.0 }
+    if std.f32.is_nan(scale) { return from }
+    with_sign(clamp_scale(std.f32.abs(scale).to_f64(), std.f32.abs(from).to_f64()), if scale == 0.0 { from } else { scale })
+}
+
+/// `by`, as far as both scales of `t` may be taken by it together.
+pub fn allowed_factor(t: zonda.doc.Transform2D, by: f64) -> f64 {
+    if std.f64.is_nan(by) { return 1.0 }
+    let (sx, sy) = (std.f32.abs(t.scale_x).to_f64(), std.f32.abs(t.scale_y).to_f64())
+    std.f64.clamp(by, least_factor(sx, sy), most_factor(sx, sy))
 }
 
 /// How much smaller both scales may get together, and how much larger. A scale of 0 stays that whatever it is taken by.
