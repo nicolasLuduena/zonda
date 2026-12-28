@@ -1,0 +1,128 @@
+namespace export
+
+priv fn solid_rgba_vec(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for _ in 0..n {
+        out.push(r); out.push(g); out.push(b); out.push(255u8)
+    }
+    out
+}
+
+test "VideoQaScanner detects WCAG 2.3.1 general flash, saturated red flash, black runs, and frozen frames" {
+    // 1. General flash strobe (>3 pairs/sec at 10 fps)
+    let sc = VideoQaScanner.new(16u32, 16u32, 10.0, QaConfig.default())
+    let blk = solid_rgba_vec(16u32, 16u32, 0u8, 0u8, 0u8)
+    let wht = solid_rgba_vec(16u32, 16u32, 255u8, 255u8, 255u8)
+    for i in 0..10u64 {
+        sc.push_rgba(if i % 2u64 == 0u64 { blk.view_of() } else { wht.view_of() })
+    }
+    let rep = sc.finish(10u64, false, "h264")
+    assert !rep.passed && rep.flash_violations >= 1u64 && rep.peak_general_flashes_per_s >= 4u32
+    assert rep.flicker_pop_count >= 1u64
+
+    // 2. Saturated red flash strobe (>3 pairs/sec at 10 fps)
+    let sc_red = VideoQaScanner.new(16u32, 16u32, 10.0, QaConfig.default())
+    let red = solid_rgba_vec(16u32, 16u32, 255u8, 0u8, 0u8)
+    let dark = solid_rgba_vec(16u32, 16u32, 10u8, 10u8, 10u8)
+    for i in 0..10u64 {
+        sc_red.push_rgba(if i % 2u64 == 0u64 { red.view_of() } else { dark.view_of() })
+    }
+    let rep_red = sc_red.finish(10u64, false, "h264")
+    assert !rep_red.passed && rep_red.peak_red_flashes_per_s >= 4u32
+
+    // 3. Black run + frozen frames on calm gray
+    let cfg = QaConfig { min_black_run_frames: 5u64, min_freeze_frames: 6u64, ..QaConfig.default() }
+    let sc_health = VideoQaScanner.new(16u32, 16u32, 30.0, cfg)
+    let gray = solid_rgba_vec(16u32, 16u32, 128u8, 128u8, 128u8)
+    for _ in 0..6u64 { sc_health.push_rgba(blk.view_of()) }
+    for _ in 0..8u64 { sc_health.push_rgba(gray.view_of()) }
+    let rep_h = sc_health.finish(14u64, false, "h264")
+    assert rep_h.passed && rep_h.black_head_frames == 6u64 && rep_h.black_spans.len() == 1u64
+    assert rep_h.frozen_spans.len() >= 1u64
+}
+
+test "long (>37.5s) strobe uses native-rate bursts and low-fps subsampling never silently passes" {
+    // 60 s @ 30 fps (1800 frames) with max_video_frames=300 uses contiguous native-rate bursts (>=31 frames each).
+    let (segs, native_bursts, scan_fps) = build_qa_scan_segments(1800u64, 300u64, 30.0)
+    assert native_bursts && scan_fps == 30.0 && segs.len() >= 2u64
+    let sc = VideoQaScanner.new(16u32, 16u32, scan_fps, QaConfig.default())
+    let blk = solid_rgba_vec(16u32, 16u32, 0u8, 0u8, 0u8)
+    let wht = solid_rgba_vec(16u32, 16u32, 255u8, 255u8, 255u8)
+    for idx in 0..segs.len() {
+        let (start, count) = segs[idx]
+        if idx > 0u64 { sc.begin_segment(start) }
+        for k in 0..count {
+            let src_f = start + k
+            sc.push_rgba(if src_f % 2u64 == 0u64 { blk.view_of() } else { wht.view_of() })
+        }
+    }
+    let rep = sc.finish(1800u64, true, "h264")
+    assert rep.flash_safety_verified && !rep.passed && rep.flash_violations >= 1u64
+
+    // Sub-threshold budget (5 frames over 1800 frames @ 30 fps) cannot verify WCAG 2.3.1 -> never silently passes!
+    let (_, sub_native, sub_fps) = build_qa_scan_segments(1800u64, 5u64, 30.0)
+    assert !sub_native && sub_fps < 8.0
+    let sc_sub = VideoQaScanner.new(16u32, 16u32, sub_fps, QaConfig.default())
+    sc_sub.set_sample_stride(1800.0 / 5.0)
+    for i in 0..5u64 { sc_sub.push_rgba(if i % 2u64 == 0u64 { blk.view_of() } else { wht.view_of() }) }
+    let rep_sub = sc_sub.finish(1800u64, true, "h264")
+    assert !rep_sub.flash_safety_verified && !rep_sub.passed
+
+    // High-fps non-native subsampling (2 s @ 60 fps = 120 frames, max_video_frames = 21 -> eff_fps = 10.5 >= 8.0,
+    // stride > 1.0) can alias a 10 Hz strobe, so it must NEVER report flash_safety_verified == true or passed == true.
+    let (_, hi_native, hi_fps) = build_qa_scan_segments(120u64, 21u64, 60.0)
+    assert !hi_native && hi_fps >= 8.0
+    let sc_hi = VideoQaScanner.new(16u32, 16u32, hi_fps, QaConfig.default())
+    sc_hi.set_sample_stride(120.0 / 21.0)
+    for _ in 0..21u64 { sc_hi.push_rgba(blk.view_of()) }
+    let rep_hi = sc_hi.finish(120u64, true, "h264")
+    assert !rep_hi.flash_safety_verified && !rep_hi.passed
+}
+
+test "simultaneous general and saturated-red strobes coalesce cleanly into 2 spans without fragmenting" {
+    let sc = VideoQaScanner.new(16u32, 16u32, 10.0, QaConfig.default())
+    let bright_red = solid_rgba_vec(16u32, 16u32, 255u8, 0u8, 0u8)
+    let black = solid_rgba_vec(16u32, 16u32, 0u8, 0u8, 0u8)
+    // 40 frames of black <-> bright saturated red alternates both general luma (>=0.21) AND red flash simultaneously.
+    for i in 0..40u64 {
+        sc.push_rgba(if i % 2u64 == 0u64 { black.view_of() } else { bright_red.view_of() })
+    }
+    let rep = sc.finish(40u64, false, "h264")
+    assert !rep.passed && rep.peak_general_flashes_per_s >= 4u32 && rep.peak_red_flashes_per_s >= 4u32
+    assert rep.flash_spans.len() == 2u64
+    let saw_gen = false
+    let saw_red = false
+    for sp in rep.flash_spans {
+        assert sp.end_frame - sp.start_frame >= 20u64
+        if sp.kind == "general" { saw_gen = true }
+        if sp.kind == "saturated_red" { saw_red = true }
+    }
+    assert saw_gen && saw_red
+}
+
+test "evaluate_av_sync flags skewed start_pts as sync_ok == false" {
+    let aligned = evaluate_av_sync(frames.AvStartPtsProbe {
+        has_video: true, has_audio: true,
+        video_start_us: 0i64, video_duration_us: 2_000_000i64,
+        audio_start_us: 15_000i64, audio_duration_us: 2_000_000i64,
+    }, 50.0)
+    assert aligned.sync_ok && aligned.av_start_offset_ms == 15.0
+
+    let skewed = evaluate_av_sync(frames.AvStartPtsProbe {
+        has_video: true, has_audio: true,
+        video_start_us: 0i64, video_duration_us: 2_000_000i64,
+        audio_start_us: 120_000i64, audio_duration_us: 1_900_000i64,
+    }, 50.0)
+    assert !skewed.sync_ok && skewed.av_start_offset_ms == 120.0 && skewed.av_duration_diff_ms == 100.0
+}
+
+test "inspect_exported_mp4 inspects a real fixture MP4 via media_open cleanly" {
+    provide { frames.FramesFfi, mix.MixFfi } {
+        let rep = inspect_exported_mp4("tests/fixtures/media_quads.mp4", QaConfig.default())?
+        assert rep.video.width > 0u32 && rep.video.height > 0u32 && rep.video.sampled_frames >= 1u64
+        assert rep.av_sync.has_video && rep.av_sync.sync_ok
+        let json = rep.to_json()
+        assert json.contains("\"av_sync\":") && json.contains("\"video\":")
+    }
+}

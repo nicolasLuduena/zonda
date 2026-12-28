@@ -1,0 +1,109 @@
+namespace mix
+
+priv fn make_faded_sine(frames: u64, freq_hz: f64, amp: f64, invert_right: bool, dc: f64) -> StereoPcmBuffer {
+    let sr = TARGET_AUDIO_SAMPLE_RATE.to_f64()
+    let pad: u64 = 1_440u64 // 30 ms quiet head/tail margin
+    let fade: u64 = 2_400u64 // 50 ms smooth fade
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    for i in 0..frames {
+        let env = if i < pad || i + pad >= frames {
+            0.0
+        } else if i < pad + fade {
+            (i - pad).to_f64() / fade.to_f64()
+        } else if i + pad + fade >= frames {
+            (frames - pad - 1u64 - i).to_f64() / fade.to_f64()
+        } else {
+            1.0
+        }
+        let s = amp * env * std.f64.sin(2.0 * std.f64.PI * freq_hz * i.to_f64() / sr)
+        let l = (s + dc).to_f32()
+        let r = ((if invert_right { -s } else { s }) + dc).to_f32()
+        samples.push(l)
+        samples.push(r)
+    }
+    StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move samples }
+}
+
+test "export audio QA passes clean faded stereo tone and detects DC offset, clicks, inverted phase, and SOF/EOF chop" {
+    let clean = make_faded_sine(48_000u64, 440.0, 0.25, false, 0.0)
+    let r_clean = analyze_exported_audio_pcm(clean, false)
+    assert r_clean.passed && r_clean.dc_ok && r_clean.clicks_ok && r_clean.stereo_corr_ok
+    assert r_clean.sof_chop_ok && r_clean.eof_chop_ok && r_clean.click_count == 0u64
+    assert r_clean.stereo_correlation > 0.99
+
+    // DC offset
+    let with_dc = make_faded_sine(48_000u64, 440.0, 0.2, false, 0.05)
+    let r_dc = analyze_exported_audio_pcm(with_dc, false)
+    assert !r_dc.dc_ok && !r_dc.passed && r_dc.dc_offset > 0.04
+
+    // Inverted phase stereo
+    let inv = make_faded_sine(48_000u64, 440.0, 0.2, true, 0.0)
+    let r_inv = analyze_exported_audio_pcm(inv, false)
+    assert !r_inv.stereo_corr_ok && !r_inv.passed && r_inv.stereo_correlation < -0.9
+
+    // Hard click discontinuity
+    let with_click = make_faded_sine(48_000u64, 440.0, 0.15, false, 0.0)
+    with_click.samples[24_000u64 * 2u64] = 0.95f32
+    let r_click = analyze_exported_audio_pcm(with_click, false)
+    assert !r_click.clicks_ok && r_click.click_count >= 1u64 && !r_click.click_times_ms.is_empty()
+
+    // SOF/EOF hard chop (no fade at edges)
+    let chop_samples: Vec<f32> = Vec.with_capacity(48_000u64 * 2u64)
+    for i in 0..48_000u64 {
+        let v = (0.4 * std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 48_000.0)).to_f32()
+        chop_samples.push(v); chop_samples.push(v)
+    }
+    let r_chop = analyze_exported_audio_pcm(StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move chop_samples }, false)
+    assert r_chop.sof_chop && r_chop.eof_chop && !r_chop.passed
+}
+
+test "dialogue-over-bed SNR estimates finite bed, dialogue, and ~18 dB SNR on a 2s cleanly faded export" {
+    let sr = TARGET_AUDIO_SAMPLE_RATE.to_f64()
+    let total_frames: u64 = 96_000u64 // 2.0 s @ 48 kHz
+    let pad: u64 = 1_440u64          // 30 ms quiet head/tail (passes sof_chop_ok & eof_chop_ok)
+    let fade: u64 = 1_440u64         // 30 ms smooth fade
+    // Sine RMS = amp / sqrt(2): -30 dBFS => amp ~ 0.04472; -12 dBFS => amp ~ 0.35524.
+    let bed_amp = std.f64.pow(10.0, -30.0 / 20.0) * std.f64.sqrt(2.0)
+    let dlg_amp = std.f64.pow(10.0, -12.0 / 20.0) * std.f64.sqrt(2.0)
+    let samples: Vec<f32> = Vec.with_capacity(total_frames * 2u64)
+    for i in 0..total_frames {
+        let env = if i < pad || i + pad >= total_frames {
+            0.0
+        } else if i < pad + fade {
+            (i - pad).to_f64() / fade.to_f64()
+        } else if i + pad + fade >= total_frames {
+            (total_frames - pad - 1u64 - i).to_f64() / fade.to_f64()
+        } else {
+            1.0
+        }
+        let bed = bed_amp * std.f64.sin(2.0 * std.f64.PI * 220.0 * i.to_f64() / sr)
+        // Speech-band dialogue active from 0.9 s..1.8 s (~45% of clip) with short 10 ms crossfades.
+        let dlg_env = if i >= 43_200u64 && i < 86_400u64 {
+            let d_in = std.f64.min((i - 43_200u64).to_f64() / 480.0, 1.0)
+            let d_out = std.f64.min((86_400u64 - i).to_f64() / 480.0, 1.0)
+            std.f64.min(d_in, d_out)
+        } else {
+            0.0
+        }
+        let dlg = dlg_amp * dlg_env * std.f64.sin(2.0 * std.f64.PI * 1000.0 * i.to_f64() / sr)
+        let s = (env * (bed + dlg)).to_f32()
+        samples.push(s); samples.push(s)
+    }
+    let rep = analyze_exported_audio_pcm(StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move samples }, false)
+    assert rep.sof_chop_ok && rep.eof_chop_ok
+    let .Some(bed_db) = rep.bed_rms_dbfs else { assert false; return }
+    let .Some(dlg_db) = rep.speech_rms_dbfs else { assert false; return }
+    let .Some(snr_db) = rep.dialogue_snr_db else { assert false; return }
+    assert bed_db > -33.0 && bed_db < -27.0
+    assert dlg_db > -15.0 && dlg_db < -9.0
+    assert snr_db > 15.0 && snr_db < 21.0
+    assert rep.speech_active_pct > 35.0 && rep.speech_active_pct < 60.0
+}
+
+test "cleanly faded single-level bed-only audio leaves dialogue_snr_db as None" {
+    let bed_amp = std.f64.pow(10.0, -30.0 / 20.0) * std.f64.sqrt(2.0)
+    let bed_only = make_faded_sine(96_000u64, 220.0, bed_amp, false, 0.0)
+    let rep = analyze_exported_audio_pcm(bed_only, false)
+    assert rep.sof_chop_ok && rep.eof_chop_ok
+    assert rep.dialogue_snr_db is .None
+}

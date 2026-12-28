@@ -100,6 +100,7 @@ enum ToolWork {
         target: zonda.acp.RenderFrameTarget,
         show_safe_zones: bool,
         snapshot_id: Option<str>,
+        roi: RenderFrameRoi = RenderFrameRoi {},
     },
     Inspect_layout_diagnostics {
         deliverable_id: str,
@@ -108,6 +109,10 @@ enum ToolWork {
     Render_contact_sheet { ask: ContactSheetAsk },
     /// `start` and `end` are ticks.
     Inspect_audio_mix { deliverable_id: str, start: Option<i64>, end: Option<i64> },
+    Diff_frames { ask: DiffFramesAsk },
+    Inspect_timeline_diagnostics { ask: TimelineDiagnosticsAsk },
+    Inspect_export { ask: InspectExportAsk },
+    Diff_snapshots { ask: DiffSnapshotsAsk },
 }
 
 /// Whether it can change the project's document, which is then part of the turn it is used in.
@@ -329,10 +334,15 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
         ],
         "render_frame" => [
             "deliverable_id", "target", "page_index", "ticks", "show_safe_zones", "snapshot_id",
+            "crop", "zoom", "include_stats",
         ],
         "inspect_layout_diagnostics" => ["deliverable_id", "target", "page_index", "ticks"],
         "render_contact_sheet" => ["deliverable_id", "start_ticks", "end_ticks", "cols", "rows", "timestamps_ticks", "max_width"],
         "inspect_audio_mix" => ["deliverable_id", "start_ticks", "end_ticks"],
+        "diff_frames" => diff_frames_allowed_args(),
+        "inspect_timeline_diagnostics" => ["deliverable_id", "start_ticks", "end_ticks", "max_samples"],
+        "inspect_export" => ["path", "max_video_frames", "max_audio_seconds"],
+        "diff_snapshots" => ["from_snapshot_id", "to_snapshot_id"],
         "import_media" => ["source_path", "media_id", "move_from_cache"],
         "media_status" => [],
         "relink_media" => ["media_id", "new_source_path"],
@@ -470,7 +480,8 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
             let target = parse_render_frame_target("render_frame", args)?
             let show_safe_zones = args.flag("show_safe_zones")?
             let snapshot_id = args.text("snapshot_id")?
-            .Render_frame { deliverable_id: deliverable, target, show_safe_zones, snapshot_id }
+            let roi = parse_render_frame_roi(args)?
+            .Render_frame { deliverable_id: deliverable, target, show_safe_zones, snapshot_id, roi }
         }
         "inspect_layout_diagnostics" => {
             let deliverable = args.needed("deliverable_id")?
@@ -482,6 +493,10 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
             let deliverable_id = args.needed("deliverable_id")?
             .Inspect_audio_mix { deliverable_id, start: args.ticks("start_ticks")?, end: args.ticks("end_ticks")? }
         }
+        "diff_frames" => .Diff_frames { ask: diff_frames_in(args)? },
+        "inspect_timeline_diagnostics" => .Inspect_timeline_diagnostics { ask: timeline_diagnostics_in(args)? },
+        "inspect_export" => .Inspect_export { ask: inspect_export_in(args)? },
+        "diff_snapshots" => .Diff_snapshots { ask: diff_snapshots_in(args)? },
         "import_media" => {
             let source_path = in_project(project, args.needed("source_path")?)
             caller.check_media_path(source_path, "source_path")?
@@ -685,53 +700,7 @@ fn parse_render_frame_target(tool: str, args: ToolArgs) -> zonda.acp.RenderFrame
         fail Failure { message: "specify either `page_index` or `ticks`, not both" }
     }
     if target_raw is .Some(raw) {
-        let r = zonda.doc.JsonReader.new(raw)
-        let obj = try { r.read_raw_map()? } catch {
-            _ => fail Failure { message: "argument `target` must be a JSON object" }
-        }
-        let kind: Option<str> = match obj.get_cloned("kind") {
-            .None => .None,
-            .Some(k) if k == "null" => .None,
-            .Some(k) if k.starts_with("\"") => .Some(argument_text(k, "target.kind")?),
-            .Some(_) => fail Failure {
-                message: "argument `target.kind` must be a string (`page` or `tick`)",
-            },
-        }
-        let has_page = map_non_null(obj, "page_index") is .Some(_)
-        let has_ticks = map_non_null(obj, "ticks") is .Some(_)
-        if has_page && has_ticks {
-            fail Failure { message: "argument `target` cannot contain both `page_index` and `ticks`" }
-        }
-        match kind {
-            .Some("page") => {
-                ToolArgs { fields: obj.clone() }.only(["kind", "page_index"])?
-                let .Some(v) = map_non_null(obj, "page_index") else {
-                    fail Failure { message: "page target requires integer `target.page_index`" }
-                }
-                return .Page { page_index: raw_non_negative_usize(v, "target.page_index")? }
-            }
-            .Some("tick") => {
-                ToolArgs { fields: obj.clone() }.only(["kind", "ticks"])?
-                let .Some(v) = map_non_null(obj, "ticks") else {
-                    fail Failure { message: "tick target requires exact integer `target.ticks`" }
-                }
-                return .Tick { ticks: raw_exact_ticks(v, "target.ticks")? }
-            }
-            .Some(other) => fail Failure {
-                message: "unsupported `target.kind` `${other}` (expected `page` or `tick`)",
-            },
-            .None => {
-                if map_non_null(obj, "page_index") is .Some(v) {
-                    ToolArgs { fields: obj.clone() }.only(["kind", "page_index"])?
-                    return .Page { page_index: raw_non_negative_usize(v, "target.page_index")? }
-                }
-                if map_non_null(obj, "ticks") is .Some(v) {
-                    ToolArgs { fields: obj.clone() }.only(["kind", "ticks"])?
-                    return .Tick { ticks: raw_exact_ticks(v, "target.ticks")? }
-                }
-                fail Failure { message: "argument `target` must specify `page_index` or `ticks`" }
-            }
-        }
+        return parse_target_object(raw, "target")?
     }
     if flat_page is .Some(v) {
         return .Page { page_index: raw_non_negative_usize(v, "page_index")? }

@@ -1,0 +1,244 @@
+namespace zonda.diagnostics
+
+priv fn approx_measure_text(
+    text: str,
+    _lang: str,
+    style: zonda.doc.TextStyle,
+) -> zonda.doc.TextMeasurement {
+    let w = std.f32.max(text.len().to_f32() * style.font_size * 0.55f32, style.font_size)
+    let h = style.font_size * 1.25f32
+    zonda.doc.TextMeasurement.from([w, h])
+}
+
+priv fn approx_measure_caption(
+    cap: zonda.doc.EvaluatedCaptionLayer,
+) -> zonda.doc.TextMeasurement {
+    let w = std.f32.max(cap.full_text.len().to_f32() * cap.font_size * 0.55f32, 60.0f32)
+    zonda.doc.TextMeasurement.from([w, cap.font_size * 1.3f32])
+}
+
+priv fn make_timed_project_for_temporal() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let proj = zonda.doc.Project.new("Temporal QA", "2026-01-01T00:00:00Z")?
+    let two_secs = zonda.time.Ticks.from_seconds(2i64)?
+    proj.compositions.insert("comp-t", zonda.doc.Composition {
+        id: "comp-t",
+        name: "Timed",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1000u32,
+                height: 1000u32,
+                background: zonda.doc.ColorRgba.from_u8(16u8, 16u8, 20u8, 255u8),
+                frame_rate: zonda.time.FrameRate.new(10u32, 1u32)?,
+                duration: two_secs,
+                tracks: [],
+            },
+        },
+    })
+    proj.deliverables.insert("deliv-t", zonda.doc.Deliverable {
+        id: "deliv-t",
+        name: "Reel",
+        composition_id: "comp-t",
+        width: 1000u32,
+        height: 1000u32,
+        format: .Mp4,
+    })
+    proj
+}
+
+test "temporal diagnostics flags dead visual gaps, text collisions, low contrast, and transform pops with Scout picks" {
+    let proj = make_timed_project_for_temporal()?
+    let half_s = zonda.time.Ticks.from_millis(500i64)?
+    let one_s = zonda.time.Ticks.from_seconds(1i64)?
+    let frame_dt = zonda.time.Ticks.from_millis(100i64)?
+
+    // Two overlapping timed texts at t = [500ms, 1500ms) (leaving [0, 500ms) and [1500ms, 2000ms) as dead gaps!)
+    // One of them also has low contrast dark text on dark background.
+    let style_low = zonda.doc.TextStyle {
+        font_family: "Liberation Sans",
+        font_size: 36.0f32,
+        font_weight: 400u16,
+        color: zonda.doc.ColorRgba.from_u8(35u8, 35u8, 42u8, 255u8),
+        alignment: .Center,
+        max_width: .None,
+    }
+    let style_ok = zonda.doc.TextStyle {
+        font_family: "Liberation Sans",
+        font_size: 36.0f32,
+        font_weight: 700u16,
+        color: zonda.doc.ColorRgba.from_u8(245u8, 245u8, 250u8, 255u8),
+        alignment: .Center,
+        max_width: .None,
+    }
+    proj.timed_texts.insert("comp-t", [
+        zonda.doc.TimedTextLayer {
+            id: "tt-1", name: "Title A", timeline_in: half_s, duration: one_s,
+            visible: true, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 500.0f32, y: 500.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            text: "Headline One", language: "en", style: style_low,
+        },
+        zonda.doc.TimedTextLayer {
+            id: "tt-2", name: "Title B", timeline_in: half_s, duration: one_s,
+            visible: true, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 505.0f32, y: 502.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            text: "Headline Two", language: "en", style: style_ok,
+        },
+    ])
+
+    // A timed shape that jumps abruptly by 400 px in 1 frame (transform pop) and nears the right edge (tightest).
+    let kf_x: Vec<zonda.doc.Keyframe<f32>> = [
+        zonda.doc.Keyframe<f32> { at: zonda.time.ZERO, value: 200.0f32, interpolation: .Hold },
+        zonda.doc.Keyframe<f32> { at: frame_dt, value: 920.0f32, interpolation: .Linear },
+    ]
+    proj.timed_shapes.insert("comp-t", [
+        zonda.doc.TimedShapeLayer {
+            id: "sh-pop", name: "Jumper", timeline_in: half_s, duration: one_s,
+            visible: true, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 200.0f32, y: 200.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 120.0f32, height: 80.0f32, corner_radius: 0.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(220u8, 60u8, 60u8, 255u8)),
+                stroke: .None,
+            },
+            keyframes: zonda.doc.ShapeKeyframes { x: move kf_x },
+        },
+    ])
+
+    let rep = evaluate_timeline_diagnostics(
+        proj,
+        "deliv-t",
+        TemporalDiagnosticsConfig.default(),
+        approx_measure_text,
+        approx_measure_caption,
+    )?
+
+    assert rep.sampled_frames >= 10u64
+    let has_gap = false
+    let has_collision = false
+    let has_low_contrast = false
+    let has_pop = false
+    for d in rep.diagnostics {
+        if d.kind == "dead_visual_gap" { has_gap = true }
+        if d.kind == "text_collision" { has_collision = true }
+        if d.kind == "low_contrast" { has_low_contrast = true }
+        if d.kind == "transform_pop" { has_pop = true }
+    }
+    assert has_gap && has_collision && has_low_contrast && has_pop
+    assert rep.scout.tightest_layer_id == .Some("sh-pop")
+    assert rep.scout.fastest_layer_id == .Some("sh-pop")
+    assert rep.scout.recommended_ticks.len() >= 2u64
+    assert rep.scout.recommended_ticks.len() <= MAX_SCOUT_RECOMMENDED_TICKS
+    assert !rep.scout.issue_ticks.is_empty()
+}
+
+test "temporal diagnostics flags WCAG 2.3.1 CPU flash hazard on rapid full-frame luminance strobe" {
+    let proj = make_timed_project_for_temporal()?
+    let two_secs = zonda.time.Ticks.from_seconds(2i64)?
+    let frame_dt = zonda.time.Ticks.from_millis(100i64)?
+    let kfs: Vec<zonda.doc.Keyframe<zonda.doc.ColorRgba>> = []
+    for i in 0..10i64 {
+        let col = if i % 2i64 == 0i64 {
+            zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)
+        } else {
+            zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+        }
+        kfs.push(zonda.doc.Keyframe<zonda.doc.ColorRgba> {
+            at: zonda.time.Ticks.new(i * frame_dt.as_i64()),
+            value: col,
+            interpolation: .Hold,
+        })
+    }
+    proj.timed_shapes.insert("comp-t", [
+        zonda.doc.TimedShapeLayer {
+            id: "sh-strobe", name: "Strobe", timeline_in: zonda.time.ZERO, duration: two_secs,
+            visible: true, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 500.0f32, y: 500.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 1000.0f32, height: 1000.0f32, corner_radius: 0.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)),
+                stroke: .None,
+            },
+            keyframes: zonda.doc.ShapeKeyframes { fill_color: move kfs },
+        },
+    ])
+
+    let rep = evaluate_timeline_diagnostics(
+        proj,
+        "deliv-t",
+        TemporalDiagnosticsConfig.default(),
+        approx_measure_text,
+        approx_measure_caption,
+    )?
+    let has_flash = false
+    for d in rep.diagnostics {
+        if d.kind == "flash_hazard" { has_flash = true }
+    }
+    assert has_flash
+}
+
+test "smooth 1 Hz fade does not false-positive flash_hazard while opacity_pop and velocity_reversal are caught" {
+    let proj = make_timed_project_for_temporal()?
+    let two_secs = zonda.time.Ticks.from_seconds(2i64)?
+    let half_s = zonda.time.Ticks.from_millis(500i64)?
+    let one_s = zonda.time.Ticks.from_seconds(1i64)?
+    let one_half_s = zonda.time.Ticks.from_millis(1500i64)?
+    // Smooth 1 Hz luminance ramp: 0 -> 1 -> 0 -> 1 -> 0 over 2 s (1 flash pair/s, strictly WCAG-safe).
+    let fade_kfs: Vec<zonda.doc.Keyframe<zonda.doc.ColorRgba>> = [
+        zonda.doc.Keyframe<zonda.doc.ColorRgba> { at: zonda.time.ZERO, value: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8), interpolation: .Linear },
+        zonda.doc.Keyframe<zonda.doc.ColorRgba> { at: half_s, value: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), interpolation: .Linear },
+        zonda.doc.Keyframe<zonda.doc.ColorRgba> { at: one_s, value: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8), interpolation: .Linear },
+        zonda.doc.Keyframe<zonda.doc.ColorRgba> { at: one_half_s, value: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), interpolation: .Linear },
+        zonda.doc.Keyframe<zonda.doc.ColorRgba> { at: two_secs, value: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8), interpolation: .Linear },
+    ]
+    // Jiggling layer with opacity pop & velocity reversal across consecutive 100 ms frames.
+    let dt = zonda.time.Ticks.from_millis(100i64)?.as_i64()
+    let x_kfs: Vec<zonda.doc.Keyframe<f32>> = [
+        zonda.doc.Keyframe<f32> { at: zonda.time.Ticks.new(0i64), value: 400.0f32, interpolation: .Hold },
+        zonda.doc.Keyframe<f32> { at: zonda.time.Ticks.new(dt), value: 440.0f32, interpolation: .Hold },
+        zonda.doc.Keyframe<f32> { at: zonda.time.Ticks.new(dt * 2i64), value: 390.0f32, interpolation: .Hold },
+        zonda.doc.Keyframe<f32> { at: zonda.time.Ticks.new(dt * 3i64), value: 445.0f32, interpolation: .Hold },
+    ]
+    let op_kfs: Vec<zonda.doc.Keyframe<f32>> = [
+        zonda.doc.Keyframe<f32> { at: zonda.time.Ticks.new(0i64), value: 1.0f32, interpolation: .Hold },
+        zonda.doc.Keyframe<f32> { at: zonda.time.Ticks.new(dt * 4i64), value: 0.2f32, interpolation: .Hold },
+    ]
+    proj.timed_shapes.insert("comp-t", [
+        zonda.doc.TimedShapeLayer {
+            id: "sh-bg-fade", name: "SmoothFade", timeline_in: zonda.time.ZERO, duration: two_secs,
+            visible: true, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 500.0f32, y: 500.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 1000.0f32, height: 1000.0f32, corner_radius: 0.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8)),
+                stroke: .None,
+            },
+            keyframes: zonda.doc.ShapeKeyframes { fill_color: move fade_kfs },
+        },
+        zonda.doc.TimedShapeLayer {
+            id: "sh-jiggle", name: "Jiggle", timeline_in: zonda.time.ZERO, duration: two_secs,
+            visible: true, opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 400.0f32, y: 500.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+            shape: zonda.doc.ShapeLayer {
+                geometry: .Rect { width: 80.0f32, height: 80.0f32, corner_radius: 0.0f32 },
+                fill: .Solid(zonda.doc.ColorRgba.from_u8(200u8, 100u8, 50u8, 255u8)),
+                stroke: .None,
+            },
+            keyframes: zonda.doc.ShapeKeyframes { x: move x_kfs, opacity: move op_kfs },
+        },
+    ])
+    let rep = evaluate_timeline_diagnostics(
+        proj,
+        "deliv-t",
+        TemporalDiagnosticsConfig.default(),
+        approx_measure_text,
+        approx_measure_caption,
+    )?
+    let has_flash = false
+    let has_op_pop = false
+    let has_vel_rev = false
+    for d in rep.diagnostics {
+        if d.kind == "flash_hazard" { has_flash = true }
+        if d.kind == "opacity_pop" { has_op_pop = true }
+        if d.kind == "velocity_reversal" { has_vel_rev = true }
+    }
+    assert !has_flash && has_op_pop && has_vel_rev
+}

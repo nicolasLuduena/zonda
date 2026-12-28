@@ -1,0 +1,752 @@
+/// Structured semantic diff between two Zonda Project document states (snapshots or live state),
+/// covering tracks, clips, layers (static, timed text, timed shape), keyframes, shader/caption/camera
+/// effects, timing deltas, deliverables, variables, media, and copy docs.
+namespace zonda.snapshots;
+
+const MAX_SEMANTIC_DIFF_ENTRIES: u64 = 128u64
+
+priv fn push_bounded<T>(mut dst: Vec<T>, move item: T, mut truncated: bool) {
+    if dst.len() < MAX_SEMANTIC_DIFF_ENTRIES {
+        dst.push(move item)
+    } else {
+        truncated = true
+    }
+}
+
+priv fn track_kind_str(k: zonda.doc.TrackKind) -> str {
+    match k {
+        .Video => "video",
+        .Overlay => "overlay",
+        .Caption => "caption",
+    }
+}
+
+priv fn diff_video_clip_fields(a: zonda.doc.Clip, b: zonda.doc.Clip) -> (Vec<str>, bool) {
+    let f: Vec<str> = []
+    let timing = false
+    if a.name != b.name { f.push("name") }
+    if a.media_id != b.media_id { f.push("media_id") }
+    if a.timeline_in != b.timeline_in { f.push("timeline_in"); timing = true }
+    if a.duration != b.duration { f.push("duration"); timing = true }
+    if a.source_in != b.source_in { f.push("source_in"); timing = true }
+    if a.playback_rate != b.playback_rate { f.push("playback_rate"); timing = true }
+    if norm_f32(a.opacity) != norm_f32(b.opacity) { f.push("opacity") }
+    if norm_transform(a.transform) != norm_transform(b.transform) { f.push("transform") }
+    if a.blend_mode != b.blend_mode { f.push("blend_mode") }
+    if a.track_matte != b.track_matte { f.push("track_matte") }
+    (f, timing)
+}
+
+priv fn diff_audio_clip_fields(a: zonda.doc.AudioClip, b: zonda.doc.AudioClip) -> (Vec<str>, bool) {
+    let f: Vec<str> = []
+    let timing = false
+    if a.name != b.name { f.push("name") }
+    if a.media_id != b.media_id { f.push("media_id") }
+    if a.timeline_in != b.timeline_in { f.push("timeline_in"); timing = true }
+    if a.duration != b.duration { f.push("duration"); timing = true }
+    if a.source_in != b.source_in { f.push("source_in"); timing = true }
+    if a.playback_rate != b.playback_rate { f.push("playback_rate"); timing = true }
+    if norm_f32(a.gain) != norm_f32(b.gain) { f.push("gain") }
+    if a.muted != b.muted { f.push("muted") }
+    (f, timing)
+}
+
+priv fn diff_page_layer_fields(a: zonda.doc.Layer, b: zonda.doc.Layer) -> Vec<str> {
+    let na = norm_layer(a)
+    let nb = norm_layer(b)
+    let f: Vec<str> = []
+    if na.name != nb.name { f.push("name") }
+    if na.visible != nb.visible { f.push("visible") }
+    if na.locked != nb.locked { f.push("locked") }
+    if na.opacity != nb.opacity { f.push("opacity") }
+    if na.transform != nb.transform { f.push("transform") }
+    if na.content != nb.content { f.push("content") }
+    if na.blend_mode != nb.blend_mode { f.push("blend_mode") }
+    if na.track_matte != nb.track_matte { f.push("track_matte") }
+    f
+}
+
+priv fn diff_timed_text_fields(a: zonda.doc.TimedTextLayer, b: zonda.doc.TimedTextLayer) -> (Vec<str>, bool) {
+    let f: Vec<str> = []
+    let timing = false
+    if a.name != b.name { f.push("name") }
+    if a.timeline_in != b.timeline_in { f.push("timeline_in"); timing = true }
+    if a.duration != b.duration { f.push("duration"); timing = true }
+    if a.visible != b.visible { f.push("visible") }
+    if norm_f32(a.opacity) != norm_f32(b.opacity) { f.push("opacity") }
+    if norm_transform(a.transform) != norm_transform(b.transform) { f.push("transform") }
+    if a.text != b.text { f.push("text") }
+    if a.language != b.language { f.push("language") }
+    if a.style != b.style { f.push("style") }
+    if a.text_variable != b.text_variable || a.font_variable != b.font_variable || a.color_variable != b.color_variable {
+        f.push("variables")
+    }
+    (f, timing)
+}
+
+priv fn diff_timed_shape_fields(a: zonda.doc.TimedShapeLayer, b: zonda.doc.TimedShapeLayer) -> (Vec<str>, bool) {
+    let f: Vec<str> = []
+    let timing = false
+    if a.name != b.name { f.push("name") }
+    if a.timeline_in != b.timeline_in { f.push("timeline_in"); timing = true }
+    if a.duration != b.duration { f.push("duration"); timing = true }
+    if a.visible != b.visible { f.push("visible") }
+    if norm_f32(a.opacity) != norm_f32(b.opacity) { f.push("opacity") }
+    if norm_transform(a.transform) != norm_transform(b.transform) { f.push("transform") }
+    if a.shape != b.shape { f.push("shape") }
+    if a.keyframes != b.keyframes { f.push("keyframes") }
+    (f, timing)
+}
+
+priv fn diff_kf_track<T: std.Eq>(
+    comp_id: str,
+    target_id: str,
+    prop: str,
+    a: Vec<zonda.doc.Keyframe<T>>,
+    b: Vec<zonda.doc.Keyframe<T>>,
+    mut out: Vec<KeyframeDiffEntry>,
+    mut truncated: bool,
+) {
+    if a == b { return }
+    let status = if a.is_empty() { "added" } else if b.is_empty() { "removed" } else { "modified" }
+    push_bounded(mut out, KeyframeDiffEntry {
+        status,
+        composition_id: comp_id.clone(),
+        target_id: target_id.clone(),
+        property: prop.clone(),
+        old_count: a.len(),
+        new_count: b.len(),
+    }, mut truncated)
+}
+
+priv fn diff_shape_keyframes(
+    comp_id: str,
+    shape_id: str,
+    a: zonda.doc.ShapeKeyframes,
+    b: zonda.doc.ShapeKeyframes,
+    mut out: Vec<KeyframeDiffEntry>,
+    mut truncated: bool,
+) {
+    diff_kf_track(comp_id, shape_id, "x", a.x, b.x, mut out, mut truncated)
+    diff_kf_track(comp_id, shape_id, "y", a.y, b.y, mut out, mut truncated)
+    diff_kf_track(comp_id, shape_id, "scale_x", a.scale_x, b.scale_x, mut out, mut truncated)
+    diff_kf_track(comp_id, shape_id, "scale_y", a.scale_y, b.scale_y, mut out, mut truncated)
+    diff_kf_track(comp_id, shape_id, "rotation", a.rotation, b.rotation, mut out, mut truncated)
+    diff_kf_track(comp_id, shape_id, "opacity", a.opacity, b.opacity, mut out, mut truncated)
+    diff_kf_track(comp_id, shape_id, "fill_color", a.fill_color, b.fill_color, mut out, mut truncated)
+    diff_kf_track(comp_id, shape_id, "stroke_width", a.stroke_width, b.stroke_width, mut out, mut truncated)
+    diff_kf_track(comp_id, shape_id, "corner_radius", a.corner_radius, b.corner_radius, mut out, mut truncated)
+}
+
+priv fn diff_video_tracks(
+    comp_id: str,
+    before_tracks: Vec<zonda.doc.Track>,
+    after_tracks: Vec<zonda.doc.Track>,
+    mut tracks_out: Vec<TrackDiffEntry>,
+    mut clips_out: Vec<ClipDiffEntry>,
+    mut timing_out: Vec<TimingDiffEntry>,
+    mut truncated: bool,
+) {
+    let bm: Map<str, zonda.doc.Track> = Map.new()
+    for t in before_tracks { bm.insert(t.id.clone(), t.clone()) }
+    let am: Map<str, zonda.doc.Track> = Map.new()
+    for t in after_tracks { am.insert(t.id.clone(), t.clone()) }
+
+    let keys: Set<str> = Set.new()
+    for k in bm.keys_view() { let _ = keys.insert(k.clone()) }
+    for k in am.keys_view() { let _ = keys.insert(k.clone()) }
+    let sorted: Vec<str> = []
+    for k in keys.items_view() { sorted.push(k.clone()) }
+    sorted.sort()
+
+    for tid in sorted {
+        match (bm.get_view(tid), am.get_view(tid)) {
+            (.Some(bt), .None) => {
+                let kind = track_kind_str(bt.kind)
+                push_bounded(mut tracks_out, TrackDiffEntry {
+                    status: "removed", composition_id: comp_id.clone(), track_id: tid.clone(),
+                    kind: kind.clone(), changed_fields: [],
+                }, mut truncated)
+                for c in bt.clips {
+                    push_bounded(mut clips_out, ClipDiffEntry {
+                        status: "removed", composition_id: comp_id.clone(), track_id: tid.clone(),
+                        clip_id: c.id.clone(), kind: kind.clone(), changed_fields: [], timing_changed: true,
+                        old_timeline_in: .Some(c.timeline_in.as_i64()), old_duration: .Some(c.duration.as_i64()),
+                    }, mut truncated)
+                }
+            },
+            (.None, .Some(at)) => {
+                let kind = track_kind_str(at.kind)
+                push_bounded(mut tracks_out, TrackDiffEntry {
+                    status: "added", composition_id: comp_id.clone(), track_id: tid.clone(),
+                    kind: kind.clone(), changed_fields: [],
+                }, mut truncated)
+                for c in at.clips {
+                    push_bounded(mut clips_out, ClipDiffEntry {
+                        status: "added", composition_id: comp_id.clone(), track_id: tid.clone(),
+                        clip_id: c.id.clone(), kind: kind.clone(), changed_fields: [], timing_changed: true,
+                        new_timeline_in: .Some(c.timeline_in.as_i64()), new_duration: .Some(c.duration.as_i64()),
+                    }, mut truncated)
+                }
+            },
+            (.Some(bt), .Some(at)) => {
+                let kind = track_kind_str(at.kind)
+                let tf: Vec<str> = []
+                if bt.name != at.name { tf.push("name") }
+                if bt.visible != at.visible { tf.push("visible") }
+                if bt.kind != at.kind { tf.push("kind") }
+                if !tf.is_empty() {
+                    push_bounded(mut tracks_out, TrackDiffEntry {
+                        status: "modified", composition_id: comp_id.clone(), track_id: tid.clone(),
+                        kind: kind.clone(), changed_fields: move tf,
+                    }, mut truncated)
+                }
+                let bc: Map<str, zonda.doc.Clip> = Map.new()
+                for c in bt.clips { bc.insert(c.id.clone(), c.clone()) }
+                let ac: Map<str, zonda.doc.Clip> = Map.new()
+                for c in at.clips { ac.insert(c.id.clone(), c.clone()) }
+                let ckeys: Set<str> = Set.new()
+                for k in bc.keys_view() { let _ = ckeys.insert(k.clone()) }
+                for k in ac.keys_view() { let _ = ckeys.insert(k.clone()) }
+                let csorted: Vec<str> = []
+                for k in ckeys.items_view() { csorted.push(k.clone()) }
+                csorted.sort()
+                for cid in csorted {
+                    match (bc.get_view(cid), ac.get_view(cid)) {
+                        (.Some(c0), .None) => push_bounded(mut clips_out, ClipDiffEntry {
+                            status: "removed", composition_id: comp_id.clone(), track_id: tid.clone(),
+                            clip_id: cid.clone(), kind: kind.clone(), changed_fields: [], timing_changed: true,
+                            old_timeline_in: .Some(c0.timeline_in.as_i64()), old_duration: .Some(c0.duration.as_i64()),
+                        }, mut truncated),
+                        (.None, .Some(c1)) => push_bounded(mut clips_out, ClipDiffEntry {
+                            status: "added", composition_id: comp_id.clone(), track_id: tid.clone(),
+                            clip_id: cid.clone(), kind: kind.clone(), changed_fields: [], timing_changed: true,
+                            new_timeline_in: .Some(c1.timeline_in.as_i64()), new_duration: .Some(c1.duration.as_i64()),
+                        }, mut truncated),
+                        (.Some(c0), .Some(c1)) => {
+                            let (cf, timing) = diff_video_clip_fields(c0, c1)
+                            if !cf.is_empty() {
+                                push_bounded(mut clips_out, ClipDiffEntry {
+                                    status: "modified", composition_id: comp_id.clone(), track_id: tid.clone(),
+                                    clip_id: cid.clone(), kind: kind.clone(), changed_fields: move cf, timing_changed: timing,
+                                    old_timeline_in: .Some(c0.timeline_in.as_i64()),
+                                    new_timeline_in: .Some(c1.timeline_in.as_i64()),
+                                    old_duration: .Some(c0.duration.as_i64()),
+                                    new_duration: .Some(c1.duration.as_i64()),
+                                }, mut truncated)
+                                if timing {
+                                    push_bounded(mut timing_out, TimingDiffEntry {
+                                        kind: "clip", composition_id: comp_id.clone(), entity_id: cid.clone(),
+                                        old_in: .Some(c0.timeline_in.as_i64()), new_in: .Some(c1.timeline_in.as_i64()),
+                                        old_duration: .Some(c0.duration.as_i64()), new_duration: .Some(c1.duration.as_i64()),
+                                    }, mut truncated)
+                                }
+                            }
+                        },
+                        (.None, .None) => (),
+                    }
+                }
+            },
+            (.None, .None) => (),
+        }
+    }
+}
+
+priv fn diff_audio_tracks_for_comp(
+    comp_id: str,
+    before_tracks: Vec<zonda.doc.AudioTrack>,
+    after_tracks: Vec<zonda.doc.AudioTrack>,
+    mut tracks_out: Vec<TrackDiffEntry>,
+    mut clips_out: Vec<ClipDiffEntry>,
+    mut timing_out: Vec<TimingDiffEntry>,
+    mut truncated: bool,
+) {
+    let bm: Map<str, zonda.doc.AudioTrack> = Map.new()
+    for t in before_tracks { bm.insert(t.id.clone(), t.clone()) }
+    let am: Map<str, zonda.doc.AudioTrack> = Map.new()
+    for t in after_tracks { am.insert(t.id.clone(), t.clone()) }
+    let keys: Set<str> = Set.new()
+    for k in bm.keys_view() { let _ = keys.insert(k.clone()) }
+    for k in am.keys_view() { let _ = keys.insert(k.clone()) }
+    let sorted: Vec<str> = []
+    for k in keys.items_view() { sorted.push(k.clone()) }
+    sorted.sort()
+
+    for tid in sorted {
+        match (bm.get_view(tid), am.get_view(tid)) {
+            (.Some(bt), .None) => {
+                push_bounded(mut tracks_out, TrackDiffEntry {
+                    status: "removed", composition_id: comp_id.clone(), track_id: tid.clone(),
+                    kind: "audio", changed_fields: [],
+                }, mut truncated)
+                for c in bt.clips {
+                    push_bounded(mut clips_out, ClipDiffEntry {
+                        status: "removed", composition_id: comp_id.clone(), track_id: tid.clone(),
+                        clip_id: c.id.clone(), kind: "audio", changed_fields: [], timing_changed: true,
+                        old_timeline_in: .Some(c.timeline_in.as_i64()), old_duration: .Some(c.duration.as_i64()),
+                    }, mut truncated)
+                }
+            },
+            (.None, .Some(at)) => {
+                push_bounded(mut tracks_out, TrackDiffEntry {
+                    status: "added", composition_id: comp_id.clone(), track_id: tid.clone(),
+                    kind: "audio", changed_fields: [],
+                }, mut truncated)
+                for c in at.clips {
+                    push_bounded(mut clips_out, ClipDiffEntry {
+                        status: "added", composition_id: comp_id.clone(), track_id: tid.clone(),
+                        clip_id: c.id.clone(), kind: "audio", changed_fields: [], timing_changed: true,
+                        new_timeline_in: .Some(c.timeline_in.as_i64()), new_duration: .Some(c.duration.as_i64()),
+                    }, mut truncated)
+                }
+            },
+            (.Some(bt), .Some(at)) => {
+                let tf: Vec<str> = []
+                if bt.name != at.name { tf.push("name") }
+                if norm_f32(bt.gain) != norm_f32(at.gain) { tf.push("gain") }
+                if bt.muted != at.muted { tf.push("muted") }
+                if !tf.is_empty() {
+                    push_bounded(mut tracks_out, TrackDiffEntry {
+                        status: "modified", composition_id: comp_id.clone(), track_id: tid.clone(),
+                        kind: "audio", changed_fields: move tf,
+                    }, mut truncated)
+                }
+                let bc: Map<str, zonda.doc.AudioClip> = Map.new()
+                for c in bt.clips { bc.insert(c.id.clone(), c.clone()) }
+                let ac: Map<str, zonda.doc.AudioClip> = Map.new()
+                for c in at.clips { ac.insert(c.id.clone(), c.clone()) }
+                let ckeys: Set<str> = Set.new()
+                for k in bc.keys_view() { let _ = ckeys.insert(k.clone()) }
+                for k in ac.keys_view() { let _ = ckeys.insert(k.clone()) }
+                let csorted: Vec<str> = []
+                for k in ckeys.items_view() { csorted.push(k.clone()) }
+                csorted.sort()
+                for cid in csorted {
+                    match (bc.get_view(cid), ac.get_view(cid)) {
+                        (.Some(c0), .None) => push_bounded(mut clips_out, ClipDiffEntry {
+                            status: "removed", composition_id: comp_id.clone(), track_id: tid.clone(),
+                            clip_id: cid.clone(), kind: "audio", changed_fields: [], timing_changed: true,
+                            old_timeline_in: .Some(c0.timeline_in.as_i64()), old_duration: .Some(c0.duration.as_i64()),
+                        }, mut truncated),
+                        (.None, .Some(c1)) => push_bounded(mut clips_out, ClipDiffEntry {
+                            status: "added", composition_id: comp_id.clone(), track_id: tid.clone(),
+                            clip_id: cid.clone(), kind: "audio", changed_fields: [], timing_changed: true,
+                            new_timeline_in: .Some(c1.timeline_in.as_i64()), new_duration: .Some(c1.duration.as_i64()),
+                        }, mut truncated),
+                        (.Some(c0), .Some(c1)) => {
+                            let (cf, timing) = diff_audio_clip_fields(c0, c1)
+                            if !cf.is_empty() {
+                                push_bounded(mut clips_out, ClipDiffEntry {
+                                    status: "modified", composition_id: comp_id.clone(), track_id: tid.clone(),
+                                    clip_id: cid.clone(), kind: "audio", changed_fields: move cf, timing_changed: timing,
+                                    old_timeline_in: .Some(c0.timeline_in.as_i64()),
+                                    new_timeline_in: .Some(c1.timeline_in.as_i64()),
+                                    old_duration: .Some(c0.duration.as_i64()),
+                                    new_duration: .Some(c1.duration.as_i64()),
+                                }, mut truncated)
+                                if timing {
+                                    push_bounded(mut timing_out, TimingDiffEntry {
+                                        kind: "clip", composition_id: comp_id.clone(), entity_id: cid.clone(),
+                                        old_in: .Some(c0.timeline_in.as_i64()), new_in: .Some(c1.timeline_in.as_i64()),
+                                        old_duration: .Some(c0.duration.as_i64()), new_duration: .Some(c1.duration.as_i64()),
+                                    }, mut truncated)
+                                }
+                            }
+                        },
+                        (.None, .None) => (),
+                    }
+                }
+            },
+            (.None, .None) => (),
+        }
+    }
+}
+
+priv fn diff_ext_namespace(
+    before: zonda.doc.Project,
+    after: zonda.doc.Project,
+    ns: str,
+    scope: str,
+    mut out: Vec<EffectDiffEntry>,
+    mut truncated: bool,
+) {
+    let b_raw = before.ext.get_cloned(ns)
+    let a_raw = after.ext.get_cloned(ns)
+    match (b_raw, a_raw) {
+        (.None, .None) => (),
+        (.Some(_), .None) => push_bounded(mut out, EffectDiffEntry { status: "removed", scope: scope.clone(), key: ns.clone() }, mut truncated),
+        (.None, .Some(_)) => push_bounded(mut out, EffectDiffEntry { status: "added", scope: scope.clone(), key: ns.clone() }, mut truncated),
+        (.Some(bv), .Some(av)) => {
+            let b_val = std.json.Value.parse(bv) ?? std.json.Value.Null
+            let a_val = std.json.Value.parse(av) ?? std.json.Value.Null
+            if b_val != a_val {
+                push_bounded(mut out, EffectDiffEntry { status: "modified", scope: scope.clone(), key: ns.clone() }, mut truncated)
+            }
+        },
+    }
+}
+
+priv fn emit_static_page_layers(
+    comp_id: str,
+    pages: [zonda.doc.Page],
+    status: str,
+    mut layers: Vec<LayerDiffEntry>,
+    mut truncated: bool,
+) {
+    for p in pages {
+        for l in p.layers {
+            push_bounded(mut layers, LayerDiffEntry {
+                status: status.clone(), composition_id: comp_id.clone(), container_id: p.id.clone(),
+                layer_id: l.id.clone(), kind: "page_layer", changed_fields: [],
+            }, mut truncated)
+        }
+    }
+}
+
+/// Computes a rich semantic diff across two Zonda `Project` documents and their Copy Docs.
+pub fn compute_semantic_diff(
+    before: zonda.doc.Project,
+    before_copy_docs: Map<str, str>,
+    after: zonda.doc.Project,
+    after_copy_docs: Map<str, str>,
+) -> SemanticSnapshotDiff {
+    let deliverables = diff_generic_maps(before.deliverables, after.deliverables)
+    let variables = diff_generic_maps(normalize_variables_map(before.variables), normalize_variables_map(after.variables))
+    let media = diff_generic_maps(before.media, after.media)
+    let copy_docs = diff_generic_maps(before_copy_docs, after_copy_docs)
+
+    let metadata: Vec<MetadataDiffEntry> = []
+    let tracks: Vec<TrackDiffEntry> = []
+    let clips: Vec<ClipDiffEntry> = []
+    let layers: Vec<LayerDiffEntry> = []
+    let keyframes: Vec<KeyframeDiffEntry> = []
+    let effects: Vec<EffectDiffEntry> = []
+    let timing: Vec<TimingDiffEntry> = []
+    let truncated = false
+
+    if before.title != after.title {
+        push_bounded(mut metadata, MetadataDiffEntry {
+            scope: "project", entity_id: "project", field: "title", status: "modified",
+        }, mut truncated)
+    }
+
+    let reordered_set: Set<str> = Set.new()
+    for lid in collect_reordered_layer_ids_typed(before, after) { let _ = reordered_set.insert(lid.clone()) }
+
+    let comp_ids: Set<str> = Set.new()
+    for k in before.compositions.keys_view() { let _ = comp_ids.insert(k.clone()) }
+    for k in after.compositions.keys_view() { let _ = comp_ids.insert(k.clone()) }
+    let sorted_comps: Vec<str> = []
+    for k in comp_ids.items_view() { sorted_comps.push(k.clone()) }
+    sorted_comps.sort()
+
+    for comp_id in sorted_comps {
+        let b_comp = before.compositions.get_view(comp_id)
+        let a_comp = after.compositions.get_view(comp_id)
+        match (b_comp, a_comp) {
+            (.Some(bc), .Some(ac)) => {
+                if bc.name != ac.name {
+                    push_bounded(mut metadata, MetadataDiffEntry {
+                        scope: "composition", entity_id: comp_id.clone(), field: "name", status: "modified",
+                    }, mut truncated)
+                }
+                match (bc.body, ac.body) {
+                    (.Timed { timeline: bt }, .Timed { timeline: at }) => {
+                        if bt.width != at.width || bt.height != at.height {
+                            push_bounded(mut metadata, MetadataDiffEntry {
+                                scope: "composition", entity_id: comp_id.clone(), field: "dimensions", status: "modified",
+                            }, mut truncated)
+                        }
+                        if bt.background != at.background {
+                            push_bounded(mut metadata, MetadataDiffEntry {
+                                scope: "composition", entity_id: comp_id.clone(), field: "background", status: "modified",
+                            }, mut truncated)
+                        }
+                        if bt.duration != at.duration || bt.frame_rate != at.frame_rate {
+                            push_bounded(mut timing, TimingDiffEntry {
+                                kind: "composition", composition_id: comp_id.clone(), entity_id: comp_id.clone(),
+                                old_duration: .Some(bt.duration.as_i64()), new_duration: .Some(at.duration.as_i64()),
+                            }, mut truncated)
+                        }
+                        diff_video_tracks(comp_id, bt.tracks, at.tracks, mut tracks, mut clips, mut timing, mut truncated)
+                    },
+                    (.Static { pages: bp }, .Static { pages: ap }) => {
+                        let bpm: Map<str, zonda.doc.Page> = Map.new()
+                        for p in bp { bpm.insert(p.id.clone(), p.clone()) }
+                        let apm: Map<str, zonda.doc.Page> = Map.new()
+                        for p in ap { apm.insert(p.id.clone(), p.clone()) }
+                        let pkeys: Set<str> = Set.new()
+                        for k in bpm.keys_view() { let _ = pkeys.insert(k.clone()) }
+                        for k in apm.keys_view() { let _ = pkeys.insert(k.clone()) }
+                        let psorted: Vec<str> = []
+                        for k in pkeys.items_view() { psorted.push(k.clone()) }
+                        psorted.sort()
+                        for pid in psorted {
+                            match (bpm.get_view(pid), apm.get_view(pid)) {
+                                (.Some(p0), .Some(p1)) => {
+                                    if p0.width != p1.width || p0.height != p1.height {
+                                        push_bounded(mut metadata, MetadataDiffEntry {
+                                            scope: "page", entity_id: pid.clone(), field: "dimensions", status: "modified",
+                                        }, mut truncated)
+                                    }
+                                    if p0.background != p1.background {
+                                        push_bounded(mut metadata, MetadataDiffEntry {
+                                            scope: "page", entity_id: pid.clone(), field: "background", status: "modified",
+                                        }, mut truncated)
+                                    }
+                                },
+                                (.None, .Some(_)) => push_bounded(mut metadata, MetadataDiffEntry {
+                                    scope: "page", entity_id: pid.clone(), field: "page", status: "added",
+                                }, mut truncated),
+                                (.Some(_), .None) => push_bounded(mut metadata, MetadataDiffEntry {
+                                    scope: "page", entity_id: pid.clone(), field: "page", status: "removed",
+                                }, mut truncated),
+                                (.None, .None) => (),
+                            }
+                            let bl_map: Map<str, zonda.doc.Layer> = Map.new()
+                            if bpm.get_view(pid) is .Some(p0) { for l in p0.layers { bl_map.insert(l.id.clone(), l.clone()) } }
+                            let al_map: Map<str, zonda.doc.Layer> = Map.new()
+                            if apm.get_view(pid) is .Some(p1) { for l in p1.layers { al_map.insert(l.id.clone(), l.clone()) } }
+                            let lkeys: Set<str> = Set.new()
+                            for k in bl_map.keys_view() { let _ = lkeys.insert(k.clone()) }
+                            for k in al_map.keys_view() { let _ = lkeys.insert(k.clone()) }
+                            let lsorted: Vec<str> = []
+                            for k in lkeys.items_view() { lsorted.push(k.clone()) }
+                            lsorted.sort()
+                            for lid in lsorted {
+                                match (bl_map.get_view(lid), al_map.get_view(lid)) {
+                                    (.Some(_), .None) => push_bounded(mut layers, LayerDiffEntry {
+                                        status: "removed", composition_id: comp_id.clone(), container_id: pid.clone(),
+                                        layer_id: lid.clone(), kind: "page_layer", changed_fields: [],
+                                    }, mut truncated),
+                                    (.None, .Some(_)) => push_bounded(mut layers, LayerDiffEntry {
+                                        status: "added", composition_id: comp_id.clone(), container_id: pid.clone(),
+                                        layer_id: lid.clone(), kind: "page_layer", changed_fields: [],
+                                    }, mut truncated),
+                                    (.Some(l0), .Some(l1)) => {
+                                        let cf = diff_page_layer_fields(l0, l1)
+                                        let reord = reordered_set.contains(lid)
+                                        if !cf.is_empty() || reord {
+                                            push_bounded(mut layers, LayerDiffEntry {
+                                                status: "modified", composition_id: comp_id.clone(), container_id: pid.clone(),
+                                                layer_id: lid.clone(), kind: "page_layer", changed_fields: move cf, reordered: reord,
+                                            }, mut truncated)
+                                        }
+                                    },
+                                    (.None, .None) => (),
+                                }
+                            }
+                        }
+                    },
+                    (.Timed { timeline: bt }, .Static { pages: ap }) => {
+                        push_bounded(mut metadata, MetadataDiffEntry {
+                            scope: "composition", entity_id: comp_id.clone(), field: "body_kind", status: "modified",
+                        }, mut truncated)
+                        diff_video_tracks(comp_id, bt.tracks, [], mut tracks, mut clips, mut timing, mut truncated)
+                        emit_static_page_layers(comp_id, ap.view_of(), "added", mut layers, mut truncated)
+                    },
+                    (.Static { pages: bp }, .Timed { timeline: at }) => {
+                        push_bounded(mut metadata, MetadataDiffEntry {
+                            scope: "composition", entity_id: comp_id.clone(), field: "body_kind", status: "modified",
+                        }, mut truncated)
+                        emit_static_page_layers(comp_id, bp.view_of(), "removed", mut layers, mut truncated)
+                        diff_video_tracks(comp_id, [], at.tracks, mut tracks, mut clips, mut timing, mut truncated)
+                    },
+                }
+            },
+            (.Some(bc), .None) => {
+                push_bounded(mut metadata, MetadataDiffEntry {
+                    scope: "composition", entity_id: comp_id.clone(), field: "composition", status: "removed",
+                }, mut truncated)
+                match bc.body {
+                    .Timed { timeline: bt } => diff_video_tracks(comp_id, bt.tracks, [], mut tracks, mut clips, mut timing, mut truncated),
+                    .Static { pages: bp } => emit_static_page_layers(comp_id, bp.view_of(), "removed", mut layers, mut truncated),
+                }
+            },
+            (.None, .Some(ac)) => {
+                push_bounded(mut metadata, MetadataDiffEntry {
+                    scope: "composition", entity_id: comp_id.clone(), field: "composition", status: "added",
+                }, mut truncated)
+                match ac.body {
+                    .Timed { timeline: at } => diff_video_tracks(comp_id, [], at.tracks, mut tracks, mut clips, mut timing, mut truncated),
+                    .Static { pages: ap } => emit_static_page_layers(comp_id, ap.view_of(), "added", mut layers, mut truncated),
+                }
+            },
+            (.None, .None) => (),
+        }
+
+        // Audio tracks per composition.
+        let b_aud = before.audio_tracks_for(comp_id)
+        let a_aud = after.audio_tracks_for(comp_id)
+        if !b_aud.is_empty() || !a_aud.is_empty() {
+            diff_audio_tracks_for_comp(comp_id, b_aud, a_aud, mut tracks, mut clips, mut timing, mut truncated)
+        }
+
+        // Timed texts per composition.
+        let b_tt: Map<str, zonda.doc.TimedTextLayer> = Map.new()
+        for t in before.timed_texts_for(comp_id) { b_tt.insert(t.id.clone(), t.clone()) }
+        let a_tt: Map<str, zonda.doc.TimedTextLayer> = Map.new()
+        for t in after.timed_texts_for(comp_id) { a_tt.insert(t.id.clone(), t.clone()) }
+        let tt_keys: Set<str> = Set.new()
+        for k in b_tt.keys_view() { let _ = tt_keys.insert(k.clone()) }
+        for k in a_tt.keys_view() { let _ = tt_keys.insert(k.clone()) }
+        let tt_sorted: Vec<str> = []
+        for k in tt_keys.items_view() { tt_sorted.push(k.clone()) }
+        tt_sorted.sort()
+        for id in tt_sorted {
+            match (b_tt.get_view(id), a_tt.get_view(id)) {
+                (.Some(t0), .None) => {
+                    push_bounded(mut layers, LayerDiffEntry {
+                        status: "removed", composition_id: comp_id.clone(), container_id: "timed",
+                        layer_id: id.clone(), kind: "timed_text", changed_fields: [],
+                    }, mut truncated)
+                    push_bounded(mut timing, TimingDiffEntry {
+                        kind: "timed_text", composition_id: comp_id.clone(), entity_id: id.clone(),
+                        old_in: .Some(t0.timeline_in.as_i64()), old_duration: .Some(t0.duration.as_i64()),
+                    }, mut truncated)
+                },
+                (.None, .Some(t1)) => {
+                    push_bounded(mut layers, LayerDiffEntry {
+                        status: "added", composition_id: comp_id.clone(), container_id: "timed",
+                        layer_id: id.clone(), kind: "timed_text", changed_fields: [],
+                    }, mut truncated)
+                    push_bounded(mut timing, TimingDiffEntry {
+                        kind: "timed_text", composition_id: comp_id.clone(), entity_id: id.clone(),
+                        new_in: .Some(t1.timeline_in.as_i64()), new_duration: .Some(t1.duration.as_i64()),
+                    }, mut truncated)
+                },
+                (.Some(t0), .Some(t1)) => {
+                    let (cf, tchg) = diff_timed_text_fields(t0, t1)
+                    if !cf.is_empty() {
+                        push_bounded(mut layers, LayerDiffEntry {
+                            status: "modified", composition_id: comp_id.clone(), container_id: "timed",
+                            layer_id: id.clone(), kind: "timed_text", changed_fields: move cf,
+                        }, mut truncated)
+                        if tchg {
+                            push_bounded(mut timing, TimingDiffEntry {
+                                kind: "timed_text", composition_id: comp_id.clone(), entity_id: id.clone(),
+                                old_in: .Some(t0.timeline_in.as_i64()), new_in: .Some(t1.timeline_in.as_i64()),
+                                old_duration: .Some(t0.duration.as_i64()), new_duration: .Some(t1.duration.as_i64()),
+                            }, mut truncated)
+                        }
+                    }
+                },
+                (.None, .None) => (),
+            }
+        }
+
+        // Timed shapes + shape keyframes per composition.
+        let b_sh: Map<str, zonda.doc.TimedShapeLayer> = Map.new()
+        for s in before.timed_shapes_for(comp_id) { b_sh.insert(s.id.clone(), s.clone()) }
+        let a_sh: Map<str, zonda.doc.TimedShapeLayer> = Map.new()
+        for s in after.timed_shapes_for(comp_id) { a_sh.insert(s.id.clone(), s.clone()) }
+        let sh_keys: Set<str> = Set.new()
+        for k in b_sh.keys_view() { let _ = sh_keys.insert(k.clone()) }
+        for k in a_sh.keys_view() { let _ = sh_keys.insert(k.clone()) }
+        let sh_sorted: Vec<str> = []
+        for k in sh_keys.items_view() { sh_sorted.push(k.clone()) }
+        sh_sorted.sort()
+        for id in sh_sorted {
+            match (b_sh.get_view(id), a_sh.get_view(id)) {
+                (.Some(s0), .None) => {
+                    push_bounded(mut layers, LayerDiffEntry {
+                        status: "removed", composition_id: comp_id.clone(), container_id: "timed",
+                        layer_id: id.clone(), kind: "timed_shape", changed_fields: [],
+                    }, mut truncated)
+                    diff_shape_keyframes(comp_id, id, s0.keyframes, zonda.doc.ShapeKeyframes {}, mut keyframes, mut truncated)
+                },
+                (.None, .Some(s1)) => {
+                    push_bounded(mut layers, LayerDiffEntry {
+                        status: "added", composition_id: comp_id.clone(), container_id: "timed",
+                        layer_id: id.clone(), kind: "timed_shape", changed_fields: [],
+                    }, mut truncated)
+                    diff_shape_keyframes(comp_id, id, zonda.doc.ShapeKeyframes {}, s1.keyframes, mut keyframes, mut truncated)
+                },
+                (.Some(s0), .Some(s1)) => {
+                    let (cf, tchg) = diff_timed_shape_fields(s0, s1)
+                    if !cf.is_empty() {
+                        push_bounded(mut layers, LayerDiffEntry {
+                            status: "modified", composition_id: comp_id.clone(), container_id: "timed",
+                            layer_id: id.clone(), kind: "timed_shape", changed_fields: move cf,
+                        }, mut truncated)
+                        if tchg {
+                            push_bounded(mut timing, TimingDiffEntry {
+                                kind: "timed_shape", composition_id: comp_id.clone(), entity_id: id.clone(),
+                                old_in: .Some(s0.timeline_in.as_i64()), new_in: .Some(s1.timeline_in.as_i64()),
+                                old_duration: .Some(s0.duration.as_i64()), new_duration: .Some(s1.duration.as_i64()),
+                            }, mut truncated)
+                        }
+                    }
+                    diff_shape_keyframes(comp_id, id, s0.keyframes, s1.keyframes, mut keyframes, mut truncated)
+                },
+                (.None, .None) => (),
+            }
+        }
+    }
+
+    // Effects, caption styles, camera, and any other custom `ext` namespaces.
+    diff_ext_namespace(before, after, zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE, "shader_effects", mut effects, mut truncated)
+    diff_ext_namespace(before, after, zonda.doc.CAPTION_STYLE_EXT_NAMESPACE, "caption_styles", mut effects, mut truncated)
+    diff_ext_namespace(before, after, zonda.doc.CAMERA_EXT_NAMESPACE, "camera", mut effects, mut truncated)
+    let extra_ext: Set<str> = Set.new()
+    for k in before.ext.keys_view() { let _ = extra_ext.insert(k.clone()) }
+    for k in after.ext.keys_view() { let _ = extra_ext.insert(k.clone()) }
+    let extra_sorted: Vec<str> = []
+    for k in extra_ext.items_view() {
+        if k != zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE
+            && k != zonda.doc.CAPTION_STYLE_EXT_NAMESPACE
+            && k != zonda.doc.CAMERA_EXT_NAMESPACE
+        {
+            extra_sorted.push(k.clone())
+        }
+    }
+    extra_sorted.sort()
+    for ns in extra_sorted {
+        let b_raw = before.ext.get_view(ns)
+        let a_raw = after.ext.get_view(ns)
+        let st_opt: Option<str> = match (b_raw, a_raw) {
+            (.Some(_), .None) => .Some("removed"),
+            (.None, .Some(_)) => .Some("added"),
+            (.Some(bv), .Some(av)) => {
+                let b_val = std.json.Value.parse(bv) ?? std.json.Value.Null
+                let a_val = std.json.Value.parse(av) ?? std.json.Value.Null
+                if b_val != a_val { .Some("modified") } else { .None }
+            },
+            (.None, .None) => .None,
+        }
+        if st_opt is .Some(st) {
+            push_bounded(mut metadata, MetadataDiffEntry {
+                scope: "ext", entity_id: ns.clone(), field: "ext", status: st,
+            }, mut truncated)
+        }
+    }
+
+    let total = deliverables.total_count()
+        + variables.total_count()
+        + media.total_count()
+        + copy_docs.total_count()
+        + metadata.len()
+        + tracks.len()
+        + clips.len()
+        + layers.len()
+        + keyframes.len()
+        + effects.len()
+        + timing.len()
+
+    SemanticSnapshotDiff {
+        total_changes: total,
+        has_changes: total > 0u64,
+        truncated,
+        deliverables,
+        variables,
+        media,
+        copy_docs,
+        metadata: move metadata,
+        tracks: move tracks,
+        clips: move clips,
+        layers: move layers,
+        keyframes: move keyframes,
+        effects: move effects,
+        timing: move timing,
+    }
+}
