@@ -2040,6 +2040,24 @@ guide-include-cancel = Cancel
 guide-include-tx = Include song in export
 export-guide-excluded = { $song } won’t be in the file
 export-guide-default-song = Song
+export-song-heading = Song
+export-song-unnamed = Say which one it is
+export-song-title = Title
+export-song-artist = Artist
+export-song-page = Web page
+export-song-start = Start it at { $time }.
+export-song-page-wrong = A web page starts with https:// and has no spaces.
+export-song-start-wrong = Write minutes and seconds, like 0:42.
+export-song-from-guide = Starts at { $time }, where the guide song is trimmed to.
+export-song-add = Add this song when you post: { $title }, { $artist }.
+export-song-add-title = Add this song when you post: { $title }.
+export-song-add-yours = Add your song.
+export-song-add-by = Add your song by { $artist }.
+export-song-start-at = Starts at
+export-song-comes-in = It comes in at { $time } of the video.
+export-song-copy = Copy the name
+export-song-open-page = Open its page
+export-song-tx = Change the song’s details
 
 # Beats of the song (reels)
 beats-tap = Tap the beat

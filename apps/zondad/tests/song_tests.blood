@@ -1,0 +1,48 @@
+/// What the window and an agent hear about the song of a film: from the tags of its file, and with each export of it.
+namespace zondad
+
+test "importing a sound tells what its tags call the song, and anything else tells nothing" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_song_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = sounding_colors(td.path())?
+        for name in ["song_tags.mp3", "image_quad.jpg", "media_cover.mp3"] { std.sys.Fs.write(std.path.join(folder, name), std.sys.Fs.read("tests/fixtures/$name")?)? }
+        let d = desk_for(folder)?
+        let (song, _) = d.called("import_media", "{\"source_path\":\"song_tags.mp3\"}")?
+        assert song.contains("\"song_title\":\"Canción de Agua\"") && song.contains("\"song_artist\":\"Río\"")
+        for other in ["image_quad.jpg", "media_cover.mp3"] {
+            let (told, _) = d.called("import_media", "{\"source_path\":\"$other\"}")?
+            assert told.contains("\"media\":") && !told.contains("\"song_")
+        }
+    }
+}
+
+test "an agent's export says which song to add, as it was when the export was asked for" {
+    provide { std.sys.Host } {
+        let td = zondad_test_temp_dir("zondad_song_export_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = exp_save_project(std.sys.Fs.resolve(td.path())?, "p", .Mp4, 1u64, true)?
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+        assert !told(mut f, listener, p, "export_start", "{\"deliverable_id\":\"deliv\"}", no_settings())?.contains("\"song\"")
+
+        let project = zonda.doc.load_project_dir(p)?
+        let ext = zonda.doc.SoundExt {}
+        ext.set_song("comp", zonda.doc.Song { title: "Agua", artist: "Río", start: .Some(zonda.time.Ticks.new(42 * zonda.time.TICKS_PER_SECOND)) })
+        zonda.doc.write_sound_ext(mut project, ext)?
+        let _ = zonda.doc.save_project_dir(p, project)?
+        let says = "\"song\":{\"artist\":\"Río\",\"name\":\"Agua - Río\",\"start\":\"0:42\",\"start_ticks\":${42 * zonda.time.TICKS_PER_SECOND},\"title\":\"Agua\"}"
+        let started = told(mut f, listener, p, "export_start", "{\"deliverable_id\":\"deliv\"}", no_settings())?
+        assert started.contains(says)
+
+        // Another song later is that of later exports.
+        ext.set_song("comp", zonda.doc.Song {})
+        zonda.doc.write_sound_ext(mut project, ext)?
+        let _ = zonda.doc.save_project_dir(p, project)?
+        assert told(mut f, listener, p, "export_status", "{}", no_settings())?.contains(says)
+    }
+}

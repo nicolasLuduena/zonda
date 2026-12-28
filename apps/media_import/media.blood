@@ -61,6 +61,8 @@ const AV_TIME_BASE: i64 = 1_000_000
 
 /// Room for an error text that is a path.
 const ERR_BUF_BYTES: u64 = 4352
+/// More of a tag than a project keeps of it.
+const SONG_TAG_BYTES: u64 = 512
 
 /// Threads may share it: the C side keeps only atomic counters and thread-local test hooks, and every
 /// FFmpeg context belongs to one call.
@@ -119,6 +121,16 @@ pub shareable extern service MediaImportFfi {
         mut err_buf: [u8],
         mut out_errno: i32,
     ) -> i32 = "m2_probe_audio"
+
+    fn read_song_tags(
+        path: [u8],
+        mut title_buf: [u8],
+        mut out_title_len: u64,
+        mut artist_buf: [u8],
+        mut out_artist_len: u64,
+        mut err_buf: [u8],
+        mut out_errno: i32,
+    ) -> i32 = "m2_read_song_tags"
 
     fn extract_audio_wav(
         src: [u8],
@@ -532,6 +544,33 @@ pub fn probe_audio(path: str) -> AudioProbe needs { MediaImportFfi } fails { Med
         bit_rate: fields[AF_BIT_RATE].cast_unsigned(),
         has_cover_art: fields[AF_HAS_COVER_ART] != 0,
     }
+}
+
+/// What the tags of a sound file call its song, ready for the project. Either is empty when the file doesn't say.
+pub fn read_song_tags(path: str) -> zonda.doc.Song needs { MediaImportFfi } fails { MediaError } {
+    validate_path_no_traversal(path)?
+    let title = alloc_zero_bytes(SONG_TAG_BYTES)
+    let artist = alloc_zero_bytes(SONG_TAG_BYTES)
+    let (title_len, artist_len) = (0u64, 0u64)
+    let err_buf = alloc_zero_bytes(ERR_BUF_BYTES)
+    let err_no: i32 = 0
+    let rc = MediaImportFfi.read_song_tags(
+        std.bytes.of_str(path).view_of(),
+        mut title.items.slice_mut(0, SONG_TAG_BYTES), mut title_len,
+        mut artist.items.slice_mut(0, SONG_TAG_BYTES), mut artist_len,
+        mut err_buf.items.slice_mut(0, ERR_BUF_BYTES), mut err_no,
+    )
+    if rc != M2_OK { fail map_c_error(rc, path, err_buf.view_of(), err_no, 0, 0, "", "") }
+    zonda.doc.Song { title: tag_text(title, title_len), artist: tag_text(artist, artist_len) }
+}
+
+/// Nothing for bytes that are no text. A long tag can have been cut in the middle of its last character.
+priv fn tag_text(buf: Vec<u8>, len: u64) -> str {
+    for cut in 0u64..4u64 {
+        if cut > len || (cut > 0 && len < SONG_TAG_BYTES) { break }
+        if (try bytes_prefix_to_str(buf.view_of(), len - cut)) is .Ok(text) { return zonda.doc.song_text(text) }
+    }
+    ""
 }
 
 /// Decodes the best audio stream of `source_path` read-only via FFmpeg, resamples to 16 kHz mono

@@ -109,8 +109,64 @@ test "why a key was refused is told in the person's language, without the words 
     }
 }
 
+test "a typed key is there again after another drawer" {
+    let b = Bench.services()?
+    b.press("btn-service-connect-elevenlabs")?
+    b.write(TEST_KEY)?
+    b.key("e", CTRL)?
+    assert b.s.app.desk.overlay == .Some(.Export) && b.hides_key()
+    b.s.app.show(.Settings(.Services))
+    b.rest()
+    assert b.has("service-key") && b.s.app.panels.settings.services.key.as_str() == TEST_KEY && b.hides_key()
+}
+
+priv fn pending_paste_tag(b: Bench) -> str {
+    for one in b.s.app.errands {
+        if one.ask is .ReadClipboard { tag } && tag.starts_with(TAG_PASTE_KEY) { return tag.clone() }
+    }
+    ""
+}
+
+test "what was copied comes too late once another drawer covers the key or another service opens, and what is typed there again is added" {
+    let b = Bench.services()?
+    b.press("btn-service-connect-elevenlabs")?
+    b.write(TEST_KEY)?
+    b.key("a", CTRL)?
+    assert b.s.app.panels.settings.services.key.is_picked()
+    b.s.app.errands.clear()
+    b.key("v", CTRL)?
+    let covered_tag = pending_paste_tag(b)
+    assert covered_tag != ""
+    b.key("e", CTRL)?
+    assert b.s.app.desk.overlay == .Some(.Export)
+    b.s.app.tell(.Some(.Settings), .Clipboard { tag: covered_tag.clone(), text: "sk-too-late" })
+    assert b.typed() == TEST_KEY && !b.s.app.panels.settings.services.key.is_picked()
+    b.s.app.show(.Settings(.Services))
+    b.rest()
+    // The stale paste from before covering is still rejected after returning to Services.
+    b.s.app.tell(.Some(.Settings), .Clipboard { tag: covered_tag, text: "sk-stale-return" })
+    assert b.typed() == TEST_KEY
+    b.press("service-key")?
+    b.write("9")?
+    assert b.typed() == "${TEST_KEY}9"
+    // A fresh paste succeeds, and switching services invalidates an in-flight paste for the previous service.
+    b.s.app.errands.clear()
+    b.press("btn-service-key-paste")?
+    let fresh_tag = pending_paste_tag(b)
+    assert fresh_tag != ""
+    b.s.app.tell(.Some(.Settings), .Clipboard { tag: fresh_tag, text: "sk-in-time" })
+    assert b.typed() == "sk-in-time"
+    b.s.app.errands.clear()
+    b.press("btn-service-key-paste")?
+    let switched_tag = pending_paste_tag(b)
+    assert switched_tag != ""
+    b.press("btn-service-connect-openai")?
+    b.s.app.tell(.Some(.Settings), .Clipboard { tag: switched_tag, text: "sk-wrong-service" })
+    assert b.typed() == ""
+}
+
 test "a typed key is forgotten with its setup, with the section, with the settings and with the daemon" {
-    for how in ["cancel", "search", "section", "settings", "daemon", "other"] {
+    for how in ["cancel", "search", "section", "settings", "drawer", "project", "daemon", "other"] {
         let b = Bench.services()?
         b.press("btn-service-connect-elevenlabs")?
         b.write(TEST_KEY)?
@@ -123,6 +179,14 @@ test "a typed key is forgotten with its setup, with the section, with the settin
             }
             "section" => b.press("settings-section-look")?
             "settings" => b.key("Escape")?
+            // The last one that closes was another one.
+            "drawer" => {
+                b.key("e", CTRL)?
+                assert b.s.app.desk.overlay == .Some(.Export) && b.typed() == TEST_KEY
+                b.key("Escape")?
+                assert b.s.app.desk.overlay is .None
+            }
+            "project" => { b.s.app.tell(.None, .ProjectChanged); b.rest() }
             "daemon" => { b.s.app.take_in(.Disconnected { reason: "gone" }); b.rest() }
             _ => b.press("btn-service-connect-openai")?
         }
@@ -144,7 +208,11 @@ test "the field shows a dot for each character, and no more than fit" {
         assert b.dots() == "•••" && b.typed() == "sk-"
         // What fits is all there. Tests measure dots wider than the window draws them.
         for n in [12u64, 400, 401] {
-            b.s.app.tell(.Some(.Settings), .Clipboard { tag: TAG_PASTE_KEY, text: "k".repeat(n) })
+            b.s.app.errands.clear()
+            b.press("btn-service-key-paste")?
+            let tag = pending_paste_tag(b)
+            assert tag != ""
+            b.s.app.tell(.Some(.Settings), .Clipboard { tag, text: "k".repeat(n) })
             b.rest()
             let shown = b.dots()
             assert b.typed().len() == n && shown.contains("••••••••")
@@ -204,13 +272,18 @@ test "the buttons paste and clear, and give the keyboard back to the field" {
     b.press("btn-service-connect-elevenlabs")?
     b.s.app.errands.clear()
     b.press("btn-service-key-paste")?
-    assert b.s.app.errands.len() == 1 && b.s.app.errands[0].ask is .ReadClipboard { tag } && tag == TAG_PASTE_KEY
+    let tag1 = pending_paste_tag(b)
+    assert b.s.app.errands.len() == 1 && tag1.starts_with(TAG_PASTE_KEY)
     assert b.s.get("service-key")?.focused
-    b.s.app.tell(.Some(.Settings), .Clipboard { tag: TAG_PASTE_KEY, text: "$TEST_KEY\n" })
+    b.s.app.tell(.Some(.Settings), .Clipboard { tag: tag1, text: "$TEST_KEY\n" })
     b.rest()
     assert b.typed() == TEST_KEY && b.hides_key() && !b.s.get("btn-service-key-clear")?.disabled
     // Nothing that can be pasted takes nothing away.
-    b.s.app.tell(.Some(.Settings), .Clipboard { tag: TAG_PASTE_KEY, text: "\r\n" })
+    b.s.app.errands.clear()
+    b.press("btn-service-key-paste")?
+    let tag2 = pending_paste_tag(b)
+    assert tag2.starts_with(TAG_PASTE_KEY)
+    b.s.app.tell(.Some(.Settings), .Clipboard { tag: tag2, text: "\r\n" })
     assert b.typed() == TEST_KEY
     b.press("btn-service-key-clear")?
     assert b.typed() == "" && b.dots() == "" && b.s.get("service-key")?.focused && b.s.get("btn-service-key-clear")?.disabled
