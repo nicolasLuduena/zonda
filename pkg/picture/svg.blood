@@ -1,0 +1,509 @@
+/// SVG pictures: what one may hold, and its pixels at any size. Everything that reads an SVG goes through here, and
+/// nothing here can open a file or a connection.
+///
+/// `svg` draws what it can and leaves out the rest without a word. So a file is looked through first: what is meant to
+/// do harm, or refers to something outside the file, is refused, and what isn't drawn is named.
+namespace zonda.picture
+
+/// The largest SVG file.
+pub const MAX_SVG_BYTES: u64 = 4 * 1024 * 1024
+/// So many elements may lie inside one another.
+const MAX_SVG_DEPTH: u64 = 64
+const MAX_SVG_ELEMENTS: u64 = 50_000
+/// How far a `<use>` may lead to another one. `svg` stops at the same depth.
+const MAX_SVG_USE_DEPTH: u64 = 16
+/// So much is drawn, as `SvgCost` counts it, and so many bytes of it read, with all that `<use>` repeats.
+const MAX_SVG_DRAWS: u64 = 120_000
+const MAX_SVG_READ: u64 = 16 * 1024 * 1024
+/// How much work a picture may be, if each shape covered everything: opaque pixels, and pixels along edges. One with
+/// more is drawn smaller. Both are a few seconds for a file that is made to be slow.
+const MAX_SVG_PIXELS: u64 = 10_000_000_000
+const MAX_SVG_EDGE_PIXELS: u64 = 200_000_000
+/// How many opaque pixels take as long as one that is mixed with what is below it, or has a gradient.
+const MIXED_PIXEL: u64 = 6
+const GRADIENT_PIXEL: u64 = 12
+/// The longer side of an SVG for which nobody says a size.
+const SVG_THUMBNAIL_SIDE: u64 = 512
+
+pub struct SvgInfo {
+    /// In pixels of its own, at least 1. One that says none has that of its `viewBox`.
+    pub width: u32
+    pub height: u32
+    /// What is in it and isn't drawn, by its names in SVG, each once.
+    pub unsupported: Vec<str>
+    /// With all that `<use>` repeats.
+    priv cost: SvgCost
+}
+
+/// Whether to take a file for an SVG, by its name or its first bytes, 16 or more. One that isn't is refused by
+/// `inspect_svg`: such a file is never tried as anything else.
+pub fn is_svg_file(path: str, leading: [u8]) -> bool {
+    let from = path.len() - std.num.min(path.len(), 4)
+    let at = first_letter(leading)
+    starts_with_any_case(path, from, ".svg") || !leading.is_empty() && (at == leading.len() || leading[at] == '<')
+}
+
+/// Whether the content of a file can only be an SVG: no other picture, video or sound begins with `<`.
+pub fn is_svg(bytes: [u8]) -> bool {
+    let at = first_letter(bytes)
+    at < bytes.len() && bytes[at] == '<'
+}
+
+/// After the mark of UTF-8 and all space. `begins_like_svg` in `apps/player/hover.c` skips the same.
+priv fn first_letter(bytes: [u8]) -> u64 {
+    let i = after_mark(bytes)
+    while i < bytes.len() && is_any_space(bytes[i]) { i += 1 }
+    i
+}
+
+priv fn after_mark(bytes: [u8]) -> u64 { if bytes.len() >= 3 && std.bytes.eq(bytes[0..3], b"\xef\xbb\xbf") { 3 } else { 0 } }
+
+/// What FFmpeg skips before it looks what a file is. XML knows only four of them: `is_space`.
+fn is_any_space(b: u8) -> bool { is_space(b) || b == 11 || b == 12 }
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Why `inspect_svg` refuses what is something else, or was cut off.
+pub const NOT_SVG: str = "not a complete SVG"
+
+priv fn not_svg() -> PictureError { decode_error(NOT_SVG) }
+fn outside() -> PictureError { decode_error("the SVG refers to something outside itself") }
+priv fn script() -> PictureError { decode_error("the SVG holds a script") }
+priv fn too_large() -> PictureError { decode_error("the SVG is larger than $MAX_CANVAS_DIMENSION pixels on one side") }
+priv fn too_many() -> PictureError { decode_error("the SVG has more than $MAX_IMAGE_DECODE_PIXELS pixels") }
+priv fn too_much() -> PictureError { decode_error("the SVG has too much to draw") }
+
+/// What an element takes to draw. `draws` counts how often it may cover everything with an opaque color, `edges` the
+/// sides of its shapes, `read` its bytes, and `depth` how far its `<use>`s lead.
+@derive(Copy)
+priv struct SvgCost { draws: u64 = 0, edges: u64 = 0, read: u64 = 0, depth: u64 = 0 }
+
+priv fn SvgCost.add(mut c: SvgCost, more: SvgCost, times: u64) fails { PictureError } {
+    c.draws += more.draws * times
+    c.edges += more.edges
+    c.read += more.read
+    if c.draws > MAX_SVG_DRAWS || c.read > MAX_SVG_READ { fail too_much() }
+}
+
+/// An element by itself. `last` is the first one after all that lies inside it, and `paint` how many opaque pixels one
+/// of its pixels takes, which goes for what lies inside it too.
+@derive(Copy)
+priv struct SvgNode { last: u64, paint: u64, own: SvgCost }
+
+@derive(Copy)
+priv enum SvgSeen { Open, Done(SvgCost) }
+
+priv struct SvgScan {
+    unsupported: Vec<str> = []
+    /// In the order of the file.
+    nodes: Vec<SvgNode> = []
+    /// The first element of each name.
+    ids: Map<str, u64> = Map.new()
+    /// The elements that are a `<use>`, and the name of what each shows.
+    uses: Vec<(u64, str)> = []
+    has_strokes: bool = false
+    path: svg.PathBuf = svg.path_buf_new(256)
+}
+
+priv fn SvgScan.lacks(mut s: SvgScan, what: str) { if !s.unsupported.contains(what) { s.unsupported.push(what.clone()) } }
+
+/// Looks through an SVG without drawing it. Fails for one that isn't complete, that is meant to do harm, that is too
+/// large, or that refers to anything outside itself.
+pub fn inspect_svg(bytes: [u8]) -> SvgInfo fails { PictureError } {
+    if bytes.len() > MAX_SVG_BYTES { fail .Doc(.AssetTooLarge { actual: bytes.len(), max: MAX_SVG_BYTES }) }
+    if !is_svg(bytes) { fail not_svg() }
+    let scan = scan_svg(bytes)?
+    let seen: Map<u64, SvgSeen> = Map.new()
+    let cost = scan.cost_of(0, 0, mut seen)?
+    // A line has two sides, and ends.
+    if scan.has_strokes { cost.edges *= 4 }
+    let size = try { svg.probe_svg_viewport(bytes, 0, 0)? } catch {
+        svg.Error.CanvasTooLarge { width, height } => fail if std.num.max(width, height) <= MAX_CANVAS_DIMENSION.to_u64() { too_many() } else { too_large() }
+        _ => fail too_large()
+    }
+    if size.width > MAX_CANVAS_DIMENSION.to_u64() || size.height > MAX_CANVAS_DIMENSION.to_u64() { fail too_large() }
+    SvgInfo { width: size.width.to_u32(), height: size.height.to_u32(), unsupported: move scan.unsupported, cost }
+}
+
+priv fn scan_svg(bytes: [u8]) -> SvgScan fails { PictureError } {
+    let scan = SvgScan {}
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: MAX_SVG_BYTES, max_attributes: 1_024, reject_duplicate_attrs: true })
+    scanner.push(bytes)
+    scanner.finish()
+    // Those that are open, and where in the file their names are.
+    let open: Vec<(u64, u64, u64)> = []
+    // The CSS of the `<style>` that is open. Comments and the like cut its text into pieces, and mean nothing to it.
+    let sheet = std.bytes.Bytes.new()
+    let in_sheet = false
+    loop {
+        let step = try { scanner.next()? } catch { _ => fail not_svg() }
+        let .Token { token } = step else { break }
+        let buf = scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if open.is_empty() && (!scan.nodes.is_empty() || !token.named(buf, "svg")) { fail not_svg() }
+                if in_sheet { fail decode_error("the SVG has something else inside a <style>") }
+                if scan.nodes.len() >= MAX_SVG_ELEMENTS || open.len() >= MAX_SVG_DEPTH { fail too_much() }
+                scan.take_element(token, buf, if open.is_empty() { 1 } else { scan.nodes[open[open.len() - 1].0].paint })?
+                if token.kind is .StartTag {
+                    open.push((scan.nodes.len() - 1, token.name_start, token.name_end))
+                    if token.named(buf, "style") { in_sheet = true }
+                }
+            }
+            .EndTag => {
+                let (node, from, to) = open.pop() ?? fail not_svg()
+                if !std.bytes.eq(buf[from..to], token.qualified(buf)) { fail not_svg() }
+                if in_sheet { scan.take_style_sheet(sheet.view_of())?; sheet.clear(); in_sheet = false }
+                scan.nodes[node].last = scan.nodes.len()
+            }
+            .Text => {
+                let text = token.content(buf)
+                if open.is_empty() {
+                    let from = if token.start == 0 { after_mark(text) } else { 0 }
+                    if !text[from..].all(|b| is_space(b)) { fail not_svg() }
+                } else { check_entities(text)? }
+                if in_sheet { sheet.push_str(xml.decode(text)) }
+            }
+            .Cdata => {
+                if open.is_empty() { fail not_svg() }
+                if in_sheet { sheet.push_bytes(token.content(buf)) }
+            }
+            .Declaration => {
+                let text = token.content(buf)
+                if !open.is_empty() || !starts_with_any_case(text, 0, "doctype") { fail not_svg() }
+                if text.any(|b| b == '[') { fail decode_error("the SVG declares entities of its own") }
+                check_doctype(text)?
+            }
+            .Pi => if std.bytes.eq(token.qualified(buf), "xml-stylesheet") { fail outside() }
+            .Comment => {}
+        }
+    }
+    if scan.nodes.is_empty() || !open.is_empty() { fail not_svg() }
+    scan
+}
+
+priv fn SvgScan.take_element(mut s: SvgScan, token: xml.Token, buf: [u8], around: u64) fails { PictureError } {
+    check_name(token.qualified(buf))?
+    let name = token.local(buf)
+    // XML Events: what lies in there may be a script, or say which one is run.
+    if std.bytes.eq(token.prefix(buf), "ev") { fail script() }
+    let me = s.nodes.len()
+    let paint = around
+    let draws: u64 = 0
+    let is_use = false
+    let may_hold_data = false
+    match name.len() {
+        1 => if std.bytes.eq(name, "g") || std.bytes.eq(name, "a") { draws = 1 }
+        3 => if std.bytes.eq(name, "use") { draws = 1; is_use = true } else if std.bytes.eq(name, "svg") { draws = 1 }
+        4 => if std.bytes.eq(name, "path") || std.bytes.eq(name, "rect") || std.bytes.eq(name, "line") { draws = 2 } else if std.bytes.eq(name, "text") || std.bytes.eq(name, "mask") { s.lacks(std.text.from_utf8_slice(name) ?? "") }
+        5 => if std.bytes.eq(name, "image") { may_hold_data = true; s.lacks("image") }
+        6 => if starts_with_any_case(name, 0, "script") { fail script() } else if std.bytes.eq(name, "symbol") { draws = 1 } else if std.bytes.eq(name, "circle") { draws = 2 } else if std.bytes.eq(name, "filter") || std.bytes.eq(name, "marker") || std.bytes.eq(name, "switch") { s.lacks(std.text.from_utf8_slice(name) ?? "") }
+        7 => if std.bytes.eq(name, "ellipse") || std.bytes.eq(name, "polygon") { draws = 2 } else if std.bytes.eq(name, "pattern") { s.lacks("pattern") } else if std.bytes.eq(name, "feImage") { may_hold_data = true }
+        8 => if std.bytes.eq(name, "polyline") { draws = 2 } else if std.bytes.eq(name, "clipPath") { s.lacks("clipPath") }
+        13 => if std.bytes.eq(name, "foreignObject") { s.lacks("foreignObject") }
+        14 => if std.bytes.eq(name, "radialGradient") { s.lacks("radialGradient") }
+        _ => {}
+    }
+    let is_animation = std.bytes.eq(name, "set") || starts_with_any_case(name, 0, "animate")
+    if is_animation { s.lacks("animation") }
+
+    let shows: Option<str> = .None
+    let edges: u64 = if draws == 2 { 16 } else { 0 }
+    let is_plain = false
+    let has_id = false
+    let attrs = token.attrs(buf)
+    while attrs.next(buf) is .Some(a) {
+        check_name(a.qualified(buf))?
+        let raw = a.raw_value(buf)
+        check_entities(raw)?
+        let key = a.local(buf)
+        let prefix = a.prefix(buf)
+        // No prefix is an exception: `svg` takes `xmlns:id` for an `id`.
+        if key.len() > 2 && starts_with_any_case(key, 0, "on") || std.bytes.eq(prefix, "ev") { fail script() }
+        // As `svg` chooses between two, by the name with its prefix and the text as it stands in the file.
+        if is_use && !is_plain && (std.bytes.eq(a.qualified(buf), "href") || std.bytes.eq(a.qualified(buf), "xlink:href")) {
+            shows = local_target(raw)?
+            is_plain = prefix.is_empty()
+        }
+        let value = a.value(buf)
+        if std.bytes.eq(key, "href") || std.bytes.eq(key, "src") {
+            let link = value.trim()
+            if !link.is_empty() && !link.starts_with("#") && !(may_hold_data && is_inert_data(link)) { fail outside() }
+            continue
+        }
+        if std.bytes.eq(key, "base") && std.bytes.eq(prefix, "xml") { fail outside() }
+        if std.bytes.eq(key, "srcdoc") { fail script() }
+        if starts_with_any_case(key, 0, "attributename") { check_animated(value)? }
+        if std.bytes.eq(key, "id") && !has_id {
+            has_id = true
+            let id = std.text.from_utf8_slice(raw) ?? fail not_svg()
+            if !id.is_empty() && !s.ids.contains(id) { s.ids.insert(id.clone(), me) }
+        }
+        if is_animation { check_css(value)? } else { check_urls(value)? }
+        if draws == 2 && (std.bytes.eq(key, "d") || std.bytes.eq(key, "points")) {
+            let all = svg.Span { start: 0, end: value.len() }
+            s.path.clear()
+            if key.len() == 1 { svg.parse_path_d(value, all, mut s.path) } else { svg.build_points_path(value, all, true, mut s.path) }
+            for step in s.path.cmds { edges += if step is .Cubic { .. } { 2 } else { 1 } }
+            continue
+        }
+        if std.bytes.eq(key, "style") { s.take_style(raw, value, mut paint)?; continue }
+        s.take_property(key, value, mut paint)
+        // `svg` doesn't decode these.
+        if raw.any(|b| b == '&') { s.take_property(key, std.text.from_utf8_slice(raw) ?? fail not_svg(), mut paint) }
+    }
+    if shows is .Some(target) { s.uses.push((me, target)) }
+    s.nodes.push(SvgNode { last: me + 1, paint, own: SvgCost { draws: draws * paint, edges, read: token.end - token.start } })
+}
+
+/// Of a name with two colons `svg` takes what is after the first one, and `xml` what is after the last. XML has none.
+priv fn check_name(name: [u8]) fails { PictureError } {
+    let colon = std.bytes.find_byte(name, 0, name.len(), ':')
+    if colon < name.len() && std.bytes.find_byte(name, colon + 1, name.len(), ':') < name.len() { fail not_svg() }
+}
+
+/// What a `<use>` with this address shows.
+priv fn local_target(raw: [u8]) -> Option<str> fails { PictureError } {
+    let (from, to) = (0u64, raw.len())
+    while from < to && is_space(raw[from]) { from += 1 }
+    while to > from && is_space(raw[to - 1]) { to -= 1 }
+    if from == to || raw[from] != '#' { return .None }
+    let id = std.text.from_utf8_slice(raw[from + 1..to]) ?? fail not_svg()
+    .Some(id.clone())
+}
+
+/// An animation could set an address or a script that isn't in the file as such.
+priv fn check_animated(attribute: str) fails { PictureError } {
+    let colon = std.bytes.find_byte(attribute, 0, attribute.len(), ':')
+    let name = attribute[if colon < attribute.len() { colon + 1 } else { 0 }..].trim().lower()
+    if name.starts_with("on") || name == "srcdoc" { fail script() }
+    if ["href", "src", "base", "style"].any(|one| name == one) { fail outside() }
+}
+
+/// The doctypes of SVG, which programs still write: a name, and the address of a file at the W3C that nobody reads.
+const SVG_DOCTYPES: [(str, str); 5] = [
+    ("-//W3C//DTD SVG 1.0//EN", "http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd"),
+    ("-//W3C//DTD SVG 20010904//EN", "http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd"),
+    ("-//W3C//DTD SVG 1.1//EN", "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"),
+    ("-//W3C//DTD SVG 1.1 Basic//EN", "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11-basic.dtd"),
+    ("-//W3C//DTD SVG 1.1 Tiny//EN", "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11-tiny.dtd"),
+]
+
+/// `text` is all between `<!` and `>`. Only `<!DOCTYPE svg>` and those above are known: any other may name any file.
+priv fn check_doctype(text: [u8]) fails { PictureError } {
+    let (_, name_at) = next_word(text, 0)
+    let (name, public_at) = next_word(text, name_at)
+    if !std.bytes.eq(name, "svg") { fail outside() }
+    let (public, from) = next_word(text, public_at)
+    if public.is_empty() { return }
+    let (id, address_at) = next_quoted(text, from)
+    let (address, end) = next_quoted(text, address_at)
+    if !std.bytes.eq(public, "PUBLIC") || !text[end..].all(|b| is_space(b)) { fail outside() }
+    if !SVG_DOCTYPES.any(|one| std.bytes.eq(id, one.0) && std.bytes.eq(address, one.1)) { fail outside() }
+}
+
+/// The next word from `at` on, and where it ends. An empty one at the end.
+priv fn next_word(text: [u8], at: u64) -> ([u8], u64) {
+    let from = at
+    while from < text.len() && is_space(text[from]) { from += 1 }
+    let end = from
+    while end < text.len() && !is_space(text[end]) { end += 1 }
+    (text[from..end], end)
+}
+
+/// The same for what is in quotes. An empty one where there are none.
+priv fn next_quoted(text: [u8], at: u64) -> ([u8], u64) {
+    let from = at
+    while from < text.len() && is_space(text[from]) { from += 1 }
+    if from == text.len() || text[from] != '"' && text[from] != '\'' { return (text[from..from], from) }
+    let end = std.bytes.find_byte(text, from + 1, text.len(), text[from])
+    (text[from + 1..end], std.num.min(end + 1, text.len()))
+}
+
+/// The CSS of a `<style>`. None of it is used.
+priv fn SvgScan.take_style_sheet(mut s: SvgScan, css: [u8]) fails { PictureError } {
+    if css.all(|b| is_space(b)) { return }
+    s.lacks("<style>")
+    check_css(css)?
+}
+
+/// `name: value; name: value`, as it stands in the file and as it is meant.
+priv fn SvgScan.take_style(mut s: SvgScan, raw: [u8], meant: str, mut paint: u64) fails { PictureError } {
+    check_css(meant)?
+    s.take_declarations(css_without_comments(raw), mut paint)?
+    if raw.any(|b| b == '&' || b == '\\') { s.take_declarations(css_unescaped(css_without_comments(meant)), mut paint)? }
+}
+
+priv fn SvgScan.take_declarations(mut s: SvgScan, css: Vec<u8>, mut paint: u64) fails { PictureError } {
+    let style = std.text.from_utf8_slice(css.view_of()) ?? fail not_svg()
+    for one in style.split(";") {
+        let colon = one.find(":") ?? continue
+        s.take_property(one[..colon].trim(), css_value(one[colon + 1..]), mut paint)
+    }
+}
+
+/// Notes a property that has no effect here, unless it says that there is none.
+priv fn SvgScan.take_property(mut s: SvgScan, name: [u8], value: str, mut paint: u64) {
+    let what = match name.len() {
+        4 => if std.bytes.eq(name, "mask") { "mask" } else { "" }
+        6 => if std.bytes.eq(name, "filter") { "filter" } else { "" }
+        9 => if std.bytes.eq(name, "clip-path") { "clipPath" } else { "" }
+        13 => if std.bytes.eq(name, "vector-effect") { "vector-effect" } else { "" }
+        14 => if std.bytes.eq(name, "mix-blend-mode") { "mix-blend-mode" } else { "" }
+        16 => if std.bytes.eq(name, "stroke-dasharray") { "stroke-dasharray" } else { "" }
+        _ => ""
+    }
+    let v = value.trim()
+    if what != "" && !["", "none", "normal", "inherit", "0"].any(|plain| v == plain) { s.lacks(what) }
+    paint = std.num.max(paint, paint_of(name, v))
+    if std.bytes.eq(name, "stroke") && v != "none" { s.has_strokes = true }
+    if (std.bytes.eq(name, "fill") || std.bytes.eq(name, "stroke") || std.bytes.eq(name, "stop-color")) && starts_with_any_case(v, 0, "hsl") { s.lacks("hsl()") }
+}
+
+/// How many opaque pixels one takes that is drawn with this property.
+priv fn paint_of(name: [u8], value: str) -> u64 {
+    if name.len() >= 7 && std.bytes.eq(name[name.len() - 7..], "opacity") { return if value == "1" { 1 } else { MIXED_PIXEL } }
+    if !["fill", "stroke", "color"].any(|one| std.bytes.eq(name, one)) { return 1 }
+    if find_any_case(value, 0, "url(") is .Some(_) { return GRADIENT_PIXEL }
+    // `rgba()`, `#rgba` and `#rrggbbaa`.
+    if value.contains("(") || value.starts_with("#") && (value.len() == 5 || value.len() == 9) { MIXED_PIXEL } else { 1 }
+}
+
+/// What the element shows, with what `<use>` brings from elsewhere. `level` is how many led here.
+priv fn SvgScan.cost_of(s: SvgScan, node: u64, level: u64, mut seen: Map<u64, SvgSeen>) -> SvgCost fails { PictureError } {
+    if level > MAX_SVG_USE_DEPTH { fail too_much() }
+    match seen.lookup(node) {
+        .Some(.Open) => fail decode_error("the SVG shows itself inside itself")
+        .Some(.Done(cost)) => {
+            if level + cost.depth > MAX_SVG_USE_DEPTH { fail too_much() }
+            return cost
+        }
+        .None => {}
+    }
+    seen.insert(node, .Open)
+    let last = s.nodes[node].last
+    let sum = SvgCost {}
+    for i in node..last { sum.add(s.nodes[i].own, 1)? }
+    // They are in the order of the file: the first one from `node` on.
+    let (at, end) = (0u64, s.uses.len())
+    while at < end {
+        let mid = (at + end) / 2
+        if s.uses[mid].0 < node { at = mid + 1 } else { end = mid }
+    }
+    while at < s.uses.len() && s.uses[at].0 < last {
+        // What isn't there shows nothing.
+        if s.ids.lookup(s.uses[at].1) is .Some(target) {
+            let more = s.cost_of(target, level + 1, mut seen)?
+            sum.add(more, s.nodes[s.uses[at].0].paint)?
+            sum.depth = std.num.max(sum.depth, more.depth + 1)
+        }
+        at += 1
+    }
+    seen.insert(node, .Done(sum))
+    sum
+}
+
+/// `svg` leaves an entity that it doesn't know as it is.
+priv fn check_entities(text: [u8]) fails { PictureError } {
+    let i = std.bytes.find_byte(text, 0, text.len(), '&')
+    while i < text.len() {
+        let end = std.bytes.find_byte(text, i, text.len(), ';')
+        if end == text.len() || !is_entity(text[i + 1..end]) { fail decode_error("the SVG uses an entity that isn't declared") }
+        i = std.bytes.find_byte(text, end, text.len(), '&')
+    }
+}
+
+/// One of the five of XML, or the number of a character that XML allows.
+priv fn is_entity(name: [u8]) -> bool {
+    if ["amp", "lt", "gt", "quot", "apos"].any(|known| std.bytes.eq(name, known)) { return true }
+    let is_hex = name.len() > 1 && name[1] == 'x'
+    let i: u64 = if is_hex { 2 } else { 1 }
+    if name.len() <= i || name[0] != '#' { return false }
+    let code: u32 = 0
+    while i < name.len() {
+        let .Some(digit) = hex_value(name[i]) else { return false }
+        if !is_hex && digit > 9 { return false }
+        code = code * (if is_hex { 16 } else { 10 }) + digit
+        if code > 0x10ffff { return false }
+        i += 1
+    }
+    code == 9 || code == 10 || code == 13 || code >= 32 && code < 0xd800 || code >= 0xe000 && code != 0xfffe && code != 0xffff
+}
+
+/// Whether `text` goes on at `at` with `lower`, whatever its case.
+fn starts_with_any_case(text: [u8], at: u64, lower: str) -> bool {
+    at + lower.len() <= text.len() && std.bytes.eq_ignore_ascii_case(text, at, at + lower.len(), lower)
+}
+
+fn find_any_case(text: [u8], from: u64, lower: str) -> Option<u64> {
+    let i = from
+    while i + lower.len() <= text.len() {
+        if (text[i] | 32) == (lower.byte(0) | 32) && starts_with_any_case(text, i, lower) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Draws an SVG `width` by `height` pixels large, whatever size it says itself, or smaller with the same proportions
+/// when that would take too much memory or work. Its own proportions stay as they are: each side is stretched for itself.
+pub fn render_svg(bytes: [u8], width: u32, height: u32) -> RgbaImageBuffer fails { PictureError } {
+    let info = inspect_svg(bytes)?
+    draw_svg(bytes, info, width, height)?
+}
+
+priv fn draw_svg(bytes: [u8], info: SvgInfo, width: u32, height: u32) -> RgbaImageBuffer fails { PictureError } {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION { fail .InvalidDimensions { width, height } }
+    let (w, h) = affordable_size(info, width.to_u64(), height.to_u64())
+    let own = try { svg.probe_svg_viewport(bytes, info.width.to_u64(), info.height.to_u64())? } catch { e => fail decode_error(svg.error_message(e)) }
+    let stretch = svg.tf_scale(w.to_f64() / own.width.to_f64(), h.to_f64() / own.height.to_f64())
+    let view = svg.Viewport { width: w, height: h, root_tf: svg.tf_mul(stretch, own.root_tf), ref_w: own.ref_w, ref_h: own.ref_h }
+    let canvas = try { svg.canvas_try_new(w, h)? } catch { e => fail decode_error(svg.error_message(e)) }
+    let ctx = svg.svg_context_new()
+    svg.render_svg_into(bytes, view, 0, false, mut canvas, mut ctx)
+    let drawn = svg.canvas_into_surface(move canvas)
+    let pixels = move drawn.pixels
+    bleed_colors(mut pixels, w, h)
+    RgbaImageBuffer.new(w.to_u32(), h.to_u32(), move pixels)?
+}
+
+/// The largest size up to this one whose pixels fit into the memory for a picture, and that isn't too much work.
+priv fn affordable_size(info: SvgInfo, width: u64, height: u64) -> (u64, u64) {
+    let pixels = width.to_f64() * height.to_f64()
+    let most = std.f64.min(MAX_IMAGE_DECODE_PIXELS.to_f64(), MAX_SVG_PIXELS.to_f64() / std.num.max(info.cost.draws, 1).to_f64())
+    // Each edge may lead from one side to the other.
+    let along = info.cost.edges.to_f64() * std.num.max(width, height).to_f64()
+    let by = std.f64.min(1.0, std.f64.min(std.f64.sqrt(most / pixels), MAX_SVG_EDGE_PIXELS.to_f64() / std.f64.max(along, 1.0)))
+    if by >= 1.0 { return (width, height) }
+    (std.num.max((width.to_f64() * by).to_u64(), 1), std.num.max((height.to_f64() * by).to_u64(), 1))
+}
+
+/// Gives see-through pixels the color of one beside them. The GPU mixes neighbours before it looks at how see-through
+/// they are, and black ones would show as a dark rim.
+priv fn bleed_colors(mut pixels: Vec<u8>, w: u64, h: u64) {
+    let px = pixels.items.slice_mut(0, pixels.len())
+    let stride = w * 4
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * stride + x * 4
+            if px[i + 3] != 0 { continue }
+            let from = if x > 0 && px[i - 1] != 0 { i - 4 }
+                else if x + 1 < w && px[i + 7] != 0 { i + 4 }
+                else if y > 0 && px[i - stride + 3] != 0 { i - stride }
+                else if y + 1 < h && px[i + stride + 3] != 0 { i + stride }
+                else if x > 0 && y > 0 && px[i - stride - 1] != 0 { i - stride - 4 }
+                else if x + 1 < w && y > 0 && px[i - stride + 7] != 0 { i - stride + 4 }
+                else if x > 0 && y + 1 < h && px[i + stride - 1] != 0 { i + stride - 4 }
+                else if x + 1 < w && y + 1 < h && px[i + stride + 7] != 0 { i + stride + 4 }
+                else { continue }
+            px[i] = px[from]; px[i + 1] = px[from + 1]; px[i + 2] = px[from + 2]
+        }
+    }
+}
+
+/// An SVG in its own size, or as large as a thumbnail when that is smaller.
+priv fn decode_svg(bytes: [u8]) -> RgbaImageBuffer fails { PictureError } {
+    let info = inspect_svg(bytes)?
+    let longer = std.num.max(info.width, info.height).to_u64()
+    let times = (std.num.max((SVG_THUMBNAIL_SIDE + longer - 1) / longer, 1)).to_u32()
+    draw_svg(bytes, info, info.width * times, info.height * times)?
+}

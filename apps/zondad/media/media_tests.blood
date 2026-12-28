@@ -210,6 +210,20 @@ test "media handlers import image/video/fonts, undo/redo, and reject invalid sou
         assert rf4.body.contains("\"font_usage\":\"used\"")
         assert rf4.body.contains("\"font_replaces\":[\"media-zonda-fixture-block\"]")
 
+        // An SVG tells what of it isn't drawn, and nothing when that is nothing.
+        for (name, body, told) in [("logo.svg", "<rect width=\"9\" height=\"9\"/>", ""), ("glow.svg", "<text>Hi</text><g filter=\"url(#f)\"/>", "[\"text\",\"filter\"]")] {
+            let svg = std.path.join(incoming, name)
+            std.sys.write_text(svg, "<svg viewBox=\"0 0 40 20\">$body</svg>")?
+            let (r, _) = d.told("/v1/projects/media/import", "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(svg)}}")?
+            assert r.status == 200 && r.body.contains("\"kind\":\"image\"") && r.body.contains("\"width\":40,\"height\":20")
+            assert r.body.contains("\"unsupported_features\":$told") == (told != "")
+            assert r.body.contains("unsupported_features") == (told != "")
+        }
+        let hostile = std.path.join(incoming, "hostile.svg")
+        std.sys.write_text(hostile, "<svg><image href=\"file:///etc/passwd\"/></svg>")?
+        let refused = try d.told("/v1/projects/media/import", "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(hostile)}}")
+        assert refused is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains("refers to something outside itself")
+
         // 5. Security & validation refusals on import.
         let link = std.path.join(incoming, "link.png")
         std.sys.Fs.symlink(src_img, link)?
@@ -349,6 +363,18 @@ test "media status, relink, and consolidate work end-to-end, over HTTP and MCP" 
         assert ch_import is .Some(_) && imported.contains("\"id\":\"mcp-img\"")
         let (status, ch_status) = d.called_with("media_status", "{${here}}", .Owner, facts, lock)?
         assert ch_status is .None && status.contains("\"total_media\":2")
+
+        // An agent hears what of an SVG isn't drawn too, and that a hostile one is refused.
+        let svg = std.path.join(dir_b, "mcp_logo.svg")
+        for (body, told) in [("<rect width=\"9\" height=\"9\"/>", ""), ("<text>Hi</text><g filter=\"url(#f)\"/>", "\"unsupported_features\":[\"text\",\"filter\"]")] {
+            std.sys.write_text(svg, "<svg viewBox=\"0 0 40 20\">$body</svg>")?
+            let (said, change) = d.called_with("import_media", "{${here},\"source_path\":${quoted(svg)},\"media_id\":\"mcp-svg${told.len()}\"}", .Owner, facts, lock)?
+            assert change is .Some(_) && said.contains("\"kind\":\"image\"") && said.contains("\"width\":40")
+            assert said.contains("unsupported_features") == (told != "") && said.contains(told)
+        }
+        std.sys.write_text(svg, "<svg><image href=\"file:///etc/passwd\"/></svg>")?
+        let (hostile, ch_hostile) = d.called_with("import_media", "{${here},\"source_path\":${quoted(svg)},\"media_id\":\"bad\"}", .Owner, facts, lock)?
+        assert ch_hostile is .None && hostile.contains("refused: ") && hostile.contains("something outside itself")
 
         let other = copy_fixture_to("p5_av_sample.mp4", std.path.join(dir_b, "different.mp4"))?
         let (wrong, ch_wrong) = d.called_with("relink_media", "{${here},\"media_id\":\"media-cam-a\",\"new_source_path\":${quoted(other)}}", .Owner, facts, lock)?

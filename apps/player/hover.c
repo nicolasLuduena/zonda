@@ -294,7 +294,15 @@ static bool sniff_image_dims_buf(const uint8_t *b, size_t n, uint32_t *out_w, ui
     return false;
 }
 
-// Returns false if the file is an image whose header claims unsafe dimensions (>MAX_DIM or >36 MP).
+// An SVG, or other XML. media_open refuses one too, but this says so before anything is opened. `first_letter`
+// in pkg/picture/svg.blood skips the same.
+static bool begins_like_svg(const uint8_t *b, size_t n) {
+    size_t i = n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf ? 3 : 0;
+    while (i < n && (b[i] == ' ' || (b[i] >= '\t' && b[i] <= '\r'))) i++; // \t \n \v \f \r
+    return n > 0 && (i == n || b[i] == '<');
+}
+
+// Returns false if the file is an SVG, or an image whose header claims unsafe dimensions (>MAX_DIM or >36 MP).
 static bool precheck_image_header_safe(const char *path) {
     zonda_file_id st;
     if (zonda_stat_utf8(path, &st) != 0 || !st.is_reg) return true; // let media_open reject non-regular files
@@ -305,7 +313,9 @@ static bool precheck_image_header_safe(const char *path) {
     fclose(fp);
     uint32_t w = 0, h = 0;
     bool is_img = buf && sniff_image_dims_buf(buf, n, &w, &h);
+    bool is_svg = buf && begins_like_svg(buf, n);
     free(buf);
+    if (is_svg) return false;
     if (!is_img) return true;
     return w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM && (uint64_t)w * (uint64_t)h <= HOVER_MAX_SOURCE_PIXELS;
 }

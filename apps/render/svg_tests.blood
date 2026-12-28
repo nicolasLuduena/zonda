@@ -1,0 +1,187 @@
+/// An SVG is drawn anew for the size at which it shows, so its edges stay sharp however large that is.
+namespace render
+
+/// 8 by 4 pixels: the left half is red, the right one see-through blue, and the last row is empty.
+priv const TWO: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 4\"><rect width=\"4\" height=\"3\" fill=\"red\"/><rect x=\"4\" width=\"4\" height=\"3\" fill=\"#00f\" fill-opacity=\".5\"/></svg>"
+priv const RED: [u8; 4] = [255u8, 0, 0, 255]
+/// Half of blue over white, in sRGB.
+priv const PALE: [u8; 4] = [127u8, 127, 255, 255]
+priv const WHITE: [u8; 4] = [255u8, 255, 255, 255]
+
+priv fn svg_image(times: f32, middle: f32) -> EvaluatedImageLayer {
+    EvaluatedImageLayer {
+        layer_id: "logo", media_id: "logo", asset_path: "assets/logo.svg", source_width: 8, source_height: 4, opacity: 1.0
+        transform: Transform2D { x: middle, y: middle, scale_x: times, scale_y: times, rotation_deg: 0.0 }
+    }
+}
+
+/// `side` pixels wide and high, over white.
+priv fn svg_frame(side: u32, move layers: Vec<EvaluatedLayer>) -> EvaluatedFrame {
+    EvaluatedFrame {
+        composition_id: "c", canvas_width: side, canvas_height: side, output_width: side, output_height: side
+        background: ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), layers: move layers
+    }
+}
+
+priv fn same_filter() -> EvaluatedShaderPass {
+    EvaluatedShaderPass.builtin("b", "color-grade", .ColorGrade, [[1.0, 1.0, 1.0, 1.0], [0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]])
+}
+
+priv fn near(a: [u8; 4], b: [u8; 4]) -> bool {
+    for i in 0u64..4 { if std.num.max(a[i], b[i]) - std.num.min(a[i], b[i]) > 2 { return false } }
+    true
+}
+
+/// Whether the picture lies in the middle, `n` times as large as it says, with nothing between its colors.
+priv fn is_sharp(img: RgbaImageBuffer, n: u32) -> bool {
+    let (cx, cy) = (img.width / 2, img.height / 2)
+    near(px_at(img, cx - 1, cy), RED) && near(px_at(img, cx, cy), PALE) && near(px_at(img, cx - 4 * n, cy), RED) && near(px_at(img, cx - 4 * n - 1, cy), WHITE)
+        && near(px_at(img, cx - 1, cy + n - 1), RED) && near(px_at(img, cx - 1, cy + n), WHITE) && near(px_at(img, cx + 4 * n - 1, cy), PALE)
+}
+
+test "an SVG is sharp at ten times its size, alone and filtered" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("render_svg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        std.sys.write_text(std.path.join(dir, "assets/logo.svg"), TWO)?
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.for_export()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        for n in [1u32, 10, 3, 10] {
+            let img = gpu.render_frame_rgba(mut r, dir, svg_frame(96, [.Image(svg_image(n.to_f32(), 48.0))]))?
+            assert is_sharp(img, n)
+            assert r.cached_image_count() == 1 && r.cached_image_bytes() == (32 * n * n * 4).to_u64()
+        }
+        // Another layer shows it smaller: the larger one stays sharp.
+        for first in [10.0f32, 1.0] {
+            let layers: Vec<EvaluatedLayer> = [.Image(svg_image(first, if first == 1.0 { 4.0 } else { 48.0 })), .Image(svg_image(11.0 - first, if first == 1.0 { 48.0 } else { 4.0 }))]
+            assert is_sharp(gpu.render_frame_rgba(mut r, dir, svg_frame(96, move layers))?, 10)
+        }
+        for count in 1u64..4 {
+            let filters: Vec<EvaluatedShaderPass> = []
+            for _ in 0..count { filters.push(same_filter()) }
+            let filtered = EvaluatedLayer.Filtered(EvaluatedFilteredLayer { source: .Some(.Image(svg_image(10.0, 48.0))), filters })
+            assert is_sharp(gpu.render_frame_rgba(mut r, dir, svg_frame(96, [move filtered]))?, 10)
+        }
+        r.release_gpu()
+        gpu.close()
+    }
+}
+
+test "an SVG is as sharp as the target is large" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("render_svg_target")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        std.sys.write_text(std.path.join(dir, "assets/logo.svg"), TWO)?
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        for side in [96u32, 480, 48] {
+            let target = r.create_render_target(gpu.queue(), side, side, FORMAT_BGRA8_UNORM)?
+            r.render_frame_to_target(gpu.queue(), target, dir, svg_frame(96, [.Image(svg_image(10.0, 48.0))]), ViewportDrawParams.full_target(side, side, FORMAT_BGRA8_UNORM, true), .None)?
+            let pixels = gpu.readback_texture_bgra8_premul(target.texture, side, side)?
+            for i in 0..pixels.len() / 4 { let blue = pixels[i * 4]; pixels[i * 4] = pixels[i * 4 + 2]; pixels[i * 4 + 2] = blue }
+            let img = RgbaImageBuffer.new(side, side, pixels)?
+            assert is_sharp(img, side * 10 / 96)
+            target.close()
+        }
+        r.release_gpu()
+        gpu.close()
+    }
+}
+
+test "how large an SVG is drawn goes in steps, never below what is shown" {
+    for (scale, step) in [(1.0f64, 1.0f64), (10.0, 10.0), (3.0, 3.0), (0.5, 0.5), (1.01, 1.125), (1.13, 1.25), (9.1, 10.0), (0.3, 0.3125), (0.0, 0.0), (std.f64.INFINITY, 1_000_000.0)] { assert raster_step(scale) == step }
+    // As an `f32` says it.
+    assert raster_step(1.1f32.to_f64() / 1.1f64) == 1.0
+}
+
+test "an SVG that is too large, or changes during an export, is dealt with" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("render_svg_change")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        let path = std.path.join(dir, "assets/logo.svg")
+        std.sys.write_text(path, TWO)?
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.for_export()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        // 80,000 pixels wide, of which the target shows the middle.
+        let huge = gpu.render_frame_rgba(mut r, dir, svg_frame(64, [.Image(svg_image(10_000.0, 32.0))]))?
+        assert near(px_at(huge, 0, 32), RED) && near(px_at(huge, 63, 32), PALE)
+        assert r.cached_image_bytes() <= MAX_IMAGE_DECODE_ALLOC_BYTES
+
+        std.sys.write_text(path, "<svg viewBox=\"0 0 8 4\"/>")?
+        assert (try gpu.render_frame_rgba(mut r, dir, svg_frame(64, [.Image(svg_image(2.0, 32.0))]))) is .Err(.InvalidField { .. })
+        r.release_gpu()
+
+        // Outside an export the last picture stays while its file is broken.
+        std.sys.write_text(path, TWO)?
+        let live = SceneRenderer.new()
+        let _ = live.ensure_device(gpu.device_key(), gpu.device())
+        assert is_sharp(gpu.render_frame_rgba(mut live, dir, svg_frame(64, [.Image(svg_image(4.0, 32.0))]))?, 4)
+        std.sys.write_text(path, "<svg><script/></svg>")?
+        for n in [4.0f32, 2.0] { assert near(px_at(gpu.render_frame_rgba(mut live, dir, svg_frame(64, [.Image(svg_image(n, 32.0))]))?, 31, 32), RED) }
+        live.release_gpu()
+        gpu.close()
+    }
+}
+
+test "an SVG that is read ahead comes in the size in which its frame shows it, and isn't drawn again" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("render_svg_ahead")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        std.sys.write_text(std.path.join(dir, "assets/logo.svg"), TWO)?
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.new()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        let masked = svg_frame(96, [])
+        masked.matte_sources.push(EvaluatedMatteSource { layer: .Image(svg_image(10.0, 48.0)) })
+        assert masked.picture_size("logo", 96.0, 96.0) == .Some((80u32, 40u32))
+        for is_filtered in [false, true] {
+            let layer: EvaluatedLayer = if is_filtered { .Filtered(EvaluatedFilteredLayer { source: .Some(.Image(svg_image(10.0, 48.0))), filters: [same_filter()] }) } else { .Image(svg_image(10.0, 48.0)) }
+            let frame = svg_frame(96, [move layer])
+            for side in [96u32, 192] {
+                let size = frame.picture_size("logo", side.to_f64(), side.to_f64())
+                assert size == .Some((80 * side / 96, 40 * side / 96)) && frame.picture_size("other", 96.0, 96.0) is .None
+                let up = ImageUpload { read: read_project_image(dir, "logo", "assets/logo.svg", size)? }
+                assert r.upload_image_part(gpu.queue(), mut up, std.u64.MAX)?
+                let there = r.image_texture_handle("logo")
+                let target = r.create_render_target(gpu.queue(), side, side, FORMAT_BGRA8_UNORM)?
+                r.render_frame_to_target(gpu.queue(), target, dir, frame, ViewportDrawParams.full_target(side, side, FORMAT_BGRA8_UNORM, true), .None)?
+                assert there is .Some(_) && r.image_texture_handle("logo") == there
+                target.close()
+            }
+        }
+        r.release_gpu()
+        gpu.close()
+    }
+}
+
+test "an export fails when an SVG can't be drawn in another size, instead of showing the last one" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("render_svg_export")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        let path = std.path.join(dir, "assets/logo.svg")
+        std.sys.write_text(path, TWO)?
+        let gpu = OffscreenGpu.new()?
+        let r = SceneRenderer.for_export()
+        let _ = r.ensure_device(gpu.device_key(), gpu.device())
+        assert is_sharp(gpu.render_frame_rgba(mut r, dir, svg_frame(64, [.Image(svg_image(2.0, 32.0))]))?, 2)
+        // It can't be read any more, though nothing says that the file is another one.
+        std.sys.write_text(path, "<svg><script/></svg>")?
+        r.gpu.first_stamps.insert(path.clone(), FileStamp.read(path))
+        assert (try gpu.render_frame_rgba(mut r, dir, svg_frame(64, [.Image(svg_image(4.0, 32.0))]))) is .Err(.ImageDecode { .. })
+        r.release_gpu()
+        gpu.close()
+    }
+}

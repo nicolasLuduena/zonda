@@ -571,6 +571,7 @@ media-relink-tooltip = Buscar los medios faltantes en una carpeta o archivo
 media-consolidate-button = Copiar al proyecto
 media-consolidate-tooltip = Copiar los archivos enlazados al proyecto
 media-import-success-notice = Importado { $name }
+media-import-undrawn-notice = Importado: { $name }. No se dibuja: { $parts }
 media-relink-success-notice = { $count ->
     [one] Se revinculó 1 archivo multimedia
    *[other] Se revincularon { $count } archivos multimedia

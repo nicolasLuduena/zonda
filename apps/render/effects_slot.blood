@@ -6,12 +6,6 @@
 namespace render
 
 @derive(Copy)
-pub struct PrepareFlags {
-    keep_first_images: bool = false
-    skip_unimplemented: bool = false
-}
-
-@derive(Copy)
 struct TextBoxMetrics {
     layout_width: f32
     layout_height: f32
@@ -677,20 +671,13 @@ priv fn resolve_nested_yuv_lookup_key(gpu: GpuState, frame: EvaluatedFrame, vid:
 
 struct TightSourceResult {
     target: IntermediateTarget
+    /// Of the texture, where that isn't the size of the source.
+    texture_size: Option<(u32, u32)> = .None
     width: u32
     height: u32
     text_box: Option<TextBoxMetrics>
     transform: Transform2D
     opacity: f32
-}
-
-fn full_ndc_quad() -> [[f32; 4]; 4] {
-    [
-        [-1.0, 1.0, 0.0, 0.0],
-        [1.0, 1.0, 1.0, 0.0],
-        [-1.0, -1.0, 0.0, 1.0],
-        [1.0, -1.0, 1.0, 1.0],
-    ]
 }
 
 /// Draws `source` alone into a straight-alpha texture of its own size, ready for a filter shader.
@@ -716,8 +703,9 @@ priv fn EffectsSlotState.render_source_tight_to_rgba8(
                 fail RenderError.MissingUploadedTexture { media_id: img.media_id.clone() }
             }
             let src_bg = cached.bind_group
+            let (w, h) = cached.filter_size(img)
             let pipeline = gpu.ensure_rgba_pipeline(target_fmt)
-            let (view, premul_bg) = s.premultiplied_target(mut gpu, img.source_width, img.source_height)
+            let (view, premul_bg) = s.premultiplied_target(mut gpu, w, h)
             let offset = gpu.write_layer_uniform(queue, full_quad, [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0])
             let offs: [u32; 1] = [offset]
             let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
@@ -727,9 +715,10 @@ priv fn EffectsSlotState.render_source_tight_to_rgba8(
             Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
             Wgpu.end_pass(pass)
             Wgpu.drop_pass(pass)
-            let out = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, img.source_width, img.source_height)
+            let out = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, w, h)
             .Some(TightSourceResult {
                 target: move out,
+                texture_size: .Some((w, h)),
                 width: img.source_width,
                 height: img.source_height,
                 text_box: .None,
@@ -892,11 +881,12 @@ priv fn EffectsSlotState.run_intermediate_filter_pass(
     lut_bg: u64,
     width: u32,
     height: u32,
+    texture_size: (u32, u32),
     time_secs: f32,
 ) -> IntermediateTarget needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let target_fmt = PREMULTIPLIED_FORMAT
     s.ensure_runtime_pipeline(mut gpu, shader_hash, .Filter, target_fmt)?
-    let (out_view, out_bg) = s.premultiplied_target(mut gpu, width, height)
+    let (out_view, out_bg) = s.premultiplied_target(mut gpu, texture_size.0, texture_size.1)
 
     let v_off = gpu.write_layer_uniform(queue, full_ndc_quad(), [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0])
     let e_off = s.write_effect_uniform(
@@ -920,7 +910,7 @@ priv fn EffectsSlotState.run_intermediate_filter_pass(
     Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
     Wgpu.end_pass(pass)
     Wgpu.drop_pass(pass)
-    s.convert_to_straight_alpha(mut gpu, encoder, out_bg, width, height)
+    s.convert_to_straight_alpha(mut gpu, encoder, out_bg, texture_size.0, texture_size.1)
 }
 
 /// Draws a transition input (with its own filter chain) into a straight-alpha `Rgba8Unorm` texture
@@ -1021,7 +1011,7 @@ priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
         let next = try {
             s.run_intermediate_filter_pass(
                 mut gpu, queue, encoder, cur.bind_group, filter_hashes[fi],
-                input.filters[fi].uniform_params, filter_luts[fi], cw, ch, time_secs,
+                input.filters[fi].uniform_params, filter_luts[fi], cw, ch, (cw, ch), time_secs,
             )?
         } catch {
             e => { cur.drop(); fail e }
@@ -1041,11 +1031,12 @@ priv fn EffectsSlotState.prepare_visual_source(
     mut text_slot: TextSlotState,
     queue: u64,
     project_dir: str,
+    frame: EvaluatedFrame,
     source: EvaluatedVisualSource,
     flags: PrepareFlags,
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     match source {
-        .Image(img) => gpu.prepare_image_layer(queue, project_dir, img, flags.keep_first_images)?,
+        .Image(img) => gpu.prepare_image_layer(queue, project_dir, frame, img, flags)?,
         .Video(_) => {},
         .Shape(sh) => sh.validate()?,
         .Text(tx) => text_slot.prepare_text(mut gpu, queue, tx)?,
@@ -1184,7 +1175,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 if filters.is_empty() {
                     fail RenderError.InvalidShaderSyntax { message: "filtered layer must declare at least one filter pass" }
                 }
-                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, clone_visual_source(src), flags)?
+                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(src), flags)?
 
                 let is_img = src is .Image(_)
                 let is_shape = src is .Shape(_)
@@ -1227,8 +1218,8 @@ pub fn EffectsSlotState.prepare_frame_effects(
             },
             .Transition(tr) => {
                 let (from_in, to_in, shader, progress) = resolve_transition_layer_data(tr)?
-                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, clone_visual_source(from_in.source), flags)?
-                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, clone_visual_source(to_in.source), flags)?
+                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(from_in.source), flags)?
+                s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(to_in.source), flags)?
 
                 if from_in.source is .Shape(_) || to_in.source is .Shape(_) {
                     shape_prepass_slots += 1u32
@@ -1360,7 +1351,8 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 let next = try {
                     s.run_intermediate_filter_pass(
                         mut gpu, queue, pre_encoder, cur.bind_group, entry.hashes[pass_i],
-                        entry.filters[pass_i].uniform_params, entry_luts[pass_i], src_w, src_h, time_secs,
+                        entry.filters[pass_i].uniform_params, entry_luts[pass_i], src_w, src_h,
+                        tight.texture_size ?? (src_w, src_h), time_secs,
                     )?
                 } catch {
                     e => { cur.drop(); fail e }
