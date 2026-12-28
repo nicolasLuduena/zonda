@@ -32,6 +32,7 @@ MACOS_SIGN_BUNDLE = REPO / "packaging" / "macos" / "sign-bundle.sh"
 MACOS_SAFE_EXTRACT = REPO / "packaging" / "macos" / "safe-extract-archive.py"
 WIN_STAGE_BUNDLE = REPO / "packaging" / "windows" / "stage-bundle.py"
 WIN_VERIFY_DELAYLOAD = REPO / "packaging" / "windows" / "verify-delayload.py"
+WIN_INNO_SCRIPT = REPO / "packaging" / "windows" / "zonda.iss"
 RELEASE_WORKFLOW = REPO / ".github" / "workflows" / "release-bundle.yml"
 CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 FETCH_WIN_SDKS_TEST = REPO / "tools" / "test_fetch_win_sdks.py"
@@ -850,6 +851,186 @@ class WindowsDelayLoadAndStagingTests(unittest.TestCase):
         empty_errs = self.vdl.verify_imports(self.vdl.parse_coff_imports("File: broken.exe\n"))
         self.assertTrue(empty_errs)
 
+    def test_verify_delayload_runtime_deps_allowlist_and_vcredist_policy(self):
+        ff_dlls = [
+            "avcodec-63.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swscale-10.dll",
+            "swresample-7.dll",
+        ]
+        bundled = tuple([*ff_dlls, "libcurl-x64.dll"])
+
+        # Eager VCRUNTIME140.dll fails under clean-OS runtime-deps check unless --allow-vcredist is set.
+        vc_imports = self.vdl.parse_coff_imports(
+            self._sample_readobj(
+                ["KERNEL32.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "VCRUNTIME140.dll"],
+                ff_dlls,
+            )
+        )
+        errs_strict = self.vdl.verify_imports(
+            vc_imports,
+            require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zonda_cli.exe"),
+            check_runtime_deps=True,
+            bundled_dlls=bundled,
+            allow_vcredist=False,
+        )
+        self.assertTrue(any("VCRUNTIME140.dll" in e for e in errs_strict), errs_strict)
+
+        # With allow_vcredist=True (installer bundles vc_redist.x64.exe), VCRUNTIME140.dll passes.
+        self.assertEqual(
+            self.vdl.verify_imports(
+                vc_imports,
+                require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zonda_cli.exe"),
+                check_runtime_deps=True,
+                bundled_dlls=bundled,
+                allow_vcredist=True,
+            ),
+            [],
+        )
+
+        # Unknown non-OS eager DLL (e.g. libwinpthread-1.dll) fails even with allow_vcredist=True.
+        unknown_eager = self.vdl.parse_coff_imports(
+            self._sample_readobj(["KERNEL32.dll", "VCRUNTIME140.dll", "libwinpthread-1.dll"], ff_dlls)
+        )
+        errs_unknown = self.vdl.verify_imports(
+            unknown_eager,
+            require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zonda_cli.exe"),
+            check_runtime_deps=True,
+            bundled_dlls=bundled,
+            allow_vcredist=True,
+        )
+        self.assertTrue(any("libwinpthread-1.dll" in e for e in errs_unknown), errs_unknown)
+
+        # DelayImport DLL missing from bundled_dlls fails fail-closed.
+        missing_delay_file = self.vdl.parse_coff_imports(
+            self._sample_readobj(["KERNEL32.dll", "VCRUNTIME140.dll"], [*ff_dlls, "unbundled-foo.dll"])
+        )
+        errs_delay = self.vdl.verify_imports(
+            missing_delay_file,
+            require_delay_prefixes=self.vdl.required_delay_prefixes_for_binary("zonda_cli.exe"),
+            check_runtime_deps=True,
+            bundled_dlls=bundled,
+            allow_vcredist=True,
+        )
+        self.assertTrue(any("unbundled-foo.dll" in e for e in errs_delay), errs_delay)
+
+    def test_windows_installer_bundles_vc_redist_and_enforces_inno_invariants(self):
+        iss_text = WIN_INNO_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("PrivilegesRequired=lowest", iss_text)
+        self.assertIn("#ifndef VcRedistFile", iss_text)
+        self.assertIn('DestName: "vc_redist.x64.exe"; Flags: dontcopy', iss_text)
+        self.assertIn(r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64", iss_text)
+        self.assertIn("HKLM64", iss_text)
+        self.assertIn(r"{sys}\vcruntime140.dll", iss_text)
+        self.assertIn("function PrepareToInstall(var NeedsRestart: Boolean): String;", iss_text)
+        self.assertIn("ShellExec('runas'", iss_text)
+        self.assertIn("WIN_ERROR_CANCELLED = 1223", iss_text)
+        self.assertIn("MSI_ERROR_PRODUCT_VERSION = 1638", iss_text)
+        self.assertIn("MSI_ERROR_SUCCESS_REBOOT_REQUIRED = 3010", iss_text)
+
+        bin_dir = self.tmp / "win-bins-inst"
+        dll_dir = self.tmp / "win-dlls-inst"
+        bin_dir.mkdir()
+        dll_dir.mkdir()
+        for name in ("zonda_ui.exe", "zondad.exe", "zonda_cli.exe"):
+            (bin_dir / name).write_bytes(b"MZ-fake-pe-" + name.encode("ascii"))
+        for dll in (
+            "avcodec-63.dll",
+            "avformat-63.dll",
+            "avutil-61.dll",
+            "swscale-10.dll",
+            "swresample-7.dll",
+            "libcurl-x64.dll",
+        ):
+            (dll_dir / dll).write_bytes(b"MZ-fake-dll-" + dll.encode("ascii"))
+
+        stub_bin = self.tmp / "iscc-stub"
+        stub_bin.mkdir()
+        captured_args = self.tmp / "iscc-args.txt"
+        write_exec(
+            stub_bin / "ISCC",
+            f"""#!/bin/sh
+printf '%s\\n' "$@" > "{captured_args}"
+out_dir=""
+out_base=""
+for arg in "$@"; do
+  case "$arg" in
+    /O*) out_dir="${{arg#/O}}" ;;
+    /F*) out_base="${{arg#/F}}" ;;
+  esac
+done
+printf 'MZ-FAKE-INSTALLER' > "$out_dir/$out_base.exe"
+exit 0
+""",
+        )
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+
+        # Invalid (non-MZ) vc_redist fails closed.
+        bad_redist = self.tmp / "not-a-pe.exe"
+        bad_redist.write_bytes(b"NOT-A-PE")
+        out_inst = self.tmp / "Zonda-1.2.3-windows-x64-setup.exe"
+        res_bad = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--bin-dir",
+                str(bin_dir),
+                "--stage-dir",
+                str(self.tmp / "stage-inst-bad"),
+                "--dll-dir",
+                str(dll_dir),
+                "--version",
+                "1.2.3",
+                "--vc-redist",
+                str(bad_redist),
+                "--no-smoke",
+                "--installer",
+                str(out_inst),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("MZ", res_bad.stderr)
+        self.assertFalse(out_inst.exists())
+
+        # Valid MZ vc_redist passes /DVcRedistFile=... to ISCC and produces installer.
+        fake_redist = self.tmp / "vc_redist.x64.exe"
+        fake_redist.write_bytes(b"MZ-FAKE-VCREDIST")
+        res_ok = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--bin-dir",
+                str(bin_dir),
+                "--stage-dir",
+                str(self.tmp / "stage-inst-ok"),
+                "--dll-dir",
+                str(dll_dir),
+                "--version",
+                "1.2.3",
+                "--vc-redist",
+                str(fake_redist),
+                "--no-smoke",
+                "--installer",
+                str(out_inst),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertTrue(out_inst.is_file())
+        iscc_args = captured_args.read_text(encoding="utf-8")
+        self.assertIn(f"/DVcRedistFile={fake_redist.resolve()}", iscc_args)
+
     def test_verify_delayload_cli_and_system32_smoke_helper(self):
         fake_cli = self.tmp / "zonda_cli.exe"
         write_exec(
@@ -1444,7 +1625,8 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn('"${RELEASE_PATHS[@]}"', pub_run)
         self.assertNotIn("release/*", pub_text)
 
-        # (d) verify-windows inspects zonda.exe only once (combined with --smoke-system32-only).
+        # (d) verify-windows inspects zonda.exe only once (combined with --smoke-system32-only),
+        # enforces --check-runtime-deps --allow-vcredist, and exercises silent per-user install/uninstall.
         win_verify_run = "\n".join(str(s.get("run", "")) for s in jobs["verify-windows"]["steps"])
         self.assertEqual(
             win_verify_run.count("verify-delayload.py"),
@@ -1456,6 +1638,13 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
             0,
             "zonda.exe must not be checked twice in verify-windows",
         )
+        self.assertIn("--check-runtime-deps", self._job_text(jobs["build-windows-bins"]))
+        self.assertIn("--allow-vcredist", self._job_text(jobs["build-windows-bins"]))
+        self.assertIn("--check-runtime-deps", win_verify_run)
+        self.assertIn("--allow-vcredist", win_verify_run)
+        self.assertIn("/VERYSILENT", win_verify_run)
+        self.assertIn("/CURRENTUSER", win_verify_run)
+        self.assertIn("unins000.exe", win_verify_run)
 
         # (e) PR CI (ci.yml) exercises --verify-delayload, checks fetch-win-sdks.py exit code,
         # provisions llvm-readobj.exe, and runs tools/test_fetch_win_sdks.py.

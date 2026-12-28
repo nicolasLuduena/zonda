@@ -48,6 +48,98 @@ FFMPEG_AND_CURL_REQUIRED_PREFIXES: tuple[str, ...] = (
     "libcurl",
 )
 
+# DLLs guaranteed present on a clean Windows 10/11 x64 installation (System32).
+# Explicitly EXCLUDES Visual C++ 2015-2022 Redistributable DLLs (VCRUNTIME140*.dll,
+# MSVCP140*.dll, CONCRT140.dll) because clean Windows does not ship them.
+WINDOWS_CLEAN_OS_DLLS: frozenset[str] = frozenset(
+    {
+        "advapi32.dll",
+        "audioclient.dll",
+        "avrt.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "cfgmgr32.dll",
+        "combase.dll",
+        "comctl32.dll",
+        "comdlg32.dll",
+        "credui.dll",
+        "crypt32.dll",
+        "cryptbase.dll",
+        "d2d1.dll",
+        "d3d11.dll",
+        "d3d12.dll",
+        "d3dcompiler_47.dll",
+        "dbghelp.dll",
+        "dcomp.dll",
+        "dnsapi.dll",
+        "dwmapi.dll",
+        "dwrite.dll",
+        "dxcore.dll",
+        "dxgi.dll",
+        "gdi32.dll",
+        "hid.dll",
+        "imm32.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "kernelbase.dll",
+        "ksuser.dll",
+        "mmdevapi.dll",
+        "msvcrt.dll",
+        "mswsock.dll",
+        "ncrypt.dll",
+        "netapi32.dll",
+        "normaliz.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "oleacc.dll",
+        "oleaut32.dll",
+        "opengl32.dll",
+        "powrprof.dll",
+        "propsys.dll",
+        "psapi.dll",
+        "rpcrt4.dll",
+        "sechost.dll",
+        "secur32.dll",
+        "setupapi.dll",
+        "shcore.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "sspicli.dll",
+        "ucrtbase.dll",
+        "uiautomationcore.dll",
+        "user32.dll",
+        "userenv.dll",
+        "uxtheme.dll",
+        "version.dll",
+        "winhttp.dll",
+        "winmm.dll",
+        "wintrust.dll",
+        "wldap32.dll",
+        "ws2_32.dll",
+        "wtsapi32.dll",
+    }
+)
+
+WINDOWS_CLEAN_OS_PREFIXES: tuple[str, ...] = (
+    "api-ms-win-",
+    "ext-ms-win-",
+)
+
+# Visual C++ 2015-2022 Redistributable x64 runtime DLLs provisioned by vc_redist.x64.exe
+# inside the Windows installer (never assumed present on a clean Windows OS).
+VC_REDIST_RUNTIME_DLLS: frozenset[str] = frozenset(
+    {
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+        "msvcp140_atomic_wait.dll",
+        "msvcp140_codecvt_ids.dll",
+        "concrt140.dll",
+    }
+)
+
 IMPORT_NAME_RE = re.compile(r"^\s+Name:\s*(.+?)\s*$")
 
 
@@ -149,6 +241,23 @@ def parse_coff_imports(output: str) -> CoffImports:
     return CoffImports(eager=tuple(eager), delay=tuple(delay))
 
 
+def classify_import_dll(
+    dll_name: str,
+    *,
+    bundled_dlls: frozenset[str] = frozenset(),
+    allow_vcredist: bool = False,
+) -> str:
+    """Classify an imported Windows DLL name against clean OS, bundled, and VC++ redist sets."""
+    dl = dll_name.lower()
+    if dl in WINDOWS_CLEAN_OS_DLLS or any(dl.startswith(pfx) for pfx in WINDOWS_CLEAN_OS_PREFIXES):
+        return "os"
+    if dl in bundled_dlls:
+        return "bundled"
+    if dl in VC_REDIST_RUNTIME_DLLS:
+        return "vcredist" if allow_vcredist else "vcredist_disallowed"
+    return "unknown"
+
+
 def verify_imports(
     imports: CoffImports,
     *,
@@ -156,6 +265,9 @@ def verify_imports(
     require_delay_prefixes: tuple[str, ...] = (),
     forbid_eager_dlls: tuple[str, ...] = (),
     require_delay_dlls: tuple[str, ...] = (),
+    check_runtime_deps: bool = False,
+    bundled_dlls: tuple[str, ...] = (),
+    allow_vcredist: bool = False,
 ) -> list[str]:
     """Validate parsed COFF import tables; return a list of violation descriptions."""
     errors: list[str] = []
@@ -197,6 +309,46 @@ def verify_imports(
             f"(actual DelayImport: {', '.join(imports.delay) or '(none)'})"
         )
 
+    if check_runtime_deps:
+        bundled_lower = frozenset(d.lower() for d in bundled_dlls)
+        disallowed_vc: list[str] = []
+        unknown_eager: list[str] = []
+        for dll in imports.eager:
+            dl = dll.lower()
+            if dl in forbid_dll_lower or any(dl.startswith(pfx) for pfx in forbid_pfx_lower):
+                continue
+            kind = classify_import_dll(
+                dll, bundled_dlls=bundled_lower, allow_vcredist=allow_vcredist
+            )
+            if kind == "vcredist_disallowed":
+                disallowed_vc.append(dll)
+            elif kind == "unknown":
+                unknown_eager.append(dll)
+        if disallowed_vc:
+            errors.append(
+                "eagerly imported Visual C++ Redistributable DLL(s) not present on clean Windows "
+                f"(require vc_redist.x64.exe prerequisite or app-local bundling): {', '.join(disallowed_vc)}"
+            )
+        if unknown_eager:
+            errors.append(
+                "unexpected non-OS eager DLL import(s) not bundled in bin/: "
+                f"{', '.join(unknown_eager)}"
+            )
+
+        if bundled_lower:
+            missing_delay_bundle: list[str] = []
+            for dll in imports.delay:
+                kind = classify_import_dll(
+                    dll, bundled_dlls=bundled_lower, allow_vcredist=allow_vcredist
+                )
+                if kind not in ("os", "bundled", "vcredist"):
+                    missing_delay_bundle.append(dll)
+            if missing_delay_bundle:
+                errors.append(
+                    "DelayImport DLL(s) neither clean Windows OS DLLs nor present in bin/: "
+                    f"{', '.join(missing_delay_bundle)}"
+                )
+
     return errors
 
 
@@ -208,8 +360,11 @@ def verify_binary(
     require_delay_prefixes: tuple[str, ...] | None = None,
     forbid_eager_dlls: tuple[str, ...] = (),
     require_delay_dlls: tuple[str, ...] = (),
+    check_runtime_deps: bool = False,
+    bundled_dlls: tuple[str, ...] = (),
+    allow_vcredist: bool = False,
 ) -> CoffImports:
-    """Run `llvm-readobj --coff-imports` on `binary` and assert delay-load invariants."""
+    """Run `llvm-readobj --coff-imports` on `binary` and assert delay-load and runtime import invariants."""
     if not binary.is_file():
         raise DelayLoadError(f"binary not found: {binary}")
     tool = readobj or find_llvm_readobj()
@@ -236,6 +391,9 @@ def verify_binary(
         require_delay_prefixes=req_prefixes,
         forbid_eager_dlls=forbid_eager_dlls,
         require_delay_dlls=require_delay_dlls,
+        check_runtime_deps=check_runtime_deps,
+        bundled_dlls=bundled_dlls,
+        allow_vcredist=allow_vcredist,
     )
     if violations:
         joined = "; ".join(violations)
@@ -349,6 +507,22 @@ def main(argv: list[str]) -> int:
         help="Exact DLL filename required in DelayImport (repeatable)",
     )
     ap.add_argument(
+        "--check-runtime-deps",
+        action="store_true",
+        help="Enforce the clean Windows 10/11 OS DLL allowlist on eager imports (and delay imports when --bundle-dir is given)",
+    )
+    ap.add_argument(
+        "--allow-vcredist",
+        action="store_true",
+        help="Allow Microsoft Visual C++ 2015-2022 Redistributable runtime DLLs (e.g. VCRUNTIME140.dll) when --check-runtime-deps is enabled",
+    )
+    ap.add_argument(
+        "--bundle-dir",
+        type=Path,
+        default=None,
+        help="Directory containing bundled runtime DLLs (e.g. stage/bin) for --check-runtime-deps",
+    )
+    ap.add_argument(
         "--smoke-system32-only",
         action="store_true",
         help="Also copy each binary alone into an empty temp dir and run --version/--help with System32-only PATH",
@@ -376,6 +550,20 @@ def main(argv: list[str]) -> int:
         else None
     )
 
+    bundled_dlls: list[str] = []
+    if args.bundle_dir is not None:
+        if not args.bundle_dir.is_dir():
+            print(
+                f"verify-delayload: error: --bundle-dir not found: {args.bundle_dir}",
+                file=sys.stderr,
+            )
+            return 1
+        bundled_dlls = sorted(
+            p.name
+            for p in args.bundle_dir.iterdir()
+            if p.is_file() and p.suffix.lower() == ".dll"
+        )
+
     try:
         readobj = args.readobj or find_llvm_readobj()
         for binary in args.binaries:
@@ -386,6 +574,9 @@ def main(argv: list[str]) -> int:
                 require_delay_prefixes=req_prefixes,
                 forbid_eager_dlls=tuple(args.delay_dll),
                 require_delay_dlls=tuple(args.require_delay_dll),
+                check_runtime_deps=args.check_runtime_deps,
+                bundled_dlls=tuple(bundled_dlls),
+                allow_vcredist=args.allow_vcredist,
             )
             print(
                 f"Verified /DELAYLOAD on {binary.name}: "

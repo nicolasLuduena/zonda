@@ -1,6 +1,6 @@
 ; Inno Setup 6 installer script for Zonda (Windows x64).
 ; Invoked by packaging/windows/stage-bundle.py --installer <path>:
-;   ISCC.exe /DMyAppVersion=<ver> /DStageDir=<stage> /DIconFile=<ico> /O<dir> /F<base> zonda.iss
+;   ISCC.exe /DMyAppVersion=<ver> /DStageDir=<stage> /DIconFile=<ico> /DVcRedistFile=<vc_redist.x64.exe> /O<dir> /F<base> zonda.iss
 
 #ifndef MyAppVersion
   #error "MyAppVersion must be defined (e.g. /DMyAppVersion=0.5.0)"
@@ -10,6 +10,15 @@
 #endif
 #ifndef IconFile
   #error "IconFile must be defined"
+#endif
+#ifndef VcRedistFile
+  #error "VcRedistFile must be defined (path to Microsoft-signed vc_redist.x64.exe)"
+#endif
+#ifndef VcRedistMinMajor
+  #define VcRedistMinMajor "14"
+#endif
+#ifndef VcRedistMinMinor
+  #define VcRedistMinMinor "30"
 #endif
 
 [Setup]
@@ -46,6 +55,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "addtopath"; Description: "Add zonda CLI to user PATH"; GroupDescription: "Command-line tools:"
 
 [Files]
+Source: "{#VcRedistFile}"; DestDir: "{tmp}"; DestName: "vc_redist.x64.exe"; Flags: dontcopy
 Source: "{#StageDir}\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\share\*"; DestDir: "{app}\share"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -63,6 +73,138 @@ Root: HKA; Subkey: "Software\Classes\zonda\shell\open\command"; ValueType: strin
 Filename: "{app}\bin\zonda-ui.exe"; Description: "{cm:LaunchProgram,Zonda}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+const
+  VC_REDIST_REG_KEY = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
+  VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe';
+  VC_REDIST_MIN_MAJOR = {#VcRedistMinMajor};
+  VC_REDIST_MIN_MINOR = {#VcRedistMinMinor};
+  WIN_ERROR_CANCELLED = 1223;
+  MSI_ERROR_PRODUCT_VERSION = 1638;
+  MSI_ERROR_SUCCESS_REBOOT_REQUIRED = 3010;
+
+function IsVcRedistInstalled(): Boolean;
+var
+  Installed: Cardinal;
+  Major: Cardinal;
+  Minor: Cardinal;
+begin
+  Result := False;
+  if not FileExists(ExpandConstant('{sys}\vcruntime140.dll')) then
+    Exit;
+
+  if not RegQueryDWordValue(HKLM64, VC_REDIST_REG_KEY, 'Installed', Installed) then
+    Exit;
+  if Installed <> 1 then
+    Exit;
+
+  if not RegQueryDWordValue(HKLM64, VC_REDIST_REG_KEY, 'Major', Major) then
+    Exit;
+  if not RegQueryDWordValue(HKLM64, VC_REDIST_REG_KEY, 'Minor', Minor) then
+    Exit;
+
+  Result := (Major > VC_REDIST_MIN_MAJOR) or
+    ((Major = VC_REDIST_MIN_MAJOR) and (Minor >= VC_REDIST_MIN_MINOR));
+end;
+
+function NeedsVcRedist(): Boolean;
+begin
+  Result := not IsVcRedistInstalled();
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  RedistPath: string;
+  RedistParams: string;
+  ResultCode: Integer;
+  ErrorCode: Integer;
+begin
+  Result := '';
+  if not NeedsVcRedist() then
+  begin
+    Log('Microsoft Visual C++ x64 Redistributable is already installed; skipping vc_redist.x64.exe.');
+    Exit;
+  end;
+
+  Log('Microsoft Visual C++ x64 Redistributable is missing or outdated; extracting bundled vc_redist.x64.exe.');
+  ExtractTemporaryFile('vc_redist.x64.exe');
+  RedistPath := ExpandConstant('{tmp}\vc_redist.x64.exe');
+
+  if WizardSilent() then
+    RedistParams := '/install /quiet /norestart'
+  else
+    RedistParams := '/install /passive /norestart';
+
+  try
+    if IsAdmin() then
+    begin
+      if not Exec(RedistPath, RedistParams, '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then
+      begin
+        Result :=
+          'Failed to launch the bundled Microsoft Visual C++ x64 Redistributable installer (' +
+          SysErrorMessage(ResultCode) + ').' + #13#10 + #13#10 +
+          'Please install the Microsoft Visual C++ Redistributable (x64) manually from:' + #13#10 +
+          VC_REDIST_URL + #13#10 + #13#10 +
+          'Then run Zonda Setup again.';
+        Exit;
+      end;
+
+      Log('vc_redist.x64.exe exited with code ' + IntToStr(ResultCode));
+      if ResultCode = MSI_ERROR_SUCCESS_REBOOT_REQUIRED then
+      begin
+        NeedsRestart := True;
+      end
+      else if (ResultCode <> 0) and (ResultCode <> MSI_ERROR_PRODUCT_VERSION) then
+      begin
+        Result :=
+          'The Microsoft Visual C++ x64 Redistributable installer failed with exit code ' +
+          IntToStr(ResultCode) + '.' + #13#10 + #13#10 +
+          'Zonda requires the x64 Visual C++ runtime to launch. Please install it manually from:' + #13#10 +
+          VC_REDIST_URL + #13#10 + #13#10 +
+          'Then run Zonda Setup again.';
+        Exit;
+      end;
+    end
+    else
+    begin
+      // Per-user install (PrivilegesRequired=lowest): elevate only for vc_redist.x64.exe.
+      if not ShellExec('runas', RedistPath, RedistParams, '', SW_SHOW, ewWaitUntilTerminated, ErrorCode) then
+      begin
+        if ErrorCode = WIN_ERROR_CANCELLED then
+        begin
+          Result :=
+            'Administrator approval was declined while installing the required Microsoft Visual C++ x64 Redistributable.' + #13#10 + #13#10 +
+            'Zonda cannot launch without the x64 Visual C++ runtime. Run Setup again and approve the prompt, or install it from:' + #13#10 +
+            VC_REDIST_URL;
+        end
+        else
+        begin
+          Result :=
+            'Failed to launch the bundled Microsoft Visual C++ x64 Redistributable installer with elevation (' +
+            SysErrorMessage(ErrorCode) + ').' + #13#10 + #13#10 +
+            'Please install the Microsoft Visual C++ Redistributable (x64) manually from:' + #13#10 +
+            VC_REDIST_URL + #13#10 + #13#10 +
+            'Then run Zonda Setup again.';
+        end;
+        Exit;
+      end;
+    end;
+
+    if not IsVcRedistInstalled() then
+    begin
+      Result :=
+        'The Microsoft Visual C++ x64 Redistributable is still not available after running the prerequisite installer.' + #13#10 + #13#10 +
+        'Zonda requires the x64 Visual C++ runtime (VCRUNTIME140.dll) to launch. Please install it manually from:' + #13#10 +
+        VC_REDIST_URL + #13#10 + #13#10 +
+        'Then run Zonda Setup again.';
+      Exit;
+    end;
+
+    Log('Verified Microsoft Visual C++ x64 Redistributable installation succeeded.');
+  finally
+    DeleteFile(RedistPath);
+  end;
+end;
+
 function NormalizePathEntry(const Entry: string): string;
 begin
   Result := RemoveBackslashUnlessRoot(Trim(Entry));

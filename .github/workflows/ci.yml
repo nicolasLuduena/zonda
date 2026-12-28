@@ -707,6 +707,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $version = (python scripts/release-changeset.py version).Trim()
+          $installer = "out/bundle/windows/Zonda-$version-windows-x64-setup.exe"
           python packaging/windows/stage-bundle.py `
             --stage-dir out/bundle/windows/stage `
             --dll-dir "$env:ZONDA_FFMPEG_BIN" `
@@ -714,8 +715,55 @@ jobs:
             --ffmpeg-license "$env:ZONDA_FFMPEG_LICENSE" `
             --expected-version "$version" `
             --verify-delayload `
-            --installer "out/bundle/windows/Zonda-$version-windows-x64-setup.exe"
+            --installer "$installer"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installDir = Join-Path $env:RUNNER_TEMP 'ci-win-installed'
+          $installLog = Join-Path $env:RUNNER_TEMP 'ci-win-install.log'
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          $installProc = Start-Process -FilePath $installer -ArgumentList @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            '/CURRENTUSER',
+            "/DIR=$installDir",
+            "/LOG=$installLog"
+          ) -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            if (Test-Path $installLog) { Get-Content -LiteralPath $installLog | Select-Object -Last 60 }
+            Write-Output "::error::Silent per-user installer exited with code $($installProc.ExitCode)"
+            exit 1
+          }
+          try {
+            $instBin = Join-Path $installDir 'bin'
+            foreach ($req in @('bin\zonda-ui.exe', 'bin\zondad.exe', 'bin\zonda.exe', 'share\doc\zonda-ui\LICENSE')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $installDir $req) -PathType Leaf)) {
+                Write-Output "::error::Installed directory missing required file: $req"
+                exit 1
+              }
+            }
+            $savedPath = $env:PATH
+            try {
+              $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+              $verOut = (& (Join-Path $instBin 'zonda.exe') --version).Trim()
+              if ($LASTEXITCODE -ne 0 -or $verOut -ne "zonda $version") {
+                Write-Output "::error::Installed zonda.exe --version mismatch (exit=$LASTEXITCODE, out='$verOut', expected='zonda $version')"
+                exit 1
+              }
+            } finally {
+              $env:PATH = $savedPath
+            }
+          } finally {
+            $uninst = Join-Path $installDir 'unins000.exe'
+            if (Test-Path -LiteralPath $uninst -PathType Leaf) {
+              $uninstProc = Start-Process -FilePath $uninst -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+              if ($uninstProc.ExitCode -ne 0) {
+                Write-Output "::error::Silent uninstaller exited with code $($uninstProc.ExitCode)"
+                exit 1
+              }
+            }
+            if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir -ErrorAction SilentlyContinue }
+          }
 
       - name: Save Blood object cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

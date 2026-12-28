@@ -866,7 +866,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = "out\$env:TARGET.exe"
-          $verifyArgs = @('packaging/windows/verify-delayload.py', $exe)
+          $verifyArgs = @(
+            'packaging/windows/verify-delayload.py',
+            '--check-runtime-deps',
+            '--allow-vcredist',
+            $exe
+          )
           if ($env:TARGET -eq 'zonda_cli') {
             $version = (python scripts/release-changeset.py version).Trim()
             $verifyArgs += @('--smoke-system32-only', '--expected-version', $version)
@@ -1264,18 +1269,78 @@ jobs:
             exit 1
           }
 
-          # Verify /DELAYLOAD tables on zonda-ui.exe and zondad.exe, and verify /DELAYLOAD +
-          # System32-only PATH smoke (no sibling DLLs) on zonda.exe in one pass per executable.
+          # Verify /DELAYLOAD + clean Windows OS import allowlist on zonda-ui.exe and zondad.exe,
+          # and verify /DELAYLOAD + runtime deps + System32-only PATH smoke on zonda.exe in one pass.
           python packaging/windows/verify-delayload.py `
+            --check-runtime-deps `
+            --allow-vcredist `
+            --bundle-dir $binDir `
             (Join-Path $binDir 'zonda-ui.exe') `
             (Join-Path $binDir 'zondad.exe')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           python packaging/windows/verify-delayload.py `
+            --check-runtime-deps `
+            --allow-vcredist `
+            --bundle-dir $binDir `
             --smoke-system32-only `
             --expected-version $env:VERSION `
             (Join-Path $binDir 'zonda.exe')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Exercise silent per-user installation and clean uninstall of the Inno Setup installer.
+          $installDir = Join-Path $env:RUNNER_TEMP 'verify-win-installed'
+          $installLog = Join-Path $env:RUNNER_TEMP 'verify-win-install.log'
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          $installProc = Start-Process -FilePath $instPath -ArgumentList @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            '/CURRENTUSER',
+            "/DIR=$installDir",
+            "/LOG=$installLog"
+          ) -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            if (Test-Path $installLog) { Get-Content -LiteralPath $installLog | Select-Object -Last 60 }
+            Write-Output "::error::Silent per-user installer exited with code $($installProc.ExitCode)"
+            exit 1
+          }
+          try {
+            $instBin = Join-Path $installDir 'bin'
+            foreach ($req in @('bin\zonda-ui.exe', 'bin\zondad.exe', 'bin\zonda.exe', 'share\doc\zonda-ui\LICENSE', 'share\doc\zonda-ui\LICENSE-FFMPEG.txt')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $installDir $req) -PathType Leaf)) {
+                Write-Output "::error::Installed directory missing required file: $req"
+                exit 1
+              }
+            }
+            foreach ($dllPattern in @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll', 'libcurl*.dll')) {
+              if (@(Get-ChildItem -Path (Join-Path $instBin $dllPattern) -ErrorAction SilentlyContinue).Count -eq 0) {
+                Write-Output "::error::Installed directory missing required runtime DLL matching bin\$dllPattern"
+                exit 1
+              }
+            }
+            $savedPath = $env:PATH
+            try {
+              $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+              $verOut = (& (Join-Path $instBin 'zonda.exe') --version).Trim()
+              if ($LASTEXITCODE -ne 0 -or $verOut -ne "zonda $env:VERSION") {
+                Write-Output "::error::Installed zonda.exe --version mismatch (exit=$LASTEXITCODE, out='$verOut', expected='zonda $env:VERSION')"
+                exit 1
+              }
+            } finally {
+              $env:PATH = $savedPath
+            }
+          } finally {
+            $uninst = Join-Path $installDir 'unins000.exe'
+            if (Test-Path -LiteralPath $uninst -PathType Leaf) {
+              $uninstProc = Start-Process -FilePath $uninst -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+              if ($uninstProc.ExitCode -ne 0) {
+                Write-Output "::error::Silent uninstaller exited with code $($uninstProc.ExitCode)"
+                exit 1
+              }
+            }
+            if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir -ErrorAction SilentlyContinue }
+          }
 
           # Verify Authenticode signatures when signed.
           if ($env:WAS_SIGNED -eq 'true') {

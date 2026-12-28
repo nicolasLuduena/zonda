@@ -102,6 +102,18 @@ Linux `.AppImage` releases prepend the official pinned `AppImage/type2-runtime` 
 - Source: <https://github.com/AppImage/type2-runtime/releases/tag/20251108>
 - Licensed under the MIT License (text below).
 
+## Microsoft Visual C++ Redistributable (Windows Installer) — Microsoft Distributable Code
+
+The Windows x64 Inno Setup installer (`Zonda-<version>-windows-x64-setup.exe`) bundles Microsoft's
+official, unmodified `vc_redist.x64.exe` (Microsoft Visual C++ 2015–2022 Redistributable for x64)
+sourced from Visual Studio's `VC\Redist\MSVC` distributable files and verified against Microsoft's
+Authenticode signature before packaging. It is executed only when an adequate x64 Visual C++ runtime
+is absent on the target Windows system.
+
+- Copyright (c) Microsoft Corporation
+- Redistributed unmodified under the Microsoft Visual Studio Distributable Code terms
+  (<https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution>).
+
 ## Bloodshot — MIT License
 
 The blend modes and track mattes in `apps/render/composite.wgsl` (and its copy in `apps/render/composite_wgsl.blood`) are
