@@ -32,6 +32,7 @@ name ▾  Undo  Redo   [ command bar                ]   Versions  Export     60 
 - **Widths.** Ask `pane_widths(v, desk)` for the room there is. Never assume a width: the sides start at 236 and 316 and can be dragged. A closed side pane is 0 wide.
 - **Left pane.** `Ctrl+B` closes and opens it. It starts closed in a window narrower than 980, until somebody opens it.
 - **Right pane.** `Ctrl+Shift+B` closes and opens it. Picking a layer or a clip shows Edit (without reopening a collapsed pane). Letting it go returns to the tab from before, unless a tab was chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the tab follows.
+- **Locked and hidden layers.** Layers picks them too, so that Edit can unlock and show them, and they stay picked when they get locked or hidden. The canvas takes no hold of them: no handles, no pull, no press.
 - **Bringing a panel up.** Ask `.ShowSection(..)` or `.ShowTab(..)`, and let the shell find the place and open the side pane it lives in.
 - **Canvas height.** `stage_place` says where the canvas starts and how high it is. It moves down while the command bar's menu is open, so the menu never covers the picture. Whatever is placed over the canvas from outside (the film) takes its place from there too.
 - **`slot-brand`** holds the Brand panel. Brand kits (#214) go above its colors.
@@ -152,7 +153,7 @@ A program that runs without a window looks for agents only with `--check-agents`
 | `canvas` | the middle (`slot-canvas-viewport`), and `view_strip` below it for a still composition |
 | `player` | `slot-video-transport`, below the canvas; `view_hud` over the canvas, in Developer Mode only; the film below the comparison. Only for a timed composition. `room_for` in `view.blood` says what gives way when the middle is narrow |
 | `timeline` | `slot-video-transport`, below the player. What a clip allows comes from `clip_edits`, for its own buttons and for the command bar; the buttons are signs where the words don't fit; which part of the film shows is `scale.blood` |
-| `mask` | over the canvas pane (Ctrl+Shift+M) |
+| `mask` | over the canvas pane (Ctrl+Shift+M). The mask and its words stay until the daemon has taken the edit. What the brush covers is cut once per change (`State.keep_drawn`), never while drawing a frame |
 | `compare` | `view_bar` and `view_overlay`, both drawn by `panels/canvas/view.blood` |
 | `palette` | the command bar's menu, over the window (Ctrl+K) |
 | `export` | over the window (Ctrl+E). Every export is a new file: the daemon picks the name. What a program says went wrong gets a sentence of its own in `words.blood`. Folder and quality are those of `desk.preferences` unless the drawer chooses others, which holds until it closes |

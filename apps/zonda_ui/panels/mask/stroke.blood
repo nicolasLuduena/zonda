@@ -1,0 +1,476 @@
+/// What a brush stroke covers, drawn as the daemon paints it into the mask: every point within the radius of the
+/// line, in the pixels of the picture, and nothing beside the picture.
+///
+/// The stroke is see-through, so it is drawn once and not as a chain of lines that lie over each other. It is cut
+/// into thin rows, and each row into the parts that are covered. Rows that go on straight are one part.
+///
+/// A point only adds what it covers itself, and what came of it is kept until the next one, so a frame that changes
+/// nothing cuts nothing. However long a stroke is and however often it turns, only so many parts are drawn.
+namespace zonda_ui.panels.mask
+
+/// The most parts that are drawn of the strokes that are done, together, and of the one that is being painted. A part
+/// is two triangles, and a window on Windows shows 4,096 of those at once (`MAX_TRIS` in `d3d12_win.c`).
+pub const MAX_DONE_PARTS: u64 = 1024
+pub const MAX_LIVE_PARTS: u64 = 512
+
+/// A picture is seen whole on a screen, where more rows than this can't be told apart.
+priv const MAX_ROWS: f64 = 512.0
+
+/// More than this beside each other in one row can't be drawn with the parts there are. All gaps close then that are
+/// narrower than what so many would leave of the width.
+priv const MAX_SPANS: u64 = 64
+priv const SPANS_LEFT: f64 = 48.0
+
+/// Part of a stroke between two rows of the picture: from `x0` to `x1` at `y0`, and from `x2` to `x3` at `y1`.
+@derive(Copy, Eq, Show)
+pub struct StrokePart { pub y0: f64, pub y1: f64, pub x0: f64, pub x1: f64, pub x2: f64, pub x3: f64 }
+
+@derive(Copy)
+priv struct Span { from: f64, to: f64 }
+
+/// What the points of a stroke cover so far, row by row, in the pixels of the picture.
+pub struct StrokeCover {
+    priv size: [f32; 2]
+    priv radius: f64
+    /// How far a row is from the next, and what is covered there, from left to right. Nothing touches.
+    priv apart: f64
+    priv rows: Vec<Vec<Span>>
+    /// The first and the last row that something was covered in.
+    priv low: u64
+    priv high: u64
+    /// Where the paint begins and ends, for that is mostly between two rows.
+    priv top: f64
+    priv bottom: f64
+    priv points: u64 = 0
+    priv last: NormalizedMaskPoint = NormalizedMaskPoint { x: 0.0, y: 0.0 }
+}
+
+/// `radius` is a share of the picture's shorter side. There is none for a picture without pixels.
+pub fn StrokeCover.new(radius: f32, size: [f32; 2]) -> Option<StrokeCover> {
+    let (w, h) = (size[0].to_f64(), size[1].to_f64())
+    if !(w > 0.0 && h > 0.0) || !std.f64.is_finite(w) || !std.f64.is_finite(h) || !std.f32.is_finite(radius) || radius <= 0.0 { return .None }
+    let r = brush_reach(radius, size)
+    let apart = std.num.max(r / 40.0, h / MAX_ROWS)
+    // An even number, for a part has a row at either end and one between.
+    let count = std.num.max(std.f64.ceil(h / apart / 2.0), 1.0).to_u64() * 2u64
+    let rows: Vec<Vec<Span>> = []
+    for _ in 0u64..=count { rows.push([]) }
+    .Some(StrokeCover { size, radius: r, apart: h / count.to_f64(), rows: move rows, low: count, high: 0, top: h, bottom: 0.0 })
+}
+
+/// How far a brush paints, in pixels of the picture. The daemon paints at least one, too.
+pub fn brush_reach(radius: f32, size: [f32; 2]) -> f64 { std.num.max(radius.to_f64() * std.num.min(size[0], size[1]).to_f64(), 1.0) }
+
+/// Covers what lies between the last point and this one.
+pub fn StrokeCover.add(mut c: StrokeCover, point: NormalizedMaskPoint) {
+    if !std.f32.is_finite(point.x) || !std.f32.is_finite(point.y) { return }
+    let (w, h) = (c.size[0].to_f64(), c.size[1].to_f64())
+    let b = (point.x.to_f64() * w, point.y.to_f64() * h)
+    let a = if c.points == 0u64 { b } else { (c.last.x.to_f64() * w, c.last.y.to_f64() * h) }
+    c.points += 1
+    c.last = point
+    let pen = Pen.between(a, b, c.radius)
+    let end = (c.rows.len() - 1u64).to_f64()
+    let first = std.f64.clamp(std.f64.floor((std.num.min(a.1, b.1) - c.radius) / c.apart), 0.0, end).to_u64()
+    let last = std.f64.clamp(std.f64.ceil((std.num.max(a.1, b.1) + c.radius) / c.apart), 0.0, end).to_u64()
+    // Between rows that are far apart a stroke could be lost, so there each has what is near it too: as far as it takes
+    // for each point to be within half the radius of what every other row has.
+    let far = std.num.max(c.apart - 0.5 * c.radius, 0.0)
+    for k in first..=last {
+        let y = k.to_f64() * c.apart
+        if (if far > 0.0 { pen.span_near(y, far) } else { pen.span_at(y) }) is .Some(s) && s.to >= 0.0 && s.from <= w {
+            cover(mut c.rows[k], Span { from: std.num.max(s.from, 0.0), to: std.num.min(s.to, w) })
+            // Many at once, so that it isn't needed again for each point.
+            if c.rows[k].len() > MAX_SPANS { close_gaps(mut c.rows[k], w / SPANS_LEFT) }
+        }
+    }
+    c.low = std.num.min(c.low, first)
+    c.high = std.num.max(c.high, last)
+    c.top = std.num.min(c.top, std.num.max(std.num.min(a.1, b.1) - c.radius, 0.0))
+    c.bottom = std.num.max(c.bottom, std.num.min(std.num.max(a.1, b.1) + c.radius, h))
+}
+
+/// Puts `new` among those that are there. Those that it touches become one with it.
+priv fn cover(mut row: Vec<Span>, new: Span) {
+    // The first one that doesn't end before it.
+    let (i, after): (u64, u64) = (0, row.len())
+    while i < after {
+        let half = (i + after) / 2u64
+        if row[half].to < new.from { i = half + 1u64 } else { after = half }
+    }
+    let n = row.len()
+    if i < n && row[i].from <= new.from && row[i].to >= new.to { return }
+    let j = i
+    let one = new
+    while j < n && row[j].from <= new.to {
+        one = Span { from: std.num.min(one.from, row[j].from), to: std.num.max(one.to, row[j].to) }
+        j += 1
+    }
+    if j == i {
+        row.push(new)
+        let k = n
+        while k > i { row[k] = row[k - 1u64]; k -= 1 }
+        row[i] = new
+        return
+    }
+    row[i] = one
+    take_out(mut row, i + 1u64, j)
+}
+
+/// Takes those from `i` up to `j` out.
+priv fn take_out(mut row: Vec<Span>, i: u64, j: u64) {
+    if i >= j { return }
+    let n = row.len()
+    for k in j..n { row[i + k - j] = row[k] }
+    row.truncate(n - (j - i))
+}
+
+/// Closes the gaps no wider than `gap`.
+priv fn close_gaps(mut row: Vec<Span>, gap: f64) {
+    let last: u64 = 0
+    for k in 1u64..row.len() {
+        if row[k].from - row[last].to <= gap { row[last].to = row[k].to } else { last += 1; row[last] = row[k] }
+    }
+    let n = row.len()
+    take_out(mut row, last + 1u64, n)
+}
+
+/// What `a` or `b` cover, into `out`. Gaps no wider than `gap` close.
+priv fn cover_both(a: [Span], b: [Span], gap: f64, mut out: Vec<Span>) {
+    out.clear()
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len || j < b.len {
+        let is_a = j >= b.len || (i < a.len && a[i].from <= b[j].from)
+        let s = if is_a { a[i] } else { b[j] }
+        if is_a { i += 1 } else { j += 1 }
+        let n = out.len()
+        if n > 0u64 && s.from - out[n - 1u64].to <= gap { out[n - 1u64].to = std.num.max(out[n - 1u64].to, s.to) } else { out.push(s) }
+    }
+}
+
+/// The parts of what is covered, none over another: `most` at the most, or one. The fewer there may be, the higher
+/// are the rows and the wider the gaps that close.
+pub fn StrokeCover.parts(c: StrokeCover, most: u64) -> Vec<StrokePart> {
+    let (parts, _) = c.parts_from(2, most)
+    parts
+}
+
+/// The same with rows no lower than `step`, and how high they came out. A stroke that grows rarely needs lower ones
+/// again, so its next cut can begin there.
+priv fn StrokeCover.parts_from(c: StrokeCover, first: u64, most: u64) -> (Vec<StrokePart>, u64) {
+    let step = first
+    while true {
+        let is_last = step >= c.rows.len() - 1u64
+        let parts = c.cut(step, is_last, most)
+        if is_last || parts.len() <= most { return (parts, step) }
+        step *= 2u64
+    }
+    ([], step)
+}
+
+/// A part that can still go on below, and between which slopes its sides may lie to stay close to all rows so far.
+@derive(Copy)
+priv struct Open { part: u64, left: Span, right: Span }
+
+/// Cuts at every row whose number is a multiple of `step`. `whole` makes one part of it all. It gives up with more
+/// than `most` parts, which is as good as none.
+priv fn StrokeCover.cut(c: StrokeCover, step: u64, whole: bool, most: u64) -> Vec<StrokePart> {
+    let parts: Vec<StrokePart> = []
+    if c.points == 0u64 { return parts }
+    let high = step.to_f64() * c.apart
+    let off = 0.12 * high
+    let gap = if whole { std.f64.INFINITY } else if step == 2u64 { 2.0 * off } else { 0.5 * high }
+    let end = c.rows.len() - 1u64
+    let k = if whole { 0u64 } else { c.low / step * step }
+    let above = without_gaps(c.rows[k].view_of(), gap)
+    let open: Vec<Open> = []
+    // Used again and again for what lies between two cuts.
+    let (all, spare): (Vec<Span>, Vec<Span>) = ([], [])
+    while k < c.high && (whole || parts.len() <= most) {
+        let next = std.num.min(k + step, end)
+        let below = without_gaps(c.rows[next].view_of(), gap)
+        all.clear()
+        for i in k + 1u64..next {
+            if c.rows[i].is_empty() { continue }
+            cover_both(all.view_of(), c.rows[i].view_of(), gap, mut spare)
+            std.mem.swap(mut all, mut spare)
+        }
+        // Nothing is painted above its top and below its bottom, however high the row is.
+        let (y0, y1) = (std.num.max(k.to_f64() * c.apart, c.top), std.num.min(next.to_f64() * c.apart, c.bottom))
+        let row = pieces(above.view_of(), all.view_of(), below.view_of(), y0, y1)
+        let goes_on: Vec<Open> = []
+        let o: u64 = 0
+        for p in row {
+            while o < open.len() && parts[open[o].part].x2 < p.x0 { o += 1 }
+            if o < open.len() && parts[open[o].part].x2 == p.x0 && parts[open[o].part].x3 == p.x1 {
+                let was = open[o]
+                let from = parts[was.part]
+                let dy = p.y1 - from.y0
+                let (l, r) = ((p.x2 - from.x0) / dy, (p.x3 - from.x1) / dy)
+                if l >= was.left.from && l <= was.left.to && r >= was.right.from && r <= was.right.to {
+                    parts[was.part] = StrokePart { y1: p.y1, x2: p.x2, x3: p.x3, ..from }
+                    goes_on.push(Open { part: was.part, left: both(was.left, l, off / dy), right: both(was.right, r, off / dy) })
+                    continue
+                }
+            }
+            let dy = p.y1 - p.y0
+            let any = Span { from: std.f64.NEG_INFINITY, to: std.f64.INFINITY }
+            goes_on.push(Open { part: parts.len(), left: both(any, (p.x2 - p.x0) / dy, off / dy), right: both(any, (p.x3 - p.x1) / dy, off / dy) })
+            parts.push(p)
+        }
+        open = move goes_on
+        above = move below
+        k = next
+    }
+    parts
+}
+
+/// The slopes of `a` that are also within `off` of `slope`.
+priv fn both(a: Span, slope: f64, off: f64) -> Span { Span { from: std.num.max(a.from, slope - off), to: std.num.min(a.to, slope + off) } }
+
+/// What is covered from the row `above` to the one `below`, with `between` for what lies between them.
+priv fn pieces(above: [Span], between: [Span], below: [Span], y0: f64, y1: f64) -> Vec<StrokePart> {
+    let slack = 0.5 * (y1 - y0)
+    let row: Vec<StrokePart> = []
+    let (a, b): (u64, u64) = (0, 0)
+    for i in 0u64..between.len {
+        let m = between[i]
+        while a < above.len && above[a].to < m.from { a += 1 }
+        while b < below.len && below[b].to < m.from { b += 1 }
+        let p = StrokePart { y0, y1, x0: m.from, x1: m.to, x2: m.from, x3: m.to }
+        // Where two parts meet in this row, or one ends, it is as wide as between.
+        if is_alone(above, a, between, i) && is_alone(below, b, between, i) {
+            let (s, t) = (above[a], below[b])
+            if m.from >= std.num.min(s.from, t.from) - slack && m.to <= std.num.max(s.to, t.to) + slack { p = StrokePart { y0, y1, x0: s.from, x1: s.to, x2: t.from, x3: t.to } }
+        }
+        row.push(p)
+    }
+    for i in 1u64..std.num.max(row.len(), 1u64) {
+        if row[i - 1u64].x1 <= row[i].x0 && row[i - 1u64].x3 <= row[i].x2 { continue }
+        // Slanted ones would lie over each other here.
+        for j in 0u64..row.len() { row[j] = StrokePart { y0, y1, x0: between[j].from, x1: between[j].to, x2: between[j].from, x3: between[j].to } }
+        break
+    }
+    row
+}
+
+/// Whether the one at `at` touches the one at `i` of the row between, and neither of them touches another.
+priv fn is_alone(ends: [Span], at: u64, between: [Span], i: u64) -> bool {
+    if at >= ends.len || ends[at].from > between[i].to { return false }
+    if at + 1u64 < ends.len && ends[at + 1u64].from <= between[i].to { return false }
+    !(i > 0u64 && between[i - 1u64].to >= ends[at].from) && !(i + 1u64 < between.len && between[i + 1u64].from <= ends[at].to)
+}
+
+/// These with the gaps closed that are no wider than `gap`.
+priv fn without_gaps(row: [Span], gap: f64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in row {
+        if !out.is_empty() && s.from - out[out.len() - 1u64].to <= gap { out[out.len() - 1u64].to = s.to } else { out.push(s) }
+    }
+    out
+}
+
+/// A brush that is pulled straight from `a` to `b`: a round at either end, and a box between them. `slope` is how far
+/// it goes to the side with each step down, and `half` is half of its width there.
+priv struct Pen { a: (f64, f64), b: (f64, f64), r: f64, slope: f64, half: f64, corners: Option<[(f64, f64); 4]> }
+
+priv fn Pen.between(a: (f64, f64), b: (f64, f64), r: f64) -> Pen {
+    let len = std.f64.hypot(b.0 - a.0, b.1 - a.1)
+    if len <= 1.0e-9 { return Pen { a, b, r, slope: 0.0, half: 0.0, corners: .None } }
+    let nx = (a.1 - b.1) / len * r
+    let ny = (b.0 - a.0) / len * r
+    let way = b.1 - a.1
+    let (slope, half): (f64, f64) = if way == 0.0 { (0.0, 0.0) } else { ((b.0 - a.0) / way, r * len / std.f64.abs(way)) }
+    Pen { a, b, r, slope, half, corners: .Some([(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)]) }
+}
+
+/// What lies under it at the height `y`.
+priv fn Pen.span_at(p: Pen, y: f64) -> Option<Span> {
+    // Away from both ends only the long sides are left.
+    if (y > p.a.1 + p.r && y < p.b.1 - p.r) || (y > p.b.1 + p.r && y < p.a.1 - p.r) {
+        let x = p.a.0 + (y - p.a.1) * p.slope
+        return .Some(Span { from: x - p.half, to: x + p.half })
+    }
+    let from = std.f64.INFINITY
+    let to = std.f64.NEG_INFINITY
+    for end in [p.a, p.b] {
+        let dy = y - end.1
+        if std.f64.abs(dy) > p.r { continue }
+        let dx = std.f64.sqrt(p.r * p.r - dy * dy)
+        from = std.num.min(from, end.0 - dx)
+        to = std.num.max(to, end.0 + dx)
+    }
+    if p.corners is .Some(corners) {
+        for i in 0u64..4u64 {
+            let c = corners[i]
+            let d = corners[(i + 1u64) % 4u64]
+            if c.1 == d.1 || y < std.num.min(c.1, d.1) || y > std.num.max(c.1, d.1) { continue }
+            let x = c.0 + (d.0 - c.0) * (y - c.1) / (d.1 - c.1)
+            from = std.num.min(from, x)
+            to = std.num.max(to, x)
+        }
+    }
+    if from <= to { .Some(Span { from, to }) } else { .None }
+}
+
+/// What lies under it from `far` above `y` to `far` below it. It bulges nowhere inwards, so it is widest there at the
+/// first or the last height, or where one of its rounds is widest.
+priv fn Pen.span_near(p: Pen, y: f64, far: f64) -> Option<Span> {
+    let from = std.f64.INFINITY
+    let to = std.f64.NEG_INFINITY
+    for at in [y - far, y + far] {
+        if p.span_at(at) is .Some(s) {
+            from = std.num.min(from, s.from)
+            to = std.num.max(to, s.to)
+        }
+    }
+    for end in [p.a, p.b] {
+        if std.f64.abs(end.1 - y) > far { continue }
+        from = std.num.min(from, end.0 - p.r)
+        to = std.num.max(to, end.0 + p.r)
+    }
+    if from <= to { .Some(Span { from, to }) } else { .None }
+}
+
+/// A stroke with its parts.
+///
+/// `points` are those that `cover` has, and `radius` is the one it has them with. `step` is how high its rows are.
+priv struct DrawnStroke { cover: StrokeCover, points: Vec<NormalizedMaskPoint>, radius: f32, parts: Vec<StrokePart>, finest: u64 = 0, step: u64 = 2 }
+
+/// Whether it is the beginning of the stroke through these points, or all of it.
+priv fn DrawnStroke.begins(one: DrawnStroke, points: [NormalizedMaskPoint], radius: f32) -> bool {
+    if one.radius != radius || one.points.len() > points.len { return false }
+    for i in 0u64..one.points.len() { if one.points[i] != points[i] { return false } }
+    true
+}
+
+/// The parts of all strokes of a mask, kept from one frame to the next. `keep_up` is called when something changed.
+pub struct DrawnStrokes {
+    priv size: [f32; 2] = [0.0f32, 0.0]
+    priv done: Vec<DrawnStroke> = []
+    priv live: Option<DrawnStroke> = .None
+}
+
+/// Cuts what is new of `strokes`, and of `live`, the one that is being painted, over a picture of this `size`.
+/// What is kept of a stroke is only used while its points and its radius are still the same.
+pub fn DrawnStrokes.keep_up(mut d: DrawnStrokes, strokes: [InpaintBrushStroke], live: Option<Vec<NormalizedMaskPoint>>, radius: f32, size: [f32; 2]) {
+    let is_same = d.size == size && d.done.len() <= strokes.len
+    if is_same { for i in 0u64..d.done.len() { if d.done[i].points.len() != strokes[i].points.len() || !d.done[i].begins(strokes[i].points.view_of(), strokes[i].radius) { is_same = false; break } } }
+    if !is_same { d = DrawnStrokes { size } }
+    let is_new = d.done.len() < strokes.len
+    while d.done.len() < strokes.len {
+        let stroke = strokes[d.done.len()]
+        // The one that was being painted, most of the time.
+        let .Some(one) = taken_up(std.mem.replace(mut d.live, .None), stroke.points.view_of(), stroke.radius, size) else { return }
+        one.parts = one.cover.parts(MAX_DONE_PARTS)
+        one.finest = one.parts.len()
+        d.done.push(move one)
+    }
+    if is_new { d.share() }
+    let was = std.mem.replace(mut d.live, .None)
+    let .Some(points) = live else { return }
+    let .Some(one) = taken_up(move was, points.view_of(), radius, size) else { return }
+    if one.parts.is_empty() {
+        let (parts, step) = one.cover.parts_from(one.step, MAX_LIVE_PARTS)
+        one.parts = move parts
+        one.step = step
+    }
+    d.live = .Some(move one)
+}
+
+/// `was` with the points that it doesn't have yet, or a new one when it is another stroke. It has no parts when there
+/// were any.
+priv fn taken_up(move was: Option<DrawnStroke>, points: [NormalizedMaskPoint], radius: f32, size: [f32; 2]) -> Option<DrawnStroke> {
+    let one: Option<DrawnStroke> = .None
+    if was is .Some(w) && w.begins(points, radius) { one = move was }
+    if one is .None && StrokeCover.new(radius, size) is .Some(cover) { one = .Some(DrawnStroke { cover, points: [], radius, parts: [] }) }
+    let .Some(stroke) = move one else { return .None }
+    if stroke.points.len() < points.len { stroke.parts = [] }
+    for i in stroke.points.len()..points.len {
+        stroke.cover.add(points[i])
+        stroke.points.push(points[i])
+    }
+    .Some(move stroke)
+}
+
+/// Gives each stroke that is done its share of the parts, when there are too many.
+priv fn DrawnStrokes.share(mut d: DrawnStrokes) {
+    let all: u64 = 0
+    for one in d.done { all += one.finest }
+    let n = d.done.len()
+    if all <= MAX_DONE_PARTS || n >= MAX_DONE_PARTS { return }
+    for i in 0u64..n {
+        let most = 1u64 + d.done[i].finest * (MAX_DONE_PARTS - n) / all
+        if d.done[i].parts.len() > most { d.done[i].parts = d.done[i].cover.parts(most) }
+    }
+}
+
+/// Draws them, each in a box that goes by the name of a region, from the number `first` on.
+priv fn view_strokes(mut v: ui.View<Msg>, d: DrawnStrokes, first: u64, picture: PictureInSlot, ink: ui.Color) {
+    if d.size != picture.size { return }
+    for i in 0u64..d.done.len() { view_stroke(mut v, "$INPAINT_MASK_REGION_PREFIX${first + i}", d.done[i].parts.view_of(), picture, ink) }
+    if d.live is .Some(one) { view_stroke(mut v, "$INPAINT_MASK_REGION_PREFIX${first + d.done.len()}", one.parts.view_of(), picture, ink) }
+}
+
+/// The pixels of the target picture, and how they lie in the slot: where the pixel `(0, 0)` is, and how far one
+/// pixel to the right and one down lead. Turned, stretched and mirrored as the layer is.
+@derive(Copy)
+priv struct PictureInSlot { size: [f32; 2], origin: [f32; 2], right: [f32; 2], down: [f32; 2] }
+
+priv fn picture_in_slot(state: InpaintMaskOverlayState, project: zonda.doc.Project, comp_id: str, page_id: str, vp: zonda.canvas_math.CanvasViewportTransform) -> Option<PictureInSlot> {
+    let .Some(layer) = state.find_target_layer(project, comp_id, page_id) else { return .None }
+    let .Some(size) = zonda.canvas_math.layer_natural_size(project, layer) else { return .None }
+    if !(size[0] > 0.0 && size[1] > 0.0) { return .None }
+    let at: Vec<[f32; 2]> = []
+    for (x, y) in [(0.0f32, 0.0f32), (1.0f32, 0.0f32), (0.0f32, 1.0f32)] {
+        let .Some(on_canvas) = state.layer_uv_to_canvas_point(project, comp_id, page_id, NormalizedMaskPoint { x, y }) else { return .None }
+        let .Some(in_slot) = vp.canvas_to_slot_local(on_canvas) else { return .None }
+        at.push(in_slot)
+    }
+    .Some(PictureInSlot {
+        size
+        origin: at[0]
+        right: [(at[1][0] - at[0][0]) / size[0], (at[1][1] - at[0][1]) / size[0]]
+        down: [(at[2][0] - at[0][0]) / size[1], (at[2][1] - at[0][1]) / size[1]]
+    })
+}
+
+priv fn PictureInSlot.point(p: PictureInSlot, x: f64, y: f64) -> [f32; 2] {
+    let (px, py) = (x.to_f32(), y.to_f32())
+    [p.origin[0] + p.right[0] * px + p.down[0] * py, p.origin[1] + p.right[1] * px + p.down[1] * py]
+}
+
+/// Draws `parts` in a box that goes by the name `key`.
+priv fn view_stroke(mut v: ui.View<Msg>, key: str, parts: [StrokePart], picture: PictureInSlot, ink: ui.Color) {
+    if parts.len == 0u64 { return }
+    let corners: Vec<[[f32; 2]; 4]> = []
+    let (left, top, right, bottom) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    for part in parts {
+        let four: [[f32; 2]; 4] = [picture.point(part.x0, part.y0), picture.point(part.x1, part.y0), picture.point(part.x3, part.y1), picture.point(part.x2, part.y1)]
+        for at in four {
+            left = std.num.min(left, at[0])
+            top = std.num.min(top, at[1])
+            right = std.num.max(right, at[0])
+            bottom = std.num.max(bottom, at[1])
+        }
+        corners.push(four)
+    }
+    zonda_ui.positioned_box(mut v, key, left, top, right - left, bottom - top) { mut v =>
+        v.col(key, ui.Box { w: .Fixed { pt: right - left }, h: .Fixed { pt: bottom - top } }) { mut v =>
+            let tris: Vec<ui.engine.TriInst> = []
+            for c in corners {
+                // Where two parts touch, neither may be soft, or the seam would show.
+                push_tri(mut tris, c[0], c[1], c[2], [left, top], ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+                push_tri(mut tris, c[0], c[2], c[3], [left, top], ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC)
+            }
+            v.tris(tris.view_of())
+            probe.name(mut v, key)
+        }
+    }
+}
+
+priv fn push_tri(mut tris: Vec<ui.engine.TriInst>, a: [f32; 2], b: [f32; 2], c: [f32; 2], corner: [f32; 2], ink: ui.Color, flags: u32) {
+    // One without an area is nothing, as at the very top of a round end.
+    if std.f32.abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) < 1.0e-4 { return }
+    tris.push(ui.engine.tri_solid(a[0] - corner[0], a[1] - corner[1], b[0] - corner[0], b[1] - corner[1], c[0] - corner[0], c[1] - corner[1], ink, 1.0, ui.engine.NO_CLIP, flags))
+}

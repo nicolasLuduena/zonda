@@ -7,6 +7,8 @@ priv const TOOLBAR_MAX_W: f32 = 560.0
 priv const TOOLBAR_EST_H: f32 = 2.0 * kit.CONTROL_SM + 4.0 * kit.SPACE_SM + kit.SPACE_LG
 priv const REGION_FILL_RGB: u32 = 0xEB5773u32
 priv const REGION_FILL_ALPHA: f32 = 0.32156864
+/// A stroke has no line around it, so it is stronger than a box.
+priv const STROKE_ALPHA: f32 = 0.5
 /// Straight pieces that make up a round corner of a turned box.
 priv const CORNER_STEPS: u64 = 4
 priv const QUARTER_TURN: f32 = 1.5707964
@@ -54,23 +56,8 @@ pub fn view_in_viewport(
         }
     }
 
-    for stroke in s.overlay.strokes() {
-        if stroke_bounding_uv_rect(stroke.points.view_of(), stroke.radius) is .Some(uv_box) {
-            if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, uv_box) is .Some((r, rot)) {
-                let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
-                view_oriented_box(mut v, key, r, rot, BoxLook { fill: region_fill, border: t.accent_rose, border_w: kit.OUTLINE_W, radius: kit.RADIUS_SMALL }, "")
-                region_index += 1
-            }
-        }
-    }
-
-    if s.overlay.active_stroke_preview() is .Some(live_pts) {
-        if stroke_bounding_uv_rect(live_pts.view_of(), s.overlay.brush_radius()) is .Some(uv_box) {
-            if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, uv_box) is .Some((r, rot)) {
-                let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
-                view_oriented_box(mut v, key, r, rot, BoxLook { fill: region_fill, border: t.accent, border_w: kit.OUTLINE_W, radius: kit.RADIUS_SMALL }, "")
-            }
-        }
+    if picture_in_slot(s.overlay, project, comp_id, page_id, vp) is .Some(picture) {
+        view_strokes(mut v, s.drawn, region_index, picture, ui.Color.from_rgb(REGION_FILL_RGB, STROKE_ALPHA))
     }
 
     // 3. Compact two-row floating toolbar docked cleanly inside `vp.slot_rect` (zero horizontal
@@ -87,7 +74,7 @@ priv struct BoxLook { fill: ui.Color, border: ui.Color, border_w: f32, radius: f
 priv fn view_oriented_box(mut v: ui.View<Msg>, key: str, r: [f32; 4], rot: f32, look: BoxLook, label: str) {
     let is_turned = std.f32.abs(std.f32.sin(rot)) > 1.0e-4
     let b = if is_turned { turned_bounds(r, rot) } else { r }
-    view_positioned_box(mut v, key, b[0], b[1], b[2], b[3]) { mut v =>
+    zonda_ui.positioned_box(mut v, key, b[0], b[1], b[2], b[3]) { mut v =>
         if is_turned {
             let center = ui.canvas.Pt.new(b[2] * 0.5, b[3] * 0.5)
             let edge = turned_outline(r[2], r[3], 0.0, look.radius, rot, center)
@@ -180,7 +167,9 @@ priv fn view_mask_toolbar(
     let fill_label = desk.say("inpaint-mask-fill")
     let cancel_label = desk.say("inpaint-mask-cancel")
     let prompt_placeholder = desk.say("inpaint-mask-prompt-placeholder")
-    let hint_text = desk.say("inpaint-mask-hint")
+    // While the daemon has it, nothing of it can change. The mask and the words stay until it says yes.
+    let sending = s.is_sending()
+    let hint_text = desk.say(if sending { "chat-sending" } else { "inpaint-mask-hint" })
 
     let rect_active = s.overlay.tool() == .Rect
     let brush_active = s.overlay.tool() == .Brush
@@ -232,6 +221,7 @@ priv fn view_mask_toolbar(
                             kind: if rect_active { .Selected } else { .Quiet }
                             size: .Sm
                             in_box: true
+                            disabled: sending
                             aria_label: rect_label.clone()
                             tooltip: desk.say("r5-mask-rect-tip")
                         },
@@ -246,6 +236,7 @@ priv fn view_mask_toolbar(
                             kind: if brush_active { .Selected } else { .Quiet }
                             size: .Sm
                             in_box: true
+                            disabled: sending
                             aria_label: brush_label.clone()
                             tooltip: desk.say("r5-mask-brush-tip")
                         },
@@ -260,7 +251,7 @@ priv fn view_mask_toolbar(
                             kind: .Quiet
                             size: .Sm
                             in_box: true
-                            disabled: !has_mask
+                            disabled: !has_mask || sending
                             aria_label: clear_label.clone()
                             tooltip: desk.say("r5-mask-clear-tip")
                         },
@@ -292,8 +283,8 @@ priv fn view_mask_toolbar(
                 align: .Center
                 gap: kit.SPACE_SM
             }) { mut v =>
-                kit.text_field(mut v, INPAINT_MASK_PROMPT_INPUT_KEY, prompt_placeholder, prompt_val, kit.TextFieldSpec { height: kit.CONTROL_SM }, t) { move text => Msg.PromptChanged(move text) }
-                zonda_ui.field_keys(mut v, prompt_placeholder, Msg.SubmitAuto, Msg.Nothing, Msg.Typing(true), Msg.Typing(false))
+                kit.text_field(mut v, INPAINT_MASK_PROMPT_INPUT_KEY, prompt_placeholder, prompt_val, kit.TextFieldSpec { height: kit.CONTROL_SM, disabled: sending }, t) { move text => Msg.PromptChanged(move text) }
+                if !sending { zonda_ui.field_keys(mut v, prompt_placeholder, Msg.SubmitAuto, Msg.Nothing, Msg.Typing(true), Msg.Typing(false)) }
 
                 kit.button(
                     mut v,
@@ -304,7 +295,7 @@ priv fn view_mask_toolbar(
                         kind: if has_prompt { .Quiet } else { .Primary }
                         size: .Sm
                         in_box: true
-                        disabled: !has_mask
+                        disabled: !has_mask || sending
                         aria_label: erase_label.clone()
                             tooltip: desk.say("r5-mask-erase-tip")
                     },
@@ -319,7 +310,7 @@ priv fn view_mask_toolbar(
                         kind: if has_prompt { .Primary } else { .Quiet }
                         size: .Sm
                         in_box: true
-                        disabled: !has_mask || !has_prompt
+                        disabled: !has_mask || !has_prompt || sending
                         aria_label: fill_label.clone()
                             tooltip: desk.say("r5-mask-fill-tip")
                     },
@@ -331,50 +322,6 @@ priv fn view_mask_toolbar(
             // Row 3: single-line truncated usage hint.
             let hint_room = std.num.max(bar_w - 2.0 * kit.SPACE_SM - kit.SPACE_XS, 40.0)
             zonda_ui.line(mut v, "hint", hint_text, kit.sans(kit.TYPE_TINY_PT, ui.FACE_REGULAR), t.text_muted, hint_room)
-        }
-    }
-}
-
-@inline
-priv fn view_positioned_box(
-    mut v: ui.View<Msg>,
-    key: str,
-    left: f32,
-    top: f32,
-    w: f32,
-    h: f32,
-    body: |mut ui.View<Msg>| -> (),
-) {
-    let (x_box, trail_x) = if left >= 0.0 {
-        (ui.Box { w: .Fill, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { left }, clip_children: true }) }, 0.0f32)
-    } else {
-        let right_edge = w + left
-        if right_edge >= 0.0 {
-            (ui.Box { w: .Fixed { pt: right_edge }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }, 0.0f32)
-        } else {
-            (ui.Box { w: .Fixed { pt: 0.0 }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }, -right_edge)
-        }
-    }
-    let (y_box, trail_y) = if top >= 0.0 {
-        (ui.Box { w: .Fixed { pt: w }, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { top }, clip_children: true }) }, 0.0f32)
-    } else {
-        let bottom_edge = h + top
-        if bottom_edge >= 0.0 {
-            (ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: bottom_edge }, justify: .End, style: v.style(ui.Style { clip_children: true }) }, 0.0f32)
-        } else {
-            (ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 0.0 }, justify: .End, style: v.style(ui.Style { clip_children: true }) }, -bottom_edge)
-        }
-    }
-
-    v.row("$key-x", x_box) { mut v =>
-        v.col("$key-y", y_box) { mut v =>
-            body(mut v)
-            if trail_y > 0.0 {
-                v.spacer("$key-ty", .Fixed { pt: 1.0 }, .Fixed { pt: trail_y })
-            }
-        }
-        if trail_x > 0.0 {
-            v.spacer("$key-tx", .Fixed { pt: trail_x }, .Fixed { pt: 1.0 })
         }
     }
 }

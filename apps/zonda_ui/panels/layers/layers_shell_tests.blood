@@ -117,7 +117,7 @@ test "a selected layer is forgotten when a reel opens, and no clip is marked in 
 }
 
 /// The deck, whose first page has `n` boxes, from `box-1` at the back to `box-n` at the front.
-priv fn deck_of(n: u64) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+fn deck_of(n: u64) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
     let s = layers_window("a-deck")?
     let project = zonda.doc.Project.from_json_str(DECK_AND_REEL)?
     if project.compositions.lookup("comp-deck") is .Some(c) && c.body is .Static { pages } {
@@ -483,4 +483,118 @@ test "a text over a film with the id of a clip is picked alone, and its group st
     s.scene.invalidate()
     s.pass(0.1)
     assert s.tree().find("layer-text-item-clip-v1") is .None && s.tree().find("layer-text-group") is .Some(_)
+}
+
+/// The deck with these layers locked and hidden.
+fn with_flags(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, locked: [str], hidden: [str], revision: u64) {
+    let .Some(m) = s.app.desk.mirror else { return }
+    let project = m.project.clone()
+    if project.compositions.lookup("comp-deck") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        for p in 0u64..all.len() {
+            for i in 0u64..all[p].layers.len() {
+                all[p].layers[i].locked = locked.any(|one| one == all[p].layers[i].id)
+                all[p].layers[i].visible = !hidden.any(|one| one == all[p].layers[i].id)
+            }
+        }
+        project.compositions.insert("comp-deck", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    show(mut s, move project, revision)
+}
+
+test "a locked or hidden layer is picked in Layers, and Edit unlocks and shows it" {
+    let s = deck_of(3)?
+    with_flags(mut s, ["box-2", "box-3"], ["box-1"], 3)
+    for (id, button, page) in [("box-2", "inspector-layer-lock-btn", "page-1"), ("box-1", "inspector-layer-vis-btn", "page-1")] {
+        tap(mut s, "layer-item-$page-$id")?
+        assert s.app.desk.layout.selection.selected_layer_id == .Some(id.clone())
+        assert s.get("layer-item-$page-$id")?.selected
+        assert s.app.desk.layout.selection.active_chat_tab == .Inspector
+        // Nothing on the canvas takes hold of it.
+        let t = s.tree()
+        assert t.warnings == []
+        assert t.find("canvas-handle-bottom-right") is .None && t.find(zonda_ui.panels.canvas.ROTATE_KEY) is .None
+        // The project coming again leaves it picked.
+        with_flags(mut s, ["box-2", "box-3"], ["box-1"], 4)
+        assert s.app.desk.layout.selection.selected_layer_id == .Some(id.clone())
+        s.app.errands.clear()
+        tap(mut s, button)?
+        let after = sent(s)?
+        assert after.len() == 1
+        if id == "box-2" { assert after[0] is .SetLayerLock { layer_id: "box-2", locked: false, .. } } else { assert after[0] is .SetLayerVisibility { layer_id: "box-1", visible: true, .. } }
+        s.app.errands.clear()
+    }
+    // Pressing it on the canvas picks nothing and pulls nothing, for it is locked.
+    tap(mut s, "layer-item-page-1-box-3")?
+    let r = s.get("canvas-gpu-viewport")?.rect
+    let (x, y) = ((r[0] + r[2] * 0.5).to_f32(), (r[1] + r[3] * 0.5).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x: x + 30.0, y })
+    assert !s.app.panels.canvas.manipulation.is_dragging()
+    s.scene.input(mut s.app, .Up { x: x + 30.0, y })
+    s.pass(0.05)
+    assert sent(s)? == []
+}
+
+test "a layer that is locked or hidden while it is picked stays picked, and gets its handles back" {
+    let s = deck_of(2)?
+    tap(mut s, "layer-item-page-1-box-2")?
+    assert s.tree().find("canvas-handle-bottom-right") is .Some(_)
+    with_flags(mut s, ["box-2"], [], 3)
+    assert s.app.desk.layout.selection.selected_layer_id == .Some("box-2")
+    assert s.tree().find("canvas-handle-bottom-right") is .None
+    with_flags(mut s, [], [], 4)
+    assert s.tree().find("canvas-handle-bottom-right") is .Some(_)
+    // One that is gone is let go.
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let project = m.project.clone()
+    if project.compositions.lookup("comp-deck") is .Some(c) && c.body is .Static { pages } {
+        let all = pages.clone()
+        all[0].layers = [all[0].layers[0].clone()]
+        project.compositions.insert("comp-deck", zonda.doc.Composition { body: .Static { pages: move all }, ..c.clone() })
+    }
+    show(mut s, move project, 5)
+    assert s.app.desk.layout.selection.selected_layer_id is .None
+}
+
+test "a click on a locked layer picks it, also after a drag that was given up" {
+    let s = deck_of(3)?
+    with_flags(mut s, ["box-2"], [], 3)
+    s.app.panels.layers.given_up = true
+    tap(mut s, "layer-item-page-1-box-2")?
+    assert s.app.desk.layout.selection.selected_layer_id == .Some("box-2")
+    // A press that is let go on another row is no click.
+    s.app.do_ask(.Layers, .SelectLayer(.None))
+    let r = s.get("layer-item-page-1-box-2")?.rect
+    let (x, y) = ((r[0] + 60.0).to_f32(), (r[1] + 15.0).to_f32())
+    s.scene.input(mut s.app, .Move { x, y })
+    s.scene.input(mut s.app, .Down { x, y })
+    s.scene.input(mut s.app, .Move { x, y: y + 40.0 })
+    s.scene.input(mut s.app, .Up { x, y: y + 40.0 })
+    s.pass(0.05)
+    assert s.app.desk.layout.selection.selected_layer_id is .None
+}
+
+/// A press on this page in the strip under the canvas.
+priv fn press_page(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str) {
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(.Panel(.Canvas(.SelectPage(id.clone()))), mut cmds)
+    s.app.settle()
+}
+
+test "pressing the open page or the open output again changes nothing" {
+    let s = layers_window("a-deck")?
+    tap(mut s, "layer-item-page-2-box-2")?
+    s.app.panels.canvas.zoom = 2.0
+    s.app.panels.canvas.pan_x = 12.0
+    s.scene.invalidate()
+    s.pass(0.05)
+    tap(mut s, "layer-page-header-page-2-select")?
+    press_page(mut s, "page-2")
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(.Panel(.Projects(.SelectDeliverable("a-deck"))), mut cmds)
+    s.app.settle()
+    assert s.app.desk.page_id == .Some("page-2") && s.app.desk.layout.selection.selected_layer_id == .Some("box-2")
+    assert s.app.panels.canvas.zoom == 2.0 && s.app.panels.canvas.pan_x == 12.0
 }
