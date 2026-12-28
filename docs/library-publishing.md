@@ -78,3 +78,21 @@ Set these in the environment. The key is a Cloudflare R2 API token that may read
 Delete its folder and publish. The item leaves the list, but its files stay in the bucket, so apps with an older list keep working. Projects that use it have their own copy.
 
 If a file has to go for good, for example for a legal reason, publish without the item first and then delete its files in Cloudflare's dashboard. Their names are the `sha256` values in the last `index.json` that had the item.
+
+## The set that comes with the app
+
+The sounds and stickers that work without internet are in this repository, in [`packaging/library`](../packaging/library). The folder has the list and the files just as the bucket has them, and the bundles put it beside the programs. The daemon finds it from where it is itself, so a daemon that was only built has none.
+
+To add or change items, make their folders as above in any folder outside this repository, and run this from the top folder of this one:
+
+```sh
+tools/library bundle ~/new-items
+python3 packaging/starter_library.py notices
+```
+
+- The first command checks the items and adds them to the set. An item with an `id` that the set has already takes its place. `approved_by` and `approved_on` aren't needed: the pull request is where the set gets approved.
+- The second prints the table for [`THIRD-PARTY-NOTICES.md`](../THIRD-PARTY-NOTICES.md). Replace the old one with it.
+- `python3 packaging/starter_library.py check packaging/library --notices THIRD-PARTY-NOTICES.md` says what is wrong with the set. The whole folder has to stay under 10 MB (10,000,000 bytes).
+- To remove an item, delete its entry from `packaging/library/index.json` and the files that only it had, and update the notices.
+
+Publish these items to the bucket too, if you like, with the same `id`. An item that is in both, by its `id` or by its file, shows once, and it is always the one that came with the app, since that one also works without internet. So a newer file for such an item reaches people only with a new version of the app.

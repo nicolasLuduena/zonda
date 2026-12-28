@@ -1,11 +1,14 @@
-/// `tools/library`: checks the Library's content and publishes it.
+/// `tools/library`: checks the Library's content, publishes it, and makes the set that comes with the app.
 namespace library_publish
 
 const USAGE: str = r#"usage: tools/library check DIR
        tools/library publish DIR [--dry-run]
+       tools/library bundle DIR [SET]
 
 check    refuses content that isn't ready. Needs neither the network nor a key.
 publish  checks, lists what is added, changed and removed, and uploads it. With --dry-run it only lists.
+bundle   checks, and puts the items into the set that comes with the app (packaging/library), in place
+         of those with the same id. They need no approval: the pull request is where the set gets it.
 
 publish reads these from the environment:
   ZONDA_LIBRARY_STORE_URL          https://<account>.r2.cloudflarestorage.com/<bucket>
@@ -15,12 +18,16 @@ publish reads these from the environment:
 The guide is docs/library-publishing.md.
 "#
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 enum Action {
     Check
     Publish { dry_run: bool }
+    Bundle { set: str }
     Help
 }
+
+/// The set that comes with the app, for who runs the command from the top folder of the repository.
+const STARTER_SET: str = "packaging/library"
 
 /// What to do and with which content folder, or `None` when the words make no sense.
 fn parse_args(args: [str]) -> Option<(Action, str)> {
@@ -43,8 +50,10 @@ fn parse_args(args: [str]) -> Option<(Action, str)> {
             },
         }
     }
+    if words.len() == 3 && words[0] == "bundle" && !dry_run { return .Some((.Bundle { set: words[2].clone() }, words[1].clone())) }
     if words.len() != 2 { return .None }
     match words[0] {
+        "bundle" if !dry_run => .Some((.Bundle { set: STARTER_SET }, words[1].clone())),
         "check" if !dry_run => .Some((.Check, words[1].clone())),
         "publish" => .Some((.Publish { dry_run }, words[1].clone())),
         _ => .None,
@@ -73,12 +82,17 @@ fn run(action: Action, dir: str) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, zonda.https_client.HttpsFfi,
     frames.FramesFfi, media_import.MediaImportFfi
 } fails { Refusal } {
-    let content = check_content(dir)?
+    let content = check_content(dir, !(action is .Bundle { .. }))?
     if !content.problems.is_empty() {
         for problem in content.problems { std.sys.Stdio.eprintln(problem) }
         fail Refusal { message: "problems found: ${content.problems.len()}. Nothing was published" }
     }
     say("${content.index.items.len()} items are ready\n")
+    if action is .Bundle { set } {
+        let total = bundle(content, set)?
+        say("$set has $total items now\n")
+        return
+    }
     let .Publish { dry_run } = action else { return }
 
     let store = store_from_environment()?

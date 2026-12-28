@@ -85,11 +85,38 @@ for req in \
   UNICODE-LICENSE.txt \
   LICENSE-OFL-1.1.txt \
   LICENSE-Noto-COLRv1.txt \
+  LICENSE-CC0-1.0.txt \
   LICENSES-MANIFEST.md \
   LICENSES-MANIFEST.json \
   FFMPEG-BUILD-INFO.txt; do
   [[ -s "${doc}/${req}" ]] || die "missing or empty license file ${doc}/${req}"
 done
+
+# Without Python, which the containers don't have: every file is named by its SHA-256.
+log "checking the starter library"
+library="${ROOT}/share/zonda-ui/library"
+[[ ! -L "${library}" && -d "${library}" ]] || die "missing or non-directory starter library ${library}"
+[[ ! -L "${library}/index.json" && -f "${library}/index.json" && -s "${library}/index.json" ]] \
+  || die "missing or empty starter library ${library}/index.json"
+[[ ! -L "${library}/LICENSE-CC0-1.0.txt" && -f "${library}/LICENSE-CC0-1.0.txt" && -s "${library}/LICENSE-CC0-1.0.txt" ]] \
+  || die "missing or empty starter library ${library}/LICENSE-CC0-1.0.txt"
+library_files=0
+library_bytes=0
+while IFS= read -r -d '' f; do
+  name="$(basename "${f}")"
+  [[ ! -L "${f}" && -f "${f}" ]] || die "starter library entry ${name} is not an ordinary file"
+  fbytes="$(wc -c < "${f}")"
+  library_bytes=$((library_bytes + fbytes))
+  case "${name}" in index.json|LICENSE-CC0-1.0.txt) continue ;; esac
+  [[ "${name}" =~ ^[0-9a-f]{64}$ ]] || die "starter library file ${name} is not in its list"
+  [[ "$(sha256sum < "${f}")" == "${name}  -" ]] || die "starter library file ${name} is damaged"
+  grep -qF -- "\"${name}\"" "${library}/index.json" || die "starter library file ${name} is not in its list"
+  library_files=$((library_files + 1))
+done < <(find "${library}" -mindepth 1 -maxdepth 1 -print0)
+listed="$((grep -oE '"sha256": ?"[0-9a-f]{64}"' "${library}/index.json" || true) | sort -u | wc -l)"
+[[ "${library_files}" -gt 0 && "${library_files}" -eq "${listed}" ]] \
+  || die "starter library has ${library_files} of its ${listed} files"
+[[ "${library_bytes}" -lt 10000000 ]] || die "starter library has ${library_bytes} bytes, not fewer than 10 MB"
 
 log "scanning metadata/docs and binaries for developer paths"
 dev_pats=("/home/" "/home/runner" "/__w/" "/.cache/zonda" "/Users/")

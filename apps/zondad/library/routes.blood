@@ -150,7 +150,8 @@ pub fn answer_library_reads(
     }
 }
 
-/// `GET /v1/library/index`: loads cached index, refreshes at most once a day, keeps last good copy.
+/// `GET /v1/library/index`: loads cached index, refreshes at most once a day, keeps last good copy. What came with the app
+/// is always in the list, also without a host or a network.
 pub fn handle_library_index(
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
@@ -164,8 +165,10 @@ pub fn handle_library_index(
             .Err(err) => return err.to_reply(),
         },
     }
+    let starter = StarterLibrary.open(facts)
     let .Some(base_url) = base_opt else {
-        return Reply { status: 200, body: encode_library_index_reply(false, zonda.doc.LibraryIndex {}, false, .None, Map.new()) }
+        let thumbs = starter.thumb_paths()
+        return Reply { status: 200, body: encode_library_index_reply(!starter.index.items.is_empty(), starter.index, false, .None, thumbs) }
     }
     let cache_dir = match resolve_library_cache_dir(facts) {
         .Ok(d) => d,
@@ -200,8 +203,11 @@ pub fn handle_library_index(
         }
     }
 
-    let cached_thumbs = collect_cached_thumb_paths(cache_dir, final_index)
-    let body = encode_library_index_reply(true, final_index, offline, error, cached_thumbs)
+    // What came with the app stays where it is, while the cache drops old pictures.
+    let merged = final_index.with_shipped(starter.index)
+    let thumbs = starter.thumb_paths()
+    collect_cached_thumb_paths(cache_dir, merged, mut thumbs)
+    let body = encode_library_index_reply(true, merged, offline, error, thumbs)
     Reply { status: 200, body }
 }
 
@@ -229,7 +235,8 @@ pub fn handle_library_preview(
     answer_library_file(.Previews, body, facts, policy, stopped, max_total_bytes, base_override)
 }
 
-/// The item's file for this shelf, from the shelf (also offline) or else fetched and put there.
+/// The item's file for this shelf: the one that came with the app, or from the shelf (both also offline), or else
+/// fetched and put there.
 priv fn answer_library_file(
     shelf: LibraryShelf,
     body: [u8],
@@ -247,15 +254,10 @@ priv fn answer_library_file(
         .Ok(d) => d,
         .Err(err) => return err.to_reply(),
     }
-    let idx_opt = match load_or_refresh_index(cache_dir, policy, stopped, base_override) {
-        .Ok(opt) => opt,
+    let starter = StarterLibrary.open(facts)
+    let item = match starter.item_or_listed(req.item_id, cache_dir, policy, stopped, base_override) {
+        .Ok(found) => found,
         .Err(err) => return err.to_reply(),
-    }
-    let .Some(idx) = idx_opt else {
-        return LibraryError.ItemNotFound { item_id: req.item_id }.to_reply()
-    }
-    let .Some(item) = find_library_item(idx, req.item_id) else {
-        return LibraryError.ItemNotFound { item_id: req.item_id }.to_reply()
     }
     let (wanted, kind, max_bytes): (Option<zonda.doc.LibraryMediaFile>, zonda.doc.LibraryKind, u64) = match shelf {
         .Thumbs => (item.thumbnail.clone(), .Photo, zonda.doc.MAX_LIBRARY_THUMBNAIL_BYTES),
@@ -264,21 +266,17 @@ priv fn answer_library_file(
     let .Some(file) = wanted else {
         return LibraryError.InvalidRequest { reason: "That library item has no such file." }.to_reply()
     }
-    if lookup_library_file(cache_dir, shelf, file) is .Some(existing) {
+    let there: Option<str> = match starter.file(kind, file) {
+        .Some(path) => .Some(path),
+        .None => lookup_library_file(cache_dir, shelf, file),
+    }
+    if there is .Some(existing) {
         // The list may have changed since the shelf got it, and call the same file something else.
         if shelf is .Previews && probe_library_preview(existing, kind, file) is .Err(err) { return err.to_reply() }
         return Reply { status: 200, body: encode_library_file_reply(item.id, file.sha256, existing, true) }
     }
 
-    let base_url = match base_override {
-        .Some(b) => b.clone(),
-        .None => match library_base_url(policy) {
-            .Ok(.Some(b)) => b,
-            .Ok(.None) => return LibraryError.Unconfigured.to_reply(),
-            .Err(err) => return err.to_reply(),
-        },
-    }
-    let fetched = match fetch_library_bytes(base_url, kind, file, max_bytes, policy, stopped) {
+    let fetched = match fetch_hosted_bytes(kind, file, max_bytes, policy, stopped, base_override) {
         .Ok(f) => f,
         .Err(err) => return err.to_reply(),
     }

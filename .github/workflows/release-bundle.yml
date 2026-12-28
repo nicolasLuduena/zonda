@@ -316,9 +316,49 @@ jobs:
           done
 
           listing="$(zstd -dc "$tarball" | tar -tf -)"
-          for member in bin/zonda-ui bin/zondad bin/zonda share/doc/zonda-ui/LICENSE share/doc/zonda-ui/LICENSES-MANIFEST.md; do
+          for member in bin/zonda-ui bin/zondad bin/zonda share/doc/zonda-ui/LICENSE share/doc/zonda-ui/LICENSES-MANIFEST.md share/zonda-ui/library/index.json; do
             grep -qE "(^|/)${member}$" <<< "$listing" || { echo "::error::Linux tarball missing $member"; exit 1; }
           done
+
+          check="$(mktemp -d)"
+          trap 'rm -rf "$check"' EXIT
+          python3 - "$tarball" "$check" <<'PY'
+          import io, shutil, subprocess, sys, tarfile
+          from pathlib import Path
+
+          tarball, dest = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
+          res = subprocess.run(["zstd", "-dc", str(tarball)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+          if res.returncode != 0:
+              sys.exit(f"zstd -dc failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+          prefix = "share/zonda-ui/library"
+          with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:") as tf:
+              for m in tf.getmembers():
+                  rel = m.name.replace("\\", "/")
+                  while rel.startswith("./"):
+                      rel = rel[2:]
+                  rel = rel.rstrip("/")
+                  if rel != prefix and not rel.startswith(prefix + "/"):
+                      continue
+                  if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
+                      sys.exit(f"refusing non-regular tar member: {m.name!r}")
+                  if rel.startswith("/"):
+                      sys.exit(f"refusing absolute tar member path: {m.name!r}")
+                  parts = rel.split("/")
+                  if any(p in ("", ".", "..") for p in parts):
+                      sys.exit(f"refusing invalid tar member path: {m.name!r}")
+                  target = (dest / Path(*parts)).resolve()
+                  target.relative_to(dest)
+                  if m.isdir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      src = tf.extractfile(m)
+                      if src is None:
+                          sys.exit(f"failed to read tar member: {m.name!r}")
+                      with src, target.open("wb") as out:
+                          shutil.copyfileobj(src, out)
+          PY
+          python3 packaging/starter_library.py check "$check/share/zonda-ui/library"
 
           # Verify AppImage starts with ELF magic (\x7fELF).
           magic="$(head -c 4 "$appimage" | od -An -tx1 | tr -d ' \n')"
@@ -736,6 +776,7 @@ jobs:
           [[ -d "$app" ]] || { echo "::error::macOS archive missing Zonda.app"; exit 1; }
           [[ -f "$check/LICENSE" ]] || { echo "::error::macOS archive missing LICENSE"; exit 1; }
           [[ -f "$check/LICENSE-FFMPEG.txt" ]] || { echo "::error::macOS archive missing LICENSE-FFMPEG.txt"; exit 1; }
+          python3 packaging/starter_library.py check "$app/Contents/Resources/library"
 
           codesign --verify --deep --strict --verbose=2 "$app"
           if [ "$WAS_SIGNED" = "true" ]; then
@@ -1274,6 +1315,8 @@ jobs:
               exit 1
             }
           }
+          python packaging/starter_library.py check (Join-Path $unpack 'share\zonda-ui\library')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($dllPattern in @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll', 'libcurl*.dll')) {
             if (@(Get-ChildItem -Path (Join-Path $binDir $dllPattern) -ErrorAction SilentlyContinue).Count -eq 0) {
               Write-Output "::error::Windows zip missing required runtime DLL matching bin\$dllPattern"

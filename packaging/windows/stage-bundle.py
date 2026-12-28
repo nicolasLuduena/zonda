@@ -5,6 +5,7 @@ Layout produced inside <stage-dir>:
   bin/zonda-ui.exe, bin/zondad.exe, bin/zonda.exe
   bin/avcodec-*.dll, avformat-*.dll, avutil-*.dll, swscale-*.dll, swresample-*.dll
   bin/libcurl*.dll
+  share/zonda-ui/library/  (the sounds and stickers that work without internet)
   share/doc/zonda-ui/  (LICENSE, THIRD-PARTY-NOTICES.md, font licences, optional LICENSE-FFMPEG.txt)
 """
 
@@ -24,6 +25,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -459,6 +462,51 @@ def _kill_pid_windows(pid: int) -> None:
         pass
 
 
+def _smoke_check_starter_library_api(stage_dir: Path, port: int, token: str) -> None:
+    starter_library = _load_sibling_module("../starter_library.py")
+    expected_items = starter_library.read_items(stage_dir / "share" / "zonda-ui" / "library")
+    expected_ids = {item["id"] for item in expected_items}
+    expected_thumbs = {
+        item["thumbnail"]["sha256"]
+        for item in expected_items
+        if isinstance(item.get("thumbnail"), dict) and isinstance(item["thumbnail"].get("sha256"), str)
+    }
+    url = f"http://127.0.0.1:{port}/v1/library/index"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=15) as resp:
+            if resp.status != 200:
+                die(f"GET /v1/library/index returned HTTP {resp.status}")
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, ValueError) as exc:
+        die(f"GET /v1/library/index failed on live zondad.exe: {exc}")
+    if not isinstance(payload, dict) or payload.get("configured") is not True:
+        die(f"GET /v1/library/index did not report configured=true: {payload!r}")
+    items = payload.get("items")
+    if not isinstance(items, list):
+        die("GET /v1/library/index response missing 'items' list")
+    returned_ids = {
+        item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    missing_ids = sorted(expected_ids - returned_ids)
+    if missing_ids:
+        die(
+            f"GET /v1/library/index missing {len(missing_ids)} starter item(s) "
+            f"(first: {missing_ids[:5]})"
+        )
+    cached_thumbs = payload.get("cached_thumbs")
+    if not isinstance(cached_thumbs, dict):
+        die("GET /v1/library/index response missing 'cached_thumbs' object")
+    missing_thumbs = sorted(expected_thumbs - set(cached_thumbs.keys()))
+    if missing_thumbs:
+        die(f"GET /v1/library/index missing {len(missing_thumbs)} starter thumbnail(s)")
+    print(
+        f"Verified standalone zondad.exe /v1/library/index "
+        f"({len(expected_ids)} starter items, {len(expected_thumbs)} starter thumbs)"
+    )
+
+
 def _smoke_check_live_daemon(bin_dir: Path, minimal_env: dict[str, str]) -> None:
     zondad = bin_dir / "zondad.exe"
     zonda = bin_dir / "zonda.exe"
@@ -552,6 +600,10 @@ def _smoke_check_live_daemon(bin_dir: Path, minimal_env: dict[str, str]) -> None
                     f"stdout={cli_res.stdout!r} stderr={cli_res.stderr!r}"
                 )
             print("Verified standalone zondad.exe + zonda.exe project ls")
+
+            _smoke_check_starter_library_api(
+                bin_dir.parent, int(discovery["port"]), str(discovery["token"])
+            )
 
             # Attempt graceful shutdown before hard cleanup in finally.
             subprocess.run(
@@ -748,6 +800,11 @@ def safe_extract_unsigned_archive(archive_path: Path, stage_dir: Path) -> dict[s
             die(f"refusing unsigned archive containing GPL codec DLL {name} (ADR-0006)")
     if not (stage_dir / "share" / "doc" / "zonda-ui" / "LICENSE").is_file():
         die("unsigned archive missing share/doc/zonda-ui/LICENSE")
+    starter_library = _load_sibling_module("../starter_library.py")
+    try:
+        starter_library.check(stage_dir / "share" / "zonda-ui" / "library")
+    except starter_library.StarterLibraryError as exc:
+        die(f"unsigned archive has no usable starter library: {exc}")
     return dlls
 
 
@@ -1085,6 +1142,13 @@ def main(argv: list[str]) -> int:
         if fonts_dir.is_dir():
             for lic in sorted(fonts_dir.glob("LICENSE-*.txt")):
                 shutil.copy2(lic, doc_out / lic.name)
+        starter_library = _load_sibling_module("../starter_library.py")
+        staged_library = stage_dir / "share" / "zonda-ui" / "library"
+        try:
+            starter_library.stage(staged_library)
+        except starter_library.StarterLibraryError as exc:
+            die(f"the starter library can't be staged: {exc}")
+        shutil.copy2(staged_library / starter_library.CC0_TEXT, doc_out / starter_library.CC0_TEXT)
         if args.ffmpeg_license is not None:
             if not args.ffmpeg_license.is_file():
                 die(f"FFmpeg license file not found: {args.ffmpeg_license}")

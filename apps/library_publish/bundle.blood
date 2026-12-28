@@ -1,0 +1,61 @@
+/// The set that comes with the app: a folder with the list and the files as the host has them, so that the daemon reads
+/// both the same way (`apps/zondad/library/starter.blood`).
+namespace library_publish
+
+/// Puts `content` into the set in `dir`, in place of the items with the same id, and answers how many items the set has
+/// then. Files that no item has any more are removed, and nothing else is. The list is replaced after the files are there,
+/// so a failure on the way leaves a set that works.
+pub fn bundle(content: Content, dir: str) -> u64 needs { std.sys.Fs } fails { Refusal } {
+    if !content.problems.is_empty() { fail Refusal { message: "the content has problems" } }
+    if (try std.sys.Fs.lstat(dir)) is .Ok(there) && !(there.kind is .Dir) { fail Refusal { message: "$dir is not an ordinary folder" } }
+    let index_path = std.path.join(dir, INDEX_NAME)
+    let old = match (try std.sys.Fs.lstat(index_path)) {
+        .Ok(_) => {
+            let bytes = read_ordinary_file(index_path, zonda.doc.MAX_LIBRARY_INDEX_BYTES, INDEX_NAME)?
+            let (index, unknown) = try { zonda.doc.LibraryIndex.from_json_bytes_counting(bytes)? } catch { e => fail Refusal { message: "the set's list can't be read: ${plain(e)}" } }
+            if unknown != 0 { fail Refusal { message: "the set has $unknown items of a kind that this version doesn't know, and would lose them" } }
+            index
+        }
+        .Err(e) if e.kind is .NotFound => zonda.doc.LibraryIndex {},
+        .Err(e) => fail Refusal { message: "the set's list can't be read: ${e.kind.message()}" },
+    }
+    let items: Map<str, zonda.doc.LibraryItem> = Map.new()
+    for item in old.items { items.insert(item.id.clone(), item.clone()) }
+    for item in content.index.items { items.insert(item.id.clone(), item.clone()) }
+    let index = zonda.doc.LibraryIndex {}
+    for id in zonda.doc.sorted_keys(items) {
+        if items.get_view(id) is .Some(item) { index.items.push(item.to_owned()) }
+    }
+    let owners: Map<str, str> = Map.new()
+    for item in index.items {
+        if owners.get_view(item.file.sha256) is .Some(other) { fail Refusal { message: "`$other` and `${item.id}` have the same file" } }
+        owners.insert(item.file.sha256.clone(), item.id.clone())
+    }
+    let json = index_json(index)?
+
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for file in content.files { std.sys.Fs.write_atomic(std.path.join(dir, file.sha256), file.read()?)? }
+        std.sys.Fs.write_atomic(index_path, std.bytes.of_str("$json\n"))?
+        let kept = file_names(index)
+        for name in zonda.doc.sorted_keys(file_names(old)) {
+            if kept.contains(name) { continue }
+            if (try std.sys.Fs.remove(std.path.join(dir, name))) is .Err(e) && !(e.kind is .NotFound) { fail e }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { message: "the set in $dir can't be written: ${kind.message()}" },
+        Refusal { message } => fail Refusal { message },
+    }
+    index.items.len()
+}
+
+/// The names that the host has the files of these items by.
+priv fn file_names(index: zonda.doc.LibraryIndex) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for item in index.items {
+        out.insert(item.file.sha256.clone(), true)
+        if item.thumbnail is .Some(thumbnail) { out.insert(thumbnail.sha256.clone(), true) }
+        if item.preview is .Some(preview) { out.insert(preview.sha256.clone(), true) }
+    }
+    out
+}

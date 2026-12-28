@@ -75,12 +75,9 @@ pub fn fetch_library_index(
     }
 }
 
-/// Fetches the content-addressed file (`<base_url>/<sha256>`) of an item of this `kind`, verifying:
-/// 1. No redirects, no private/SSRF targets, strict byte cap;
-/// 2. Exact byte length matching `expected.size_bytes`;
-/// 3. Exact SHA-256 digest matching `expected.sha256`;
-/// 4. A format that such an item may have, and for a picture a whole image of the size that was announced.
-/// A thumbnail is a `Photo`. It ends early once `stopped` says so.
+/// Fetches the content-addressed file (`<base_url>/<sha256>`) of an item of this `kind`: no redirects, no private/SSRF
+/// targets, a strict byte cap, and then what [[check_library_bytes]] checks. A thumbnail is a `Photo`. It ends early once
+/// `stopped` says so.
 pub fn fetch_library_bytes(
     base_url: str,
     kind: zonda.doc.LibraryKind,
@@ -123,19 +120,47 @@ pub fn fetch_library_bytes(
     if resp.status != 200u16 {
         return .Err(.ConnectionFailed)
     }
-    if resp.body.len() > expected.size_bytes {
+    check_library_bytes(kind, expected, move resp.body)
+}
+
+/// [[fetch_library_bytes]] from the Library's host, or from `base_override`.
+fn fetch_hosted_bytes(
+    kind: zonda.doc.LibraryKind,
+    expected: zonda.doc.LibraryMediaFile,
+    max_bytes: u64,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str>,
+) -> Result<LibraryFetched, LibraryError> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let base_url = match base_override {
+        .Some(b) => b.clone(),
+        .None => library_base_url(policy)? ?? return .Err(.Unconfigured),
+    }
+    fetch_library_bytes(base_url, kind, expected, max_bytes, policy, stopped)
+}
+
+/// Whether `bytes` are the file that the list says, wherever they come from:
+/// 1. Exact byte length matching `expected.size_bytes`;
+/// 2. Exact SHA-256 digest matching `expected.sha256`;
+/// 3. A format that such an item may have, and for a picture a whole image of the size that was announced.
+fn check_library_bytes(
+    kind: zonda.doc.LibraryKind,
+    expected: zonda.doc.LibraryMediaFile,
+    move bytes: Vec<u8>,
+) -> Result<LibraryFetched, LibraryError> {
+    if bytes.len() > expected.size_bytes {
         return .Err(.Oversized)
     }
-    if resp.body.len() != expected.size_bytes {
+    if bytes.len() != expected.size_bytes {
         return .Err(.ConnectionFailed)
     }
-    let actual_sha = std.enc.hex_32(std.crypto.sha256(resp.body.view_of()))
+    let actual_sha = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
     if actual_sha != expected.sha256 {
         return .Err(.HashMismatch)
     }
-    let .Some(format) = zonda.doc.library_file_type(kind, resp.body.view_of()) else { return .Err(.HashMismatch) }
+    let .Some(format) = zonda.doc.library_file_type(kind, bytes.view_of()) else { return .Err(.HashMismatch) }
     if kind.media_kind() == .Image {
-        let probed = try zonda.doc.probe_image_bytes(resp.body.view_of(), resp.body.len(), expected.sha256)
+        let probed = try zonda.doc.probe_image_bytes(bytes.view_of(), bytes.len(), expected.sha256)
         let (probed_w, probed_h, _, _) = match probed {
             .Ok(info) => info,
             .Err(_) => return .Err(.HashMismatch),
@@ -144,7 +169,7 @@ pub fn fetch_library_bytes(
             return .Err(.HashMismatch)
         }
     }
-    .Ok(LibraryFetched { bytes: resp.body, ext: format.ext })
+    .Ok(LibraryFetched { bytes: move bytes, ext: format.ext })
 }
 
 /// A verified file, and the ending that its name gets.
