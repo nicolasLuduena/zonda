@@ -174,17 +174,56 @@ test "what does not carry straight on stays apart" {
     }
 }
 
+/// Waits until the mixer has come to `cue`. What is taken before is still of the cue that was, and an exact film starts
+/// without waiting. False: it never came.
+fn sound_is_ready(cue: u64) -> bool needs { Media, std.sys.Clock } {
+    let none = Vec.filled(2, 0.0f32)
+    for _ in 0..5000 {
+        // As a speaker does: only that makes room for the new cue where the old one filled it all.
+        let _ = Media.sound_take(mut none.items.slice_mut(0, 0))
+        if Media.sound_ready(cue) == 1 { return true }
+        a_moment()
+    }
+    false
+}
+
+/// `seconds` of noise at 48 kHz, as a WAV file: no two places in it are alike, and nothing has to resample it.
+fn hiss(seconds: u64) -> Vec<u8> {
+    let samples = seconds * 48_000
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("RIFF") { out.push(b) }
+    put(mut out, 36 + samples * 2, 4)
+    for b in std.bytes.of_str("WAVEfmt ") { out.push(b) }
+    for (n, bytes) in [(16u64, 4u64), (1, 2), (1, 2), (48_000, 4), (96_000, 4), (2, 2), (16, 2)] { put(mut out, n, bytes) }
+    for b in std.bytes.of_str("data") { out.push(b) }
+    put(mut out, samples * 2, 4)
+    let x: u64 = 369
+    for _ in 0..samples {
+        x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+        put(mut out, (x / 65_536 % 16_384 + 65_536 - 8192) % 65_536, 2)
+    }
+    out
+}
+
 test "every sample of a film full of cuts is the one that is exported" {
     provide { Media, mix.MixFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
         let td = std.r#test.TempDir.with_prefix("film_cut_sound")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = td.path().clone()
-        // At 2, 2/3, 1/2 and 5/4 the speed, some cuts come out even and some don't.
-        let mixed = row(dir, [clip("a2", "av", 0, 400, 100, 2, 1)?, clip("a3", "av", 500, 703, 7, 2, 3)?], [sound("s3", "flac", 0, 700, 50, 1, 2, 0.8f32, false)?, sound("s4", "flac", 700, 700, 111, 5, 4, 0.9f32, false)?])?
+        // At 2, 2/3, 1/2 and 5/4 the speed, some cuts come out even and some don't. The file is one that gives the same
+        // samples wherever it is opened.
+        let mixed = row(dir, [], [sound("s1", "flac", 0, 200, 0, 1, 1, 0.5f32, false)?])?
+        add_file(mut mixed, dir, "hiss", "hiss.wav", hiss(2), .Audio)?
+        mixed.add_audio_track("c", zonda.doc.AudioTrack { id: "n", name: "n", gain: 0.5f32, muted: false, clips: [
+            sound("a2", "hiss", 0, 400, 100, 2, 1, 1.0f32, false)?, sound("a3", "hiss", 500, 703, 7, 2, 3, 1.0f32, false)?
+        ] })?
+        mixed.add_audio_track("c", zonda.doc.AudioTrack { id: "o", name: "o", gain: 0.5f32, muted: false, clips: [
+            sound("s3", "hiss", 0, 700, 50, 1, 2, 0.8f32, false)?, sound("s4", "hiss", 700, 700, 111, 5, 4, 0.9f32, false)?
+        ] })?
         for at in [ms(100).value, ms(300).value + 5_001, ms(620).value, ms(950).value, ms(1000).value + 14_700] { mixed = cut_all(mixed, "c", zonda.time.Ticks.new(at))? }
-        // An MP3 that is opened in its middle decodes to something a little else, in an export too. A film doesn't open it
-        // there, and so sounds as if nothing was cut.
-        let whole = row(dir, [], [sound("s", "mp3", 0, 900, 0, 1, 1, 0.5f32, false)?])?
+        // An MP3 or AAC that is opened in its middle may give samples that are a little off, in an export too: whether it
+        // does differs between versions of FFmpeg. A film doesn't open it there, and so sounds as if nothing was cut.
+        let whole = row(dir, [clip("a", "av", 0, 400, 0, 2, 1)?], [sound("s", "mp3", 0, 900, 0, 1, 1, 0.5f32, false)?])?
         let halves = cut_all(whole, "c", ms(300))?
         defer { Media.mix_close(); Media.decode_close(); Media.sound_close() }
         let cue: u64 = 0
@@ -196,7 +235,7 @@ test "every sample of a film full of cuts is the one that is exported" {
             Media.mix_plan(duration)
             for s in sounds { Media.mix_add(s.path, s.start, s.end, s.src, s.src_end, s.num, s.den, s.gain, 0, if s.only_sound { 0 } else { 1 }) }
             Media.mix_cue(cue, 0)
-            while Media.sound_ready(cue) == 0 { a_moment() }
+            assert sound_is_ready(cue)
             let part = Vec.filled(4096, 0.0f32)
             let (at, loud) = (0u64, 0.0f32)
             while at < want.samples.len() {
@@ -243,19 +282,6 @@ fn Live.close(mut l: Live) needs { Media, ui.WindowHost, render.Wgpu, render.Mem
     l.f.close(mut l.sh)
     l.reference.close()
     l.sh.close()
-}
-
-/// Waits until the mixer has come to the film's cue. An exact film starts without that, and what is taken before is
-/// still of the cue that was. False: it never came.
-fn Live.sound_is_ready(l: Live) -> bool needs { Media, std.sys.Clock } {
-    let none = Vec.filled(2, 0.0f32)
-    for _ in 0..5000 {
-        // As a speaker does: only that makes room for the new cue where the old one filled it all.
-        let _ = Media.sound_take(mut none.items.slice_mut(0, 0))
-        if Media.sound_ready(l.f.cue) == 1 { return true }
-        a_moment()
-    }
-    false
 }
 
 /// Goes on for `refreshes`, each with the picture of `render-frame`, and takes the samples that a speaker would.
@@ -360,7 +386,7 @@ test "an edit that is heard or moves what is on halts the film for it, and takes
             l.f.edit(edited)?
             assert l.f.cue > cue && l.f.started_ns is .None && l.f.position() == at && l.f.is_playing()
             assert l.f.duration() == ms(length)
-            assert l.sound_is_ready()
+            assert sound_is_ready(l.f.cue)
             l.go_on(edited, 20)?
             assert l.f.started_ns is .Some(_) && l.f.position() > at
             // And it is heard: half as loud, not at all, or as before.
