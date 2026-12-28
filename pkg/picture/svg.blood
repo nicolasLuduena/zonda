@@ -132,7 +132,9 @@ priv fn scan_svg(bytes: [u8]) -> SvgScan fails { PictureError } {
     scanner.finish()
     // Those that are open, and where in the file their names are.
     let open: Vec<(u64, u64, u64)> = []
-    let styles: u64 = 0
+    // The CSS of the `<style>` that is open. Comments and the like cut its text into pieces, and mean nothing to it.
+    let sheet = std.bytes.Bytes.new()
+    let in_sheet = false
     loop {
         let step = try { scanner.next()? } catch { _ => fail not_svg() }
         let .Token { token } = step else { break }
@@ -140,17 +142,18 @@ priv fn scan_svg(bytes: [u8]) -> SvgScan fails { PictureError } {
         match token.kind {
             .StartTag | .EmptyTag => {
                 if open.is_empty() && (!scan.nodes.is_empty() || !token.named(buf, "svg")) { fail not_svg() }
+                if in_sheet { fail decode_error("the SVG has something else inside a <style>") }
                 if scan.nodes.len() >= MAX_SVG_ELEMENTS || open.len() >= MAX_SVG_DEPTH { fail too_much() }
                 scan.take_element(token, buf, if open.is_empty() { 1 } else { scan.nodes[open[open.len() - 1].0].paint })?
                 if token.kind is .StartTag {
                     open.push((scan.nodes.len() - 1, token.name_start, token.name_end))
-                    if token.named(buf, "style") { styles += 1 }
+                    if token.named(buf, "style") { in_sheet = true }
                 }
             }
             .EndTag => {
                 let (node, from, to) = open.pop() ?? fail not_svg()
                 if !std.bytes.eq(buf[from..to], token.qualified(buf)) { fail not_svg() }
-                if token.named(buf, "style") { styles -= 1 }
+                if in_sheet { scan.take_style_sheet(sheet.view_of())?; sheet.clear(); in_sheet = false }
                 scan.nodes[node].last = scan.nodes.len()
             }
             .Text => {
@@ -159,11 +162,11 @@ priv fn scan_svg(bytes: [u8]) -> SvgScan fails { PictureError } {
                     let from = if token.start == 0 { after_mark(text) } else { 0 }
                     if !text[from..].all(|b| is_space(b)) { fail not_svg() }
                 } else { check_entities(text)? }
-                if styles > 0 { scan.take_style_sheet(xml.decode(text))? }
+                if in_sheet { sheet.push_str(xml.decode(text)) }
             }
             .Cdata => {
                 if open.is_empty() { fail not_svg() }
-                if styles > 0 { scan.take_style_sheet(token.content(buf))? }
+                if in_sheet { sheet.push_bytes(token.content(buf)) }
             }
             .Declaration => {
                 let text = token.content(buf)
@@ -180,6 +183,7 @@ priv fn scan_svg(bytes: [u8]) -> SvgScan fails { PictureError } {
 }
 
 priv fn SvgScan.take_element(mut s: SvgScan, token: xml.Token, buf: [u8], around: u64) fails { PictureError } {
+    check_name(token.qualified(buf))?
     let name = token.local(buf)
     // XML Events: what lies in there may be a script, or say which one is run.
     if std.bytes.eq(token.prefix(buf), "ev") { fail script() }
@@ -190,7 +194,7 @@ priv fn SvgScan.take_element(mut s: SvgScan, token: xml.Token, buf: [u8], around
     let may_hold_data = false
     match name.len() {
         1 => if std.bytes.eq(name, "g") || std.bytes.eq(name, "a") { draws = 1 }
-        3 => if std.bytes.eq(name, "use") { draws = 1; is_use = true } else if std.bytes.eq(name, "svg") { draws = 1 } else if std.bytes.eq(name, "set") { s.lacks("animation") }
+        3 => if std.bytes.eq(name, "use") { draws = 1; is_use = true } else if std.bytes.eq(name, "svg") { draws = 1 }
         4 => if std.bytes.eq(name, "path") || std.bytes.eq(name, "rect") || std.bytes.eq(name, "line") { draws = 2 } else if std.bytes.eq(name, "text") || std.bytes.eq(name, "mask") { s.lacks(std.text.from_utf8_slice(name) ?? "") }
         5 => if std.bytes.eq(name, "image") { may_hold_data = true; s.lacks("image") }
         6 => if starts_with_any_case(name, 0, "script") { fail script() } else if std.bytes.eq(name, "symbol") { draws = 1 } else if std.bytes.eq(name, "circle") { draws = 2 } else if std.bytes.eq(name, "filter") || std.bytes.eq(name, "marker") || std.bytes.eq(name, "switch") { s.lacks(std.text.from_utf8_slice(name) ?? "") }
@@ -200,7 +204,8 @@ priv fn SvgScan.take_element(mut s: SvgScan, token: xml.Token, buf: [u8], around
         14 => if std.bytes.eq(name, "radialGradient") { s.lacks("radialGradient") }
         _ => {}
     }
-    if starts_with_any_case(name, 0, "animate") { s.lacks("animation") }
+    let is_animation = std.bytes.eq(name, "set") || starts_with_any_case(name, 0, "animate")
+    if is_animation { s.lacks("animation") }
 
     let shows: Option<str> = .None
     let edges: u64 = if draws == 2 { 16 } else { 0 }
@@ -208,12 +213,12 @@ priv fn SvgScan.take_element(mut s: SvgScan, token: xml.Token, buf: [u8], around
     let has_id = false
     let attrs = token.attrs(buf)
     while attrs.next(buf) is .Some(a) {
+        check_name(a.qualified(buf))?
         let raw = a.raw_value(buf)
         check_entities(raw)?
         let key = a.local(buf)
         let prefix = a.prefix(buf)
-        // Names of namespaces look like addresses, and are none.
-        if std.bytes.eq(prefix, "xmlns") || std.bytes.eq(key, "xmlns") { continue }
+        // No prefix is an exception: `svg` takes `xmlns:id` for an `id`.
         if key.len() > 2 && starts_with_any_case(key, 0, "on") || std.bytes.eq(prefix, "ev") { fail script() }
         // As `svg` chooses between two, by the name with its prefix and the text as it stands in the file.
         if is_use && !is_plain && (std.bytes.eq(a.qualified(buf), "href") || std.bytes.eq(a.qualified(buf), "xlink:href")) {
@@ -234,7 +239,7 @@ priv fn SvgScan.take_element(mut s: SvgScan, token: xml.Token, buf: [u8], around
             let id = std.text.from_utf8_slice(raw) ?? fail not_svg()
             if !id.is_empty() && !s.ids.contains(id) { s.ids.insert(id.clone(), me) }
         }
-        check_urls(value)?
+        if is_animation { check_css(value)? } else { check_urls(value)? }
         if draws == 2 && (std.bytes.eq(key, "d") || std.bytes.eq(key, "points")) {
             let all = svg.Span { start: 0, end: value.len() }
             s.path.clear()
@@ -242,10 +247,19 @@ priv fn SvgScan.take_element(mut s: SvgScan, token: xml.Token, buf: [u8], around
             for step in s.path.cmds { edges += if step is .Cubic { .. } { 2 } else { 1 } }
             continue
         }
-        if std.bytes.eq(key, "style") { s.take_style(raw, value, mut paint)? } else { s.take_property(key, value, mut paint) }
+        if std.bytes.eq(key, "style") { s.take_style(raw, value, mut paint)?; continue }
+        s.take_property(key, value, mut paint)
+        // `svg` doesn't decode these.
+        if raw.any(|b| b == '&') { s.take_property(key, std.text.from_utf8_slice(raw) ?? fail not_svg(), mut paint) }
     }
     if shows is .Some(target) { s.uses.push((me, target)) }
     s.nodes.push(SvgNode { last: me + 1, paint, own: SvgCost { draws: draws * paint, edges, read: token.end - token.start } })
+}
+
+/// Of a name with two colons `svg` takes what is after the first one, and `xml` what is after the last. XML has none.
+priv fn check_name(name: [u8]) fails { PictureError } {
+    let colon = std.bytes.find_byte(name, 0, name.len(), ':')
+    if colon < name.len() && std.bytes.find_byte(name, colon + 1, name.len(), ':') < name.len() { fail not_svg() }
 }
 
 /// What a `<use>` with this address shows.
@@ -261,20 +275,49 @@ priv fn local_target(raw: [u8]) -> Option<str> fails { PictureError } {
 /// An animation could set an address or a script that isn't in the file as such.
 priv fn check_animated(attribute: str) fails { PictureError } {
     let colon = std.bytes.find_byte(attribute, 0, attribute.len(), ':')
-    let name = attribute[if colon < attribute.len() { colon + 1 } else { 0 }..].trim()
-    if starts_with_any_case(name, 0, "on") { fail script() }
-    for one in ["href", "src"] { if name.len() == one.len() && starts_with_any_case(name, 0, one) { fail outside() } }
+    let name = attribute[if colon < attribute.len() { colon + 1 } else { 0 }..].trim().lower()
+    if name.starts_with("on") || name == "srcdoc" { fail script() }
+    if ["href", "src", "base", "style"].any(|one| name == one) { fail outside() }
 }
 
-/// The doctypes of SVG and XHTML name a file of the W3C, which nobody reads. Another file is none of theirs.
+/// The doctypes of SVG, which programs still write: a name, and the address of a file at the W3C that nobody reads.
+const SVG_DOCTYPES: [(str, str); 5] = [
+    ("-//W3C//DTD SVG 1.0//EN", "http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd"),
+    ("-//W3C//DTD SVG 20010904//EN", "http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd"),
+    ("-//W3C//DTD SVG 1.1//EN", "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"),
+    ("-//W3C//DTD SVG 1.1 Basic//EN", "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11-basic.dtd"),
+    ("-//W3C//DTD SVG 1.1 Tiny//EN", "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11-tiny.dtd"),
+]
+
+/// `text` is all between `<!` and `>`. Only `<!DOCTYPE svg>` and those above are known: any other may name any file.
 priv fn check_doctype(text: [u8]) fails { PictureError } {
-    let i: u64 = 0
-    while i < text.len() {
-        if text[i] != '"' && text[i] != '\'' { i += 1; continue }
-        let end = std.bytes.find_byte(text, i + 1, text.len(), text[i])
-        if !["-//W3C//", "http://www.w3.org/", "https://www.w3.org/"].any(|one| starts_with_any_case(text, i + 1, one)) { fail outside() }
-        i = end + 1
-    }
+    let (_, name_at) = next_word(text, 0)
+    let (name, public_at) = next_word(text, name_at)
+    if !std.bytes.eq(name, "svg") { fail outside() }
+    let (public, from) = next_word(text, public_at)
+    if public.is_empty() { return }
+    let (id, address_at) = next_quoted(text, from)
+    let (address, end) = next_quoted(text, address_at)
+    if !std.bytes.eq(public, "PUBLIC") || !text[end..].all(|b| is_space(b)) { fail outside() }
+    if !SVG_DOCTYPES.any(|one| std.bytes.eq(id, one.0) && std.bytes.eq(address, one.1)) { fail outside() }
+}
+
+/// The next word from `at` on, and where it ends. An empty one at the end.
+priv fn next_word(text: [u8], at: u64) -> ([u8], u64) {
+    let from = at
+    while from < text.len() && is_space(text[from]) { from += 1 }
+    let end = from
+    while end < text.len() && !is_space(text[end]) { end += 1 }
+    (text[from..end], end)
+}
+
+/// The same for what is in quotes. An empty one where there are none.
+priv fn next_quoted(text: [u8], at: u64) -> ([u8], u64) {
+    let from = at
+    while from < text.len() && is_space(text[from]) { from += 1 }
+    if from == text.len() || text[from] != '"' && text[from] != '\'' { return (text[from..from], from) }
+    let end = std.bytes.find_byte(text, from + 1, text.len(), text[from])
+    (text[from + 1..end], std.num.min(end + 1, text.len()))
 }
 
 /// The CSS of a `<style>`. None of it is used.
@@ -288,7 +331,7 @@ priv fn SvgScan.take_style_sheet(mut s: SvgScan, css: [u8]) fails { PictureError
 priv fn SvgScan.take_style(mut s: SvgScan, raw: [u8], meant: str, mut paint: u64) fails { PictureError } {
     check_css(meant)?
     s.take_declarations(css_without_comments(raw), mut paint)?
-    if raw.any(|b| b == '&' || b == '\\') { s.take_declarations(css_without_comments(css_unescaped(meant)), mut paint)? }
+    if raw.any(|b| b == '&' || b == '\\') { s.take_declarations(css_unescaped(css_without_comments(meant)), mut paint)? }
 }
 
 priv fn SvgScan.take_declarations(mut s: SvgScan, css: Vec<u8>, mut paint: u64) fails { PictureError } {

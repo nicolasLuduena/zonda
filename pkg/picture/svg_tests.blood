@@ -28,6 +28,13 @@ test "an SVG is as large as it says, or as its viewBox" {
 
 test "what other programs write around a picture is accepted" {
     let doctype = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">"
+    for (public, system) in [
+        ("SVG 1.0", "TR/2001/REC-SVG-20010904/DTD/svg10.dtd"), ("SVG 20010904", "TR/2001/REC-SVG-20010904/DTD/svg10.dtd"), ("SVG 1.1", "Graphics/SVG/1.1/DTD/svg11.dtd"),
+        ("SVG 1.1 Basic", "Graphics/SVG/1.1/DTD/svg11-basic.dtd"), ("SVG 1.1 Tiny", "Graphics/SVG/1.1/DTD/svg11-tiny.dtd"),
+    ] { assert told("<!DOCTYPE svg  PUBLIC '-//W3C//DTD $public//EN'\n  \"http://www.w3.org/$system\" >$HEAD</svg>") == "20x10 []" }
+    assert told("<!DOCTYPE svg>$HEAD</svg>") == "20x10 []"
+    // Prefixes that programs do use, though attributes have these names too.
+    assert inside("<g xmlns:x=\"http://ns.adobe.com/Extensibility/1.0/\" xmlns:d=\"https://example.com/d\" xmlns:inkscape=\"http://www.inkscape.org/namespaces/inkscape\"/>") == "20x10 []"
     assert told("\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- Generator -->\n$doctype\n$HEAD<title>Tom &amp; &#74;</title><g id=\"a\"><path d=\"M0 0h9v9z\" style=\"stroke-dasharray:none\"/></g><use xlink:href=\"#a\"/></svg>\n") == "20x10 []"
 }
 
@@ -49,16 +56,36 @@ test "an SVG that names something outside itself is refused" {
         "<image href=\"data:image/svg+xml;base64,PHN2Zy8+\"/>", "<feImage xlink:href=\"DATA:image/SVG+xml,x\"/>", "<image href=\"data:image/sv&#9;g+x&#10;ml,x\"/>", "<image href=\"data:text/html,x\"/>", "<image href=\"data:,x\"/>",
         "<rect fill=\"url(data:image/svg+xml;base64,PHN2Zy8+)\"/>", "<style>a{fill:url('data:image/svg+xml,x')}</style>",
         "<set attributeName=\"href\" to=\"javascript:alert(1)\"/>", "<animate attributeName=\" xlink:href \" values=\"#a;file:///b\"/>",
+        "<set attributeName=\"xml:base\" to=\"file:///\"/>", "<set attributeName=\"style\" to=\"fill:red\"/>", "<animate attributeName=\"mask\" values=\"none;image-set('//x/a' 1x)\"/>", "<animateTransform attributeName=\"fill\" from=\"src('//x/a')\"/>",
     ] { assert inside(body) == "failed to decode image: the SVG refers to something outside itself" }
-    for before in ["<?xml-stylesheet href=\"a.css\"?>", "<!DOCTYPE svg SYSTEM \"file:///etc/passwd\">", "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" 'file:///etc/passwd'>", "<!DOCTYPE svg SYSTEM \"http://www.w3.org.example.com/a.dtd\">"] {
+    for before in ["<?xml-stylesheet href=\"a.css\"?>", "<!DOCTYPE svg SYSTEM \"file:///etc/passwd\">", "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" 'file:///etc/passwd'>", "<!DOCTYPE svg SYSTEM \"http://www.w3.org.example.com/a.dtd\">",
+        "<!DOCTYPE svg SYSTEM \"-//W3C//../../../../etc/passwd\">", "<!DOCTYPE svg SYSTEM \"http://www.w3.org/a.dtd\">", "<!DOCTYPE svg SYSTEM \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">", "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\">",
+        "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/../../a.dtd\">", "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.0//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">",
+        "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\" \"file:///a\">", "<!DOCTYPE svg file:///etc/passwd>"] {
         assert told("$before$HEAD</svg>") == "failed to decode image: the SVG refers to something outside itself"
+    }
+    let split: Vec<str> = []
+    for css in ["@imp|ort '//x/a.css';", "a{fill:u|rl(//x/a)}", "a{background:image-|set('//x/a' 1x)}", "a{background:s|rc('//x/a')}", "a{fill:url(data:image/s|vg+xml,x)}"] {
+        for between in ["<!-- -->", "<?a b?>", "<![CDATA[]]>"] { split.push(std.text.replace(css, "|", between)) }
+        split.push("<![CDATA[${std.text.replace(css, "|", "]]><![CDATA[")}]]>")
+        split.push("${std.text.replace(css, "|", "<![CDATA[")}]]>")
+    }
+    for css in split { assert inside("<style>$css</style>") == "failed to decode image: the SVG refers to something outside itself" }
+    // Two sheets aren't put together.
+    assert inside("<style>@imp</style><style>ort 'a.css';</style>") == "20x10 [<style>]"
+    assert inside("<style>@imp<g>x</g>ort 'a.css';</style>") == "failed to decode image: the SVG has something else inside a <style>"
+    // A line end of two bytes ends an escape as one of one byte does.
+    for end in ["\r\n", "\r", "\n", "&#13;&#10;", "&#13;", "&#xA;"] {
+        for css in ["@\\69|mport '//x/a.css'", "a{fill:\\75|rl(//x/a)}", "a{fill:url(\\|//x/a)}", "a{background:s\\72|c('//x/a')}"] { assert inside("<style>${std.text.replace(css, "|", end)}</style>") == "failed to decode image: the SVG refers to something outside itself" }
+        assert inside("<rect style=\"fill:\\75${end}rl(//x/a)\"/>") == "failed to decode image: the SVG refers to something outside itself"
+        assert inside("<rect style=\"f\\69${end}lter:url(#f)\"/>") == "20x10 [filter]"
     }
     // A picture or a font in the file itself is nothing outside of it.
     assert inside("<image href=\"data:image/png;base64,AAAA\"/><style>@font-face{src:url(data:font/woff2;base64,AAAA)}</style>") == "20x10 [image, <style>]"
 }
 
 test "an SVG with scripts or entities of its own is refused" {
-    for body in ["<script>alert(1)</script>", "<script href=\"#a\"/>", "<g onload=\"a()\"/>", "<svg:script/>", "<g onClick=\"a()\"/>", "<g x:onload=\"a()\"/>", "<g ev:event=\"load\"/>", "<ev:listener/>", "<set attributeName=\"onload\" to=\"a()\"/>", "<iframe srcdoc=\"x\"/>"] { assert inside(body) == "failed to decode image: the SVG holds a script" }
+    for body in ["<script>alert(1)</script>", "<script href=\"#a\"/>", "<g onload=\"a()\"/>", "<svg:script/>", "<g onClick=\"a()\"/>", "<g x:onload=\"a()\"/>", "<g ev:event=\"load\"/>", "<ev:listener/>", "<set attributeName=\"onload\" to=\"a()\"/>", "<iframe srcdoc=\"x\"/>", "<set attributeName=\"srcdoc\" to=\"x\"/>", "<g xmlns:onload=\"a()\"/>"] { assert inside(body) == "failed to decode image: the SVG holds a script" }
     for declared in ["<!ENTITY x SYSTEM \"file:///etc/passwd\">", "<!ENTITY a \"aaaa\"><!ENTITY b \"&a;&a;&a;\">", "<!ELEMENT svg ANY>"] {
         assert told("<!DOCTYPE svg [$declared]>$HEAD<text>&x;</text></svg>") == "failed to decode image: the SVG declares entities of its own"
     }
@@ -173,6 +200,82 @@ test "a use is followed to what svg draws for it, however it is written" {
     assert inside("<g id=\"a\"><use href=\"&#35;a\"/></g>") == "20x10 []"
 }
 
+test "an attribute counts whatever is in front of its name" {
+    let much = "failed to decode image: the SVG has too much to draw"
+    let itself = "failed to decode image: the SVG shows itself inside itself"
+    for before in ["", "x:", "xml:", "xmlns:", "xlink:"] {
+        let id = "${before}id"
+        assert inside("<g $id=\"a\"><use href=\"#a\"/></g>") == itself
+        let chain = "<rect $id=\"u0\"/>"
+        for i in 1..18 { chain = "$chain<use $id=\"u$i\" href=\"#u${i - 1}\"/>" }
+        assert inside(chain) == much
+        let wide = "<g $id=\"g0\"><rect width=\"1\" height=\"1\"/></g>"
+        for i in 1..9 { wide = "$wide<g $id=\"g$i\">${repeated("<use href=\"#g${i - 1}\"/>", 4)}</g>" }
+        assert inside(wide) == much
+        for (element, attr) in [("rect", "fill=\"url(#g)\""), ("rect", "stroke=\"url(#g)\""), ("rect", "style=\"fill:url(#g)\""), ("g", "opacity=\".5\""), ("rect", "stroke=\"red\""), ("path", "d=\"M0 0h1h2h3h4\""), ("polygon", "points=\"0 0 1 1 2 2 3 4\"")] {
+            let plain = (inspect_svg("<svg><$element $attr/></svg>")?).cost
+            let named = (inspect_svg("<svg><$element $before$attr/></svg>")?).cost
+            assert plain.draws == named.draws && plain.edges == named.edges
+        }
+        assert inside("<rect ${before}filter=\"url(#f)\"/>") == "20x10 [filter]"
+    }
+    // `xml` looks for the last colon and `svg` for the first: here the one would see an `a` that the other doesn't.
+    for body in ["<g x:y:id=\"a\"/><g id=\"a\"><use href=\"#a\"/></g>", "<x:y:g/>", "<g xmlns:x:y=\"\"/>"] { assert inside(body) == "failed to decode image: not a complete SVG" }
+}
+
+priv struct Dice { state: u64 = 146 }
+
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = (d.state * 1_103_515_245 + 12_345) % 2_147_483_648
+    d.state / 65_536 % n
+}
+
+priv fn Dice.pick(mut d: Dice, from: [str]) -> str { from[d.below(from.len())].clone() }
+
+/// A name with some prefix, or with none.
+priv fn Dice.named(mut d: Dice, name: str) -> str { if d.below(60) == 0 { "x:y:$name" } else { "${d.pick(["", "", "", "", "x:", "xmlns:", "xlink:"])}$name" } }
+
+/// One attribute, or two that differ in the prefix.
+priv fn Dice.attribute(mut d: Dice, name: str, values: [str], before: str) -> str {
+    let one = "${d.named(name)}=\"$before${d.pick(values)}\""
+    if d.below(3) > 0 { one } else { "$one ${d.named(name)}=\"$before${d.pick(values)}\"" }
+}
+
+test "svg never draws more of a picture than was counted" {
+    let d = Dice {}
+    let ids = ["a", "b", "c", "d", "e", "f", "&#97;", ""]
+    let (accepted, busy) = (0u64, 0u64)
+    for _ in 0u64..20_000 {
+        let doc = HEAD.clone()
+        let open: Vec<str> = []
+        for _ in 0..4 + d.below(16) {
+            match d.below(7) {
+                0 | 1 => {
+                    let tag = d.named(d.pick(["g", "g", "symbol", "defs", "svg", "a"]))
+                    doc = "$doc<$tag ${d.attribute("id", ids, "")}>"
+                    open.push(tag)
+                }
+                2 => if (try open.pop()) is .Ok(tag) { doc = "$doc</$tag>" }
+                3 => doc = "$doc<rect ${d.attribute("id", ids, "")} ${d.named("width")}=\"9\" height=\"9\" stroke=\"red\"/>"
+                _ => doc = "$doc<${d.named("use")} ${d.attribute("id", ids, "")} ${d.attribute("href", ids, "#")}/>"
+            }
+        }
+        while (try open.pop()) is .Ok(tag) { doc = "$doc</$tag>" }
+        doc = "$doc</svg>"
+        let .Ok(info) = try inspect_svg(doc) else { continue }
+        let canvas = svg.canvas_try_new(20, 10)?
+        let ctx = svg.svg_context_new()
+        svg.render_svg_into(doc, svg.probe_svg_viewport(doc, 20, 10)?, 0, false, mut canvas, mut ctx)
+        let drawn = ctx.stats.fills + ctx.stats.strokes
+        // Each shape has 16 edges, 4 times as many with a line around it, and is filled and stroked. Says which one it is.
+        if drawn > info.cost.edges / 64 * 2 { assert doc == "" }
+        accepted += 1
+        if drawn >= 4 { busy += 1 }
+    }
+    // Enough of them are fine, and show something.
+    assert accepted >= 1_500 && busy >= 400
+}
+
 test "comments and escapes in a style hide nothing" {
     let much = "failed to decode image: the SVG has too much to draw"
     // 6,000 shapes that are drawn 12 times as slowly are fine, 12,000 aren't.
@@ -186,6 +289,8 @@ test "comments and escapes in a style hide nothing" {
     assert inside("<rect style=\"/*;*/filter/**/: /**/url(#f);/**/clip-path:url(#c);/**/mask:url(#m);/**/stroke-dasharray:2 1;/**/mix-blend-mode:screen;/**/fill:/**/hsl(1,2%,3%)\"/>")
         == "20x10 [filter, clipPath, mask, stroke-dasharray, mix-blend-mode, hsl()]"
     assert inside("<rect style=\"f\\69lter: url(#f)\"/>") == "20x10 [filter]"
+    // An escaped `*/` ends no comment.
+    assert inside("<rect style=\"/* \\2a/ */ f\\69lter: url(#f)\"/>") == "20x10 [filter]"
     assert inside("<rect style=\"filter: none !important; mask: /* no */ none; /* clip-path: url(#c); */\"/>") == "20x10 []"
     // A line has more edges than a shape, however it is written.
     assert (inspect_svg("<svg><rect style=\"/**/stroke:red\"/></svg>")?).cost.edges == (inspect_svg("<svg><rect stroke=\"red\"/></svg>")?).cost.edges
