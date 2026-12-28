@@ -172,17 +172,45 @@ fn Session.restoring(s: Session, id: str) -> (zonda.proto.Transaction, str, str)
     (tx, plan.restored_updated_at, plan.loaded.metadata.label)
 }
 
-/// Goes back to snapshot `id` as one more edit, which can be undone. What was there is kept first, and when
-/// that can't be done the project stays as it is.
-pub fn Session.restore(mut s: Session, id: str) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
-    let (tx, at, label) = s.restoring(id)?
-    s.keep_before_restore(label)?
-    try { s.store.commit(tx, at)? } catch { e => fail EditError.Engine(move e) }
+/// Works a change out, makes sure that it takes nothing back that its agent has not seen, and only then writes it.
+/// Before the project goes back to a snapshot, what was there is kept, and when that can't be done it stays as it is.
+fn Session.changed(mut s: Session, work: ChangeWork, mut watch: Option<Watch>) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let back: Option<str> = .None
+    let staged = match work {
+        .Commit { tx } => {
+            let done = try s.store.stage_commit(tx, zonda.secrets.now_rfc3339())
+            match move done {
+                .Ok(change) => move change,
+                .Err(e) => {
+                    let because = EditError.Engine(move e)
+                    if std.mem.replace(mut watch, .None) is .Some(w) {
+                        because = w.explain(s, tx, because)
+                        watch = .Some(move w)
+                    }
+                    fail because
+                }
+            }
+        }
+        .Undo => try { s.store.stage_undo()? } catch { e => fail EditError.Engine(move e) },
+        .Redo => try { s.store.stage_redo()? } catch { e => fail EditError.Engine(move e) },
+        .Restore { id } => {
+            let (tx, at, label) = s.restoring(id)?
+            back = .Some(label)
+            try { s.store.stage_commit(tx, at)? } catch { e => fail EditError.Engine(move e) }
+        }
+    }
+    if std.mem.replace(mut watch, .None) is .Some(w) {
+        let checked = try w.check(s, staged, !(work is .Commit { .. }))
+        watch = .Some(move w)
+        checked?
+    }
+    if back is .Some(label) { s.keep_before_restore(label)? }
+    try { s.store.accept(move staged)? } catch { e => fail EditError.Engine(move e) }
 }
 
-/// An agent's turn in a chat, and the snapshot taken before it.
+/// An agent's turn in a chat, the snapshot taken before it, and how many revisions the turn made itself.
 @derive(Eq, Show)
-struct AgentTurn { thread: str, id: str, before: str }
+struct AgentTurn { thread: str, id: str, before: str, own: u64 }
 
 /// Keeps the state an agent's turn left behind, when the turn changed something, and says what it
 /// changed (`capture_post_turn_snapshot`). A turn whose snapshot fails is still a finished turn,
@@ -203,6 +231,7 @@ fn Session.after_turn(
         post_snapshot_id: taken.snapshot_id,
         pre_revision: old.metadata.revision,
         post_revision: taken.revision,
+        with_others: if taken.revision - old.metadata.revision > turn.own { .Some(true) } else { .None },
     }
     let text = try { s.store.project().to_json_pretty()? } catch { e => fail EditError.Doc(e) }
     try {

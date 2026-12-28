@@ -1,0 +1,405 @@
+/// Who changed what in a project, and what of it each agent has seen.
+///
+/// Nobody locks anything. `zondad` notes when each thing (`edit/objects.blood`) last changed and by whose agent, and
+/// how much of that every agent's session has read. An edit of an agent that touches something that others changed since
+/// that session last saw it is refused as a whole, with the thing as it is now. The user is never refused.
+///
+/// There is a [[ChangeLog]] only while an agent has a token for the project. The one job that works on the project
+/// takes it along as a [[Watch]].
+namespace zondad
+
+/// The most things a [[ChangeLog]] knows apart, and the most that a [[Sight]] does. The older half goes when there are
+/// more. An agent may then be shown a thing once that nobody changed, but never overwrites one unseen.
+const MAX_SEEN_THINGS: u64 = 8192
+/// The most things that a refusal shows, and about how many bytes of them.
+const MAX_CONFLICTS_SHOWN: u64 = 32
+const MAX_CONFLICT_BYTES: u64 = 65536
+
+/// `by` is the room whose agent made the change, or 0 for the user and everyone else.
+@derive(Copy)
+struct ChangeAt { at: u64, by: u64, beside: bool }
+
+struct ChangeLog {
+    project: str,
+    /// Goes up with every change.
+    clock: u64 = 0,
+    last: Map<str, ChangeAt> = Map.new(),
+    /// Any thing that is not in `last` may have changed up to here.
+    forgotten: u64 = 0,
+    /// The project's files after the last change that is noted.
+    files: Option<Hashes> = .None,
+    /// A job has the log. This one is only here for its clock.
+    away: bool = false,
+}
+
+/// What the session of one agent has seen, in times of the log's clock.
+struct Sight {
+    /// It knows everything up to here, but for what the Copy Docs say.
+    since: u64,
+    docs_since: u64,
+    /// The things it has seen later than that.
+    seen: Map<str, u64> = Map.new(),
+}
+
+/// A project as a job found it.
+struct ProjectState { project: zonda.doc.Project, docs: Map<str, str>, revision: u64 }
+
+/// What a job on a project needs to keep its log.
+struct Watch {
+    log: ChangeLog,
+    /// The room whose agent the job is for, or 0.
+    room: u64,
+    /// That agent's token as in its [[Seat]], and what it has seen.
+    digest: Option<[u8; 32]> = .None,
+    sight: Option<Sight> = .None,
+    /// Whether an edit is refused that touches what the agent has not seen.
+    refuses: bool = false,
+    before: Option<ProjectState> = .None,
+}
+
+fn state_of(s: Session) -> ProjectState { ProjectState { project: s.store.project().clone(), docs: s.store.copy_docs().clone(), revision: s.store.revision() } }
+
+// ---- In `Chats` ----
+
+/// Starts a log for `project` if there is none, and answers its time.
+fn Chats.log_for(mut c: Chats, project: str) -> u64 {
+    for log in c.logs { if log.project == project { return log.clock } }
+    c.logs.push(ChangeLog { project: project.clone() })
+    0
+}
+
+/// Lets go of the logs of projects where no agent is left.
+fn Chats.prune_logs(mut c: Chats) {
+    let used = [s.project.clone() for s in c.seats]
+    c.logs.retain(|log| log.away || used.contains(log.project))
+}
+
+/// Takes the log of `project` for a job of the agent in `room`, or of nobody's with 0. `None` when no agent is there.
+fn Chats.take_watch(mut c: Chats, project: str, room: u64, refuses: bool) -> Option<Watch> {
+    for i in 0..c.logs.len() {
+        if c.logs[i].project != project || c.logs[i].away { continue }
+        let log = std.mem.replace(mut c.logs[i], ChangeLog { project: project.clone(), clock: c.logs[i].clock, away: true })
+        let watch = Watch { log: move log, room, refuses: refuses && room != 0 }
+        for k in 0..c.seats.len() {
+            if room == 0 || c.seats[k].room != room { continue }
+            watch.digest = .Some(c.seats[k].digest)
+            watch.sight = .Some(std.mem.replace(mut c.seats[k].sight, Sight { since: 0, docs_since: 0 }))
+        }
+        return .Some(move watch)
+    }
+    .None
+}
+
+/// Puts back what [[Chats.take_watch]] took.
+fn Chats.keep_watch(mut c: Chats, move watch: Watch) {
+    let Watch { log, digest, sight, .. } = move watch
+    for i in 0..c.logs.len() { if c.logs[i].project == log.project { c.logs[i] = move log; break } }
+    if digest is .Some(d) && sight is .Some(seen) {
+        for k in 0..c.seats.len() { if std.crypto.ct_eq(d, c.seats[k].digest) { c.seats[k].sight = seen; break } }
+    }
+    c.prune_logs()
+}
+
+/// Notes that a job changed `project` which had begun before any agent was there.
+fn Chats.missed(mut c: Chats, project: str) {
+    for i in 0..c.logs.len() { if c.logs[i].project == project { c.logs[i].forget() } }
+}
+
+// ---- The log ----
+
+/// Anything may have changed.
+fn ChangeLog.forget(mut log: ChangeLog) {
+    log.clock += 1
+    log.forgotten = log.clock
+    log.last = Map.new()
+}
+
+/// Notes what a change touched. It counts as `by`'s own only where that agent had seen what was there before.
+fn Watch.record(mut w: Watch, touches: Vec<Touch>, by: u64) {
+    if touches.is_empty() { return }
+    let own = [by != 0 && (t.kind is .Added || !w.is_stale(t.key)) for t in touches]
+    w.log.clock += 1
+    for i in 0..touches.len() {
+        if touches[i].kind is .Shifted { continue }
+        let was = if w.log.last.get_view(touches[i].key) is .Some(old) { old.beside } else { false }
+        w.log.last.insert(touches[i].key.clone(), ChangeAt { at: w.log.clock, by: if own[i] { by } else { 0 }, beside: was || touches[i].beside })
+    }
+    if w.log.last.len() <= MAX_SEEN_THINGS { return }
+    let cut = middle([change.at for change in w.log.last.values()])
+    w.log.last = later_changes(w.log.last, cut)
+    w.log.forgotten = std.num.max(w.log.forgotten, cut)
+}
+
+/// The time that half of `times` are not later than.
+priv fn middle(times: Vec<u64>) -> u64 {
+    let sorted = times.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+priv fn later_changes(all: Map<str, ChangeAt>, cut: u64) -> Map<str, ChangeAt> {
+    let kept: Map<str, ChangeAt> = Map.new()
+    for key in all.keys_view() { if all.lookup(key) is .Some(change) && change.at > cut { kept.insert(key.clone(), change) } }
+    kept
+}
+
+/// Whether somebody else changed the thing since the agent last saw it.
+fn Watch.is_stale(w: Watch, key: str) -> bool {
+    if w.room == 0 { return false }
+    let floor: u64 = 0
+    if w.sight is .Some(sight) {
+        floor = if is_copy_doc(key) { sight.docs_since } else { sight.since }
+        if sight.seen.lookup(key) is .Some(at) && at > floor { floor = at }
+    }
+    match w.log.last.lookup(key) {
+        .Some(change) => change.at > floor && change.by != w.room,
+        .None => w.log.forgotten > floor,
+    }
+}
+
+priv fn is_copy_doc(key: str) -> bool { key.starts_with("[\"copy_doc\",") }
+
+// ---- What an agent reads ----
+
+/// Notes that the agent has the thing as it is now.
+fn Watch.saw(mut w: Watch, key: str) {
+    let now = w.log.clock
+    let .Some(sight) = std.mem.replace(mut w.sight, .None) else { return }
+    sight.seen.insert(key.clone(), now)
+    if sight.seen.len() > MAX_SEEN_THINGS {
+        let times: Vec<u64> = []
+        for one in sight.seen.keys_view() { times.push(sight.seen.lookup(one) ?? 0) }
+        let cut = middle(times)
+        let kept: Map<str, u64> = Map.new()
+        for one in sight.seen.keys_view() { if sight.seen.lookup(one) is .Some(at) && at > cut { kept.insert(one.clone(), at) } }
+        sight.seen = kept
+    }
+    w.sight = .Some(sight)
+}
+
+/// Notes that the agent has read everything but what the Copy Docs say, or just that.
+priv fn Watch.saw_all(mut w: Watch, copy_docs: bool) {
+    let now = w.log.clock
+    let .Some(sight) = std.mem.replace(mut w.sight, .None) else { return }
+    if copy_docs { sight.docs_since = now } else { sight.since = now }
+    let kept: Map<str, u64> = Map.new()
+    for key in sight.seen.keys_view() { if is_copy_doc(key) != copy_docs { kept.insert(key.clone(), sight.seen.lookup(key) ?? 0) } }
+    sight.seen = kept
+    w.sight = .Some(sight)
+}
+
+/// Notes what the answer to a tool that reads the project shows of it. A picture shows no values, so it doesn't count.
+fn Watch.saw_answer(mut w: Watch, work: ToolWork, project: zonda.doc.Project) {
+    if w.sight is .None { return }
+    match work {
+        .Inspect_project { view: .Full } => w.saw_all(false),
+        .Inspect_project { view: .Sections { names } } => {
+            // What is kept beside a thing is only there when these are.
+            let whole = names.contains("ext") && names.contains("variable_bindings")
+            for key in w.log.last.keys_view().to_vec() {
+                let parts = key_parts(key)
+                if parts.is_empty() { continue }
+                let kind = parts[0].clone()
+                let beside = if w.log.last.lookup(key) is .Some(change) { change.beside } else { true }
+                if kind == "project" || (names.contains(section_with(kind)) && (whole || !beside || kind == "ext")) { w.saw(key) }
+            }
+        }
+        .Inspect_deliverable { deliverable } => {
+            let .Some(it) = project.deliverables.get_view(deliverable) else { return }
+            for key in w.log.last.keys_view().to_vec() {
+                let parts = key_parts(key)
+                if parts.len() < 2 { continue }
+                if w.log.last.lookup(key) is .Some(change) && change.beside { continue }
+                let shown = match section_with(parts[0]) { "deliverables" => parts[1] == deliverable, "compositions" => parts[1] == it.composition_id, _ => false }
+                if shown { w.saw(key) }
+            }
+        }
+        .Inspect_copy_docs { path: .Some(path) } => if (try zonda.doc.validate_copy_doc_path(path)) is .Ok(name) { w.saw(thing_key(["copy_doc", name])) },
+        .Inspect_copy_docs { path: .None } => w.saw_all(true),
+        _ => (),
+    }
+}
+
+/// The part of the document ([[PROJECT_SECTIONS]]) that things of this kind are in.
+priv fn section_with(kind: str) -> str {
+    match kind {
+        "composition" | "page" | "page_order" | "layer" | "layer_order" | "track" | "track_order" | "clip" => "compositions",
+        "audio_track" | "audio_track_order" | "audio_clip" => "audio_tracks",
+        "timed_shape" | "timed_shape_order" => "timed_shapes",
+        "timed_text" | "timed_text_order" => "timed_texts",
+        "variable" => "variables",
+        "deliverable" | "copy_doc_attachment" => "deliverables",
+        "media" => "media",
+        "transcript" => "transcripts",
+        "ext" => "ext",
+        _ => "",
+    }
+}
+
+// ---- Edits ----
+
+/// Refuses a staged change of an agent that touches what the agent has not seen. `goes_back` is for undo, redo and
+/// going back to a snapshot, which also bring things back.
+fn Watch.check(mut w: Watch, s: Session, staged: zonda.engine.StagedChange, goes_back: bool) fails { EditError } {
+    if !w.refuses { return }
+    let (project, docs) = (s.store.project(), s.store.copy_docs())
+    let (next, next_docs) = (staged.project(), staged.copy_docs())
+    let touches = touched(things_beside(project, docs, next, next_docs), things_beside(next, next_docs, project, docs))
+    let stale: Vec<str> = []
+    for t in touches {
+        let checked = match t.kind { .Added => goes_back, .Listed => false, _ => true }
+        if checked && w.is_stale(t.key) { stale.push(t.key.clone()) }
+    }
+    if !stale.is_empty() { fail w.conflict(s, stale, goes_back) }
+}
+
+/// What to say instead of `because` when an edit fails only since others removed or changed what it is about.
+fn Watch.explain(mut w: Watch, s: Session, tx: zonda.proto.Transaction, because: EditError) -> EditError {
+    if !w.refuses { return because.clone() }
+    let things = all_things(s.store.project(), s.store.copy_docs())
+    let stale: Vec<str> = []
+    for command in tx.commands {
+        let (targets, around) = aims(command)
+        for key in targets { if (things.all.contains(key) || w.log.last.contains(key)) && w.is_stale(key) && !stale.contains(key) { stale.push(key.clone()) } }
+        for key in around { if !things.all.contains(key) && w.log.last.contains(key) && w.is_stale(key) && !stale.contains(key) { stale.push(key.clone()) } }
+    }
+    if stale.is_empty() { because.clone() } else { w.conflict(s, stale, false) }
+}
+
+/// The things that a command names: what it edits, and what that is in.
+priv fn aims(command: zonda.proto.Command) -> (Vec<str>, Vec<str>) {
+    let w = std.json.Writer.new()
+    let (targets, around): (Vec<str>, Vec<str>) = ([], [])
+    if (try zonda.proto.write_command(command, mut w)) is .Err(_) { return (targets, around) }
+    let .Ok(said) = (try zonda.acp.parse_json_strict(w.finish())) else { return (targets, around) }
+    let inner = json_member(said, "target") ?? std.json.Value.Null
+    for kind in ["layer", "clip", "audio_clip", "timed_shape", "timed_text", "variable", "copy_doc", "copy_doc_attachment"] {
+        if named_in(said, inner, kind) is .Some(key) { targets.push(key) }
+    }
+    // Without anything smaller, the command is about these themselves.
+    for level in 0..2u64 {
+        let whole = targets.is_empty()
+        let kinds: Vec<str> = if level == 0 { ["page", "track", "audio_track", "deliverable"] } else { ["composition"] }
+        for kind in kinds {
+            if named_in(said, inner, kind) is .Some(key) { if whole { targets.push(key) } else { around.push(key) } }
+        }
+    }
+    for kind in ["media", "transcript"] { if named_in(said, inner, kind) is .Some(key) { around.push(key) } }
+    let order = match json_text_in(said, "type") { "reorder_page" => "page_order", "reorder_layer" => "layer_order", "reorder_track" => "track_order", _ => "" }
+    if order != "" && named_in(said, inner, order) is .Some(key) { targets.push(key) }
+    (targets, around)
+}
+
+/// The key of the thing of this kind that a command gives the IDs of, itself or in its `target`.
+priv fn named_in(said: std.json.Value, inner: std.json.Value, kind: str) -> Option<str> {
+    let parts: Vec<str> = [kind.clone()]
+    for name in id_names(kind) {
+        let here = json_text_in(said, name)
+        let id = if here != "" { here } else { json_text_in(inner, name) }
+        if id == "" { return .None }
+        parts.push(id)
+    }
+    .Some(thing_key(parts))
+}
+
+/// What commands call the IDs in the key of a thing of this kind.
+priv fn id_names(kind: str) -> Vec<str> {
+    match kind {
+        "composition" | "page_order" | "track_order" | "audio_track_order" | "timed_shape_order" | "timed_text_order" => ["composition_id"],
+        "page" | "layer_order" => ["composition_id", "page_id"],
+        "layer" => ["composition_id", "page_id", "layer_id"],
+        "track" | "audio_track" => ["composition_id", "track_id"],
+        "clip" | "audio_clip" => ["composition_id", "clip_id"],
+        "timed_shape" => ["composition_id", "shape_id"],
+        "timed_text" => ["composition_id", "text_id"],
+        "variable" => ["variable_id"],
+        "deliverable" => ["deliverable_id"],
+        "copy_doc_attachment" => ["deliverable_id", "copy_doc_id"],
+        "copy_doc" => ["path"],
+        "media" => ["media_id"],
+        "transcript" => ["transcript_id"],
+        "ext" => ["namespace"],
+        _ => [],
+    }
+}
+
+/// The refusal that shows the things as they are now, which the agent has seen with that.
+priv fn Watch.conflict(mut w: Watch, s: Session, keys: Vec<str>, goes_back: bool) -> EditError {
+    let things = all_things(s.store.project(), s.store.copy_docs())
+    let shown: Vec<str> = []
+    let left = false
+    let bytes: u64 = 0
+    for key in keys {
+        if shown.len() >= MAX_CONFLICTS_SHOWN { break }
+        let (name, thing) = (thing_name(key), things.all.get_cloned(key))
+        let text = match thing {
+            .Some(it) => {
+                let also = [("${quoted(one)}:${it.beside.lookup(one) ?? "null"}") for one in zonda.doc.sorted_keys(it.beside)]
+                let more = if also.is_empty() { "" } else { ",\"also\":{${std.text.join(also, ",")}}" }
+                "{${name},\"now\":\"changed\",\"current\":${if it.main == "" { "null" } else { it.main }}${more}}"
+            }
+            .None => "{${name},\"now\":\"removed\",\"current\":null}",
+        }
+        if bytes + text.len() > MAX_CONFLICT_BYTES {
+            left = true
+            shown.push("{${name},\"now\":\"changed\"}")
+            continue
+        }
+        bytes += text.len()
+        shown.push(text)
+        w.saw(key)
+    }
+    let what = if goes_back { "this would take back changes that others made" } else { "someone else changed or removed what it touches" }
+    let next = if goes_back { "Leave their work alone, or call it again if it has to go." } else { "Adjust your edit to `current` and send it again. There is no need to read these first." }
+    let rest = if keys.len() > shown.len() { " ${keys.len() - shown.len()} more are not listed: read them with `inspect_project` (`full`)." } else { "" }
+    let long = if left { " Those without `current` are too long to show: read them with `inspect_project` (`full`) or `inspect_copy_docs`." } else { "" }
+    EditError.Refused { status: 409, message: "edit conflict, nothing was changed: ${what} since you last saw it. ${next}${long}${rest} conflicts: [${std.text.join(shown, ",")}]" }
+}
+
+/// The members of a JSON object that name a thing, with the names that commands use.
+priv fn thing_name(key: str) -> str {
+    let parts = key_parts(key)
+    if parts.is_empty() { return "\"object\":\"\"" }
+    let ids = id_names(parts[0])
+    let out = "\"object\":${quoted(parts[0])}"
+    for i in 0..ids.len() { if i + 1 < parts.len() { out = "${out},\"${ids[i]}\":${quoted(parts[i + 1])}" } }
+    if parts[0] == "ext" && parts.len() > 2 { out = "${out},\"path\":${std.json.encode([parts[i].clone() for i in 2..parts.len()])}" }
+    out
+}
+
+// ---- Around a job ----
+
+/// Notes how the project is before the job changes it. `was` is the session that had it open until somebody else
+/// changed its files.
+fn Watch.opened(mut w: Watch, was: Option<ProjectState>, s: Session) {
+    let now = state_of(s)
+    if was is .Some(old) {
+        // The job may have changed something itself before that.
+        if std.mem.replace(mut w.before, .None) is .Some(first) && first.revision != old.revision { w.compare(first, old, w.room) }
+        w.compare(old, now, 0)
+    } else if w.before is .None && w.log.files is .Some(files) && files != s.seen {
+        // Nobody had the project open to compare it with.
+        w.log.forget()
+    }
+    w.before = .Some(move now)
+}
+
+priv fn Watch.compare(mut w: Watch, old: ProjectState, new: ProjectState, by: u64) {
+    w.record(touched(things_beside(old.project, old.docs, new.project, new.docs), things_beside(new.project, new.docs, old.project, old.docs)), by)
+}
+
+/// Notes what the job changed, and gives the log back.
+fn Desk.settle(mut d: Desk, chats: std.sync.Mutex<Chats>, asked_for: str, changed: bool) {
+    let .Some(w) = std.mem.replace(mut d.watch, .None) else {
+        if changed { chats.with { mut c => c.missed(asked_for) } }
+        return
+    }
+    if d.project == w.log.project {
+        let before = std.mem.replace(mut w.before, .None)
+        if d.session is .Some(s) {
+            if before is .Some(old) && old.revision != s.store.revision() { w.compare(old, state_of(s), w.room) }
+            w.log.files = .Some(s.seen.clone())
+        } else if before is .Some(_) { w.log.forget(); w.log.files = .None }
+    }
+    chats.with { mut c => c.keep_watch(move w) }
+}

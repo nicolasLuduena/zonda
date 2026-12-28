@@ -28,6 +28,14 @@ harness/soak/run check out/zondad
 - Both wrap `watch.Watch` inside linear `Ears` (`apps/zondad/live/ears.blood`) and never follow symlinks to or inside watched folders.
 - File-system events are hints only: workers wait for `REST_MS` quiescence and re-read disk truth, so missed/spurious notices and Zonda's own writes are harmless. Exhausted OS watch limits emit `file_watch_limited` and retry on `RETRY_MS`.
 
+## Agents that edit at the same time (`apps/zondad/edit/seen.blood`)
+
+- No locks: `Session.changed` stages an edit, `Watch.check` compares it thing by thing (`apps/zondad/edit/objects.blood`) with what the calling agent's session (its `Seat`) has seen, and only then is it written. A conflict refuses the whole edit and shows the things as they are now. The user is never refused.
+- Comparing two states finds what an edit touches, so a new command needs nothing here. A new kind of thing in the document, or a new Zonda extension, belongs in `things_beside` (and `ext_owner`).
+- A new tool that shows an agent the project's values belongs in `Watch.saw_answer`.
+- Results of jobs and recordings are never refused, only noted: they are worked out on the project as it is.
+- A `ChangeLog` exists only while an agent has a token for the project, and everything in it is bounded.
+
 ## MCP server conventions (`apps/zondad/mcp/`)
 
 - Exposed solely at `MCP_PATH` (`/v1/mcp`, `apps/zondad/mcp/routes.blood`).

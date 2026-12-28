@@ -1,0 +1,357 @@
+/// Several agents and the user editing one project (#145): `edit/seen.blood` and `edit/objects.blood`.
+namespace zondad
+
+fn plain_layer(id: str) -> str { "{\"id\":\"${id}\",\"name\":\"${id}\",\"visible\":true,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"content\":{\"kind\":\"shape\",\"geometry\":{\"primitive\":\"rect\",\"width\":10.0,\"height\":10.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"none\"}}}" }
+
+fn plain_page(id: str, layers: Vec<str>) -> str { "{\"id\":\"${id}\",\"name\":\"${id}\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[${std.text.join([plain_layer(l) for l in layers], ",")}]}" }
+
+fn plain_clip(id: str, from: i64) -> str { "{\"id\":\"${id}\",\"name\":\"${id}\",\"media_id\":\"m\",\"timeline_in\":${from},\"duration\":100,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}" }
+
+/// Composition `still` has pages `p1` with layers `a`, `b` and `c`, and `p2` with `d`. `c` has track `t` with clips `k1`,
+/// `k2` and `k3`. There is a variable `v` too.
+fn shared_project(root: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let folder = init_project_in(root, "Shared", NOW)?.folder
+    let still = "{\"id\":\"still\",\"name\":\"Still\",\"body\":{\"kind\":\"static\",\"pages\":[${plain_page("p1", ["a", "b", "c"])},${plain_page("p2", ["d"])}]}}"
+    let film = "{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1411200000,\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"kind\":\"video\",\"visible\":true,\"clips\":[${plain_clip("k1", 0)},${plain_clip("k2", 100)},${plain_clip("k3", 200)}]}]}}}"
+    let media = "{\"m\":{\"id\":\"m\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/m.mp4\",\"sha256\":\"${"a".repeat(64)}\",\"size_bytes\":4096,\"width\":128,\"height\":96,\"duration\":1411200000}}"
+    let text = "{\"schema_version\":1,\"title\":\"Shared\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"media\":${media},\"variables\":{\"v\":{\"id\":\"v\",\"value\":{\"type\":\"scalar\",\"value\":1.0}}},\"compositions\":{\"still\":${still},\"c\":${film}},\"ext\":{}}"
+    let project = try { zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))? } catch { e => fail EditError.Doc(e) }
+    let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+    folder
+}
+
+/// Gives a chat of `project` an agent with a token, and answers its room.
+fn agent_in(chats: std.sync.Mutex<Chats>, project: str, thread: str) -> u64 {
+    chats.with { mut c => {
+        let i = c.room_for(project, thread)
+        let id = c.rooms[i].id
+        let _ = c.seat(id, "token-${thread}")
+        id
+    } }
+}
+
+/// Calls a tool the way an edit worker does it for the agent in `room`, or for the user with 0.
+fn Desk.call_from(mut d: Desk, chats: std.sync.Mutex<Chats>, room: u64, tool: str, args: str) -> str needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure } {
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    d.watch = chats.with { mut c => c.take_watch(d.project, room, true) }
+    let (text, change) = d.called_beside(tool, args, .Agent { project: d.project.clone(), room }, Facts { pid: 1, stopping: false }, lock, chats)?
+    let project = d.project.clone()
+    d.settle(chats, project, change is .Some(_))
+    text
+}
+
+fn Desk.edit_from(mut d: Desk, chats: std.sync.Mutex<Chats>, room: u64, commands: str) -> str needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure } {
+    d.call_from(chats, room, "dispatch_transaction", "{\"project_dir\":${quoted(d.project)},\"transaction\":{\"label\":\"Edit\",\"commands\":[${commands}]}}")?
+}
+
+fn fade(layer: str, opacity: str, page: str = "p1") -> str { "{\"type\":\"update_layer\",\"composition_id\":\"still\",\"page_id\":\"${page}\",\"layer_id\":\"${layer}\",\"opacity\":${opacity}}" }
+fn shift(clip: str, to: u64) -> str { "{\"type\":\"move_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"${clip}\",\"new_timeline_in\":${to}}" }
+
+/// The refusal must name all of these.
+fn conflicts(text: str, parts: Vec<str>) fails { Failure } {
+    if !text.starts_with("refused: ") || !text.contains("edit conflict, nothing was changed") { fail Failure { message: "not refused: ${text}" } }
+    for part in parts { if !text.contains(std.json.encode(part)[1..std.json.encode(part).len() - 1]) { fail Failure { message: "`${part}` is not in ${text}" } } }
+}
+
+fn made(text: str) fails { Failure } { if text.starts_with("refused: ") { fail Failure { message: text.clone() } } }
+
+enum Together { Layers, User, Orders, Clips, Removed, Undo, Reads, Things, Bounds, Outside }
+
+fn play_together(scene: Together) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, mix.MixFfi, std.Unsafe
+} fails { Failure, EditError, std.sys.IoError, std.NotFound } {
+    let td = zondad_test_temp_dir("zondad_parallel_")?
+    defer std.test.TempDir.close_quiet(move td)
+    let folder = shared_project(std.sys.Fs.resolve(td.path())?)?
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let d = desk_for(folder)?
+    let (one, two) = (agent_in(chats, folder, "one"), agent_in(chats, folder, "two"))
+    let here = "{\"project_dir\":${quoted(folder)}}"
+    match scene {
+        .Layers => {
+            made(d.edit_from(chats, one, fade("a", "0.5"))?)?
+            made(d.edit_from(chats, two, fade("b", "0.5"))?)?
+            // Its own edits never stop an agent.
+            made(d.edit_from(chats, one, fade("a", "0.4"))?)?
+            let before = project_hashes(folder)?
+            let refused = d.edit_from(chats, two, "${fade("c", "0.1")},${fade("a", "0.9")}")?
+            conflicts(refused, ["\"object\":\"layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"a\",\"now\":\"changed\",\"current\":{\"id\":\"a\"", "\"opacity\":0.4"])?
+            sure(!refused.contains("layer_id\\\\\\\":\\\\\\\"c"), "only what is in conflict is shown: ${refused}")?
+            sure(project_hashes(folder)? == before && d.is_as_it_left_it()?, "nothing is written, also not to the history")?
+            let .Some(s) = d.session else { fail not_open() }
+            sure(s.store.revision() == 3, "and there is no new revision")?
+            // It has seen the layer with the refusal.
+            made(d.edit_from(chats, two, "${fade("c", "0.1")},${fade("a", "0.9")}")?)?
+            conflicts(d.edit_from(chats, one, fade("a", "0.2"))?, ["\"opacity\":0.9"])?
+        }
+        .User => {
+            made(d.call_from(chats, one, "inspect_project", "{\"project_dir\":${quoted(folder)},\"full\":true}")?)?
+            made(d.edit_from(chats, 0, fade("a", "0.7"))?)?
+            conflicts(d.edit_from(chats, one, fade("a", "0.2"))?, ["\"layer_id\":\"a\"", "\"opacity\":0.7"])?
+            made(d.edit_from(chats, one, fade("a", "0.2"))?)?
+            // The user is never refused.
+            made(d.edit_from(chats, 0, fade("a", "0.3"))?)?
+        }
+        .Orders => {
+            made(d.edit_from(chats, one, fade("b", "0.5"))?)?
+            // Adding needs nobody's leave, and neither does a move past what nobody touched.
+            made(d.edit_from(chats, two, "{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer\":${plain_layer("e")},\"index\":0}")?)?
+            conflicts(d.edit_from(chats, two, "{\"type\":\"reorder_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"a\",\"to_index\":2}")?, ["\"layer_id\":\"b\""])?
+            made(d.edit_from(chats, two, "{\"type\":\"reorder_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"a\",\"to_index\":2}")?)?
+            conflicts(d.edit_from(chats, one, "{\"type\":\"reorder_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"c\",\"to_index\":0}")?, ["\"object\":\"layer_order\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"now\":\"changed\",\"current\":[\"e\",\"b\",\"a\",\"c\"]"])?
+        }
+        .Clips => {
+            made(d.edit_from(chats, one, shift("k3", 400))?)?
+            conflicts(d.edit_from(chats, two, "{\"type\":\"ripple_delete\",\"composition_id\":\"c\",\"target\":{\"mode\":\"clip\",\"track_id\":\"t\",\"clip_id\":\"k1\"}}")?, ["\"object\":\"clip\",\"composition_id\":\"c\",\"clip_id\":\"k3\"", "\"timeline_in\":400"])?
+            made(d.edit_from(chats, two, "{\"type\":\"ripple_delete\",\"composition_id\":\"c\",\"target\":{\"mode\":\"clip\",\"track_id\":\"t\",\"clip_id\":\"k1\"}}")?)?
+            conflicts(d.edit_from(chats, one, shift("k2", 600))?, ["\"clip_id\":\"k2\""])?
+            conflicts(d.edit_from(chats, one, shift("k1", 600))?, ["\"clip_id\":\"k1\",\"now\":\"removed\",\"current\":null"])?
+        }
+        .Removed => {
+            made(d.edit_from(chats, one, "{\"type\":\"remove_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer_id\":\"a\"}")?)?
+            conflicts(d.edit_from(chats, two, fade("a", "0.5"))?, ["\"layer_id\":\"a\",\"now\":\"removed\",\"current\":null"])?
+            made(d.edit_from(chats, one, "{\"type\":\"remove_page\",\"composition_id\":\"still\",\"page_id\":\"p2\"}")?)?
+            conflicts(d.edit_from(chats, two, "{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p2\",\"layer\":${plain_layer("e")}}")?, ["\"object\":\"page\",\"composition_id\":\"still\",\"page_id\":\"p2\",\"now\":\"removed\""])?
+            // A page goes with all that is on it.
+            made(d.edit_from(chats, two, "{\"type\":\"add_page\",\"composition_id\":\"still\",\"page\":${plain_page("p3", [])}}")?)?
+            made(d.edit_from(chats, two, "{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer\":${plain_layer("new")}}")?)?
+            conflicts(d.edit_from(chats, one, "{\"type\":\"remove_page\",\"composition_id\":\"still\",\"page_id\":\"p1\"}")?, ["\"layer_id\":\"new\""])?
+            // What is wrong for another reason is still said as before.
+            let wrong = d.edit_from(chats, one, fade("nobody", "0.5"))?
+            sure(wrong.starts_with("refused: ") && !wrong.contains("edit conflict"), "${wrong}")?
+        }
+        .Undo => {
+            made(d.edit_from(chats, one, fade("a", "0.5"))?)?
+            made(d.edit_from(chats, two, fade("b", "0.6"))?)?
+            // The last edit is the other agent's.
+            conflicts(d.call_from(chats, one, "undo", here)?, ["take back changes that others made", "\"layer_id\":\"b\"", "\"opacity\":0.6"])?
+            made(d.call_from(chats, two, "undo", here)?)?
+            made(d.call_from(chats, two, "redo", here)?)?
+            let kept = d.call_from(chats, one, "create_snapshot", "{\"project_dir\":${quoted(folder)},\"label\":\"Kept\"}")?
+            let id = kept[kept.find("\"snapshot_id\":\"")? + 15..kept.len()]
+            let id = "${id[0..id.find("\"")?]}"
+            made(d.edit_from(chats, two, fade("c", "0.1"))?)?
+            let snapshots = zonda_snapshots(folder)?
+            conflicts(d.call_from(chats, one, "restore_snapshot", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":${quoted(id)}}")?, ["\"layer_id\":\"c\""])?
+            sure(zonda_snapshots(folder)? == snapshots, "a refused restore keeps no snapshot")?
+        }
+        .Reads => {
+            made(d.edit_from(chats, one, "${fade("a", "0.5")},${shift("k3", 400)},{\"type\":\"set_variable\",\"variable_id\":\"v\",\"value\":{\"type\":\"scalar\",\"value\":2.0}},{\"type\":\"upsert_copy_doc\",\"path\":\"docs/post.md\",\"content\":\"One\"}")?)?
+            // The summary shows no layer.
+            made(d.call_from(chats, two, "inspect_project", here)?)?
+            conflicts(d.edit_from(chats, two, fade("a", "0.1"))?, ["\"layer_id\":\"a\""])?
+            made(d.call_from(chats, two, "inspect_project", "{\"project_dir\":${quoted(folder)},\"sections\":[\"compositions\"]}")?)?
+            made(d.edit_from(chats, two, shift("k3", 500))?)?
+            conflicts(d.edit_from(chats, two, "{\"type\":\"set_variable\",\"variable_id\":\"v\",\"value\":{\"type\":\"scalar\",\"value\":3.0}}")?, ["\"object\":\"variable\",\"variable_id\":\"v\""])?
+            // A whole project names its Copy Docs but doesn't show them.
+            made(d.call_from(chats, two, "inspect_project", "{\"project_dir\":${quoted(folder)},\"full\":true}")?)?
+            let write = "{\"type\":\"upsert_copy_doc\",\"path\":\"docs/post.md\",\"content\":\"Two\"}"
+            conflicts(d.edit_from(chats, two, write)?, ["\"object\":\"copy_doc\",\"path\":\"docs/post.md\",\"now\":\"changed\",\"current\":\"One\""])?
+            made(d.edit_from(chats, two, write)?)?
+            made(d.call_from(chats, one, "inspect_copy_docs", here)?)?
+            made(d.edit_from(chats, one, write.replace("Two", "Three"))?)?
+        }
+        .Things => {
+            let old = saved_project(folder)?
+            let next = saved_project(folder)?
+            next.ext.insert("zonda.motion", "{\"schema_version\":1,\"clips\":{\"c\":{\"k1\":{\"opacity\":[]}}}}")
+            next.ext.insert("other.tool", "{\"a\":{\"b\":{\"c\":{\"d\":1}}},\"e\":2}")
+            let found = touched(things_beside(old, Map.new(), next, Map.new()), things_beside(next, Map.new(), old, Map.new()))
+            let keys = [t.key.clone() for t in found]
+            keys.sort()
+            sure(keys == ["[\"clip\",\"c\",\"k1\"]", "[\"ext\",\"other.tool\",\"a\",\"b\",\"c\"]", "[\"ext\",\"other.tool\",\"e\"]"], "${keys}")?
+            sure(touched(all_things(old, Map.new()), all_things(old, Map.new())).is_empty(), "nothing is touched")?
+        }
+        .Bounds => {
+            let w = chats.with { mut c => c.take_watch(folder, one, true) } ?? fail not_open()
+            for i in 0..MAX_SEEN_THINGS + 10 {
+                w.record([Touch { key: thing_key(["variable", "x${i}"]), kind: .Changed }], 0)
+                w.saw(thing_key(["variable", "x${i}"]))
+            }
+            let .Some(sight) = w.sight.clone() else { fail not_open() }
+            sure(w.log.last.len() <= MAX_SEEN_THINGS && sight.seen.len() <= MAX_SEEN_THINGS, "both are bounded")?
+            sure(w.log.forgotten > 0 && w.is_stale(thing_key(["variable", "x0"])) && !w.is_stale(thing_key(["variable", "x${MAX_SEEN_THINGS + 9}"])), "what is forgotten counts as unseen")?
+            chats.with { mut c => c.keep_watch(move w) }
+            sure(chats.with { mut c => c.logs.len() == 1 && !c.logs[0].away }, "the log is back")?
+            chats.with { mut c => c.revoke(one) }
+            sure(chats.with { mut c => c.logs.len() == 1 && c.seats.len() == 1 }, "another agent is still there")?
+            // The last one leaves while a job has the log.
+            let w = chats.with { mut c => c.take_watch(folder, two, true) } ?? fail not_open()
+            chats.with { mut c => c.revoke(two) }
+            chats.with { mut c => c.keep_watch(move w) }
+            sure(chats.with { mut c => c.logs.is_empty() && c.seats.is_empty() }, "and nothing is left of them")?
+            // A refusal is bounded too.
+            let three = agent_in(chats, folder, "three")
+            let docs: Vec<str> = []
+            for i in 0u64..40 { docs.push("{\"type\":\"upsert_copy_doc\",\"path\":\"docs/d${i}.md\",\"content\":${quoted("x".repeat(3000))}}") }
+            made(d.edit_from(chats, 0, std.text.join(docs, ","))?)?
+            let refused = d.edit_from(chats, three, std.text.join(docs, ",").replace("xxx", "y"))?
+            conflicts(refused, ["8 more are not listed", "too long to show"])?
+            sure(refused.len() < 2 * MAX_CONFLICT_BYTES, "${refused.len()}")?
+        }
+        .Outside => {
+            made(d.edit_from(chats, one, fade("b", "0.5"))?)?
+            // Another program writes the files.
+            let project = saved_project(folder)?
+            project.title = "Elsewhere"
+            let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+            conflicts(d.edit_from(chats, one, "{\"type\":\"set_project_title\",\"title\":\"Mine\"}")?, ["\"object\":\"project\",\"now\":\"changed\",\"current\":{\"title\":\"Elsewhere\"}"])?
+            made(d.edit_from(chats, one, fade("b", "0.6"))?)?
+            // Without a session nobody can tell what changed meanwhile, but the files as they were left are known.
+            d.session = .None
+            made(d.edit_from(chats, one, fade("b", "0.7"))?)?
+            d.session = .None
+            project.title = "Again"
+            let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+            conflicts(d.edit_from(chats, one, fade("a", "0.7"))?, ["\"layer_id\":\"a\""])?
+        }
+    }
+}
+
+fn zonda_snapshots(folder: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { EditError } { try { zonda.snapshots.list_snapshots(folder)?.len() } catch { e => fail EditError.Snapshot(e) } }
+
+test "two agents edit different layers, and the second one to edit the same layer is refused and shown it" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Layers)? }
+}
+
+test "an edit of the user between an agent's look and its edit is not overwritten" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.User)? }
+}
+
+test "a new order is checked against all that it moves" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Orders)? }
+}
+
+test "ripple delete and moving clips are checked against all that they shift" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Clips)? }
+}
+
+test "an edit of something that is gone says so" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Removed)? }
+}
+
+test "an agent does not undo what others did unseen" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Undo)? }
+}
+
+test "what a tool shows counts as seen, and nothing else" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Reads)? }
+}
+
+test "an extension's entries belong to what they are about" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Things)? }
+}
+
+test "what is remembered is bounded and goes with the agents" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Bounds)? }
+}
+
+test "a change by another program counts too" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } { play_together(.Outside)? }
+}
+
+/// Reads the chat `thread` until its last turn has the state `wanted`, and answers it.
+fn turn_when(project: str, thread: str, wanted: zonda.acp.TurnStatus) -> zonda.chats.ChatTurn needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let last = ""
+    for _ in 0..400 {
+        let chat = try { zonda.chats.ChatStore.new(project)?.load_thread(thread)? }
+        if move chat is .Ok(saved) && saved.turns.len() > 0 {
+            let turn = saved.turns[saved.turns.len() - 1].clone()
+            if turn.status == wanted { return turn }
+            last = "${turn.status}: ${turn.error ?? ""}"
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail Failure { message: "the turn is ${last}" }
+}
+
+test "three chats run their turns in one project at once, and no edit is lost" {
+    provide { std.sys.Host } {
+        let (zondad, mock_acp) = (cm_daemon_bin(), cm_mock_acp_bin())
+        if zondad == "" || mock_acp == "" {
+            std.sys.Stdio.eprintln("skipped, need zondad and mock_acp: build out/zondad and out/zonda-mock-acp")
+            return
+        }
+        let td = std.test.TempDir.with_prefix("zondad_three_chats_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        std.sys.Fs.make_dir_all("${root}/projects")?
+        let project = shared_project("${root}/projects")?
+        let cmd = std.sys.command(zondad)
+        cmd.args = ["--runtime-dir", "${root}/run", "--config-dir", "${root}/cfg", "--projects-dir", "${root}/projects"]
+        cmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${root}/run/daemon.json")?
+
+        let layers = ["a", "b", "c"]
+        let threads: Vec<str> = []
+        for layer in layers {
+            let steps: Vec<str> = []
+            for i in 1u64..11 { steps.push("{\"tool\":\"dispatch_transaction\",\"arguments\":{\"project_dir\":\"$$CWD\",\"transaction\":{\"label\":\"Fade\",\"commands\":[${fade(layer, "0.${10 + i}")}]}}}") }
+            steps.push("{\"tool\":\"dispatch_transaction\",\"arguments\":{\"project_dir\":\"$$CWD\",\"transaction\":{\"label\":\"Add\",\"commands\":[{\"type\":\"add_layer\",\"composition_id\":\"still\",\"page_id\":\"p1\",\"layer\":${plain_layer("by-${layer}")}}]}}}")
+            std.sys.write_text("${root}/${layer}.json", "{\"steps\":[${std.text.join(steps, ",")}]}")?
+            let (status, body) = door.post("/v1/chats/start", "{\"project_dir\":${quoted(project)},\"profile\":\"mock\",\"program\":${quoted(mock_acp)},\"args\":[\"--script\",${quoted("${root}/${layer}.json")}]}", 10_000)?
+            assert status == 200
+            threads.push(there(json_of(body)?.get("thread")?.get("id")?.as_str())?)
+        }
+        // Each of these turns goes on until somebody answers it, so all three run at once.
+        for thread in threads { assert door.post("/v1/chats/prompt", "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread)},\"prompt\":\"[permission]\"}", 10_000)?.0 == 200 }
+        for thread in threads { let _ = turn_when(project, thread, .Running)? }
+        for thread in threads { assert door.post("/v1/chats/cancel", "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread)}}", 10_000)?.0 == 200 }
+        for thread in threads { let _ = turn_when(project, thread, .Cancelled)? }
+
+        for thread in threads { assert door.post("/v1/chats/prompt", "{\"project_dir\":${quoted(project)},\"thread_id\":${quoted(thread)},\"prompt\":\"[mcp-script]\"}", 10_000)?.0 == 200 }
+        for thread in threads {
+            let turn = turn_when(project, thread, .Completed)?
+            let link = there(turn.snapshot_link)?
+            let span = link.post_revision - link.pre_revision
+            // The chat knows whether going back to before the turn would undo more than the turn.
+            assert (link.with_others == .Some(true)) == (span > 11)
+        }
+        let page = there(saved_project(project)?.compositions.get_cloned("still"))?.pages()[0]
+        assert page.layers.len() == 6
+        for i in 0u64..3 { assert page.layers[i].opacity == 0.2f32 }
+        for layer in layers { assert page.layers.any(|l| l.id == "by-${layer}") }
+        assert Session.open(project)?.store.revision() == 33
+    }
+}

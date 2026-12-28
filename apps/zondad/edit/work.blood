@@ -44,15 +44,17 @@ fn work_edits(
     loop {
         let job = jobs.recv() ?? return
         let EditJob { project, session, work } = move job
-        let desk = Desk { project: project.clone(), session: move session }
         // The chat room whose turn the change belongs to.
         let room = work.room(chats)
+        let watch = chats.with({ mut c => c.take_watch(project, if work.tool is .Some(call) { call.room } else { room }, work.tool is .Some(_) && work.heard is .None) })
+        let desk = Desk { project: project.clone(), session: move session, watch: move watch }
         if work.transcribes() && work.heard is .None {
             // Listening to the audio takes long, so nobody waits for it here (`transcripts/listen.blood`).
             let during = chats.with({ mut c => c.live_turn(room) }) ?? ""
             let who = work.who
             let turn = work.turn
             let planned = try desk.plan_transcription(work, during, plugin_cache)
+            desk.settle(chats, project, false)
             let Desk { session: kept, reread, .. } = move desk
             let ended = EditDone { project: project.clone(), folder: project.clone(), session: move kept, who, turn, reply: Reply { status: 200, body: "" }, change: .None, reread }
             match move planned {
@@ -66,6 +68,7 @@ fn work_edits(
         if work.found is .Some(found) {
             // Nobody waits for the answer. A project that can't be changed now is looked at again with its next change.
             let change = try desk.take_files(found)
+            desk.settle(chats, project, change is .Ok(.Some(_)))
             let Desk { session: kept, reread, .. } = move desk
             let _ = done.send(Done.Edited { done: EditDone { project: project.clone(), folder: project, session: move kept, who: work.who, turn: work.turn, reply: Reply { status: 200, body: "" }, change: change.ok() ?? .None, reread } })
             waker.wake()
@@ -94,11 +97,15 @@ fn work_edits(
                 }
             }
         }
+        desk.settle(chats, project, answered.1 is .Some(_))
         if answered.0.status == 200 && may_keep_state(request.path, tool) { rooms.prune_checkpoints(project) }
         // Before the agent hears of it, so that the turn cannot end first.
-        if chat_turn != "" { rooms.note_changes(room, project, chat_turn) }
+        if chat_turn != "" {
+            let own: u64 = if answered.1 is .Some(c) && c.project == project && c.revision > c.base { c.revision - c.base } else { 0 }
+            rooms.note_changes(room, project, chat_turn, own)
+        }
         let (reply, change) = move answered
-        let Desk { project: folder, session: kept, reread } = move desk
+        let Desk { project: folder, session: kept, reread, .. } = move desk
         let _ = done.send(Done.Edited { done: EditDone { project, folder, session: move kept, who, turn, reply, change, reread } })
         waker.wake()
     }
@@ -125,6 +132,8 @@ struct Desk {
     session: Option<Session>,
     /// The revision that somebody else's change left the open project at.
     reread: Option<u64> = .None,
+    /// What the agents of the project have seen of it, when it has any.
+    watch: Option<Watch> = .None,
 }
 
 /// Opens the project at `path`, or makes sure that the open one is what is on disk
@@ -136,15 +145,27 @@ fn Desk.open(mut d: Desk, path: str) needs { std.sys.Clock, std.sys.Fs } fails {
     } catch { e => fail EditError.Doc(e) }
     if real != d.project { fail EditError.Busy { reason: "the project moved while the request waited" } }
     let was_open = d.session is .Some(_)
+    let was: Option<ProjectState> = .None
     // Somebody may be writing the files right now. Each round reads them again.
     for round in 0..5u64 {
         if round > 0 { std.sys.Clock.sleep(std.time.millis(20)) }
         let before = project_hashes(d.project)?
         let kept = if d.session is .Some(s) { s.seen == before } else { false }
-        if kept { return }
+        if kept {
+            if std.mem.replace(mut d.watch, .None) is .Some(w) {
+                if d.session is .Some(s) && w.before is .None { w.opened(.None, s) }
+                d.watch = .Some(move w)
+            }
+            return
+        }
+        if d.watch is .Some(_) && d.session is .Some(s) { was = .Some(state_of(s)) }
         d.session = .None
         let fresh = Session.open(d.project)?
         if fresh.seen != before { continue }
+        if std.mem.replace(mut d.watch, .None) is .Some(w) {
+            w.opened(was, fresh)
+            d.watch = .Some(move w)
+        }
         if was_open { d.reread = .Some(fresh.store.revision()) }
         d.session = .Some(move fresh)
         return
@@ -295,14 +316,9 @@ fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs {
 fn Desk.apply(mut d: Desk, work: ChangeWork) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
     let before = s.seen.clone()
-    let made = try {
-        match work {
-            .Commit { tx } => try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail EditError.Engine(move e) },
-            .Undo => try { s.store.undo()? } catch { e => fail EditError.Engine(move e) },
-            .Redo => try { s.store.redo()? } catch { e => fail EditError.Engine(move e) },
-            .Restore { id } => s.restore(id)?,
-        }
-    }
+    let watch = std.mem.replace(mut d.watch, .None)
+    let made = try s.changed(work, mut watch)
+    d.watch = move watch
     let kept = try s.wrote()
     if kept is .Ok(_) && (made is .Ok(_) || s.seen == before) { d.session = .Some(move s) }
     made?
@@ -318,7 +334,7 @@ fn snapshot_before_turn(project: str, thread: str, turn: str) -> str needs { std
         }
         let checked = zonda.snapshots.TurnSnapshotLink {
             pre_snapshot_id: link.pre_snapshot_id.clone(), post_snapshot_id: link.post_snapshot_id.clone(),
-            pre_revision: link.pre_revision, post_revision: link.post_revision,
+            pre_revision: link.pre_revision, post_revision: link.post_revision, with_others: link.with_others,
         }
         try { checked.validate()? } catch { e => fail EditError.Snapshot(e) }
         return checked.pre_snapshot_id
