@@ -45,6 +45,8 @@ struct ChangeLog {
     known: Vec<u64> = [],
     /// `known` has all that was there at `forgotten`, too.
     filled: bool = false,
+    /// Up to here things may have gone that `known` never had: the log forgot before it was filled.
+    blind_at: u64 = 0,
     /// The project's files after the last change that is noted.
     files: Option<Hashes> = .None,
     /// A job has the log. This one is only here for its clock.
@@ -107,7 +109,7 @@ fn Chats.prune_logs(mut c: Chats) {
 fn Chats.take_watch(mut c: Chats, project: str, room: u64, refuses: Refuses) -> Option<Watch> {
     for i in 0..c.logs.len() {
         if c.logs[i].project != project || c.logs[i].away { continue }
-        let log = std.mem.replace(mut c.logs[i], ChangeLog { project: project.clone(), clock: c.logs[i].clock, away: true })
+        let log = std.mem.replace(mut c.logs[i], ChangeLog { project: project.clone(), clock: c.logs[i].clock, filled: c.logs[i].filled, away: true })
         let watch = Watch { log: move log, room, refuses: if room == 0 { .Nothing } else { refuses } }
         for k in 0..c.seats.len() {
             if room == 0 || c.seats[k].room != room { continue }
@@ -119,11 +121,36 @@ fn Chats.take_watch(mut c: Chats, project: str, room: u64, refuses: Refuses) -> 
     .None
 }
 
+/// What an edit job starts with. All of it is of one moment, as a chat can end at any time.
+struct WatchedWork {
+    /// The chat room whose turn the change belongs to.
+    room: u64,
+    watch: Option<Watch>,
+    job: AgentJob,
+    /// An agent asks for an edit whose chat ended while the request waited, so nobody knows what it has seen.
+    late: bool,
+}
+
+fn Chats.start_work(mut c: Chats, project: str, work: EditWork) -> WatchedWork {
+    let room = work.room(c)
+    let asking = if work.tool is .Some(call) { call.room } else { room }
+    let watch = c.take_watch(project, asking, work.refuses())
+    let watched = watch is .Some(_)
+    let job: AgentJob = if work.agent == "" { .None } else if room != 0 && watched { .InChat } else { .ChatOver }
+    WatchedWork { room, watch: move watch, job, late: work.tool is .Some(_) && room != 0 && project != "" && work.refuses() is .Everything && !watched }
+}
+
 /// Puts back what [[Chats.take_watch]] took.
 fn Chats.keep_watch(mut c: Chats, move watch: Watch) {
     let Watch { log, digest, sight, .. } = move watch
     // What was missed meanwhile is noted on the one that stood in for it.
-    if c.logs.any(|one| one.project == log.project && one.away && one.forgotten.at > 0) { log.forget() }
+    for one in c.logs {
+        if one.project != log.project || !one.away { continue }
+        log.clock = std.num.max(log.clock, one.clock)
+        if one.forgotten.at == 0 { continue }
+        log.forget()
+        if one.blind_at > 0 { log.blind_at = log.clock }
+    }
     for i in 0..c.logs.len() { if c.logs[i].project == log.project { c.logs[i] = move log; break } }
     if digest is .Some(d) && sight is .Some(seen) {
         for k in 0..c.seats.len() { if std.crypto.ct_eq(d, c.seats[k].digest) { c.seats[k].sight = seen; break } }
@@ -143,6 +170,7 @@ fn ChangeLog.forget(mut log: ChangeLog) {
     log.clock += 1
     log.forgotten = ChangeAt { at: log.clock, by: 0 }
     log.last = Map.new()
+    if !log.filled { log.blind_at = log.clock }
     log.filled = false
 }
 
@@ -164,7 +192,7 @@ fn ChangeLog.know(mut log: ChangeLog, part: str) {
 
 priv fn ChangeLog.knows(log: ChangeLog, part: str) -> bool { !log.known.is_empty() && known_bits(part).all(|at| (log.known[at.0] & at.1) != 0) }
 
-priv fn ChangeLog.know_all(mut log: ChangeLog, things: Things) {
+fn ChangeLog.know_all(mut log: ChangeLog, things: Things) {
     for key in things.all.keys_view() {
         let .Some(it) = things.all.get_view(key) else { continue }
         if it.main != "" { log.know(key) }
@@ -234,7 +262,9 @@ fn Watch.news(w: Watch, key: str, part: str) -> News {
         .Some(change) => if change.by == w.room || w.has_seen(key, part, change.at) { .Nothing } else { .Changed },
         .None => {
             let at = w.log.forgotten_for(w.room)
-            if at == 0 || w.has_seen(key, part, at) || !w.log.knows("${key}${part}") { .Nothing } else { .Changed }
+            if at == 0 || w.has_seen(key, part, at) { return .Nothing }
+            let blind = w.log.blind_at > 0 && !w.has_seen(key, part, w.log.blind_at)
+            if blind || w.log.knows("${key}${part}") { .Changed } else { .Nothing }
         }
     }
 }

@@ -111,11 +111,26 @@ fn Desk.play_ended(mut d: Desk, chats: std.sync.Mutex<Chats>) needs {
         d.watch = .None
         let refused = d.asked_to(sent, lock)
         sure(refused.starts_with(CONFLICT), "${change}: ${refused}")?
+        // A job says what it changes, and that has to be so.
+        let now = job_target(d.open_project()?, thing_key(["layer", "still", "p1", "b"]))
+        sure(d.asked_to(job_request(d.project, now, fade("a", "0.95")), lock).starts_with(CONFLICT), "it changes something else")?
+        sure(d.asked_to(job_request(d.project, now, longer(9)), lock).starts_with(CONFLICT), "also a timeline")?
         // While the chat is there, `Watch.check` decides.
         d.job = .InChat
         sure(d.asked_to(sent, lock) == "", "the chat is there")?
         d.job = .None
         sure(d.asked_to(sent, lock).contains("unknown field `job_target`"), "nobody else says such a thing")?
+    }
+    // The file that the job worked on is looked at whether the chat is there or not.
+    for job in [AgentJob.InChat, .ChatOver] {
+        d.job = .None
+        d.open(d.project.clone())?
+        let began = job_target(d.open_project()?, key)
+        let sent = job_request(d.project, began, fade("a", "0.5")).replace("{\"project_dir\"", "{\"job_source\":\"m\",\"job_source_sha256\":\"${"a".repeat(64)}\",\"project_dir\"")
+        d.job = job
+        let refused = d.asked_to(sent.replace("a".repeat(64), "b".repeat(64)), lock)
+        sure(refused.starts_with(CONFLICT) && refused.contains("the file that the job worked on"), "${refused}")?
+        sure(d.asked_to(sent, lock) == "", "it is the same file")?
     }
 }
 
@@ -154,9 +169,65 @@ test "what is missed while a job has the log is not lost" {
     let .Some(w) = chats.with { mut c => c.take_watch("/p", room, .Everything) } else { assert false; return }
     let key = thing_key(["variable", "v"])
     w.log.know(key)
+    w.log.filled = true
     assert !w.is_stale(key)
-    chats.with { mut c => c.missed("/p") }
+    // More than once, so that the clock of the one that stands in is ahead.
+    for _ in 0..3u64 { chats.with { mut c => c.missed("/p") } }
+    let ahead = chats.with { mut c => c.logs[0].clock }
     chats.with { mut c => c.keep_watch(move w) }
     let .Some(after) = chats.with { mut c => c.take_watch("/p", room, .Everything) } else { assert false; return }
-    assert after.is_stale(key) && !after.log.filled && !after.is_stale(thing_key(["variable", "new"]))
+    assert after.is_stale(key) && !after.log.filled && ahead == 3 && after.log.clock == ahead + 1 && after.log.forgotten.at > ahead
+}
+
+test "what goes before anybody has looked at the project is not taken for new" {
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let room = agent_in(chats, "/p", "one")
+    let key = thing_key(["layer", "still", "p1", "a"])
+    // Also when that happens while a job has the log.
+    for away in [false, true] {
+        if away {
+            let .Some(w) = chats.with { mut c => c.take_watch("/p", room, .Everything) } else { assert false; return }
+            w.log.filled = false
+            chats.with { mut c => c.logs[0].filled = false }
+            chats.with { mut c => c.missed("/p") }
+            chats.with { mut c => c.keep_watch(move w) }
+        } else { chats.with { mut c => c.missed("/p") } }
+        let .Some(w) = chats.with { mut c => c.take_watch("/p", room, .Everything) } else { assert false; return }
+        w.log.know_all(Things {})
+        assert ["", BESIDE, BOUND].all(|part| w.news(key, part) is .Changed)
+        // Once it is shown, or all of its kind is, there is no more doubt, and none for later things.
+        w.saw(key)
+        assert !w.is_stale(key) && w.is_stale(thing_key(["variable", "v"]))
+        w.saw_sections(["variables"])
+        assert !w.is_stale(thing_key(["variable", "v"])) && !w.is_stale(thing_key(["variable", "w"]))
+        chats.with { mut c => c.keep_watch(move w) }
+    }
+    // An agent that comes later takes the project as it is.
+    let later = agent_in(chats, "/p", "two")
+    let .Some(w) = chats.with { mut c => c.take_watch("/p", later, .Everything) } else { assert false; return }
+    assert !w.is_stale(key)
+}
+
+test "an agent's job is never taken for one in its chat when nobody watches the project" {
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let room = agent_in(chats, "/p", "one")
+    let work = EditWork { who: 0, turn: 0, request: posted("/v1/projects/tx", "{}"), facts: Facts { pid: 1, stopping: false }, agent: "token-one" }
+    // The token is good, but there is no log.
+    let none = chats.with { mut c => c.start_work("/elsewhere", work) }
+    assert none.room == room && none.watch is .None && none.job is .ChatOver && !none.late
+    let there = chats.with { mut c => c.start_work("/p", work) }
+    assert there.job is .InChat && there.watch is .Some(w) && w.sight is .Some(_) && w.refuses is .Placed
+    if move there.watch is .Some(w) { chats.with { mut c => c.keep_watch(move w) } }
+    chats.with { mut c => c.revoke(room) }
+    let over = chats.with { mut c => c.start_work("/p", work) }
+    assert over.room == 0 && over.watch is .None && over.job is .ChatOver
+    // What the agent itself asked for before its chat ended is not done unchecked either.
+    work.agent = ""
+    work.tool = .Some(ToolCall { id: "1", project: "/p", work: .Undo, room })
+    assert chats.with { mut c => c.start_work("/p", work) }.late
+    work.tool = .None
+    let user = chats.with { mut c => c.start_work("/p", work) }
+    assert user.job is .None && !user.late
 }

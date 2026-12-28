@@ -33,7 +33,7 @@ harness/soak/run check out/zondad
 - `Session.changed` stages an edit, `Watch.check` compares it thing by thing with what the calling agent's `Seat` has seen, and only then is it written. The user is never refused.
 - New commands need nothing. A new kind of thing or Zonda extension belongs in `things_beside` (`ext_owner`), and a tool that shows values in `Watch.saw_answer`.
 - Commit through `Desk.apply` or `Desk.commit_media`, and take back files written for a refused commit.
-- An agent's cutout, inpainting or video always adds its asset, but not to a layer or timeline that others changed (`Refuses.Placed`, `MediaJobSpec.set_aside`; once its chat is over, `Desk.check_job_target`). Transcriptions, recordings and the user's jobs are never refused.
+- An agent's cutout, inpainting or video always adds its asset, but not to a layer or timeline that others changed (`Refuses.Placed`, `MediaJobSpec.set_aside`; once its chat is over, `Desk.check_job`). Transcriptions, recordings and the user's jobs are never refused.
 - `<project>/plugins/` (`create_brand_kit`) is not in the document, so not watched: `overwrite` guards it.
 
 ## MCP server conventions (`apps/zondad/mcp/`)
