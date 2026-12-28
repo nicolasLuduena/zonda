@@ -226,6 +226,13 @@ void ring_write(const float *stereo, uint32_t frames) {
     atomic_store_explicit(&S.written, w + frames, memory_order_release);
 }
 
+// What the speaker would ask for, for a check without one: fills `stereo`, `len` floats, with pairs of which the first
+// is heard at `due_ns`.
+void player_sound_render(float *stereo, uint64_t len, uint64_t due_ns) {
+    uint64_t frames = len / 2;
+    sound_ring_render(stereo, frames > UINT32_MAX ? UINT32_MAX : (uint32_t)frames, due_ns);
+}
+
 // Takes samples as they lie in the ring, for a check without a speaker. Returns how many pairs.
 uint64_t player_sound_take(float *stereo, uint64_t len) {
     enter_cue();

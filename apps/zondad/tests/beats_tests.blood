@@ -1,0 +1,77 @@
+/// What an agent does with beats: marks them, reads them back, and cuts clips to them, each as one step to undo.
+namespace zondad
+
+test "an agent marks beats, reads them back, cuts to them, and can undo both" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_beats_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = sounding_colors(td.path())?
+        let film = zonda.doc.load_project_dir(folder)?.compositions.get_cloned("c")
+        let .Some(zonda.doc.Composition { body: .Timed { timeline }, .. }) = film else { assert false; return }
+        let track = timeline.tracks[0].clone()
+        let half = timeline.duration.value / 2
+        let d = desk_for(folder)?
+
+        let (made, _) = d.called("set_beats", "{\"composition_id\":\"c\",\"beats_ticks\":[$half,0,$half]}")?
+        assert made.contains("\"label\":\"Set beats\"")
+        let (about, _) = d.called("inspect_deliverable", "{\"deliverable_id\":\"d\"}")?
+        assert about.contains("\"beats_ticks\":[0,$half]")
+        let (summary, _) = d.called("inspect_project", "{\"sections\":[\"summary\"]}")?
+        assert summary.contains("\"beat_count\":2")
+
+        let (cut, _) = d.called("cut_to_beat", "{\"composition_id\":\"c\",\"clip_ids\":[\"${track.clips[0].id}\"],\"beats_per_clip\":1}")?
+        assert cut.contains("\"label\":\"Cut to the beat\"")
+        let _ = d.called("undo", "{}")?
+        let _ = d.called("undo", "{}")?
+        let (after, _) = d.called("inspect_deliverable", "{\"deliverable_id\":\"d\"}")?
+        assert !after.contains("beats_ticks")
+
+        // Two beats give the tempo of the rest of the film.
+        let second = zonda.time.TICKS_PER_SECOND
+        let _ = d.called("set_beats", "{\"composition_id\":\"c\",\"beats_ticks\":[0,${second / 4}],\"even_out\":true}")?
+        let beats = zonda.doc.beats_of(zonda.doc.load_project_dir(folder)?, "c")
+        assert beats.len() > 2 && beats[2].value == second / 2
+        let (cleared, _) = d.called("set_beats", "{\"composition_id\":\"c\",\"beats_ticks\":[]}")?
+        assert cleared.contains("\"label\":\"Clear beats\"")
+        assert zonda.doc.beats_of(zonda.doc.load_project_dir(folder)?, "c").is_empty()
+    }
+}
+
+test "beats that can't be are refused in words, and change nothing" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_beats_no_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = sounding_colors(td.path())?
+        let before = zonda.doc.load_project_dir(folder)?.to_json_pretty()?
+        let d = desk_for(folder)?
+        let many = std.text.join(["\"c1\"" for _ in 0u64..257], ",")
+        let (said, change) = d.called("cut_to_beat", "{\"composition_id\":\"c\",\"clip_ids\":[$many]}")?
+        assert change is .None && said.contains("at most 256")
+        for (tool, args, words) in [
+            ("set_beats", "{\"composition_id\":\"c\",\"beats_ticks\":[-1]}", "cannot be negative"),
+            ("set_beats", "{\"composition_id\":\"none\",\"beats_ticks\":[1]}", "composition `none` not found"),
+            ("cut_to_beat", "{\"composition_id\":\"c\",\"clip_ids\":[]}", "at least one clip"),
+            ("cut_to_beat", "{\"composition_id\":\"c\",\"clip_ids\":[\"nobody\"]}", "clip `nobody` not found"),
+        ] {
+            let (said, change) = d.called(tool, args)?
+            assert change is .None && said.contains(words)
+        }
+        assert zonda.doc.load_project_dir(folder)?.to_json_pretty()? == before
+        for (tool, args, words) in [
+            ("set_beats", "{\"composition_id\":\"c\"}", "missing required argument `beats_ticks`"),
+            ("set_beats", "{\"composition_id\":\"c\",\"beats_ticks\":[0.5]}", "beats_ticks"),
+            ("set_beats", "{\"composition_id\":\"c\",\"beats_ticks\":{}}", "beats_ticks"),
+            ("set_beats", "{\"composition_id\":\"c\",\"beats_ticks\":[],\"tempo\":1}", "unexpected argument `tempo`"),
+            ("cut_to_beat", "{\"composition_id\":\"c\",\"clip_ids\":[\"a\"],\"beats_per_clip\":65}", "from 1 to 64"),
+        ] {
+            let (said, change) = d.called(tool, args)?
+            assert change is .None && said.contains(words)
+        }
+    }
+}

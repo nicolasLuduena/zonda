@@ -2040,3 +2040,45 @@ guide-include-cancel = Cancel
 guide-include-tx = Include song in export
 export-guide-excluded = { $song } won’t be in the file
 export-guide-default-song = Song
+
+# Beats of the song (reels)
+beats-tap = Tap the beat
+beats-tap-tip = Play the film and mark the beats by pressing T along with the song
+beats-tapping = Press T on every beat
+beats-pad = Tap
+beats-pad-tip = Press here on every beat, or press T
+beats-count = { $count ->
+    [one] 1 beat
+   *[other] { $count } beats
+}
+beats-even = Even out
+beats-even-tip = Set the beats at one steady tempo, up to the end of the film
+beats-done = Done
+beats-cancel = Cancel
+beats-row = Beats
+beats-row-tip = Drag a mark to move it. Press Delete to remove it.
+beats-remove = Remove beat
+beats-remove-tip = Remove the beat that is picked (Delete)
+beats-clear = Clear beats
+beats-song-moved = The song moved. Move its beats too?
+beats-follow = Move the beats
+beats-stay = Leave them
+beats-cut = Cut to the beat
+beats-cut-tip = Put the picked clips one after another, each on the beat. Hold Shift and press another clip to pick several.
+beats-cut-ask = How long each clip stays
+beats-cut-shown = { $count ->
+    [one] A cut on every beat
+   *[other] A cut every { $count } beats
+}
+beats-cut-too-few = There aren’t enough beats after the first clip
+beats-cut-cannot = These clips can’t be cut to the beat
+beats-tx-tap = Tap the beat
+beats-tx-move = Move beat
+beats-tx-remove = Remove beat
+beats-tx-even = Even out beats
+beats-tx-clear = Clear beats
+beats-tx-follow = Move beats with the song
+beats-tx-cut = Cut to the beat
+settings-shortcut-tap = Mark a beat, while tapping
+settings-shortcut-several = Pick clips up to another one, with a press
+settings-shortcut-no-snap = Drag without snapping, while held

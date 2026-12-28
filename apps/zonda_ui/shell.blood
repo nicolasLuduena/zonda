@@ -79,6 +79,10 @@ pub struct Shell {
     priv over: ui.Id = ui.Id.none()
     /// The adapter that `desk.graphics` is about.
     priv graphics_of: u64 = 0
+    /// The newest of the window's events that `note_events` saw, and when the key for a beat was pressed since the last
+    /// refresh. None without a window.
+    noted_ns: u64 = 0
+    key_presses: Option<Vec<u64>> = .None
     tip: Tip = Tip {}
     /// The tab to go back to when what was picked on the canvas is let go.
     priv tab_back: Option<zonda.layout.ChatPaneTab> = .None
@@ -389,7 +393,7 @@ priv fn Shell.follow_list(mut s: Shell, pane: Option<ui.Rect>, list: Option<ui.R
 priv fn Shell.let_go(mut s: Shell) {
     s.do_ask(.Canvas, .SelectLayer(.None))
     s.panels.canvas.manipulation.selected_layer_id = .None
-    s.panels.timeline.selected_clip = .None
+    s.panels.timeline.let_go()
     s.desk.selected_timeline_clip = .None
 }
 
@@ -513,6 +517,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         s.say_to(move close_msg, mut cmds)
         return
     }
+    if s.panels.timeline.is_tapping() { s.say_to(.Timeline(.Beats(.DropTaps)), mut cmds); return }
     if s.panels.projects.menu is .Some(_) { s.say_to(.Projects(.CloseMenu), mut cmds); return }
     if s.panels.media.menu is .Some(_) { s.say_to(.Media(.CloseMenu), mut cmds); return }
     if s.panels.media.library.about is .Some(_) { s.say_to(.Media(.CloseAbout), mut cmds); return }
@@ -564,7 +569,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         s.say_to(.Transcript(.ClearSelection), mut cmds)
         return
     }
-    if s.picked() is .Some(_) { s.let_go() }
+    if s.picked() is .Some(_) || s.panels.timeline.has_beats_open() { s.let_go(); s.panels.timeline.leave_beats() }
 }
 
 /// Ends the drag that is going on, and says whether there was one.
@@ -802,6 +807,13 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             zonda_ui.panels.player.seek(mut s.panels.player, ticks, settled, s.desk, mut s.out)
             s.desk.playhead = s.panels.player.position()
         }
+        .PlayThrough(yes) => {
+            s.end_preview()
+            s.drop_kept()
+            if yes { s.uncover(.Compare) }
+            s.panels.player.play_through(yes, s.desk)
+            s.desk.playhead = s.panels.player.position()
+        }
         .PlayheadAt { ticks, settled } => s.tell(.Some(.Compare), .PlayheadAt { ticks, settled })
         .Ai(wish) => {
             s.learn_ai()
@@ -829,6 +841,8 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
             }
         }
         .SelectLayer(id) => {
+            // Delete is for what was picked last.
+            if id is .Some(_) { s.panels.timeline.leave_beats() }
             if s.panels.mask.is_active() && s.panels.mask.target_layer_id() != id {
                 s.cancel_inpaint_mask_overlay()
             }
@@ -888,7 +902,7 @@ priv fn Shell.forget_text(mut s: Shell, owners: str) {
 
 /// The film was told something: a part of a value that is selected below it would go on saying what was. All of
 /// one is always what it says now.
-priv fn Shell.forget_film_part(mut s: Shell) {
+fn Shell.forget_film_part(mut s: Shell) {
     if s.desk.text.selection is .Some(sel) && !(sel.unit is .Line) { s.forget_text(FILM_TEXTS) }
 }
 
@@ -1064,35 +1078,9 @@ pub fn Shell.tend_hover(mut s: Shell, mut sh: ui.Window) -> zonda_ui.panels.medi
     s.panels.media.tend_hover(s.desk, mut sh, volume)
 }
 
-/// Lets the player, and the canvas, do their part of a refresh: `now_ns` is the time of it, `size` the window's in points.
-/// Says what changed. Not part of `pump`, for a test without media needs none of this.
-pub fn Shell.tend_player(mut s: Shell, mut sh: ui.Window, size: ui.Size, now_ns: u64) -> zonda_ui.panels.player.Tended
-    needs { player.Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
-    // One of them at a time: unmuting hover pauses an already-playing timeline, while starting timeline play mutes hover.
-    if s.panels.settings.has_sample() || s.panels.media.take_just_unmuted() { s.panels.player.pause() }
-    if s.panels.player.playing { let _ = s.panels.media.mute_hover() }
-    let volume = if s.panels.player.is_silent() { 1.0f32 } else { s.panels.player.volume }
-    let heard = zonda_ui.panels.settings.tend_sample(mut s.panels.settings, volume, !s.desk.headless)
-    let was_playing = s.panels.player.playing
-    let ended = s.panels.canvas.tend_film(s.desk, s.panels.player.playing)
-    let tended = zonda_ui.panels.player.tend(mut s.panels.player, s.desk, s.panels.canvas, s.panels.compare, mut sh, size, now_ns)
-    if ended || heard { tended.redraw = true }
-    // The film came to its end by itself.
-    if was_playing != s.panels.player.playing { s.forget_film_part(); tended.redraw = true }
-    s.desk.playhead = s.panels.player.position()
-    if s.panels.timeline.follow_playhead(s.desk) { tended.redraw = true }
-    if s.panels.timeline.fit_window(size.w, sh.pixel_size().w.to_f32() / std.num.max(size.w, 1.0)) { tended.redraw = true }
-    s.panels.canvas.learn_text(s.desk)
-    // In the same refresh as the move or the press, so that the layer stays under the pointer and another page is there at once.
-    if s.panels.canvas.tend_live(s.desk, mut sh) { tended.redraw = true }
-    s.tend_kept()
-    if s.learn_health(sh) { tended.redraw = true }
-    tended
-}
-
 /// Looks up which graphics card draws and where the sound goes while the settings show it, and says whether that is
 /// new. Nobody waits for the driver or the sound server here: both have told it before.
-priv fn Shell.learn_health(mut s: Shell, sh: ui.Window) -> bool needs { player.Media, ui.LinuxGpu, render.Wgpu, std.Unsafe } {
+fn Shell.learn_health(mut s: Shell, sh: ui.Window) -> bool needs { player.Media, ui.LinuxGpu, render.Wgpu, std.Unsafe } {
     if s.desk.headless || s.desk.overlay != .Some(.Settings(.Playback)) { return false }
     let has_sound = s.show_sound(s.panels.player.sound_now())
     let adapter = sh.lent_adapter()
@@ -1692,6 +1680,7 @@ priv fn ask_variant(ask: Ask) -> str {
         .ToggleDevMode => "ToggleDevMode"
         .MarkBugInTrace => "MarkBugInTrace"
         .CopyTracePath => "CopyTracePath"
+        .PlayThrough(_) => "PlayThrough"
     }
 }
 
