@@ -1,0 +1,182 @@
+/// Custom shaders of installed plugin packs (#209): what they draw, and that a bad one takes nothing else with it.
+namespace render
+
+priv const IS_HEAD: str = r##"struct EffectUniforms { control: vec4<f32>, resolution: vec4<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>, p3: vec4<f32>, }
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+fn finish(c: vec4<f32>) -> vec4<f32> { let a = clamp(c.a * params.control.y, 0.0, 1.0); return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a); }
+"##
+priv const IS_FILTER: str = r##"@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+"##
+priv const IS_TRANSITION: str = r##"@group(1) @binding(0) var from_tex: texture_2d<f32>;
+@group(1) @binding(1) var to_tex: texture_2d<f32>;
+@group(1) @binding(2) var input_sampler: sampler;
+"##
+
+/// A filter whose picture is `color`, an expression that may read `px`.
+priv fn is_filter(color: str) -> str {
+    "$IS_HEAD$IS_FILTER@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { let px = textureSample(input_tex, input_sampler, uv); return finish($color); }"
+}
+
+priv fn is_pass(id: str, kind: ShaderKind, wgsl: str) -> EvaluatedShaderPass {
+    EvaluatedShaderPass {
+        binding_id: "on-$id", shader_id: id.clone(), kind, source: .Installed { wgsl: wgsl.clone(), sha256: sha256_str(wgsl) }
+        uniform_params: zero_effect_params()
+    }
+}
+
+priv fn is_image(id: str, x: f32) -> EvaluatedImageLayer {
+    EvaluatedImageLayer {
+        layer_id: id.clone(), media_id: id.clone(), asset_path: "assets/$id.png", source_width: 32, source_height: 32,
+        transform: Transform2D { x, y: 16.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }, opacity: 1.0,
+    }
+}
+
+priv fn is_frame(layers: Vec<EvaluatedLayer>) -> EvaluatedFrame {
+    EvaluatedFrame {
+        time: 0, composition_id: "c", page_id: .None, canvas_width: 64, canvas_height: 32, output_width: 64, output_height: 32
+        background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8), layers: clone_layers(layers)
+    }
+}
+
+/// `red` with `filters` on the left, and `green` as it is on the right.
+priv fn is_filtered(filters: Vec<EvaluatedShaderPass>) -> EvaluatedFrame {
+    is_frame([.Filtered(EvaluatedFilteredLayer { layer_id: "red", source: .Some(.Image(is_image("red", 16.0))), filters: clone_shader_passes(filters) }), .Image(is_image("green", 48.0))])
+}
+
+priv fn is_joined(shader: EvaluatedShaderPass) -> EvaluatedFrame {
+    is_frame([.Transition(EvaluatedTransitionLayer {
+        transition_id: "t", progress_bps: 5_000, progress: 0.5, shader: .Some(clone_shader_pass(shader))
+        from: .Some(EvaluatedTransitionInput { source: .Image(is_image("red", 16.0)) }), to: .Some(EvaluatedTransitionInput { source: .Image(is_image("green", 16.0)) })
+    }), .Image(is_image("green", 48.0))])
+}
+
+priv fn is_stage(tag: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, RenderError } {
+    let dir = temp_test_dir(tag)?
+    std.sys.Fs.make_dir_all("$dir/assets")?
+    std.sys.Fs.write("$dir/assets/red.png", make_solid_png_bytes(32, 32, [200u8, 40u8, 40u8, 255u8])?)?
+    std.sys.Fs.write("$dir/assets/green.png", make_solid_png_bytes(32, 32, [40u8, 200u8, 40u8, 255u8])?)?
+    dir
+}
+
+test "an installed filter and transition draw, between built-in ones too" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = is_stage("installed-draw")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let swap = is_pass("swap", .Filter, is_filter("vec4<f32>(px.b, px.r, px.g, px.a)"))
+        let img = gpu.render_frame_rgba(mut renderer, dir, is_filtered([clone_shader_pass(swap)]))?
+        assert px_at(img, 16, 16) == [40u8, 200u8, 40u8, 255u8]
+        assert px_at(img, 48, 16) == [40u8, 200u8, 40u8, 255u8]
+        // Twice more brings the red into the blue and back, and a built-in one that does nothing goes between.
+        let idle = EvaluatedShaderPass.builtin("f", "color-grade", .ColorGrade, [[1.0f32, 1.0, 1.0, 1.0], [0.0f32, 1.0, 1.0, 0.0], [0.0f32, 0.0, 0.0, 0.0], [0.0f32, 0.0, 0.0, 0.0]])
+        let three = gpu.render_frame_rgba(mut renderer, dir, is_filtered([clone_shader_pass(swap), move idle, clone_shader_pass(swap)]))?
+        assert px_at(three, 16, 16) == [40u8, 40u8, 200u8, 255u8]
+
+        // Its size may be the greatest that is allowed.
+        let long = is_filter("vec4<f32>(px.g, px.b, px.r, px.a)")
+        long.push(" ".repeat(MAX_WGSL_SHADER_BYTES - long.len()))
+        assert px_at(gpu.render_frame_rgba(mut renderer, dir, is_filtered([is_pass("long", .Filter, long)]))?, 16, 16) == [40u8, 40u8, 200u8, 255u8]
+
+        let half = is_pass("half", .Transition, "$IS_HEAD$IS_TRANSITION@fragment fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return finish(select(textureSample(from_tex, input_sampler, uv), textureSample(to_tex, input_sampler, uv), uv.x * 2.0 < params.control.x)); }")
+        let joined = gpu.render_frame_rgba(mut renderer, dir, is_joined(half))?
+        assert px_at(joined, 8, 16) == [40u8, 200u8, 40u8, 255u8]
+        assert px_at(joined, 24, 16) == [200u8, 40u8, 40u8, 255u8]
+        assert renderer.effect_faults().is_empty()
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "an installed shader that can't be drawn is named, and the rest of the frame is as without it" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = is_stage("installed-bad")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let swap = is_pass("swap", .Filter, is_filter("vec4<f32>(px.b, px.r, px.g, px.a)"))
+        let good = gpu.render_frame_rgba(mut renderer, dir, is_filtered([clone_shader_pass(swap)]))?
+        let plain = gpu.render_frame_rgba(mut renderer, dir, is_frame([.Image(is_image("red", 16.0)), .Image(is_image("green", 48.0))]))?
+
+        // Only the GPU sees that the types are wrong.
+        let types = is_pass("types", .Filter, is_filter("vec4<f32>(px.rg, 1u, true)"))
+        let lie = is_pass("lie", .Filter, is_filter("px * 0.5"))
+        lie.source = .Installed { wgsl: is_filter("px * 0.5"), sha256: "a".repeat(64) }
+        let endless = is_pass("endless", .Filter, "$IS_HEAD$IS_FILTER@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { while true { } return vec4<f32>(1.0); }")
+        for (bad, why) in [(types, "wgpu rejected"), (lie, "SHA-256 mismatch"), (endless, "line 6")] {
+            // Twice: the second time it is known.
+            for _ in 0..2 {
+                assert gpu.render_frame_rgba(mut renderer, dir, is_filtered([clone_shader_pass(bad)]))?.pixels == plain.pixels
+                let faults = renderer.effect_faults()
+                assert faults.len() == 1 && faults[0].binding_id == bad.binding_id && faults[0].shader_id == bad.shader_id
+                let reason = dbg(faults[0].reason.clone())
+                assert reason.contains(why)
+            }
+            assert gpu.render_frame_rgba(mut renderer, dir, is_filtered([clone_shader_pass(bad), clone_shader_pass(swap)]))?.pixels == good.pixels
+        }
+
+        let fade = gpu.render_frame_rgba(mut renderer, dir, is_joined(EvaluatedShaderPass.builtin("x", "crossfade", .Crossfade, zero_effect_params())))?
+        assert renderer.effect_faults().is_empty()
+        let broken = is_pass("broken", .Transition, "$IS_HEAD$IS_TRANSITION@fragment fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return uv; }")
+        assert gpu.render_frame_rgba(mut renderer, dir, is_joined(broken))?.pixels == fade.pixels
+        assert renderer.effect_faults().len() == 1 && renderer.effect_faults()[0].kind == .Transition
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "a frame draws with as many custom shaders as may be installed, and all built-in ones" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = is_stage("installed-many")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let layers: Vec<EvaluatedLayer> = []
+        for n in 0..128u64 {
+            layers.push(.Filtered(EvaluatedFilteredLayer { layer_id: "l$n", source: .Some(.Image(is_image("red", 16.0))), filters: [is_pass("s$n", .Filter, is_filter("vec4<f32>(px.b, px.r, px.g, px.a) + vec4<f32>(${n}.0 * 0.0)"))] }))
+        }
+        for eff in [BuiltinEffect.ColorGrade, .Vignette, .AgxToneMap, .MotionStreaks, .LightLeak, .FilmGrain, .DustParticles] {
+            layers.push(.Filtered(EvaluatedFilteredLayer { layer_id: eff.name(), source: .Some(.Image(is_image("green", 48.0))), filters: [EvaluatedShaderPass.builtin("b", eff.name(), eff, zero_effect_params())] }))
+        }
+        let img = gpu.render_frame_rgba(mut renderer, dir, is_frame(layers))?
+        assert px_at(img, 16, 16) == [40u8, 200u8, 40u8, 255u8]
+        assert renderer.effect_faults().is_empty()
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}
+
+test "a forged digest cannot reuse a cached installed module and cache size stays within cap" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = is_stage("installed-forged")?
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let good_wgsl = is_filter("vec4<f32>(px.b, px.r, px.g, px.a)")
+        let good_sha = sha256_str(good_wgsl)
+        let good_pass = is_pass("swap", .Filter, good_wgsl)
+        // Warm cache with genuine shader.
+        let green = gpu.render_frame_rgba(mut renderer, dir, is_filtered([clone_shader_pass(good_pass)]))?
+        assert px_at(green, 16, 16) == [40u8, 200u8, 40u8, 255u8]
+        // Forge a pass reusing the cached shader's digest with tampered WGSL.
+        let forged = EvaluatedShaderPass {
+            binding_id: "forged-b", shader_id: "forged", kind: .Filter,
+            source: .Installed { wgsl: is_filter("vec4<f32>(0.0, 0.0, 0.0, 1.0)"), sha256: good_sha.clone() },
+            uniform_params: zero_effect_params(),
+        }
+        assert (try resolve_shader_pass(clone_shader_pass(forged))) is .Err(.ShaderHashMismatch { .. })
+        let plain = gpu.render_frame_rgba(mut renderer, dir, is_frame([.Image(is_image("red", 16.0)), .Image(is_image("green", 48.0))]))?
+        assert gpu.render_frame_rgba(mut renderer, dir, is_filtered([move forged]))?.pixels == plain.pixels
+        assert renderer.effect_faults().len() == 1 && renderer.effect_faults()[0].reason.contains("SHA-256 mismatch")
+        // Cycling beyond MAX_CACHED_RUNTIME_MODULES across frames never leaks past the cap.
+        for n in 0u64..(MAX_CACHED_RUNTIME_MODULES + 8u64) {
+            let p = is_pass("c$n", .Filter, is_filter("vec4<f32>(px.b, px.r, px.g, px.a) + vec4<f32>(${n}.0 * 0.0)"))
+            let _ = gpu.render_frame_rgba(mut renderer, dir, is_filtered([move p]))?
+            assert renderer.effects_slot.runtime_modules.len() <= MAX_CACHED_RUNTIME_MODULES
+            assert renderer.effects_slot.runtime_pipelines.len() <= MAX_CACHED_RUNTIME_PIPELINES
+        }
+        renderer.release_gpu()
+        gpu.close()
+        rm_tree(dir)
+    }
+}

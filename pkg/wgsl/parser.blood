@@ -1,0 +1,414 @@
+/// Reads the declarations of a shader. `statements.blood` reads what is in its functions, `types.blood` its types.
+namespace zonda.wgsl
+
+@derive(Copy, Eq, Show)
+enum DeclKind { Function, Struct, Alias, Const, Var }
+
+@derive(Copy, Eq)
+enum ReadState { Unread, Reading, Read }
+
+/// Something that the whole shader can name.
+struct Decl {
+    name: str
+    kind: DeclKind
+    /// Where it begins, with its attributes, and on which line.
+    at: u64
+    line: u64
+    state: ReadState = .Unread
+    /// The type of a constant or variable, what an alias stands for, and what a function returns.
+    ty: Option<u64> = .None
+    value: Option<Number> = .None
+    members: Vec<Member> = []
+    marks: Marks = Marks {}
+    space: str = ""
+    /// Of a function: its parameters, what it returns is marked with, and where its body begins.
+    params: Vec<Member> = []
+    out_marks: Marks = Marks {}
+    body: u64 = 0
+    /// How many operations it has of its own; how many it makes at most, loops counted; and whom it calls how often.
+    size: u64 = 0
+    work: u64 = 0
+    calls: Vec<Call> = []
+    layout: Layout = .Unknown
+}
+
+struct Member { name: str, ty: u64, marks: Marks }
+
+@derive(Copy)
+struct Call { callee: u64, times: u64 }
+
+/// The attributes before something: `@group(0) @binding(1)`.
+@derive(Copy)
+struct Marks {
+    stage: Option<Stage> = .None
+    group: Option<u32> = .None
+    binding: Option<u32> = .None
+    location: Option<u32> = .None
+    position: bool = false
+    align: Option<u32> = .None
+    size: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+enum Stage { Vertex, Fragment, Compute }
+
+fn Marks.is_empty(m: Marks) -> bool { m.stage is .None && !m.has_place() && m.align is .None && m.size is .None && m.group is .None && m.binding is .None }
+fn Marks.has_place(m: Marks) -> bool { m.location is .Some(_) || m.position }
+
+/// A name within a function.
+struct Local { name: str, kind: LocalKind, ty: Option<u64>, value: Option<Number>, top: Option<f64> }
+
+@derive(Copy, Eq, Show)
+enum LocalKind { Fixed, Changing, Counter }
+
+struct Parser {
+    src: str
+    toks: Vec<Token>
+    i: u64 = 0
+    depth: u64 = 0
+    decls: Vec<Decl> = []
+    names: Map<str, u64> = Map.new()
+    types: Vec<Ty> = []
+    locals: Vec<Local> = []
+    /// The function that is being read, and how many loops and switches the place is in.
+    now: Option<u64> = .None
+    loops: u64 = 0
+    switches: u64 = 0
+    /// Of the whole shader.
+    operations: u64 = 0
+    statements: u64 = 0
+    local_bytes: u64 = 0
+    const_bytes: u64 = 0
+}
+
+fn Parser.tok(p: Parser) -> Token { p.toks[p.i] }
+/// The one after, or the end.
+fn Parser.tok_after(p: Parser) -> Token { p.toks[std.num.min(p.i + 1, p.toks.len() - 1)] }
+fn Parser.text(p: Parser, t: Token) -> view str { p.src[t.start..t.end] }
+
+fn Parser.no(p: Parser, reason: str) -> Refusal { Refusal { line: p.tok().line, reason: reason.clone() } }
+
+/// What stands here, for a message.
+fn Parser.shown(p: Parser) -> str {
+    let t = p.tok()
+    if t.kind is .End { "the end of the file" } else { "`${p.text(t)}`" }
+}
+
+fn Parser.is_at(p: Parser, sign: str) -> bool {
+    let t = p.tok()
+    !(t.kind is .End) && p.text(t) == sign
+}
+
+fn Parser.step(mut p: Parser) { if p.i + 1 < p.toks.len() { p.i += 1 } }
+
+/// Goes past `sign` if it stands here.
+fn Parser.took(mut p: Parser, sign: str) -> bool {
+    if !p.is_at(sign) { return false }
+    p.step()
+    true
+}
+
+fn Parser.want(mut p: Parser, sign: str) fails { Refusal } {
+    if !p.took(sign) { fail p.no("expected `$sign`, but found ${p.shown()}") }
+}
+
+/// Goes into something that lies in something else. The place that calls it calls `leave`.
+fn Parser.enter(mut p: Parser) fails { Refusal } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail p.no("this lies deeper than $MAX_DEPTH levels") }
+}
+
+fn Parser.leave(mut p: Parser) { p.depth -= 1 }
+
+/// A name that is being given to something.
+fn Parser.new_name(mut p: Parser) -> str fails { Refusal } {
+    let t = p.tok()
+    if !(t.kind is .Name) { fail p.no("expected a name, but found ${p.shown()}") }
+    let name = "${p.text(t)}"
+    if is_keyword(name) || is_type_word(name) || name == "_" || name.starts_with("__") { fail p.no("`$name` can't be used as a name") }
+    p.step()
+    name
+}
+
+// --- The list of declarations ---
+
+/// Finds what the shader declares, because things may be used above the place where they are declared.
+fn Parser.index(mut p: Parser) fails { Refusal } {
+    while !(p.tok().kind is .End) {
+        if p.took(";") { continue }
+        let at = p.i
+        while p.took("@") {
+            p.step()
+            if p.is_at("(") { p.skip_group()? }
+        }
+        let line = p.tok().line
+        let word = "${p.text(p.tok())}"
+        let kind: DeclKind = match word {
+            "fn" => .Function
+            "struct" => .Struct
+            "alias" => .Alias
+            "const" => .Const
+            "var" => .Var
+            "override" => fail p.no("`override` constants can't be used in custom shaders")
+            "enable" | "requires" | "diagnostic" => fail p.no("`$word` can't be used in custom shaders")
+            "const_assert" => fail p.no("`const_assert` can't be used in custom shaders")
+            _ => fail p.no("expected a declaration, but found ${p.shown()}")
+        }
+        p.step()
+        if kind is .Var && p.is_at("<") {
+            while !(p.tok().kind is .End) && !p.is_at(">") { p.step() }
+            p.step()
+        }
+        let name = p.new_name()?
+        if is_builtin_function(name) { fail p.no("`$name` is a function of the language already") }
+        if p.names.contains(name) { fail p.no("`$name` is declared twice") }
+        let same = 0u64
+        for d in p.decls { if d.kind == kind { same += 1 } }
+        let most: u64 = match kind {
+            .Function => MAX_FUNCTIONS
+            .Struct | .Alias => MAX_TYPES
+            .Const => MAX_CONSTANTS
+            .Var => MAX_GLOBALS
+        }
+        // The entry point doesn't count as one of the functions.
+        if same >= (if kind is .Function { most + 1 } else { most }) { fail p.no("there are more than $most of these declarations") }
+        p.names.insert(name.clone(), p.decls.len())
+        p.decls.push(Decl { name: move name, kind, at, line })
+        match kind {
+            .Function => {
+                while !(p.tok().kind is .End) && !p.is_at("{") && !p.is_at(";") { p.step() }
+                p.skip_group()?
+            }
+            .Struct => p.skip_group()?
+            _ => {
+                while !(p.tok().kind is .End) && !p.is_at(";") { p.step() }
+                p.want(";")?
+            }
+        }
+    }
+    p.i = 0
+}
+
+/// Goes past what stands in a pair of brackets.
+priv fn Parser.skip_group(mut p: Parser) fails { Refusal } {
+    let from = p.tok().line
+    if !p.is_at("(") && !p.is_at("{") { fail p.no("expected `{`, but found ${p.shown()}") }
+    let open: u64 = 0
+    while !(p.tok().kind is .End) {
+        if p.is_at("(") || p.is_at("{") || p.is_at("[") { open += 1 }
+        if p.is_at(")") || p.is_at("}") || p.is_at("]") {
+            open -= 1
+            if open == 0 { p.step(); return }
+        }
+        p.step()
+    }
+    fail Refusal { line: from, reason: "a bracket isn't closed" }
+}
+
+// --- Attributes ---
+
+fn Parser.marks(mut p: Parser) -> Marks fails { Refusal } {
+    let m = Marks {}
+    while p.took("@") {
+        let word = "${p.text(p.tok())}"
+        p.step()
+        match word {
+            "fragment" => { m.stage = .Some(.Fragment) }
+            "vertex" => { m.stage = .Some(.Vertex) }
+            "compute" => { m.stage = .Some(.Compute) }
+            "group" => { m.group = .Some(p.mark_number()?) }
+            "binding" => { m.binding = .Some(p.mark_number()?) }
+            "location" => { m.location = .Some(p.mark_number()?) }
+            "align" => { m.align = .Some(p.mark_number()?) }
+            "size" => { m.size = .Some(p.mark_number()?) }
+            "builtin" => {
+                p.want("(")?
+                if !p.is_at("position") { fail p.no("unsupported fragment input binding ${p.shown()} (only `@location(0) vec2<f32>` and optional `@builtin(position) vec4<f32>` are allowed)") }
+                p.step()
+                let _ = p.took(",")
+                p.want(")")?
+                m.position = true
+            }
+            // Without it the driver would say the same with less help.
+            "workgroup_size" => { p.skip_group()? }
+            _ => fail p.no("the attribute `@$word` can't be used in custom shaders")
+        }
+    }
+    m
+}
+
+priv fn Parser.mark_number(mut p: Parser) -> u32 fails { Refusal } {
+    p.want("(")?
+    let t = p.tok()
+    if !(t.kind is .Whole) { fail p.no("an attribute needs a whole number here") }
+    let .Some(n) = number_of(p.text(t), true) else { fail p.no("the number is too large") }
+    p.step()
+    let _ = p.took(",")
+    p.want(")")?
+    n.v.to_u32()
+}
+
+// --- What each declaration says ---
+
+/// Constants and types resolve lazily (so forward references and alias-typed constants work), and functions last.
+fn Parser.read_module(mut p: Parser) fails { Refusal } {
+    for k in 0..p.decls.len() { if p.decls[k].kind is .Const { p.ensure_const(k)? } }
+    for k in 0..p.decls.len() { if p.decls[k].kind is .Struct | .Alias { p.ensure_type_decl(k)? } }
+    for k in 0..p.decls.len() { if p.decls[k].kind is .Var { p.read_global(k)? } }
+    for k in 0..p.decls.len() { if p.decls[k].kind is .Function { p.read_signature(k)? } }
+    for k in 0..p.decls.len() {
+        if p.decls[k].kind is .Struct | .Alias {
+            let t = p.add_type(.Declared(k))
+            let _ = p.layout_of(t, 0)?
+        }
+    }
+    for k in 0..p.types.len() { let _ = p.layout_of(k, 0)? }
+    // Charge `const` and `var<private>` memory once all layouts are known.
+    for k in 0..p.decls.len() {
+        if p.decls[k].kind is .Const {
+            let bytes = if p.decls[k].ty is .Some(t) { p.layout_of(t, 0)?.0 } else { 16 }
+            p.const_bytes += bytes
+            if p.const_bytes > MAX_CONST_BYTES { fail Refusal { line: p.decls[k].line, reason: "the constants of the shader hold more than $MAX_CONST_BYTES bytes" } }
+        } else if p.decls[k].kind is .Var && p.decls[k].space == "private" {
+            let bytes = if p.decls[k].ty is .Some(t) { p.layout_of(t, 0)?.0 } else { 16 }
+            p.local_bytes += bytes
+            if p.local_bytes > MAX_LOCAL_BYTES { fail Refusal { line: p.decls[k].line, reason: "the variables of the shader hold more than $MAX_LOCAL_BYTES bytes" } }
+        }
+    }
+    for k in 0..p.decls.len() { if p.decls[k].kind is .Function { p.read_body(k)? } }
+}
+
+/// Resolves constant `k` at most once, saving and restoring the token cursor.
+fn Parser.ensure_const(mut p: Parser, k: u64) fails { Refusal } {
+    match p.decls[k].state {
+        .Read => return
+        .Reading => fail Refusal { line: p.decls[k].line, reason: "the constant `${p.decls[k].name}` depends on itself" }
+        .Unread => {}
+    }
+    p.enter()?
+    let saved = p.i
+    p.decls[k].state = .Reading
+    p.read_const(k)?
+    p.decls[k].state = .Read
+    p.i = saved
+    p.leave()
+}
+
+/// Resolves struct or alias `k` at most once, saving and restoring the token cursor.
+fn Parser.ensure_type_decl(mut p: Parser, k: u64) fails { Refusal } {
+    match p.decls[k].state {
+        .Read => return
+        .Reading => fail Refusal { line: p.decls[k].line, reason: "the type `${p.decls[k].name}` holds itself" }
+        .Unread => {}
+    }
+    p.enter()?
+    let saved = p.i
+    p.decls[k].state = .Reading
+    p.read_type_decl(k)?
+    p.decls[k].state = .Read
+    p.i = saved
+    p.leave()
+}
+
+/// Goes to the declaration and past its attributes, its word and its name.
+priv fn Parser.open_decl(mut p: Parser, k: u64) -> Marks fails { Refusal } {
+    p.i = p.decls[k].at
+    let marks = p.marks()?
+    p.step()
+    if p.decls[k].kind is .Var && p.took("<") {
+        p.decls[k].space = "${p.text(p.tok())}"
+        p.step()
+        if !p.took(">") { fail p.no("custom shaders can't write to buffers") }
+    }
+    p.step()
+    marks
+}
+
+priv fn Parser.read_const(mut p: Parser, k: u64) fails { Refusal } {
+    if !p.open_decl(k)?.is_empty() { fail p.no("a constant can't have attributes") }
+    let ty: Option<u64> = if p.took(":") { .Some(p.read_type()?) } else { .None }
+    p.want("=")?
+    let v = p.expression()?
+    p.want(";")?
+    p.decls[k].value = p.as_type(v.value, ty)
+    p.decls[k].ty = if ty is .Some(_) { ty } else { v.ty }
+}
+
+priv fn Parser.read_type_decl(mut p: Parser, k: u64) fails { Refusal } {
+    if !p.open_decl(k)?.is_empty() { fail p.no("a type can't have attributes") }
+    if p.decls[k].kind is .Alias {
+        p.want("=")?
+        p.decls[k].ty = .Some(p.read_type()?)
+        p.want(";")?
+        return
+    }
+    p.want("{")?
+    let members: Vec<Member> = []
+    while !p.is_at("}") {
+        let marks = p.marks()?
+        let name = p.new_name()?
+        if members.any(|m| m.name == name) { fail p.no("`$name` is declared twice") }
+        p.want(":")?
+        let ty = p.read_type()?
+        members.push(Member { name: move name, ty, marks })
+        if !p.took(",") { break }
+    }
+    p.want("}")?
+    if members.is_empty() { fail p.no("a structure needs at least one member") }
+    p.decls[k].members = move members
+}
+
+priv fn Parser.read_global(mut p: Parser, k: u64) fails { Refusal } {
+    let marks = p.open_decl(k)?
+    p.decls[k].marks = marks
+    let space = p.decls[k].space.clone()
+    if !(space == "" || space == "private" || space == "uniform") {
+        fail Refusal { line: p.decls[k].line, reason: "forbidden WGSL global address space `$space` in runtime shader" }
+    }
+    let ty: Option<u64> = if p.took(":") { .Some(p.read_type()?) } else { .None }
+    if p.took("=") {
+        if space != "private" { fail p.no("only a private variable can begin with a value") }
+        let v = p.expression()?
+        if ty is .None { ty = v.ty }
+    } else if ty is .None { fail p.no("expected `:`, but found ${p.shown()}") }
+    p.want(";")?
+    p.decls[k].ty = ty
+}
+
+priv fn Parser.read_signature(mut p: Parser, k: u64) fails { Refusal } {
+    p.decls[k].marks = p.open_decl(k)?
+    p.want("(")?
+    let params: Vec<Member> = []
+    while !p.is_at(")") {
+        let marks = p.marks()?
+        let name = p.new_name()?
+        if params.any(|m| m.name == name) { fail p.no("`$name` is declared twice") }
+        p.want(":")?
+        let ty = p.read_type()?
+        params.push(Member { name: move name, ty, marks })
+        if !p.took(",") { break }
+    }
+    p.want(")")?
+    p.decls[k].params = move params
+    if p.took("->") {
+        p.decls[k].out_marks = p.marks()?
+        p.decls[k].ty = .Some(p.read_type()?)
+    }
+    if !p.is_at("{") { fail p.no("expected `{`, but found ${p.shown()}") }
+    p.decls[k].body = p.i
+}
+
+priv fn Parser.read_body(mut p: Parser, k: u64) fails { Refusal } {
+    p.i = p.decls[k].body
+    p.now = .Some(k)
+    p.locals.clear()
+    for n in 0..p.decls[k].params.len() {
+        let (name, ty) = (p.decls[k].params[n].name.clone(), p.decls[k].params[n].ty)
+        p.add_local(Local { name: move name, kind: .Fixed, ty: .Some(ty), value: .None, top: .None })?
+    }
+    let from = p.operations
+    p.block()?
+    p.decls[k].size = p.operations - from + 1
+    p.decls[k].work = p.decls[k].work + 1
+    p.now = .None
+}

@@ -31,6 +31,9 @@ struct PreparedFilteredDraw {
     final_params: [[f32; 4]; 4]
     /// The bind group of the color table of `cube-lut`, or 0. The cache owns it.
     final_lut: u64
+    final_installed: bool = false
+    final_binding_id: str = ""
+    final_shader_id: str = ""
     intermediate: Option<IntermediateTarget>
     source_width: u32
     source_height: u32
@@ -49,6 +52,9 @@ struct PreparedTransitionDraw {
     shader_hash: str
     uniform_params: [[f32; 4]; 4]
     progress: f32
+    installed: bool = false
+    binding_id: str = ""
+    shader_id: str = ""
     from_tex: u64
     from_view: u64
     to_tex: u64
@@ -91,6 +97,11 @@ pub struct EffectsSlotState {
     prepared_filtered: Map<u64, PreparedFilteredDraw>
     prepared_transitions: Map<u64, PreparedTransitionDraw>
 
+    /// Why the installed shaders that can't be drawn on this device can't, by the key of their module.
+    refused: Map<str, str>
+    /// Those that the frame prepared last uses.
+    faults: Vec<EffectFault> = []
+
     effect_floats: Vec<f32>
 }
 
@@ -102,16 +113,9 @@ pub fn EffectsSlotState.new() -> EffectsSlotState {
         premultiplied_targets: Map.new(),
         prepared_filtered: Map.new(),
         prepared_transitions: Map.new(),
+        refused: Map.new(),
         effect_floats: Vec.with_capacity(EFFECT_UNIFORM_FLOATS),
     }
-}
-
-priv fn runtime_module_key(shader_hash: str, kind: ShaderKind) -> str {
-    "${kind.as_str()}:${shader_hash}"
-}
-
-priv fn runtime_pipeline_key(shader_hash: str, kind: ShaderKind, format: u32) -> str {
-    "${kind.as_str()}:${format}:${shader_hash}"
 }
 
 priv fn premul_target_key(w: u32, h: u32) -> str {
@@ -242,6 +246,8 @@ pub fn EffectsSlotState.release(mut s: EffectsSlotState) needs { Wgpu, Memory } 
     for k in mkeys {
         if s.runtime_modules.remove(k) is .Some(h) { Wgpu.drop_shader(h) }
     }
+    s.refused = Map.new()
+    s.faults.clear()
 
     if s.straight_alpha_pipeline != 0u64 { Wgpu.drop_pipeline(s.straight_alpha_pipeline); s.straight_alpha_pipeline = 0u64 }
     if s.straight_alpha_pipeline_layout != 0u64 { Wgpu.drop_pipeline_layout(s.straight_alpha_pipeline_layout); s.straight_alpha_pipeline_layout = 0u64 }
@@ -341,29 +347,6 @@ priv fn EffectsSlotState.write_effect_uniform(
 
 // --- Checked runtime shader module & pipeline compilation + bounded caches ---
 
-/// Pops the two pushed error scopes (`OutOfMemory` + `Validation`).
-/// Note: `wgpu-native` v29 panics on `WGPUErrorFilter_Internal = 3`, so only these two scopes
-/// are pushed/popped. Both callbacks must complete cleanly; incomplete pops (e.g. device lost
-/// mid-compile) fail rather than silently passing.
-priv fn pop_two_error_scopes(device: u64, mut scratch: Scratch, label: str) needs { Wgpu, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    let expected = 2u32
-    let cell = scratch.put(ScopeResult {})
-    let cb = WgpuCallbacks.on_scope().raw()
-    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
-    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell })
-    let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
-    if res.done < expected {
-        let _ = Wgpu.poll(device, 1u32, 0u64)
-        res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
-    }
-    scratch.reset()
-    if res.done != expected || res.had_error != 0u32 {
-        fail RenderError.ShaderCompile {
-            reason: "wgpu rejected ${label} (done ${res.done}/${expected}, error type ${res.err_type})",
-        }
-    }
-}
-
 priv fn compile_runtime_module_checked(
     device: u64,
     wgsl_source: str,
@@ -377,7 +360,7 @@ priv fn compile_runtime_module_checked(
     let module = Wgpu.shader(device, ShaderModuleDesc { next: scratch.put(ShaderSourceWgsl { code }) })
     scratch.reset()
 
-    let check_res = try pop_two_error_scopes(device, mut scratch, "runtime shader module")
+    let check_res = try pop_two_error_scopes(device, "runtime shader module")
     if check_res is .Err(err) {
         if module != 0u64 { Wgpu.drop_shader(module) }
         fail err
@@ -414,7 +397,7 @@ priv fn compile_runtime_pipeline_checked(
     })
     scratch.reset()
 
-    let check_res = try pop_two_error_scopes(device, mut scratch, "runtime render pipeline")
+    let check_res = try pop_two_error_scopes(device, "runtime render pipeline")
     if check_res is .Err(err) {
         if pipeline != 0u64 { Wgpu.drop_pipeline(pipeline) }
         fail err
@@ -486,7 +469,7 @@ priv fn EffectsSlotState.reserve_runtime_pipelines(
     }
 }
 
-priv fn EffectsSlotState.ensure_runtime_module(
+fn EffectsSlotState.ensure_runtime_module(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
     shader_hash: str,
@@ -499,7 +482,7 @@ priv fn EffectsSlotState.ensure_runtime_module(
     s.runtime_modules.insert(key, module)
 }
 
-priv fn EffectsSlotState.ensure_runtime_pipeline(
+fn EffectsSlotState.ensure_runtime_pipeline(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
     shader_hash: str,
@@ -1107,6 +1090,7 @@ struct NeededPipeSpec {
     hash: str
     kind: ShaderKind
     format: u32
+    installed: bool = false
 }
 
 struct ResolvedFilteredEntry {
@@ -1140,6 +1124,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     s.clear_prepared()
     s.clear_premultiplied_targets()
+    s.faults.clear()
 
     let has_effects = false
     for l in frame.layers {
@@ -1161,6 +1146,8 @@ pub fn EffectsSlotState.prepare_frame_effects(
     let luts: Set<str> = Set.new()
     let needed_prepass_pipes: Map<str, NeededPipeSpec> = Map.new()
     let needed_prepass_pipe_keys: Map<str, bool> = Map.new()
+    let vetted_modules: Map<str, bool> = Map.new()
+    let vetted_pipelines: Map<str, bool> = Map.new()
 
     let prepass_vertex_slots: u32 = 0u32
     let prepass_effect_slots: u32 = 0u32
@@ -1172,6 +1159,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
         match layer {
             .Filtered(fl) => {
                 let (src, filters) = resolve_filtered_layer_data(fl)?
+                for f in mut filters { s.vet_installed(mut gpu, queue, mut f, mut vetted_modules, mut vetted_pipelines)? }
                 if filters.is_empty() {
                     fail RenderError.InvalidShaderSyntax { message: "filtered layer must declare at least one filter pass" }
                 }
@@ -1218,6 +1206,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
             },
             .Transition(tr) => {
                 let (from_in, to_in, shader, progress) = resolve_transition_layer_data(tr)?
+                s.vet_installed(mut gpu, queue, mut shader, mut vetted_modules, mut vetted_pipelines)?
+                for f in mut from_in.filters { s.vet_installed(mut gpu, queue, mut f, mut vetted_modules, mut vetted_pipelines)? }
+                for f in mut to_in.filters { s.vet_installed(mut gpu, queue, mut f, mut vetted_modules, mut vetted_pipelines)? }
                 s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(from_in.source), flags)?
                 s.prepare_visual_source(mut gpu, mut text_slot, queue, project_dir, frame, clone_visual_source(to_in.source), flags)?
 
@@ -1293,8 +1284,12 @@ pub fn EffectsSlotState.prepare_frame_effects(
         while fi_idx < filtered_entries.len() {
             let entry = filtered_entries[fi_idx]
             let last_idx = entry.filters.len() - 1u64
-            let final_params = entry.filters[last_idx].uniform_params
+            let final_pass = entry.filters[last_idx]
+            let final_params = final_pass.uniform_params
             let final_hash = entry.hashes[last_idx].clone()
+            let final_installed = final_pass.source is .Installed { .. }
+            let final_binding_id = final_pass.binding_id.clone()
+            let final_shader_id = final_pass.shader_id.clone()
             let entry_luts = s.lut_bind_groups(project_dir, entry.filters, entry.hashes)?
             let final_lut = entry_luts[last_idx]
 
@@ -1307,6 +1302,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
                         final_shader_hash: move final_hash,
                         final_params,
                         final_lut,
+                        final_installed,
+                        final_binding_id: move final_binding_id,
+                        final_shader_id: move final_shader_id,
                         intermediate: .None,
                         source_width: img.source_width,
                         source_height: img.source_height,
@@ -1366,6 +1364,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 final_shader_hash: move final_hash,
                 final_params,
                 final_lut,
+                final_installed,
+                final_binding_id: move final_binding_id,
+                final_shader_id: move final_shader_id,
                 intermediate: .Some(move cur),
                 source_width: src_w,
                 source_height: src_h,
@@ -1417,6 +1418,9 @@ pub fn EffectsSlotState.prepare_frame_effects(
                 shader_hash: tr.tr_hash.clone(),
                 uniform_params: tr.shader.uniform_params,
                 progress: tr.progress,
+                installed: tr.shader.source is .Installed { .. },
+                binding_id: tr.shader.binding_id.clone(),
+                shader_id: tr.shader.shader_id.clone(),
                 from_tex: from_t.texture,
                 from_view: from_t.view,
                 to_tex: to_t.texture,
@@ -1453,6 +1457,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
 pub fn EffectsSlotState.prepare_pass_effects(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
+    queue: u64,
     frame: EvaluatedFrame,
     params: ViewportDrawParams,
     skip_unimplemented: bool,
@@ -1474,7 +1479,7 @@ pub fn EffectsSlotState.prepare_pass_effects(
                 if !prep.is_empty {
                     let pk = runtime_pipeline_key(prep.final_shader_hash, .Filter, params.format)
                     if !needed_pipes.contains(pk) {
-                        needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.final_shader_hash.clone(), kind: .Filter, format: params.format })
+                        needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.final_shader_hash.clone(), kind: .Filter, format: params.format, installed: prep.final_installed })
                     }
                     needed_pipe_keys.insert(pk, true)
                 }
@@ -1486,7 +1491,7 @@ pub fn EffectsSlotState.prepare_pass_effects(
                 }
                 let pk = runtime_pipeline_key(prep.shader_hash, .Transition, params.format)
                 if !needed_pipes.contains(pk) {
-                    needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.shader_hash.clone(), kind: .Transition, format: params.format })
+                    needed_pipes.insert(pk.clone(), NeededPipeSpec { hash: prep.shader_hash.clone(), kind: .Transition, format: params.format, installed: prep.installed })
                 }
                 needed_pipe_keys.insert(pk, true)
             },
@@ -1498,11 +1503,7 @@ pub fn EffectsSlotState.prepare_pass_effects(
     if effect_draws_needed == 0u32 { return }
     s.ensure_effect_uniform_slots(mut gpu, s.next_effect_uniform_slot + effect_draws_needed)?
     s.reserve_runtime_pipelines(needed_pipe_keys)?
-    for k in needed_pipes.keys_view() {
-        if needed_pipes.get_view(k) is .Some(p) {
-            s.ensure_runtime_pipeline(mut gpu, p.hash, p.kind, p.format)?
-        }
-    }
+    s.compile_pass_pipelines(mut gpu, queue, needed_pipes, needed_pipe_keys)?
 }
 
 pub fn EffectsSlotState.draw_filtered(

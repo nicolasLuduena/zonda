@@ -1,0 +1,190 @@
+namespace zonda.plugins
+
+const GOOD_INPUTS: str = "@group(0) @binding(0) var<uniform> params: array<vec4<f32>, 6>; @group(1) @binding(0) var tex: texture_2d<f32>; @group(1) @binding(1) var smp: sampler;\n"
+const GOOD_ENTRY: str = "@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return textureSample(tex, smp, uv)"
+
+priv fn good_wgsl(tail: str) -> str { "$GOOD_INPUTS$GOOD_ENTRY$tail; }\n" }
+
+priv fn pack_json(id: str, shaders: str) -> str { "{\"schema_version\":1,\"id\":\"$id\",\"name\":\"Pack\",\"version\":\"1.0.0\",\"shaders\":[$shaders]}" }
+priv fn file_entry(id: str, file: str) -> str { "{\"id\":\"$id\",\"name\":\"$id\",\"kind\":\"filter\",\"wgsl_file\":${std.json.encode(file)},\"params\":[{\"name\":\"boost\",\"slot\":0,\"component\":0,\"default\":{\"type\":\"float\",\"value\":1.25},\"min\":0.0,\"max\":2.0}]}" }
+priv fn inline_entry(id: str, text: str) -> str { "{\"id\":\"$id\",\"name\":\"$id\",\"kind\":\"filter\",\"wgsl_inline\":${std.json.encode(text)}}" }
+
+/// A pack's folder below `<root>/plugins/`, with its manifest.
+priv fn put_pack(root: str, name: str, manifest: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(std.path.join(root, PLUGINS_DIR_NAME), name)
+    std.sys.Fs.make_dir_all(folder)?
+    test_write_text(std.path.join(folder, "shaders.json"), manifest)?
+    folder
+}
+
+/// The only warning there is about this file.
+priv fn warning_of(reg: PluginRegistry, file: str) -> Option<PluginWarning> {
+    let found: Option<PluginWarning> = .None
+    for w in reg.warnings() {
+        if !w.path.ends_with(file) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(w.clone())
+    }
+    found
+}
+
+test "shader packs load from the user's and the project's folder, and again after a change" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-shader-packs")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (cfg, project) = (std.path.join(tmp.path(), "cfg"), std.path.join(tmp.path(), "project"))
+        let mine = put_pack(cfg, "mine", pack_json("studio.mine", "${file_entry("soft", "soft.wgsl")},${inline_entry("both", good_wgsl(" * 0.25"))}"))?
+        test_write_text(std.path.join(mine, "soft.wgsl"), good_wgsl(" * 0.5"))?
+        let own = put_pack(project, "own", pack_json("film.own", "${file_entry("deep", "looks/deep.wgsl")},${inline_entry("both", good_wgsl(" * 0.75"))}"))?
+        std.sys.Fs.make_dir_all(std.path.join(own, "looks"))?
+        test_write_text(std.path.join(own, "looks/deep.wgsl"), good_wgsl(" * 2.0"))?
+
+        let reg = PluginRegistry.discover(.Some(cfg.clone()), .Some(project.clone()))?
+        assert reg.warnings().is_empty()
+        assert reg.shader_effect("soft") is .Some(one) && one.source == .Global && one.plugin_id == "studio.mine" && one.wgsl_source == good_wgsl(" * 0.5") && one.shader.params.len() == 1
+        assert reg.shader_effect("deep") is .Some(one) && one.source == .ProjectLocal && one.sha256 == zonda.doc.sha256_bytes(good_wgsl(" * 2.0"))
+        // The project's wins, and a project that uses the other still finds it.
+        assert reg.shader_effect("both") is .Some(one) && one.source == .ProjectLocal
+        let all = reg.installed_shaders()
+        assert all.shaders.len() == 4
+        assert [s.project_path.clone() ?? "-" for s in all.shaders] == ["-", "-", "plugins/own/looks/deep.wgsl", "-"]
+        // The built-in ones stay as they are.
+        assert reg.shader_effects().len() == 13
+        assert reg.shader_effect("vignette") is .Some(one) && one.source == .BuiltIn
+
+        test_write_text(std.path.join(mine, "soft.wgsl"), good_wgsl(" * 0.4"))?
+        assert PluginRegistry.discover(.Some(cfg), .Some(project))?.shader_effect("soft") is .Some(one) && one.wgsl_source == good_wgsl(" * 0.4")
+    }
+}
+
+test "a bad shader is named with its reason and the others of its pack load" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-shader-packs")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let names = ["good", "huge", "endless", "bindings", "syntax", "bytes", "missing", "folder"]
+        let entries = std.text.join([file_entry(n, "$n.wgsl") for n in names], ",")
+        let own = put_pack(project, "own", pack_json("film.own", entries))?
+        let long = good_wgsl("")
+        while long.len() <= zonda.doc.MAX_WGSL_SHADER_BYTES { long.push("// more\n") }
+        let texts = [
+            ("good", good_wgsl(""))
+            ("huge", long)
+            ("endless", "$GOOD_INPUTS@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n  while true { }\n return vec4(1.0); }")
+            ("bindings", "$GOOD_INPUTS@group(2) @binding(0) var<storage, read_write> out: array<u32>;\n$GOOD_ENTRY; }")
+            ("syntax", "fn not_valid_wgsl(")
+        ]
+        for (name, text) in texts { test_write_text(std.path.join(own, "$name.wgsl"), text)? }
+        std.sys.Fs.write(std.path.join(own, "bytes.wgsl"), [0xff, 0xfe, 0x00])?
+        std.sys.Fs.make_dir_all(std.path.join(own, "folder.wgsl"))?
+
+        let reg = PluginRegistry.discover(.None, .Some(project))?
+        assert reg.shader_effect("good") is .Some(_)
+        assert reg.installed_shaders().shaders.len() == 1
+        assert reg.warnings().len() == 7
+        assert warning_of(reg, "huge.wgsl") is .Some(w) && w.code == .ShaderTooLarge
+        assert warning_of(reg, "endless.wgsl") is .Some(w) && w.code == .InvalidShader && w.message.contains("line 3") && w.message.contains("`while`")
+        assert warning_of(reg, "bindings.wgsl") is .Some(w) && w.code == .InvalidShader && w.message.contains("line 2")
+        assert warning_of(reg, "syntax.wgsl") is .Some(w) && w.code == .InvalidShader
+        assert warning_of(reg, "bytes.wgsl") is .Some(w) && w.code == .InvalidShader && w.message.contains("UTF-8")
+        assert warning_of(reg, "missing.wgsl") is .Some(w) && w.code == .IoError && w.message.contains("not found")
+        assert warning_of(reg, "folder.wgsl") is .Some(w) && w.code == .IoError
+    }
+}
+
+priv fn sp_try_symlink(target: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.symlink(target, link) {
+        .Ok(_) => true,
+        .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+    }
+}
+
+test "no path leads out of a pack" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-shader-packs")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        test_write_text(std.path.join(outside, "secret.wgsl"), good_wgsl(""))?
+        // A manifest that names such a path is wrong as a whole.
+        let paths = ["../../../outside/secret.wgsl", std.path.join(outside, "secret.wgsl"), "a/../b.wgsl", "./b.wgsl", "a//b.wgsl", "a\\b.wgsl", "", "b.txt", "b\u{0}.wgsl", "a/ /b.wgsl"]
+        for k in 0..paths.len() { let _ = put_pack(project, "p$k", pack_json("film.p$k", file_entry("s$k", paths[k])))? }
+        let reg = PluginRegistry.discover(.None, .Some(project))?
+        assert reg.warnings().len() == paths.len()
+        assert reg.installed_shaders().shaders.is_empty()
+
+        // Links: the file itself, a folder on the way, and the manifest.
+        let links = std.path.join(tmp.path(), "links")
+        let own = put_pack(links, "own", pack_json("film.own", "${file_entry("file", "file.wgsl")},${file_entry("way", "way/secret.wgsl")},${file_entry("near", "near.wgsl")}"))?
+        test_write_text(std.path.join(own, "real.wgsl"), good_wgsl(""))?
+        test_write_text(std.path.join(outside, "shaders.json"), pack_json("film.linked", inline_entry("linked", good_wgsl(""))))?
+        let linked = std.path.join(links, "plugins/linked")
+        std.sys.Fs.make_dir_all(linked)?
+        if sp_try_symlink(std.path.join(outside, "secret.wgsl"), std.path.join(own, "file.wgsl"))?
+            && sp_try_symlink(outside, std.path.join(own, "way"))?
+            && sp_try_symlink("real.wgsl", std.path.join(own, "near.wgsl"))?
+            && sp_try_symlink(std.path.join(outside, "shaders.json"), std.path.join(linked, "shaders.json"))?
+        {
+            let found = PluginRegistry.discover(.None, .Some(links))?
+            assert [s.id.clone() for s in found.installed_shaders().shaders] == ["near"]
+            assert found.warnings().len() == 3
+            for w in found.warnings() { assert w.code == .PathTraversal }
+        }
+    }
+}
+
+test "a manifest has to say exactly one place for each shader" {
+    let limits = zonda.presets.PluginParseLimits.default()
+    for (entry, why) in [
+        ("{\"id\":\"a\",\"name\":\"A\",\"kind\":\"filter\"}", "must specify `wgsl_file` or `wgsl_inline`")
+        ("{\"id\":\"a\",\"name\":\"A\",\"kind\":\"filter\",\"wgsl_file\":\"a.wgsl\",\"wgsl_inline\":\"x\"}", "not both")
+        ("{\"id\":\"a\",\"name\":\"A\",\"kind\":\"filter\",\"wgsl_file\":\"a.wgsl\",\"command\":\"x\"}", "unknown field `command`")
+    ] {
+        let read = try zonda.presets.ShaderPackManifest.from_json_bytes_with_limits(std.bytes.of_str(pack_json("p", entry)), limits)
+        assert read is .Err(e) && e.message().contains(why)
+    }
+}
+
+test "many packs can't make Zonda read without an end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-shader-packs")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        for p in 0..3u64 {
+            let entries = std.text.join([inline_entry("s$p-$k", good_wgsl(" * $k.0")) for k in 0..60u64], ",")
+            let _ = put_pack(project, "many$p", pack_json("film.many$p", entries))?
+        }
+        let reg = PluginRegistry.discover(.None, .Some(project))?
+        assert reg.installed_shaders().shaders.len() == MAX_CUSTOM_SHADERS
+        assert reg.warnings().len() == 1 && reg.warnings()[0].message.contains("too many custom shaders")
+    }
+}
+
+test "custom packs cannot shadow built-ins, bypass cube-lut checks, or read sibling packs from loose json" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("zonda-shader-guards")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        // 1. Shadowing built-in id `vignette` is refused; built-in remains intact.
+        let _ = put_pack(project, "shadow", pack_json("film.shadow", inline_entry("vignette", good_wgsl(" * 0.2"))))?
+        // 2. Putting built-in cube-lut WGSL (which uses storage buffers) in a custom pack is refused at discovery.
+        let cube_wgsl = zonda.data.builtin_effect_wgsl_by_digest(zonda.doc.BUILTIN_CUBE_LUT_SHA256, "filter") ?? ""
+        assert !cube_wgsl.is_empty()
+        let _ = put_pack(project, "lutpack", pack_json("film.lutpack", inline_entry("fake-lut", cube_wgsl)))?
+        // 3. Loose top-level `<plugins>/loose.json` cannot read `wgsl_file` from sibling pack folder.
+        let sibling = std.path.join(project, "plugins/sibling")
+        std.sys.Fs.make_dir_all(sibling)?
+        test_write_text(std.path.join(sibling, "secret.wgsl"), good_wgsl(""))?
+        test_write_text(std.path.join(project, "plugins/loose.json"), pack_json("film.loose", file_entry("stolen", "sibling/secret.wgsl")))?
+
+        let reg = PluginRegistry.discover(.None, .Some(project))?
+        assert reg.installed_shaders().shaders.is_empty()
+        assert reg.shader_effect("vignette") is .Some(v) && v.source == .BuiltIn
+        assert reg.shader_effect("fake-lut") is .None
+        assert reg.shader_effect("stolen") is .None
+        assert reg.warnings().any(|w| w.code == .InvalidShader && w.message.contains("cannot shadow built-in"))
+        assert reg.warnings().any(|w| w.code == .InvalidShader && w.path.contains("lutpack"))
+        assert reg.warnings().any(|w| w.code == .PathTraversal && w.path.ends_with("loose.json"))
+    }
+}

@@ -1,0 +1,126 @@
+/// The numbers that are known from the text alone. Whether a loop ends depends on them, so a number that the graphics
+/// card might see differently isn't known.
+namespace zonda.wgsl
+
+@derive(Copy, Eq, Show)
+enum NumberKind { Any_whole, I32, U32, Any_fraction, F32 }
+
+fn NumberKind.is_whole(k: NumberKind) -> bool { k is .Any_whole | .I32 | .U32 }
+
+@derive(Copy)
+struct Number {
+    v: f64
+    kind: NumberKind
+    /// It came out of a calculation with fractions, which each graphics card rounds in its own way. Only one such
+    /// step is followed, so that errors don't add up.
+    rounded: bool = false
+}
+
+/// Far from where 32-bit numbers overflow or fractions get lost.
+const LARGEST: f64 = 536870912.0
+const SMALLEST: f64 = 0.000000001
+
+/// `v` as a number of this kind, when it is a tame one.
+fn number(v: f64, kind: NumberKind, rounded: bool = false) -> Option<Number> {
+    let as_kind = if kind is .F32 { v.to_f32().to_f64() } else { v }
+    let size = std.f64.abs(as_kind)
+    // Also refuses what isn't a number at all.
+    if !(size <= LARGEST) || kind is .U32 && as_kind < 0.0 { return .None }
+    if !kind.is_whole() && size != 0.0 && size < SMALLEST { return .None }
+    .Some(Number { v: as_kind, kind, rounded })
+}
+
+/// The number that a token stands for.
+fn number_of(text: str, whole: bool) -> Option<Number> {
+    let n = text.len()
+    let last = text.byte(n - 1)
+    let is_hex = n > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X')
+    if is_hex || whole {
+        let kind: NumberKind = if last == 'u' { .U32 } else if last == 'i' { .I32 } else { .Any_whole }
+        let end = if last == 'u' || last == 'i' { n - 1 } else { n }
+        let v: f64 = 0.0
+        for i in (if is_hex { 2u64 } else { 0u64 })..end {
+            let b = text.byte(i)
+            let digit = if is_digit(b) { b - '0' } else if b >= 'a' { b - 'a' + 10 } else { b - 'A' + 10 }
+            v = v * (if is_hex { 16.0 } else { 10.0 }) + digit.to_f64()
+            if v > LARGEST { return .None }
+        }
+        return number(v, kind)
+    }
+    let is_f32 = last == 'f'
+    let .Ok(v) = try std.num.parse_f64(if is_f32 { text[0..n - 1] } else { text }) else { return .None }
+    number(v, if is_f32 { .F32 } else { .Any_fraction })
+}
+
+/// The kind that both get when they meet in one calculation.
+priv fn common(a: NumberKind, b: NumberKind) -> Option<NumberKind> {
+    if a == b { return .Some(a) }
+    match (a, b) {
+        (.Any_whole, _) => .Some(b)
+        (_, .Any_whole) => .Some(a)
+        (.Any_fraction, .F32) | (.F32, .Any_fraction) => .Some(.F32)
+        _ => .None
+    }
+}
+
+fn calculate(op: str, a: Number, b: Number) -> Option<Number> {
+    let .Some(kind) = common(a.kind, b.kind) else { return .None }
+    let whole = kind.is_whole()
+    if !whole && (a.rounded || b.rounded) { return .None }
+    let v = match op {
+        "+" => a.v + b.v
+        "-" => a.v - b.v
+        "*" => a.v * b.v
+        "/" => {
+            if b.v == 0.0 { return .None }
+            if whole { (a.v.to_i64() / b.v.to_i64()).to_f64() } else { a.v / b.v }
+        }
+        "%" => {
+            if b.v == 0.0 || !whole { return .None }
+            (a.v.to_i64() % b.v.to_i64()).to_f64()
+        }
+        _ => { return .None }
+    }
+    // Little is left of two fractions that are almost the same, and that little is mostly rounding.
+    if !whole && (op == "+" || op == "-") && v != 0.0 && std.f64.abs(v) < std.num.max(std.f64.abs(a.v), std.f64.abs(b.v)) / 1024.0 { return .None }
+    number(v, kind, !whole)
+}
+
+/// `n` as what `f32(n)`, `i32(n)` or `u32(n)` makes of it, or a declared type.
+fn Number.to_kind(n: Number, kind: NumberKind) -> Option<Number> {
+    if kind.is_whole() {
+        if n.kind.is_whole() { return number(n.v, kind) }
+        if n.rounded { return .None }
+        return number(n.v.to_i64().to_f64(), kind)
+    }
+    // Beyond this not every whole number has its own fraction.
+    if n.kind.is_whole() && std.f64.abs(n.v) > 16777216.0 { return .None }
+    number(n.v, kind, n.rounded)
+}
+
+/// What a variable holds that has no type of its own in the text.
+fn Number.settled(n: Number) -> Option<Number> {
+    match n.kind { .Any_whole => number(n.v, .I32), .Any_fraction => number(n.v, .F32, n.rounded), _ => .Some(n) }
+}
+
+/// How a loop runs: `for (var i = from; i < to; i += step)`.
+@derive(Copy)
+struct Rounds { from: Number, to: f64, step: f64, up: bool, with_end: bool, kind: NumberKind }
+
+/// How many rounds it makes at most, or `.None` when that isn't sure.
+fn Rounds.most(r: Rounds) -> Option<u64> {
+    let whole = r.kind.is_whole()
+    if !(r.step > 0.0) || !(std.f64.abs(r.to) <= LARGEST) { return .None }
+    let far = std.num.max(std.f64.abs(r.from.v), std.f64.abs(r.to))
+    // A step that is too small for the counter would leave it where it is.
+    if !whole && (far > 1048576.0 || r.step < far / 65536.0) { return .None }
+    let way = if r.up { r.to - r.from.v } else { r.from.v - r.to }
+    if r.kind is .U32 && !r.up {
+        // Below 0 it would begin again at the top.
+        let last = if r.with_end { r.to } else { r.to + 1.0 }
+        if last - r.step < 0.0 { return .None }
+    }
+    if way < 0.0 { return .Some(1) }
+    let rounds = way / r.step
+    .Some((if whole { rounds } else { rounds * 1.02 + 1.0 }).to_u64() + 1)
+}

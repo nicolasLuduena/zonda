@@ -1,0 +1,225 @@
+/// Reads what is in the functions of a shader, and makes sure that every loop ends.
+namespace zonda.wgsl
+
+fn Parser.find_local(p: Parser, name: str) -> Option<u64> {
+    let at = p.locals.len()
+    while at > 0 {
+        at -= 1
+        if p.locals[at].name == name { return .Some(at) }
+    }
+    .None
+}
+
+fn Parser.add_local(mut p: Parser, move one: Local) fails { Refusal } {
+    let bytes: u64 = 16
+    if one.ty is .Some(ty) { bytes = p.layout_of(ty, 0)?.0 }
+    p.local_bytes += bytes
+    if p.local_bytes > MAX_LOCAL_BYTES { fail p.no("the variables of the shader hold more than $MAX_LOCAL_BYTES bytes") }
+    p.locals.push(move one)
+}
+
+/// `{ .. }`. Names given in it end with it.
+fn Parser.block(mut p: Parser) fails { Refusal } {
+    p.want("{")?
+    p.enter()?
+    let names = p.locals.len()
+    while !p.is_at("}") {
+        if p.tok().kind is .End { fail p.no("expected `}`, but found the end of the file") }
+        p.statement()?
+    }
+    p.locals.truncate(names)
+    p.leave()
+    p.step()
+}
+
+fn Parser.statement(mut p: Parser) fails { Refusal } {
+    if p.took(";") { return }
+    if p.is_at("{") { p.block()?; return }
+    p.statements += 1
+    if p.statements > MAX_STATEMENTS { fail p.no("the shader has more than ${MAX_STATEMENTS} statements") }
+    p.count()?
+    let word = if p.tok().kind is .Name { "${p.text(p.tok())}" } else { "" }
+    match word {
+        "if" => p.if_statement()?
+        "for" => p.for_statement()?
+        "switch" => p.switch_statement()?
+        "while" | "loop" => fail p.no("`$word` can't be used in custom shaders, because it might never end; use `for (var i = 0; i < 8; i++)`")
+        "const_assert" => fail p.no("`const_assert` can't be used in custom shaders")
+        "let" | "const" | "var" => { p.local_declaration()?; p.want(";")? }
+        "break" => {
+            if p.loops == 0 && p.switches == 0 { fail p.no("`break` has nothing to end here") }
+            p.step()
+            p.want(";")?
+        }
+        "continue" => {
+            if p.loops == 0 { fail p.no("`continue` isn't in a loop") }
+            p.step()
+            p.want(";")?
+        }
+        "return" => {
+            p.step()
+            if !p.is_at(";") { let _ = p.expression()? }
+            p.want(";")?
+        }
+        "discard" => { p.step(); p.want(";")? }
+        _ => { p.assignment()?; p.want(";")? }
+    }
+}
+
+priv fn Parser.if_statement(mut p: Parser) fails { Refusal } {
+    let branches: u64 = 0
+    while true {
+        p.step()
+        branches += 1
+        // The driver reads each `else if` as lying in the one before.
+        if branches + p.depth > MAX_DEPTH { fail p.no("there are too many `else if` in a row") }
+        let _ = p.expression()?
+        p.block()?
+        if !p.took("else") { return }
+        if !p.is_at("if") { p.block()?; return }
+    }
+}
+
+priv fn Parser.switch_statement(mut p: Parser) fails { Refusal } {
+    p.step()
+    let _ = p.expression()?
+    p.want("{")?
+    p.enter()?
+    p.switches += 1
+    while !p.is_at("}") {
+        if !p.took("default") {
+            p.want("case")?
+            while !p.is_at(":") && !p.is_at("{") {
+                if !p.took("default") { let _ = p.expression()? }
+                if !p.took(",") { break }
+            }
+        }
+        let _ = p.took(":")
+        p.block()?
+    }
+    p.switches -= 1
+    p.leave()
+    p.step()
+}
+
+priv fn Parser.local_declaration(mut p: Parser) fails { Refusal } {
+    let word = "${p.text(p.tok())}"
+    p.step()
+    if word == "var" && p.took("<") {
+        p.want("function")?
+        p.want(">")?
+    }
+    let name = p.new_name()?
+    let ty: Option<u64> = if p.took(":") { .Some(p.read_type()?) } else { .None }
+    if ty is .Some(t) { let _ = p.layout_of(t, 0)? }
+    let v = Value {}
+    if word == "var" && p.is_at(";") {
+        if ty is .None { fail p.no("the variable `$name` needs a type or a value") }
+    } else {
+        p.want("=")?
+        v = p.expression()?
+    }
+    let value = p.as_type(v.value, ty)
+    // Only a constant stays a number without a type.
+    if word != "const" && value is .Some(n) { value = n.settled() }
+    let fixed = word != "var"
+    p.add_local(Local {
+        name: move name, kind: if fixed { .Fixed } else { .Changing }, ty: if ty is .Some(_) { ty } else { v.ty }
+        value: if fixed { value } else { .None }, top: if fixed { v.top } else { .None }
+    })?
+}
+
+/// An assignment, or a call of a function.
+priv fn Parser.assignment(mut p: Parser) fails { Refusal } {
+    if p.is_at("_") {
+        p.step()
+        p.want("=")?
+        let _ = p.expression()?
+        return
+    }
+    let place = p.unary()?
+    let (op, long) = p.operator()
+    // `>>=` comes in three pieces.
+    if op == ">>" {
+        p.step()
+        p.step()
+        if !p.is_at("=") { fail p.no("expected `=`, but found ${p.shown()}") }
+    } else if !(op == "=" || op == "++" || op == "--" || op.ends_with("=") && long == 1 && strength(op) is .None) {
+        if place.is_call { return }
+        fail p.no("expected a statement, but found ${p.shown()}")
+    }
+    if place.is_call { fail p.no("nothing can be put into what a function returns") }
+    if place.root is .Some(at) {
+        let one = p.locals[at]
+        if one.kind is .Counter { fail p.no("the counter `${one.name}` of a loop can't be changed within the loop") }
+    }
+    p.step()
+    if op == "++" || op == "--" { return }
+    let _ = p.expression()?
+}
+
+/// `for (var i = 0; i < 8; i++) { .. }`. Nothing but this shape passes, with other numbers, so that the number of
+/// rounds is known. What each round costs is multiplied by it.
+priv fn Parser.for_statement(mut p: Parser) fails { Refusal } {
+    p.step()
+    p.want("(")?
+    if !p.is_at("var") { fail p.no("a loop has to begin with its own counter, as in `for (var i = 0; i < 8; i++)`") }
+    p.step()
+    let names = p.locals.len()
+    let name = p.new_name()?
+    let ty: Option<u64> = if p.took(":") { .Some(p.read_type()?) } else { .None }
+    p.want("=")?
+    let from = p.expression()?
+    let first = p.as_type(from.value, ty)
+    if ty is .None && first is .Some(n) { first = n.settled() }
+    let .Some(start) = first else { fail p.no("the counter `$name` has to begin with a number that is known from the text") }
+    p.want(";")?
+    p.add_local(Local { name: name.clone(), kind: .Counter, ty, value: .None, top: .None })?
+
+    let .Some(now) = p.now else { fail p.no("a loop has to be in a function") }
+    let (work, calls) = (p.decls[now].work, p.decls[now].calls.len())
+    let shape = "the condition of a loop has to compare its counter with a number, as in `$name < 8` or `$name < min(count, 8)`"
+    if !p.took(name) { fail p.no(shape) }
+    let (op, long) = p.operator()
+    let up = op == "<" || op == "<="
+    if !up && op != ">" && op != ">=" { fail p.no(shape) }
+    for _ in 0..long { p.step() }
+    let bound = p.binary(SUMS)?
+    let to: Option<f64> = if bound.value is .Some(n) { .Some(n.v) } else if up { bound.top } else { .None }
+    let .Some(end) = to else { fail p.no(shape) }
+    p.want(";")?
+
+    let .Some(step) = p.step_of(name, up)? else { fail p.no("a loop has to change its counter by a number that is known from the text, ${if up { "upwards" } else { "downwards" }}") }
+    p.want(")")?
+    let rounds = Rounds { from: start, to: end, step, up, with_end: op == "<=" || op == ">=", kind: start.kind }
+    let .Some(most) = rounds.most() else { fail p.no("it isn't sure that this loop ends") }
+
+    p.count()?
+    p.loops += 1
+    p.block()?
+    p.loops -= 1
+    p.locals.truncate(names)
+    let times = capped(most + 1)
+    p.decls[now].work = capped(work + (p.decls[now].work - work) * times)
+    for c in calls..p.decls[now].calls.len() { p.decls[now].calls[c].times = capped(p.decls[now].calls[c].times * times) }
+}
+
+/// By how much `i++`, `i += 2` or `i = i + 2` moves the counter in the direction of the loop.
+priv fn Parser.step_of(mut p: Parser, name: str, up: bool) -> Option<f64> fails { Refusal } {
+    if !p.took(name) { return .None }
+    let (op, _) = p.operator()
+    p.step()
+    if op == "++" || op == "--" { return if (op == "++") == up { .Some(1.0) } else { .None } }
+    let is_assign = op == "="
+    if is_assign {
+        if !p.took(name) { return .None }
+        op = "${p.operator().0}="
+        p.step()
+    }
+    if !(op == "+=" || op == "-=") { return .None }
+    // For `i = i - a + b`, WGSL is left-associative: `(i - a) + b`, not `i - (a + b)`.
+    // Only allow a single multiplicative term after `+`/`-` in `i = i +/- term` so chained `+`/`-` is refused.
+    let by = p.binary(if is_assign { SUMS + 1 } else { SUMS })?
+    let .Some(n) = by.value else { return .None }
+    if (op == "+=") == up { .Some(n.v) } else { .Some(-n.v) }
+}

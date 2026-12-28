@@ -87,24 +87,6 @@ priv fn write_export_bytes_safe(
     }
 }
 
-priv fn push_unique_skipped(
-    mut acc: Vec<zonda.doc.SkippedEffect>,
-    mut seen: Set<str>,
-    items: [zonda.doc.SkippedEffect],
-) {
-    for item in items {
-        let role_tag = match item.role {
-            .LayerFilter => "lf",
-            .ClipFilter => "cf",
-            .Transition => "ct",
-        }
-        let key = "${role_tag}:${item.shader_id}:${item.binding_id}"
-        if seen.insert(move key) {
-            acc.push(item.clone())
-        }
-    }
-}
-
 /// Evaluates all pages of a static deliverable under `policy`, mirroring `zonda.doc.eval_deliverable_pages`
 /// (applying deliverable `(width, height)` when all pages share identical dimensions, preserving
 /// per-page dimensions for heterogeneous multi-page decks).
@@ -357,7 +339,9 @@ pub fn run_static_export(
     }
 
     let doc_scenes = eval_res.scenes
-    let skipped_effects = eval_res.skipped_effects
+    let skipped_effects: Vec<zonda.doc.SkippedEffect> = []
+    let seen_skipped: Set<str> = Set.new()
+    push_unique_skipped(mut skipped_effects, mut seen_skipped, eval_res.skipped_effects.view_of())
     let page_count = doc_scenes.len()
     if page_count == 0u64 {
         fail ExportError.Doc(zonda.doc.DocError.InvalidField {
@@ -418,6 +402,7 @@ pub fn run_static_export(
         let rendered = try {
             gpu.render_scene_rgba_with_guides(mut renderer, canonical_dir, render_scene, req.guides)?
         } catch { e => fail ExportError.Render(e) }
+        push_faults(mut skipped_effects, mut seen_skipped, renderer, .LayerFilter)
         let dims = (rendered.width, rendered.height)
         match req.format {
             .Png => {
@@ -571,11 +556,15 @@ pub fn render_project_frame(
     let image = try {
         gpu.render_frame_rgba_with_guides(mut renderer, canonical_dir, render_frame, req.guides)?
     } catch { e => fail ExportError.Render(e) }
+    let skipped_effects: Vec<zonda.doc.SkippedEffect> = []
+    let seen_skipped: Set<str> = Set.new()
+    push_unique_skipped(mut skipped_effects, mut seen_skipped, eval_res.skipped_effects.view_of())
+    push_faults(mut skipped_effects, mut seen_skipped, renderer, if eval_res.frame.page_id is .Some(_) { .LayerFilter } else { .ClipFilter })
 
     FrameRenderResult {
         image: move image,
         output_path: .None,
-        skipped_effects: eval_res.skipped_effects,
+        skipped_effects: move skipped_effects,
     }
 }
 
@@ -705,6 +694,7 @@ priv fn run_timed_mp4_frame_loop(
 
             let render_frame = render.EvaluatedFrame.from_doc(eval_res.frame)
             target.render_frame(mut gpu, mut renderer, canonical_dir, render_frame, req.guides)?
+            push_faults(mut skipped_effects, mut seen_skipped, renderer, .ClipFilter)
             prev_hash = .Some(frame_hash)
         }
 

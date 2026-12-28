@@ -41,6 +41,8 @@ pub struct Picture {
     enabled_commands: Vec<str>
     /// What the person decided for all projects. Only right after connecting: later the settings know it better.
     preferences: Option<zonda_ui.panels.settings.Preferences> = .None
+    /// With which shaders the project is drawn: the built-in ones, and those of the plugin packs (#209).
+    effects: zonda.doc.EffectPolicy = .Built_in
 }
 
 pub enum News {
@@ -180,6 +182,7 @@ struct Worker {
     client: Option<zonda.client.DaemonClient> = .None
     mirror: Option<zonda.client.ReadOnlyMirror> = .None
     recent: Vec<Recent> = []
+    effects: zonda.doc.EffectPolicy = .Built_in
     /// The number that the next project without a name tries.
     untitled: u64 = 1
     /// Somebody said where projects go when this window was started.
@@ -359,7 +362,7 @@ priv fn Worker.connected(w: Worker, ws_live: bool) -> News needs { std.sys.Net, 
     .Connected { pid, port, picture: Picture { preferences: w.preferences(), ..w.picture(ws_live) } }
 }
 
-priv fn Worker.the_client(w: Worker) -> zonda.client.DaemonClient fails { zonda.client.ClientError } {
+fn Worker.the_client(w: Worker) -> zonda.client.DaemonClient fails { zonda.client.ClientError } {
     if w.client is .Some(c) { return c.clone() }
     fail zonda.client.ClientError.Transport { reason: "the daemon isn't connected" }
 }
@@ -388,28 +391,6 @@ priv fn Worker.list(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 /// Reads the list of projects anew. When that fails the last one stays.
 priv fn Worker.list_again(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     try { w.list()? } catch { err => log("no list of projects", err) }
-}
-
-/// The list of commands, as text and as the ids of those that can run. Nothing without a daemon.
-priv fn Worker.commands(w: Worker) -> (str, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    try {
-        let config = w.paths.config_dir.clone()
-        let route = if w.mirror is .Some(m) {
-            zonda.client.build_query_route("/v1/commands", [("project", m.project_dir.clone()), ("config_dir", config)])?
-        } else {
-            zonda.client.build_query_route("/v1/commands", [("config_dir", config)])?
-        }
-        let text = w.the_client()?.call(route)?
-        let list = try { std.json.decode<CommandList>(text)? } catch { std.json.Bad { .. } => fail unreadable("list of commands") }
-        (text, [c.id.clone() for c in list.commands if c.enabled])
-    } catch {
-        err => { log("no list of commands", err); ("", []) }
-    }
-}
-
-priv fn Worker.picture(w: Worker, ws_live: bool) -> Picture needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let (commands_json, enabled_commands) = w.commands()
-    Picture { recent: w.recent.clone(), mirror: if w.mirror is .Some(m) { shown(m) } else { .None }, ws_live, commands_json, enabled_commands }
 }
 
 /// The daemon checks every project it hands out, so one that can't be read here is a bug in
@@ -451,6 +432,9 @@ priv fn Worker.open(mut w: Worker, route: str, body: str, keep_going: || -> bool
     let (dir, revision, project) = try { opened(text)? } catch { std.json.Bad { .. } => fail unreadable("project"), std.Malformed { .. } => fail unreadable("project") }
     let whole = try zonda.client.ReadOnlyMirror.baseline(client, dir)
     w.mirror = .Some(baseline_or_fallback(move whole, dir, revision, project))
+    // Those of the last project may not be drawn in this one.
+    w.effects = .Built_in
+    let _ = w.look_for_shaders()
     w.list_again()
 }
 
@@ -523,6 +507,7 @@ priv fn Worker.connect_again(mut w: Worker, mut ws: Option<zonda.client.WsStream
     if !keep_going() { return }
     // What was open stays open, as fresh as it can be had.
     w.refresh()
+    let _ = w.look_for_shaders()
     swap_stream(mut ws, w.stream())
     tell(news, w.connected(ws is .Some(_)))
 }
@@ -559,6 +544,8 @@ priv fn Worker.finish(mut w: Worker, id: u64, method: str, route: str, move key:
     let outcome = match move result {
         .Ok(reply) => {
             w.log_daemon(method, route, true, started, "")
+            // The folder may not be watched, so the event about it may never come.
+            if zonda_ui.dev.strip_query(route) == "/v1/plugins/reload" { w.mind_shaders(news, ws is .Some(_)) }
             Outcome.Ok(reply)
         }
         .Err(err) => {
@@ -722,6 +709,7 @@ priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news
                 tell(news, News.RecentChanged(w.recent.clone()))
                 return
             }
+            .PluginsChanged { project_dir } => if w.has_open(project_dir) { w.mind_shaders(news, true) }
             _ => {}
         }
         let client = w.the_client()?
@@ -795,6 +783,7 @@ priv fn Worker.listen_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>
     if !c.is_alive(ALIVE_MS) { w.lose(mut ws, news, reason); return }
     swap_stream(mut ws, w.stream())
     w.refresh()
+    let _ = w.look_for_shaders()
     tell(news, News.Synced { ours: false, picture: w.picture(ws is .Some(_)) })
     tell(news, News.Missed)
 }

@@ -1,0 +1,125 @@
+/// Cuts WGSL into tokens.
+namespace zonda.wgsl
+
+@derive(Copy, Eq, Show)
+enum TokenKind { Name, Whole, Fraction, Sign, End }
+
+@derive(Copy)
+struct Token { kind: TokenKind, start: u64, end: u64, line: u64 }
+
+/// Longest first. What begins with `>` is left in pieces, because `>` also closes `vec2<f32>`.
+const SIGNS: [str; 21] = ["<<=", "->", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "==", "!=", "<=", "<<", "&&", "||", "::", "//", "/*"]
+
+const MAX_WORD_BYTES: u64 = 128
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_hex(b: u8) -> bool { is_digit(b) || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' }
+fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+
+fn read_tokens(src: str) -> Vec<Token> fails { Refusal } {
+    let out: Vec<Token> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\n' { line += 1; i += 1; continue }
+        if b == ' ' || b == '\t' || b == '\r' { i += 1; continue }
+        if b < 32 { fail Refusal { line, reason: "a control character can't stand here" } }
+        let next: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        if b == '/' && next == '/' {
+            while i < n && src.byte(i) != '\n' { is_plain(src.byte(i), line)?; i += 1 }
+            continue
+        }
+        if b == '/' && next == '*' {
+            // They lie in each other in WGSL.
+            let open: u64 = 1
+            let from = line
+            i += 2
+            while i < n && open > 0 {
+                let c = src.byte(i)
+                let after: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+                if c == '*' && after == '/' { open -= 1; i += 2 } else if c == '/' && after == '*' { open += 1; i += 2 } else {
+                    if c == '\n' { line += 1 } else { is_plain(c, line)? }
+                    i += 1
+                }
+            }
+            if open > 0 { fail Refusal { line: from, reason: "a comment isn't closed" } }
+            continue
+        }
+        let start = i
+        let kind: TokenKind = .Sign
+        if is_letter(b) {
+            kind = .Name
+            while i < n && (is_letter(src.byte(i)) || is_digit(src.byte(i))) { i += 1 }
+        } else if is_digit(b) || b == '.' && is_digit(next) {
+            let (end, whole) = number_end(src, i, line)?
+            kind = if whole { .Whole } else { .Fraction }
+            i = end
+        } else {
+            let long: u64 = 1
+            for one in SIGNS {
+                if i + one.len() <= n && starts_at(src, i, one) { long = one.len(); break }
+            }
+            if long == 1 && !is_sign(b) {
+                let what = if b < 32 || b > 126 { "a character that isn't plain ASCII" } else { "the character `${src[i..i + 1]}`" }
+                fail Refusal { line, reason: "$what can't stand here" }
+            }
+            i += long
+        }
+        if i - start > MAX_WORD_BYTES { fail Refusal { line, reason: "a name or number is longer than $MAX_WORD_BYTES characters" } }
+        out.push(Token { kind, start, end: i, line })
+    }
+    out.push(Token { kind: .End, start: n, end: n, line })
+    out
+}
+
+/// No control characters in comments either: they would make the text far longer wherever it is written as JSON.
+priv fn is_plain(b: u8, line: u64) fails { Refusal } {
+    if b < 32 && b != '\t' && b != '\r' || b == 127 { fail Refusal { line, reason: "a control character can't stand in a comment" } }
+}
+
+/// Compares bytes, because a place in the text may lie within a character.
+priv fn starts_at(src: str, at: u64, what: str) -> bool {
+    for k in 0..what.len() { if src.byte(at + k) != what.byte(k) { return false } }
+    true
+}
+
+priv fn is_sign(b: u8) -> bool {
+    for k in 0.."(){}[]<>,;:.=+-*/%&|^!~@".len() { if "(){}[]<>,;:.=+-*/%&|^!~@".byte(k) == b { return true } }
+    false
+}
+
+/// Where the number that begins at `from` ends, and whether it is a whole one.
+priv fn number_end(src: str, from: u64, line: u64) -> (u64, bool) fails { Refusal } {
+    let n = src.len()
+    let i = from
+    let whole = true
+    if src.byte(i) == '0' && i + 1 < n && (src.byte(i + 1) == 'x' || src.byte(i + 1) == 'X') {
+        i += 2
+        let first = i
+        while i < n && is_hex(src.byte(i)) { i += 1 }
+        if i == first { fail Refusal { line, reason: "a number has no digits after `0x`" } }
+        if i < n && (src.byte(i) == 'i' || src.byte(i) == 'u') { i += 1 }
+    } else {
+        while i < n && is_digit(src.byte(i)) { i += 1 }
+        if i < n && src.byte(i) == '.' {
+            whole = false
+            i += 1
+            while i < n && is_digit(src.byte(i)) { i += 1 }
+        }
+        if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+            whole = false
+            i += 1
+            if i < n && (src.byte(i) == '+' || src.byte(i) == '-') { i += 1 }
+            let first = i
+            while i < n && is_digit(src.byte(i)) { i += 1 }
+            if i == first { fail Refusal { line, reason: "a number has no digits after its `e`" } }
+        }
+        if i < n && src.byte(i) == 'f' { whole = false; i += 1 } else if whole && i < n && (src.byte(i) == 'i' || src.byte(i) == 'u') { i += 1 }
+    }
+    if i < n && (is_letter(src.byte(i)) || is_digit(src.byte(i)) || src.byte(i) == '.' && !whole) {
+        fail Refusal { line, reason: "a number is written in a way that custom shaders can't use" }
+    }
+    (i, whole)
+}

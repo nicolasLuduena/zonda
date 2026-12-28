@@ -1,0 +1,364 @@
+namespace zonda.wgsl
+
+const HEAD: str = r#"struct EffectUniforms { control: vec4<f32>, resolution: vec4<f32>, p0: vec4<f32>, p1: vec4<f32>, p2: vec4<f32>, p3: vec4<f32>, }
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+"#
+const FILTER_INPUTS: str = r#"@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+"#
+const TRANSITION_INPUTS: str = r#"@group(1) @binding(0) var from_tex: texture_2d<f32>;
+@group(1) @binding(1) var to_tex: texture_2d<f32>;
+@group(1) @binding(2) var input_sampler: sampler;
+"#
+const PLAIN: str = "@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return textureSample(input_tex, input_sampler, uv); }"
+
+/// A filter with `more` declarations, and `body` before it returns the picture.
+fn filter_with(more: str, body: str) -> str {
+    "$HEAD$FILTER_INPUTS$more\n@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n$body\nreturn textureSample(input_tex, input_sampler, uv);\n}\n"
+}
+
+/// `ok`, or why it was refused.
+fn said(source: str) -> str { said_of(source, .Filter) }
+fn said_of(source: str, kind: zonda.doc.ShaderKind) -> str {
+    let r = try check_shader(source, kind)
+    if r is .Err(e) { e.message() } else { "ok" }
+}
+
+fn body_said(body: str) -> str { said(filter_with("", body)) }
+fn loop_said(head: str) -> str { body_said("var sum = 0.0; let speed = params.p0.x; let count = i32(params.p0.y); let few = min(count, 8); for ($head) { sum += 1.0; }") }
+
+/// Each case with what its refusal must say, or `ok`. Names the cases that say something else.
+fn wrong_ones(cases: Vec<(str, str)>, say: str -> str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (text, wanted) in cases {
+        let got = say(text)
+        if !(if wanted == "ok" { got == "ok" } else { got != "ok" && got.contains(wanted) }) { out.push("${if text.len() > 200 { "..${text[text.floor_char_boundary(text.len() - 200)..text.len()]}" } else { "$text" }} => $got") }
+    }
+    out
+}
+
+fn many(one: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(one) }
+    out
+}
+
+fn none(wrong: Vec<str>) -> bool {
+    for one in wrong { let _ = dbg(one.clone()) }
+    wrong.is_empty()
+}
+
+test "a filter and a transition as the Rust version documents them pass" {
+    let filter = r#"@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let px = textureSample(input_tex, input_sampler, uv);
+    let boost = clamp(params.p0.x, 0.0, 2.0);
+    let rgb = clamp(px.rgb * vec3<f32>(boost, 1.0, 1.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let a = clamp(px.a * params.control.y, 0.0, 1.0);
+    return vec4<f32>(rgb * a, a);
+}
+"#
+    let transition = r#"struct FsInput { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, };
+@fragment fn fs_transition(in: FsInput) -> @location(0) vec4<f32> {
+    let t = clamp(params.control.x, 0.0, 1.0);
+    return mix(textureSample(from_tex, input_sampler, in.uv), textureSample(to_tex, input_sampler, in.uv), t);
+}
+"#
+    assert said("$HEAD$FILTER_INPUTS$filter") == "ok"
+    assert said_of("$HEAD$TRANSITION_INPUTS$transition", .Transition) == "ok"
+    // One isn't good for the other.
+    assert said("$HEAD$TRANSITION_INPUTS$transition").contains("expected `fs_filter`, found `fs_transition`")
+}
+
+test "the shaders that Zonda ships pass" {
+    let wrong: Vec<str> = []
+    let seen: u64 = 0
+    for one in zonda.data.builtin_effects() {
+        let got = said_of(one.wgsl, if one.kind == "filter" { .Filter } else { .Transition })
+        // It reads its table from a buffer, which no custom shader may.
+        if one.id == "cube-lut" { assert got.contains("how long"); continue }
+        if got != "ok" { wrong.push("${one.id}: $got") }
+        seen += 1
+    }
+    assert seen >= 10
+    assert none(wrong)
+}
+
+test "what the language offers passes" {
+    let more = r#"
+/* a comment /* in a comment */ é */
+const COUNT = 2 + 3 * 2;
+const TINTS = array<vec3<f32>, 2>(vec3<f32>(1.0, 0.5, 0.0), vec3f(0.0));
+alias Color = vec4<f32>;
+struct Ray { from: vec2<f32>, tints: array<f32, COUNT>, }
+var<private> state: u32 = 1u;
+fn later() -> f32 { return EARLY * noise(vec2(1.0, 2.0)); }
+fn noise(p: vec2<f32>) -> f32 { state = state * 747796405u + 2891336453u; return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+fn put(to: ptr<function, f32>, v: f32) { *to = v; (*to) += 1e-3; }
+const EARLY: f32 = .5;
+"#
+    let body = r#"
+    var x: f32;
+    put(&x, 1.5f);
+    var ray = Ray();
+    ray.tints[3] = later();
+    let m = mat2x2<f32>(1.0, 0.0, 0.0, 1.0) * uv;
+    let bits = (0xFFu >> 2u) ^ bitcast<u32>(m.x) & ~3u;
+    var n = i32(bits % 7u); n <<= 1u; n >>= 1u; n |= 4; n--;
+    if n >= 3 && !(x < 0.5) { x = -x; } else if (n == 1 || n != 2) { x = 0.0; } else { discard; }
+    switch n { case 1, 2: { x = 1.0; } case 3 { break; } default: { x = select(0.0, 1.0, n > 1); } }
+    for (var i: i32 = 0; i < COUNT; i++) { if i == 3 { continue; } if x > 9.0 { break; } x += TINTS[i % 2].x; }
+    { let x = 3; _ = x; }
+    let c: Color = Color(1.0);
+    _ = textureSampleLevel(input_tex, input_sampler, uv + vec2<f32>(textureDimensions(input_tex)), 0.0) * c;
+"#
+    assert none(wrong_ones([(filter_with(more, body), "ok")], said))
+}
+
+test "a refusal names the line" {
+    assert body_said("let a = 1.0;\nlet b = a +;") == "line 8: expected an expression, but found `;`"
+}
+
+test "every loop has to end after a known number of rounds" {
+    let cases: Vec<(str, str)> = [
+        ("var i = 0; i < 8; i++", "ok")
+        ("var i: i32 = -4; i <= 4; i = i + 1", "ok")
+        ("var i: i32 = 0; i < 12; i = i + 2 * 3", "ok")
+        ("var i: i32 = 0; i < 12; i += 1 + 1", "ok")
+        ("var i: i32 = 8; i > 0; i = i - 1 + 1", "expected `)`")
+        ("var i: f32 = 0.0; i < 8.0; i = i - 0.0 - 1.0", "expected `)`")
+        ("var i = 8u; i > 0u; i--", "ok")
+        ("var i = 8; i >= 0; i -= 2", "ok")
+        ("var x = -2.0; x <= 2.0; x += 0.5", "ok")
+        ("var i = 0; i < few; i++", "ok")
+        ("var i = 0; i < min(count, 6); i++", "ok")
+        ("var i = 0; i < clamp(count, 1, 6); i++", "ok")
+        ("var i = 5; i < 2; i++", "ok")
+        ("var i = 0; i < count; i++", "condition of a loop")
+        ("var i = count; i < 8; i++", "has to begin with a number")
+        ("var i = 0; i != 8; i += 3", "condition of a loop")
+        ("var i = 0; true; i++", "condition of a loop")
+        ("var i = 0; i < 8 || true; i++", "expected `;`")
+        ("var i = 0; ; i++", "condition of a loop")
+        ("; ;", "has to begin with its own counter")
+        ("var i = 0; i < 8; ", "change its counter")
+        ("var i = 0; i < 8; i--", "change its counter")
+        ("var i = 0; i < 8; i += 0", "isn't sure that this loop ends")
+        ("var i = 0; i < 8; i += -1", "isn't sure that this loop ends")
+        ("var i = 0; i < 8; i += count", "change its counter")
+        ("var i = 0; i < 8; sum += 1.0", "change its counter")
+        // Below 0 there is no `u32`, so it would begin again at the top.
+        ("var i = 8u; i >= 0u; i--", "isn't sure that this loop ends")
+        ("var i = 9u; i > 0u; i -= 2u", "isn't sure that this loop ends")
+        // 16777216 + 1 is 16777216 again in 32 bits.
+        ("var x = 16777216.0; x < 16777300.0; x += 1.0", "isn't sure that this loop ends")
+        ("var x = 1.0; x < 2.0; x += 0.000001", "isn't sure that this loop ends")
+        ("var x = 0.0; x < 1.0; x += speed", "change its counter")
+        // It might be NaN, and then the graphics card may make any whole number of it.
+        ("var i = 0; i < i32(min(speed, 8.0)); i++", "condition of a loop")
+        ("var i = 0; i < 2147483647; i++", "condition of a loop")
+        ("var i = 0; i < 100000; i++", "more than")
+        // The difference is only rounding.
+        ("var x = 0.0; x < 0.00000001; x += (1.0 / 3.0 - 0.33333333)", "change its counter")
+    ]
+    assert none(wrong_ones(cases, loop_said))
+}
+
+test "nothing changes the counter of a loop from within" {
+    let cases: Vec<(str, str)> = [
+        ("for (var i = 0; i < 8; i++) { i = 0; }", "can't be changed")
+        ("for (var i = 0; i < 8; i++) { i--; }", "can't be changed")
+        ("for (var i = 0; i < 8; i++) { (i) -= 1; }", "can't be changed")
+        ("for (var i = 0; i < 8; i++) { let p = &i; *p = 0; }", "can't be changed")
+        ("for (var i = 0; i < 8; i++) { *&(i) = 0; }", "can't be changed")
+        ("for (var i = 0; i < 8; i++) { for (var j = 0; j < 8; j++) { i = 0; } }", "can't be changed")
+        // Another one of the same name.
+        ("for (var i = 0; i < 8; i++) { var i = 3; i = 0; }", "ok")
+        ("for (var i = 0; i < 8; i++) { } var i = 3; i = 0;", "ok")
+    ]
+    assert none(wrong_ones(cases, body_said))
+}
+
+test "loops in loops and calls in loops count together" {
+    let cases: Vec<(str, str)> = [
+        ("var s = 0.0; for (var i = 0; i < 16; i++) { for (var j = 0; j < 16; j++) { s += 1.0; } }", "ok")
+        ("var s = 0.0; for (var i = 0; i < 300; i++) { for (var j = 0; j < 300; j++) { s += 1.0; } }", "more than")
+        ("var s = vec4(0.0); for (var i = 0; i < 9; i++) { for (var j = 0; j < 9; j++) { s += textureSample(input_tex, input_sampler, uv + vec2(f32(i), f32(j)) * 0.01); } }", "ok")
+        ("while true { }", "`while` can't be used")
+        ("loop { break; }", "`loop` can't be used")
+    ]
+    assert none(wrong_ones(cases, body_said))
+    let long = "fn a() -> f32 { var s = 0.0; for (var i = 0; i < 300; i++) { s += 1.0; } return s; }"
+    assert said(filter_with(long, "_ = a();")) == "ok"
+    assert said(filter_with(long, "for (var i = 0; i < 300; i++) { _ = a(); }")).contains("more than")
+    // Each calls the one before twice: 2^40 calls from few lines.
+    let twice = "fn g0() -> f32 { return 1.0; }\n"
+    for k in 1..40u64 { twice.push("fn g$k() -> f32 { return g${k - 1}() + g${k - 1}(); }\n") }
+    assert none(wrong_ones([(filter_with(twice, "_ = g39();"), "more than")], said))
+    // A slow function counts even if nothing calls it.
+    assert said(filter_with("fn a() { for (var i = 0; i < 100000; i++) { } }", "")).contains("more than")
+}
+
+test "functions that call themselves are refused" {
+    assert said(filter_with("fn a() -> f32 { return a(); }", "")).contains("calls itself")
+    assert said(filter_with("fn a() -> f32 { return b(); } fn b() -> f32 { return a(); }", "_ = a();")).contains("calls itself")
+    assert body_said("_ = fs_filter(uv);").contains("can't be called")
+}
+
+test "entry points, inputs and outputs have to be the agreed ones" {
+    let inputs = "$HEAD$FILTER_INPUTS"
+    let cases: Vec<(str, str)> = [
+        ("", "exactly 1 fragment entry point (found 0)")
+        ("$PLAIN @fragment fn more(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4(1.0); }", "exactly 1 fragment entry point (found 2)")
+        ("@compute @workgroup_size(1) fn fs_filter() { }", "must be a `@fragment` stage")
+        ("@fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4(1.0); }", "entry point mismatch")
+        ("@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4(1.0); }", "must accept `@location(0) uv: vec2<f32>`")
+        ("@fragment fn fs_filter(@location(0) uv: vec3<f32>) -> @location(0) vec4<f32> { return vec4(1.0); }", "must have type `vec2<f32>`")
+        ("@fragment fn fs_filter(@location(1) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4(1.0); }", "unsupported fragment input binding")
+        ("@fragment fn fs_filter(@location(0) uv: vec2<f32>, @builtin(sample_index) s: u32) -> @location(0) vec4<f32> { return vec4(1.0); }", "unsupported fragment input binding")
+        ("@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(1) vec4<f32> { return vec4(1.0); }", "must return `@location(0) vec4<f32>`")
+        ("@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4(1.0); }", "must return `@location(0) vec4<f32>`")
+        ("@fragment fn fs_filter(@location(0) uv: vec2<f32>) { }", "must return `@location(0) vec4<f32>`")
+        (PLAIN, "ok")
+    ]
+    assert none(wrong_ones([("$inputs${one.0}", one.1.clone()) for one in cases], said))
+}
+
+test "resources have to be the agreed ones" {
+    let uniform = "@group(0) @binding(0) var<uniform> params: vec4<f32>;"
+    let cases: Vec<(str, str)> = [
+        ("$uniform $FILTER_INPUTS", "ok")
+        (FILTER_INPUTS, "missing required resource binding `@group(0) @binding(0)`")
+        (HEAD, "there is nothing called `input_tex`")
+        ("$uniform @group(1) @binding(1) var input_sampler: sampler; var<private> input_tex: i32;", "missing required resource binding `@group(1) @binding(0)`")
+        ("$uniform @group(1) @binding(0) var input_tex: texture_2d<f32>; var<private> input_sampler: i32;", "missing required resource binding `@group(1) @binding(1)`")
+        ("$uniform $FILTER_INPUTS @group(2) @binding(0) var extra: texture_2d<f32>;", "unexpected resource binding `@group(2) @binding(0)`")
+        ("$uniform $FILTER_INPUTS @group(0) @binding(0) var<uniform> again: vec4<f32>;", "duplicate resource binding")
+        ("$uniform $FILTER_INPUTS var<uniform> loose: vec4<f32>;", "must declare `@group` and `@binding`")
+        ("$uniform $FILTER_INPUTS @group(1) @binding(3) var<private> odd: f32;", "private global variable cannot declare")
+        ("$uniform $FILTER_INPUTS @group(3) @binding(0) var<storage, read_write> data: array<u32>;", "can't write to buffers")
+        ("$uniform $FILTER_INPUTS @group(3) @binding(0) var<storage> data: array<u32, 4>;", "forbidden WGSL global address space")
+        ("$uniform $FILTER_INPUTS var<workgroup> data: u32;", "forbidden WGSL global address space")
+        ("$uniform @group(1) @binding(0) var input_tex: sampler; @group(1) @binding(1) var input_sampler: sampler;", "must be `texture_2d<f32>`")
+        ("$uniform @group(1) @binding(0) var input_tex: texture_2d<u32>; @group(1) @binding(1) var input_sampler: sampler;", "has to be a `texture_2d<f32>`")
+        ("$uniform @group(1) @binding(0) var input_tex: texture_storage_2d<rgba8unorm, write>; @group(1) @binding(1) var input_sampler: sampler;", "can't be used in custom shaders")
+        ("@group(0) @binding(0) var params: texture_2d<f32>; $FILTER_INPUTS", "must be `var<uniform>`")
+        ("struct Big { a: array<vec4<f32>, 7> } @group(0) @binding(0) var<uniform> params: Big; $FILTER_INPUTS", "uniform size (112 bytes) must be within 1..=96 bytes")
+        ("struct Odd { a: f32, @align(16) b: vec3<f32>, @size(80) c: f32 } @group(0) @binding(0) var<uniform> params: Odd; $FILTER_INPUTS", "uniform size (112 bytes)")
+    ]
+    assert none(wrong_ones([("${one.0} $PLAIN", one.1.clone()) for one in cases], said))
+}
+
+test "what custom shaders can't use is refused by name" {
+    let cases: Vec<(str, str)> = [
+        ("override gain: f32 = 1.0;", "`override`")
+        ("enable f16;", "`enable`")
+        ("const_assert 1 < 2;", "`const_assert`")
+        ("@must_use fn a() -> f32 { return 1.0; }", "`@must_use`")
+        ("fn min(a: f32) -> f32 { return a; }", "is a function of the language already")
+        ("fn a() { } fn a() { }", "declared twice")
+        ("struct vec3 { a: f32 }", "can't be used as a name")
+        ("fn a() -> f16 { return 1.0; }", "the type `f16`")
+        ("fn a() -> Nothing { return 1.0; }", "no type `Nothing`")
+        ("fn a() { b(); }", "no function `b`")
+        ("fn a() -> f32 { return b; }", "nothing called `b`")
+        ("fn a() -> f32 { return textureStore(1); }", "no function `textureStore`")
+        ("const a = array(1, 2);", "has to say what it is made of")
+        ("struct A { b: B } struct B { a: A }", "holds itself")
+        ("alias A = B; alias B = A;", "holds itself")
+        ("struct A { a: array<A, 2> }", "holds itself")
+        ("const LONG = array<vec4<f32>, 5000>();", "larger than")
+        ("struct A { a: array<array<array<f32, 4000>, 4000>, 4000> }", "larger than")
+        ("fn a(x: array<f32, 0>) { }", "can't be this long")
+        ("fn a() { let ü = 1; }", "isn't plain ASCII")
+    ]
+    assert none(wrong_ones([(filter_with(one.0, ""), one.1.clone()) for one in cases], said))
+}
+
+test "variables can't fill the memory of the graphics card" {
+    let body = ""
+    for k in 0..40u64 { body.push("var a$k: array<vec4<f32>, 256>;\n") }
+    assert body_said(body).contains("hold more than")
+    // Not either when the text doesn't repeat the type.
+    let copies = "var a: array<vec4<f32>, 256>;\n"
+    for k in 0..40u64 { copies.push("var b$k = a;\n") }
+    assert body_said(copies).contains("hold more than")
+    // Neither can `var<private>` globals or `const` arrays bypass the cap.
+    let priv_globals = ""
+    for k in 0..10u64 { priv_globals.push("var<private> p$k: array<vec4<f32>, 1024>;\n") }
+    assert said(filter_with(priv_globals, "")).contains("hold more than")
+    let const_arrays = ""
+    for k in 0..10u64 { const_arrays.push("const c$k: array<vec4<f32>, 1024> = array<vec4<f32>, 1024>();\n") }
+    assert said(filter_with(const_arrays, "")).contains("hold more than")
+    // Forward-referenced struct member access (directly or via alias) must still charge full member size.
+    let fwd_const = ""
+    for k in 0..5u64 { fwd_const.push("const fc$k = Big().data;\n") }
+    fwd_const.push("struct Big { data: array<vec4<f32>, 1024> }\n")
+    assert said(filter_with(fwd_const, "")).contains("hold more than")
+    let fwd_priv = "alias MyBig = Big;\nconst seed = MyBig().data;\n"
+    for k in 0..5u64 { fwd_priv.push("var<private> fp$k = seed;\n") }
+    fwd_priv.push("struct Big { data: array<vec4<f32>, 1024> }\n")
+    assert said(filter_with(fwd_priv, "")).contains("hold more than")
+}
+
+test "forward-referenced and alias-typed constants resolve, and struct alignment bounds hold" {
+    let forward = "alias Count = i32;\nconst B: Count = A + 2;\nconst A: Count = 3;\nstruct S { vals: array<f32, B> }\n"
+    assert said(filter_with(forward, "var s = S(); for (var i: Count = 0; i < B; i++) { s.vals[i] = 1.0; }")) == "ok"
+    assert said(filter_with("const A = B + 1; const B = A + 1;", "")).contains("depends on itself")
+    assert said(filter_with("struct Bad { @align(3) a: f32 }", "")).contains("power of two")
+    assert said(filter_with("struct Bad { @align(0) a: f32 }", "")).contains("power of two")
+    // Power-of-2 align <= MAX_VALUE_BYTES fits exactly at 16384; exceeding 16384 is refused.
+    assert said(filter_with("struct Exact { @align(16384) a: f32, b: f32 }", "")) == "ok"
+    assert said(filter_with("struct Tail { @align(16384) a: f32, @size(16384) b: f32 }", "")).contains("larger than")
+}
+
+test "hostile text is refused without a trap" {
+    let cases: Vec<(str, str)> = [
+        ("", "cannot be empty")
+        (" \n ", "cannot be empty")
+        ("@", "")
+        ("@group", "")
+        ("fn", "")
+        ("fn a(", "")
+        ("fn a() {", "")
+        ("fn }", "")
+        ("var<", "")
+        ("var<uniform", "")
+        ("const a = 0x;", "")
+        ("const a = 1e;", "")
+        ("const a = 99999999999999999999999999999999999999999;", "")
+        ("const a = 1.5.5;", "")
+        ("struct A {", "")
+        ("struct A { }", "")
+        ("/* never closed", "isn't closed")
+        ("\"text\"", "can't stand here")
+        ("\u{0}", "NUL")
+        ("é", "isn't plain ASCII")
+        ("${many("a", 70000)}", "")
+        (filter_with("", "let a = ${many("-", 5000)}1;"), "")
+        (filter_with("", "let a = ${many("- ", 5000)}1;"), "deeper than")
+        (filter_with("", "let a = ${many("!", 5000)}true;"), "deeper than")
+        (filter_with("", "let a = ${many("(", 64)}1${many(")", 64)};"), "")
+        (filter_with("", "let a = ${many("(", 50)}1${many(")", 50)};"), "ok")
+        (filter_with("", "let a = 1${many(" + 1", 1500)};"), "in a row")
+        (filter_with("", "let a = 1${many(" + 1", 100)};"), "ok")
+        (filter_with("", "let a = uv${many(".x", 1500)};"), "in a row")
+        (filter_with("", "if true { }${many(" else if true { }", 1000)}"), "in a row")
+        (filter_with("", many("let a = 1;", 3000)), "more than")
+        (filter_with("const a: ${many("array<", 200)}f32 = 1;", ""), "deeper than")
+        (many("const a = 1;\n", 3000), "")
+    ]
+    assert none(wrong_ones(cases, said))
+    // Every beginning of a good shader, and every one of its characters replaced.
+    let good = filter_with("fn a(x: f32) -> f32 { return x * 2.0; }", "for (var i = 0; i < 3; i++) { _ = a(1.0); }")
+    for end in 0..good.len() { assert said("${good[0..end]}") != "ok" || end + 2 > good.len() }
+    let bytes = std.bytes.of_str(good)
+    let others: Vec<u8> = ['<', '(', '}', '0', '@', ' ']
+    for k in 0..bytes.len() {
+        let kept = bytes[k]
+        for other in others {
+            bytes[k] = other
+            let _ = said(std.text.from_utf8(bytes)?)
+        }
+        bytes[k] = kept
+    }
+}

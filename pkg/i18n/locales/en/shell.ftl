@@ -2100,3 +2100,4 @@ beats-tx-cut = Cut to the beat
 settings-shortcut-tap = Mark a beat, while tapping
 settings-shortcut-several = Pick clips up to another one, with a press
 settings-shortcut-no-snap = Drag without snapping, while held
+effects-not-drawn = Effects not drawn: { $names }

@@ -2,6 +2,43 @@
 // `TopCommand::Export` and `TopCommand::RenderFrame` in `crates/zonda/src/main.rs`.
 namespace zonda_cli
 
+/// The shaders that an export or a frame is drawn with (#209), and what is wrong with packs that were left out.
+struct PackShaders {
+    policy: zonda.doc.EffectPolicy = .Built_in
+    warnings: Vec<str> = []
+}
+
+priv fn is_shader_pack_warning(w: zonda.plugins.PluginWarning) -> bool {
+    w.code is .InvalidShader | .ShaderTooLarge || w.path.ends_with(".wgsl") || w.path.ends_with("shaders.json")
+}
+
+/// Those of the packs in the config folder and in the project. A folder that can't be read leaves the built-in ones.
+fn pack_shaders(global: GlobalOpts, project: str) -> PackShaders needs { std.sys.Env, std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let config: Option<str> = match (try zonda.client.resolve_config_dir(global.config_dir)) {
+        .Ok(dir) => .Some(dir)
+        .Err(err) => { warnings.push("config dir: ${err.message()}"); .None }
+    }
+    let read = try zonda.plugins.PluginRegistry.discover(config.clone(), .Some(project.clone()))
+    let .Ok(registry) = move read else { return PackShaders { warnings } }
+    if config is .Some(cfg) {
+        match zonda.redact.load_scrubbed_user_secrets_checked(cfg) {
+            .Loaded { secrets } => registry.hush_warnings(secrets),
+            .TransientError { .. } => registry.withhold_warnings(),
+        }
+    }
+    for w in registry.warnings() {
+        if is_shader_pack_warning(w) { warnings.push("${w.path}: ${w.message}") }
+    }
+    PackShaders { policy: .Installed(registry.installed_shaders()), warnings }
+}
+
+/// Names on stderr what a picture lacks and any refused plugin/shader packs, so stdout stays clean.
+priv fn PackShaders.tell_skipped(packs: PackShaders, skipped: Vec<zonda.doc.SkippedEffect>) needs { std.sys.Stdio } {
+    for one in skipped { std.sys.Stdio.eprintln("zonda: ${one.message()}") }
+    for why in packs.warnings { std.sys.Stdio.eprintln("zonda: $why") }
+}
+
 priv fn run_export(
     png: bool,
     jpg: bool,
@@ -14,6 +51,7 @@ priv fn run_export(
     out: Option<str>,
     out_dir: Option<str>,
     json: bool,
+    packs: PackShaders = PackShaders {},
 ) -> () needs {
     std.sys.Fs,
     std.sys.Stdio,
@@ -49,6 +87,7 @@ priv fn run_export(
             out,
             out_dir,
             json,
+            packs,
         )?
     } else {
         run_static_export_cli(
@@ -60,6 +99,7 @@ priv fn run_export(
             out,
             out_dir,
             json,
+            packs,
         )?
     }
     ()
@@ -112,6 +152,7 @@ priv fn run_static_export_cli(
     out: Option<str>,
     out_dir: Option<str>,
     json: bool,
+    packs: PackShaders = PackShaders {},
 ) -> () needs {
     export.ExportControl,
     render.Wgpu,
@@ -153,6 +194,7 @@ priv fn run_static_export_cli(
         format,
         base_rel_out: out.clone(),
         out_dir: out_dir.clone(),
+        effect_policy: packs.policy.clone(),
     }
     let outcome: export.StaticExportOutcome = try {
         export.run_static_export(mut gpu, req)?
@@ -163,6 +205,7 @@ priv fn run_static_export_cli(
         .Completed(rep) => rep,
         .Cancelled { .. } => fail CliError.Export(export.ExportError.ExportCancelled),
     }
+    packs.tell_skipped(report.skipped_effects)
 
     if json {
         let output_paths: Vec<str> = []
@@ -207,6 +250,7 @@ priv fn run_mp4_export(
     out: Option<str>,
     out_dir: Option<str>,
     json: bool,
+    packs: PackShaders = PackShaders {},
 ) -> () needs {
     export.ExportControl,
     export.ExportFastFfi,
@@ -337,6 +381,7 @@ priv fn run_mp4_export(
         output_height,
         rel_out,
         out_dir: out_dir.clone(),
+        effect_policy: packs.policy.clone(),
     }
     let outcome: export.TimedMp4ExportOutcome = try {
         export.run_timed_mp4_export(mut gpu, req)?
@@ -347,6 +392,7 @@ priv fn run_mp4_export(
         .Completed(rep) => rep,
         .Cancelled { .. } => fail CliError.Export(export.ExportError.ExportCancelled),
     }
+    packs.tell_skipped(report.skipped_effects)
     let enc = report.encode_report
 
     if json {
@@ -394,6 +440,7 @@ pub fn run_render_frame(
     composition: Option<str>,
     deliverable: Option<str>,
     out: Option<str>,
+    packs: PackShaders = PackShaders {},
 ) -> () needs {
     std.sys.Fs,
     std.sys.Stdio,
@@ -472,12 +519,14 @@ pub fn run_render_frame(
         deliverable_id: selected_deliv,
         composition_id: selected_comp,
         time: ticks,
+        effect_policy: packs.policy.clone(),
     }
     let res: export.FrameRenderResult = try {
         export.export_project_frame_png(mut gpu, req, rel_out, .None)?
     } catch {
         e => fail CliError.Export(e),
     }
+    packs.tell_skipped(res.skipped_effects)
     say("Rendered frame at t=$t for `$frame_comp_id` to $output_path (${res.image.width}x${res.image.height})")
     ()
 }

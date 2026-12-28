@@ -425,8 +425,12 @@ pub fn on_lost_body(_device_ptr: u64, reason: u32, _msg_data: u64, _msg_len: u64
 @c_fn("render_wgpu_on_error")
 pub fn on_error_body(_device_ptr: u64, _err_type: u32, _msg_data: u64, _msg_len: u64, _user1: u64, _user2: u64) {}
 
+/// Where `on_scope_body` writes the start of what wgpu says about an error in a scope.
+@repr(C) @derive(Copy)
+pub struct ScopeMessage { buf: u64 = 0, cap: u64 = 0, len: u64 = 0 }
+
 @c_fn("render_wgpu_on_scope")
-pub fn on_scope_body(status: u32, err_type: u32, _msg_data: u64, _msg_len: u64, user1: u64, _user2: u64) {
+pub fn on_scope_body(status: u32, err_type: u32, msg_data: u64, msg_len: u64, user1: u64, user2: u64) {
     if user1 == 0 { return }
     provide { std.Unsafe } {
         let p = std.ffi.MutPtr.from_raw<ScopeResult>(user1)
@@ -435,6 +439,22 @@ pub fn on_scope_body(status: u32, err_type: u32, _msg_data: u64, _msg_len: u64, 
         let had = if is_err { 1u32 } else { cur.had_error }
         let et = if err_type != ERROR_TYPE_NO_ERROR { err_type } else { cur.err_type }
         p.write(ScopeResult { done: cur.done + 1u32, had_error: had, err_type: et })
+        if !is_err || user2 == 0 || msg_data == 0 { return }
+        let mp = std.ffi.MutPtr.from_raw<ScopeMessage>(user2)
+        let said = mp.read()
+        // Keep the first error scope's message if both scopes report errors.
+        if said.buf == 0 || said.cap == 0 || said.len != 0 { return }
+        let from = std.ffi.Ptr.from_raw<u8>(msg_data)
+        let to = std.ffi.MutPtr.from_raw<u8>(said.buf)
+        let wrote: u64 = 0
+        // Without a length it ends at its first 0.
+        while wrote < std.num.min(msg_len, said.cap) {
+            let b = from.add(wrote).read()
+            if b == 0 { break }
+            to.add(wrote).write(b)
+            wrote += 1
+        }
+        mp.write(ScopeMessage { buf: said.buf, cap: said.cap, len: wrote })
     }
 }
 
@@ -465,7 +485,8 @@ pub shareable extern service WgpuCallbacks {
 @derive(Copy)
 pub struct Scratch { base: u64, used: u64 = 0 }
 
-const SCRATCH_CAP: u64 = 65536
+/// A custom shader of the greatest size, and what describes it.
+const SCRATCH_CAP: u64 = 2 * 65536
 
 pub fn Scratch.new() -> Scratch needs { Memory } {
     let base = Memory.alloc(SCRATCH_CAP)

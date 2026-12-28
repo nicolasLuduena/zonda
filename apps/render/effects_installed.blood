@@ -1,0 +1,276 @@
+/// Shaders of installed plugin packs on the GPU (#209): each is compiled under error scopes, and one that is refused is
+/// named and replaced by a stand-in, so that it takes nothing else of the frame with it.
+namespace render
+
+fn runtime_module_key(shader_hash: str, kind: ShaderKind) -> str { "${kind.as_str()}:${shader_hash}" }
+fn runtime_pipeline_key(shader_hash: str, kind: ShaderKind, format: u32) -> str { "${kind.as_str()}:${format}:${shader_hash}" }
+
+/// What wgpu said as the end of a line, or nothing.
+priv fn ScopeMessage.told(m: ScopeMessage) -> str needs { std.Unsafe } {
+    if m.buf == 0 || m.len == 0 { return "" }
+    let from = std.ffi.Ptr.from_raw<u8>(m.buf)
+    let bytes: Vec<u8> = []
+    for i in 0..m.len {
+        let b = from.add(i).read()
+        bytes.push(if b < 32 { 32 } else { b })
+    }
+    let words = [w.clone() for w in std.text.from_utf8_lossy(bytes).split(" ") if !w.is_empty()]
+    if words.is_empty() { "" } else { ": ${std.text.join(words, " ")}" }
+}
+
+/// Pops the two pushed error scopes (`OutOfMemory` + `Validation`).
+/// Note: `wgpu-native` v29 panics on `WGPUErrorFilter_Internal = 3`, so only these two scopes
+/// are pushed/popped. Both callbacks must complete cleanly; incomplete pops (e.g. device lost
+/// mid-compile) fail rather than silently passing.
+/// Allocates dedicated per-call heap state that is freed ONLY once both callbacks have run
+/// (`res.done == expected`), avoiding any use-after-reset hazard on `gpu.scratch`.
+fn pop_two_error_scopes(device: u64, label: str) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let expected = 2u32
+    let raw = Memory.alloc(576u64)
+    assert raw != 0u64
+    let cell = raw
+    let words = raw + 16u64
+    let text_buf = raw + 64u64
+    std.ffi.MutPtr.from_raw<ScopeResult>(cell).write(ScopeResult {})
+    std.ffi.MutPtr.from_raw<ScopeMessage>(words).write(ScopeMessage { buf: text_buf, cap: 512u64, len: 0u64 })
+    let cb = WgpuCallbacks.on_scope().raw()
+    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell, user2: words })
+    let _ = Wgpu.pop_error_scope(device, move CallbackInfo { callback: cb, user1: cell, user2: words })
+    let res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
+    if res.done < expected {
+        let _ = Wgpu.poll(device, 1u32, 0u64)
+        res = std.ffi.Ptr.from_raw<ScopeResult>(cell).read()
+    }
+    let said = std.ffi.Ptr.from_raw<ScopeMessage>(words).read().told()
+    // Only free once both callbacks have fired; if incomplete (e.g. device lost), leak this tiny
+    // block rather than freeing pointers wgpu may still hold.
+    if res.done == expected { Memory.free(raw) }
+    if res.done != expected || res.had_error != 0u32 {
+        fail RenderError.ShaderCompile {
+            reason: "wgpu rejected ${label} (done ${res.done}/${expected}, error type ${res.err_type})${said}",
+        }
+    }
+}
+
+/// Drops module `mk` and any cached pipelines backed by it.
+priv fn EffectsSlotState.drop_module_and_pipelines(mut s: EffectsSlotState, mk: str) needs { Wgpu } {
+    if s.runtime_modules.remove(mk) is .Some(h) { Wgpu.drop_shader(h) }
+    let drop_pipes: Vec<str> = []
+    for pk in s.runtime_pipelines.keys_view() {
+        let parts = pk.split(":")
+        if parts.len() >= 3u64 && "${parts[0]}:${parts[2]}" == mk { drop_pipes.push(pk.clone()) }
+    }
+    for pk in drop_pipes {
+        if s.runtime_pipelines.remove(pk) is .Some(h) { Wgpu.drop_pipeline(h) }
+    }
+}
+
+/// Evicts one cached module not in `keep` (and any pipelines backed by it) so `runtime_modules` stays within cap.
+priv fn EffectsSlotState.evict_one_module(mut s: EffectsSlotState, keep: Map<str, bool>) needs { Wgpu } fails { RenderError } {
+    let victim: Option<str> = .None
+    for k in s.runtime_modules.keys_view() {
+        if !keep.contains(k) { victim = .Some(k.clone()); break }
+    }
+    let .Some(mk) = victim else {
+        fail RenderError.ShaderComplexityExceeded {
+            reason: "frame requires more than ${MAX_CACHED_RUNTIME_MODULES} distinct runtime shader modules",
+        }
+    }
+    s.drop_module_and_pipelines(mk)
+}
+
+/// Evicts one cached pipeline not in `keep` so `runtime_pipelines` stays within cap.
+priv fn EffectsSlotState.evict_one_pipeline(mut s: EffectsSlotState, keep: Map<str, bool>) needs { Wgpu } fails { RenderError } {
+    let victim: Option<str> = .None
+    for k in s.runtime_pipelines.keys_view() {
+        if !keep.contains(k) { victim = .Some(k.clone()); break }
+    }
+    let .Some(pk) = victim else {
+        fail RenderError.ShaderComplexityExceeded {
+            reason: "frame requires more than ${MAX_CACHED_RUNTIME_PIPELINES} distinct runtime shader pipelines",
+        }
+    }
+    if s.runtime_pipelines.remove(pk) is .Some(h) { Wgpu.drop_pipeline(h) }
+}
+
+/// Compiles the installed shader of `pass`, unless that is done, and gives the pass a stand-in when it can't be drawn.
+/// Fails only when the device is lost, so a bad shader never takes the frame with it.
+fn EffectsSlotState.vet_installed(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    mut pass: EvaluatedShaderPass,
+    mut keep_modules: Map<str, bool>,
+    mut keep_pipelines: Map<str, bool>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let .Installed { wgsl, sha256 } = pass.source else { return }
+    let actual = sha256_str(wgsl)
+    if actual != sha256 {
+        s.faults.push(EffectFault {
+            binding_id: pass.binding_id.clone(), shader_id: pass.shader_id.clone(), kind: pass.kind,
+            reason: RenderError.ShaderHashMismatch { expected: sha256.clone(), actual }.message(),
+        })
+        pass.stand_in()
+        return
+    }
+    let key = runtime_module_key(sha256, pass.kind)
+    let pkey = runtime_pipeline_key(sha256, pass.kind, PREMULTIPLIED_FORMAT)
+    if !s.refused.contains(key) {
+        if s.runtime_modules.contains(key) {
+            keep_modules.insert(key, true)
+            if s.runtime_pipelines.contains(pkey) { keep_pipelines.insert(pkey, true) }
+            return
+        }
+        let made = try s.compile_installed(mut gpu, wgsl, sha256, pass.kind, mut keep_modules, mut keep_pipelines)
+        let .Err(err) = made else { return }
+        gpu.check_alive(queue)?
+        if s.refused.len() >= MAX_CACHED_RUNTIME_MODULES { s.refused = Map.new() }
+        s.refused.insert(key.clone(), err.message())
+    }
+    s.faults.push(EffectFault {
+        binding_id: pass.binding_id.clone(), shader_id: pass.shader_id.clone(), kind: pass.kind,
+        reason: s.refused.lookup(key) ?? "",
+    })
+    pass.stand_in()
+}
+
+/// Leaves a module in the cache only when a pipeline with it works too: a wrong type of a binding shows no sooner.
+/// Enforces module and pipeline cache caps before inserting so an early error never leaks past the cap.
+priv fn EffectsSlotState.compile_installed(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    wgsl: str,
+    sha256: str,
+    kind: ShaderKind,
+    mut keep_modules: Map<str, bool>,
+    mut keep_pipelines: Map<str, bool>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let doc_kind: zonda.doc.ShaderKind = match kind { .Filter => .Filter, .Transition => .Transition }
+    try { zonda.wgsl.check_shader(wgsl, doc_kind)? } catch { e => fail RenderError.InvalidShaderSyntax { message: e.message() } }
+    let mkey = runtime_module_key(sha256, kind)
+    let pkey = runtime_pipeline_key(sha256, kind, PREMULTIPLIED_FORMAT)
+    if !s.runtime_modules.contains(mkey) && s.runtime_modules.len() >= MAX_CACHED_RUNTIME_MODULES {
+        s.evict_one_module(keep_modules)?
+    }
+    s.ensure_runtime_module(mut gpu, sha256, kind, wgsl)?
+    if !s.runtime_pipelines.contains(pkey) && s.runtime_pipelines.len() >= MAX_CACHED_RUNTIME_PIPELINES {
+        s.evict_one_pipeline(keep_pipelines)?
+    }
+    if (try s.ensure_runtime_pipeline(mut gpu, sha256, kind, PREMULTIPLIED_FORMAT)) is .Err(err) {
+        if s.runtime_modules.remove(mkey) is .Some(h) { Wgpu.drop_shader(h) }
+        fail err
+    }
+    keep_modules.insert(mkey, true)
+    keep_pipelines.insert(pkey, true)
+}
+
+/// Ensures the stand-in module and target-format pipeline (`PassThrough` for filter, `Crossfade` for transition) exist,
+/// pinning both into `keep_modules`/`keep_pipes` so a second failing shader in the same pass cannot evict them.
+priv fn EffectsSlotState.ensure_stand_in(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    kind: ShaderKind,
+    format: u32,
+    mut keep_modules: Map<str, bool>,
+    mut keep_pipes: Map<str, bool>,
+) -> str needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let (wgsl, hash) = match kind {
+        .Filter => (PASS_THROUGH_WGSL, sha256_str(PASS_THROUGH_WGSL))
+        .Transition => (BuiltinEffect.Crossfade.wgsl()?, BuiltinEffect.Crossfade.sha256())
+    }
+    let mkey = runtime_module_key(hash, kind)
+    let pkey = runtime_pipeline_key(hash, kind, format)
+    if !s.runtime_modules.contains(mkey) && s.runtime_modules.len() >= MAX_CACHED_RUNTIME_MODULES {
+        s.evict_one_module(keep_modules)?
+    }
+    s.ensure_runtime_module(mut gpu, hash, kind, wgsl)?
+    keep_modules.insert(mkey, true)
+    if !s.runtime_pipelines.contains(pkey) && s.runtime_pipelines.len() >= MAX_CACHED_RUNTIME_PIPELINES {
+        s.evict_one_pipeline(keep_pipes)?
+    }
+    s.ensure_runtime_pipeline(mut gpu, hash, kind, format)?
+    keep_pipes.insert(pkey, true)
+    hash
+}
+
+priv fn EffectsSlotState.swap_failed_filter(mut s: EffectsSlotState, idx: u64, stand_hash: str, msg: str) {
+    let .Some(prep) = s.prepared_filtered.remove(idx) else { return }
+    s.faults.push(EffectFault {
+        binding_id: prep.final_binding_id.clone(), shader_id: prep.final_shader_id.clone(),
+        kind: .Filter, reason: msg.clone(),
+    })
+    let updated = PreparedFilteredDraw {
+        final_shader_hash: stand_hash.clone(), final_params: zero_effect_params(),
+        final_lut: 0u64, final_installed: false, final_binding_id: "", final_shader_id: "",
+        ..move prep
+    }
+    s.prepared_filtered.insert(idx, move updated)
+}
+
+priv fn EffectsSlotState.swap_failed_transition(mut s: EffectsSlotState, idx: u64, stand_hash: str, msg: str) {
+    let .Some(prep) = s.prepared_transitions.remove(idx) else { return }
+    s.faults.push(EffectFault {
+        binding_id: prep.binding_id.clone(), shader_id: prep.shader_id.clone(),
+        kind: .Transition, reason: msg.clone(),
+    })
+    let updated = PreparedTransitionDraw {
+        shader_hash: stand_hash.clone(), uniform_params: zero_effect_params(),
+        installed: false, binding_id: "", shader_id: "",
+        ..move prep
+    }
+    s.prepared_transitions.insert(idx, move updated)
+}
+
+/// Compiles target-format pipelines for `needed_pipes`; if an installed shader fails for `format`,
+/// checks device liveness, drops the broken module from cache, records an `EffectFault`, and swaps its
+/// prepared draw(s) to the stand-in instead of aborting the frame.
+fn EffectsSlotState.compile_pass_pipelines(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    needed_pipes: Map<str, NeededPipeSpec>,
+    needed_pipe_keys: Map<str, bool>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    let keep_modules: Map<str, bool> = Map.new()
+    for k in needed_pipes.keys_view() {
+        if needed_pipes.get_view(k) is .Some(p) {
+            keep_modules.insert(runtime_module_key(p.hash, p.kind), true)
+        }
+    }
+    let keep_pipes = needed_pipe_keys.clone()
+    for k in needed_pipes.keys_view() {
+        let .Some(p) = needed_pipes.get_view(k) else { continue }
+        let built = try s.ensure_runtime_pipeline(mut gpu, p.hash, p.kind, p.format)
+        let .Err(err) = built else { continue }
+        if !p.installed { fail err }
+        gpu.check_alive(queue)?
+        let mkey = runtime_module_key(p.hash, p.kind)
+        let msg = err.message()
+        s.drop_module_and_pipelines(mkey)
+        let _ = keep_modules.remove(mkey)
+        let _ = keep_pipes.remove(k)
+        if s.refused.len() >= MAX_CACHED_RUNTIME_MODULES { s.refused = Map.new() }
+        s.refused.insert(mkey, msg.clone())
+        let stand_hash = s.ensure_stand_in(mut gpu, p.kind, p.format, mut keep_modules, mut keep_pipes)?
+        match p.kind {
+            .Filter => {
+                let ids: Vec<u64> = []
+                for idx in s.prepared_filtered.keys_view() {
+                    if s.prepared_filtered.get_view(idx) is .Some(prep) && !prep.is_empty && prep.final_installed && prep.final_shader_hash == p.hash {
+                        ids.push(idx)
+                    }
+                }
+                for idx in ids { s.swap_failed_filter(idx, stand_hash, msg) }
+            }
+            .Transition => {
+                let ids: Vec<u64> = []
+                for idx in s.prepared_transitions.keys_view() {
+                    if s.prepared_transitions.get_view(idx) is .Some(prep) && prep.installed && prep.shader_hash == p.hash {
+                        ids.push(idx)
+                    }
+                }
+                for idx in ids { s.swap_failed_transition(idx, stand_hash, msg) }
+            }
+        }
+    }
+}
