@@ -599,14 +599,30 @@ media-search-clear = Borrar búsqueda
 media-search-empty = No se encontraron medios coincidentes.
 media-section-yours = Tuyos
 media-section-library = Biblioteca
+media-library-row-templates = Plantillas
 media-library-row-photos = Fotos
 media-library-row-clips = Clips
 media-library-row-sounds = Sonidos
 media-library-row-stickers = Stickers
+media-library-kind-template = Plantilla
 media-library-kind-photo = Foto
 media-library-kind-clip = Clip
 media-library-kind-sound = Sonido
 media-library-kind-sticker = Sticker
+media-template-title = Añade tus clips
+media-template-subtitle = Elige videos y fotos para llenar esta plantilla. Zonda los corta al ritmo.
+media-template-places = { $count ->
+    [one] 1 espacio
+   *[other] { $count } espacios
+}
+media-template-pick = Elegir videos y fotos
+media-template-applying = Creando reel…
+media-template-cancel = Cancelar
+media-template-listen = Escuchar
+media-template-close = Cerrar
+media-template-tx-apply = Aplicar plantilla { $name }
+media-template-applied-notice = Creado { $name }
+media-template-err-apply = No se pudo crear el reel: { $reason }
 media-library-preview-coming = Obteniendo la vista previa…
 media-library-about = Acerca de este elemento
 media-library-about-author = Autor

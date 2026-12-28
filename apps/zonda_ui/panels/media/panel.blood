@@ -18,6 +18,7 @@ enum InFlightKind {
     Relink { project_dir: str, candidate_path: str, is_single_file_retry: bool }
     Consolidate { project_dir: str }
     LibraryAdd { project_dir: str, item_id: str, title: str }
+    TemplateApply { project_dir: str, item_id: str, title: str }
 }
 
 /// Private state owned by the Smart Media sidebar panel.
@@ -121,6 +122,11 @@ pub enum Msg {
     Consolidate
     Add(str)
     AddLibrary(str)
+    OpenTemplate(str)
+    PickTemplateClips
+    OpenTemplateSongPage(str)
+    CancelTemplateApply
+    CloseTemplate
     DragTile { id: str, ev: ui.DragEvent }
     DragLibraryTile { id: str, ev: ui.DragEvent }
     CancelDrag
@@ -173,6 +179,7 @@ pub fn State.reset_media_panel_state(mut s: State) {
     s.search_typing = false
     s.library.adding_item_id = .None
     s.library.about = .None
+    s.library.template_prompt = .None
     s.end_drag()
     let _ = s.dismiss_hover()
 }
@@ -399,6 +406,9 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .Add(id) => add(mut s, id, Spot {}, desk, mut out)
         .AddLibrary(id) => add_library_item(mut s, id, Spot {}, desk, mut out)
+        .OpenTemplate(_) | .PickTemplateClips | .OpenTemplateSongPage(_) | .CancelTemplateApply | .CloseTemplate => {
+            let _ = on_template_msg(mut s, msg, desk, mut out)
+        }
         .DragTile { id, ev } => drag_tile(mut s, id, ev, desk, mut out)
         .DragLibraryTile { id, ev } => drag_library_tile(mut s, id, ev, desk, mut out)
         .CancelDrag => { s.drag = .None; s.given_up = true }
@@ -740,6 +750,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.library.thumbs_in_flight = 0
             s.library.adding_item_id = .None
             s.library.about = .None
+            s.library.template_prompt = .None
             s.library.preview = .None
         }
         .EventsMissed | .PluginsChanged => {
@@ -758,8 +769,11 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             let wanted = std.mem.take(mut s.finding)
             if wanted is .Some(id) && !paths.is_empty() { found_one(mut s, id, paths[0], desk, mut out) }
         }
+        .Picked { tag, paths } if tag == TAG_TEMPLATE_PICK => {
+            if !paths.is_empty() { start_template_apply(mut s, paths, desk, mut out) }
+        }
         // Whatever opens over the window takes the menu's place.
-        .OverlayChanged { now: .Some(_), .. } => { s.menu = .None; s.library.about = .None; s.end_drag(); let _ = s.dismiss_hover() }
+        .OverlayChanged { now: .Some(_), .. } => { s.menu = .None; s.library.about = .None; cancel_template_prompt(mut s, mut out); s.end_drag(); let _ = s.dismiss_hover() }
         .Live { event: .MediaJobEvent { project_dir, job_json, .. } } => {
             if !desk.is_open(project_dir) { return }
             let parsed = try zonda_ui.panels.providers.decode_media_job(job_json)
@@ -798,6 +812,7 @@ priv fn on_refused(mut s: State, tag: str) {
         .Relink { .. } => s.pending_relink_path = .None
         .Consolidate { .. } => {}
         .LibraryAdd { .. } => s.library.adding_item_id = .None
+        .TemplateApply { .. } => clear_template_applying(mut s)
     }
     s.sync_media_busy()
 }
@@ -815,7 +830,14 @@ priv fn on_answer(
         return
     }
 
-    if tag == TAG_BROWSE_IMPORT || tag == TAG_FIND_FOLDER || tag == TAG_FIND_ONE {
+    if tag.starts_with(TAG_TEMPLATE_LISTEN_PREFIX) {
+        if result is .Err(_) {
+            out.ask(.Say(desk.say_about("service-why-browser", "url", "${tag[TAG_TEMPLATE_LISTEN_PREFIX.len()..]}")))
+        }
+        return
+    }
+
+    if tag == TAG_BROWSE_IMPORT || tag == TAG_FIND_FOLDER || tag == TAG_FIND_ONE || tag == TAG_TEMPLATE_PICK {
         // File picker launch/poll error; leave existing input intact.
         if result is .Err(reason) {
             let msg = desk.say_about("media-import-failed", "reason", reason)
@@ -1066,6 +1088,7 @@ priv fn on_answer(
                 }
             }
         }
+        .TemplateApply { project_dir, title, .. } => handle_template_apply_answer(mut s, project_dir, title, result, desk, mut out)
     }
 }
 

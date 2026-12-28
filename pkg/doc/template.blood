@@ -1,0 +1,693 @@
+/// Untrusted template bundle document (`template.json`): one timed composition, its media places
+/// (`TemplateSlot`), optional song/beats record, and its own assets.
+///
+/// Templates are strictly data-only (no shaders, no `ext`, no scripts, no `PathReference`),
+/// decoded with hard byte, depth, and count limits before allocating.
+namespace zonda.doc
+
+/// Canonical filename of a template's descriptor inside a template folder.
+pub const TEMPLATE_FILE_NAME: str = "template.json"
+
+/// Supported `template.json` schema version.
+pub const TEMPLATE_SCHEMA_VERSION: u32 = 1
+
+/// Maximum byte size accepted for `template.json` (1 MiB).
+pub const MAX_TEMPLATE_JSON_BYTES: u64 = 1 * 1024 * 1024
+
+/// Maximum JSON nesting depth accepted for `template.json`.
+pub const MAX_TEMPLATE_JSON_DEPTH: u64 = 24
+
+/// Maximum number of visual tracks allowed in a template's timed composition.
+pub const MAX_TEMPLATE_TRACKS: u64 = 32
+
+/// Maximum total clips across all visual tracks in a template.
+pub const MAX_TEMPLATE_CLIPS: u64 = 256
+
+/// Maximum number of explicit audio tracks allowed in a template.
+pub const MAX_TEMPLATE_AUDIO_TRACKS: u64 = 8
+
+/// Maximum total audio clips across all audio tracks in a template.
+pub const MAX_TEMPLATE_AUDIO_CLIPS: u64 = 256
+
+/// Maximum number of timed shape layers allowed in a template.
+pub const MAX_TEMPLATE_SHAPES: u64 = 32
+
+/// Maximum number of `SmartMedia` asset entries declared by a template.
+pub const MAX_TEMPLATE_MEDIA: u64 = 32
+
+/// Maximum number of media places (`TemplateSlot`) in a template.
+pub const MAX_TEMPLATE_SLOTS: u64 = 64
+
+/// Maximum number of capability names in `requires`.
+pub const MAX_TEMPLATE_REQUIRES: u64 = 32
+
+/// Maximum byte size of a single asset shipped inside a template (25 MiB).
+pub const MAX_TEMPLATE_ASSET_BYTES: u64 = 25 * 1024 * 1024
+
+/// Capabilities supported by this version of Zonda. Any template requiring a capability outside
+/// this list is hidden from the Library and refused if decoded directly.
+pub const SUPPORTED_TEMPLATE_FEATURES: [str; 1] = ["media_slots"]
+
+/// Returns `true` when this version supports every feature listed in `required_features`.
+pub fn template_features_supported(required_features: [str]) -> bool {
+    for feat in required_features {
+        let ok = for supported in SUPPORTED_TEMPLATE_FEATURES {
+            if feat == supported { break true }
+        } else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates a list of capability names (count, characters, uniqueness). Does NOT check whether
+/// this version supports them — callers use [[template_features_supported]] for version gating.
+pub fn validate_template_requires_syntax(required_features: [str], field: str) fails { DocError } {
+    if required_features.len > MAX_TEMPLATE_REQUIRES {
+        fail .InvalidField { field: field.clone(), reason: "too many required capabilities" }
+    }
+    let seen: Set<str> = Set.new()
+    for feat in required_features {
+        validate_identifier(feat, field)?
+        if feat.len() > 64 {
+            fail .InvalidField { field: field.clone(), reason: "capability name exceeds maximum allowed length" }
+        }
+        if !seen.insert(feat.clone()) {
+            fail .InvalidField { field: field.clone(), reason: "duplicate required capability `$feat`" }
+        }
+    }
+}
+
+/// Data-only timed composition template loaded from `template.json`.
+@derive(Eq, Show)
+pub struct TemplateDocument {
+    pub schema_version: u32 = TEMPLATE_SCHEMA_VERSION
+    /// Required capabilities (JSON wire key `"requires"`).
+    pub required_features: Vec<str> = []
+    pub name: str
+    pub composition: Composition
+    pub media: Map<str, SmartMedia> = Map.new()
+    pub audio_tracks: Vec<AudioTrack> = []
+    pub timed_shapes: Vec<TimedShapeLayer> = []
+    pub slots: Vec<TemplateSlot> = []
+    pub sound: Option<CompositionSound> = .None
+}
+
+/// Returns the sorted IDs of `SmartMedia` in `tpl.media` that are referenced by at least one
+/// non-slot visual clip or audio clip (and therefore must be imported when applying the template).
+/// Placeholder media used exclusively by media places is omitted.
+pub fn TemplateDocument.runtime_media_ids(tpl: TemplateDocument) -> Vec<str> {
+    let slot_clips: Set<str> = Set.new()
+    for slot in tpl.slots {
+        for cid in slot.clip_ids { let _ = slot_clips.insert(cid.clone()) }
+    }
+    let needed: Set<str> = Set.new()
+    if tpl.composition.body is .Timed { timeline } {
+        for track in timeline.tracks {
+            for clip in track.clips {
+                if !slot_clips.contains(clip.id) {
+                    let _ = needed.insert(clip.media_id.clone())
+                }
+            }
+        }
+    }
+    for atrack in tpl.audio_tracks {
+        for aclip in atrack.clips {
+            let _ = needed.insert(aclip.media_id.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for id in sorted_keys(tpl.media) {
+        if needed.contains(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Validates every structural, reference, security, and feature-gate invariant of `tpl`.
+pub fn TemplateDocument.validate(tpl: TemplateDocument) fails { DocError } {
+    if tpl.schema_version != TEMPLATE_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion { found: tpl.schema_version, expected: TEMPLATE_SCHEMA_VERSION }
+    }
+    validate_template_requires_syntax(tpl.required_features.view_of(), "template.requires")?
+    if !template_features_supported(tpl.required_features.view_of()) {
+        fail .InvalidField { field: "template.requires", reason: "template requires a feature this version does not support" }
+    }
+    validate_label(tpl.name, "template.name")?
+    if contains_control(tpl.name) || tpl.name.len() > MAX_LIBRARY_TEXT_BYTES {
+        fail .InvalidField { field: "template.name", reason: "template name is invalid or too long" }
+    }
+    if tpl.media.len() > MAX_TEMPLATE_MEDIA {
+        fail .InvalidField { field: "template.media", reason: "template exceeds maximum allowed media count" }
+    }
+    let seen_asset_paths: Set<str> = Set.new()
+    for key in sorted_keys(tpl.media) {
+        let .Some(m) = tpl.media.get_view(key) else { continue }
+        if key != m.id {
+            fail .InvalidField { field: "template.media", reason: "media map key must match SmartMedia.id" }
+        }
+        if !(m.storage is .CopiedAsset) {
+            fail .InvalidField { field: "template.media", reason: "template media must use copied_asset storage inside the template folder" }
+        }
+        if m.kind is .Font {
+            fail .InvalidField { field: "template.media", reason: "template media cannot include fonts in this version" }
+        }
+        if m.size_bytes > MAX_TEMPLATE_ASSET_BYTES {
+            fail .AssetTooLarge { actual: m.size_bytes, max: MAX_TEMPLATE_ASSET_BYTES }
+        }
+        validate_relative_asset_path(m.asset_path)?
+        m.validate()?
+        if !seen_asset_paths.insert(m.asset_path.clone()) {
+            fail .InvalidField { field: "template.media", reason: "duplicate asset path `${m.asset_path}` in template" }
+        }
+    }
+
+    let timeline = match tpl.composition.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail .InvalidField {
+            field: "template.composition",
+            reason: "template composition must be a timed composition",
+        },
+    }
+    if timeline.tracks.len() > MAX_TEMPLATE_TRACKS {
+        fail .InvalidField { field: "template.composition.tracks", reason: "template exceeds maximum allowed track count" }
+    }
+    let total_clips: u64 = 0
+    for track in timeline.tracks {
+        if track.kind is .Caption {
+            fail .InvalidField { field: "template.composition.tracks", reason: "templates cannot contain caption tracks" }
+        }
+        total_clips += track.clips.len()
+        if total_clips > MAX_TEMPLATE_CLIPS {
+            fail .InvalidField { field: "template.composition.clips", reason: "template exceeds maximum allowed clip count" }
+        }
+    }
+    tpl.composition.validate_with_transcripts(tpl.media, Map.new(), .Enforced)?
+
+    if tpl.audio_tracks.len() > MAX_TEMPLATE_AUDIO_TRACKS {
+        fail .InvalidField { field: "template.audio_tracks", reason: "template exceeds maximum allowed audio track count" }
+    }
+    let seen_track_ids: Set<str> = Set.new()
+    let seen_clip_ids: Set<str> = Set.new()
+    let video_track_clips: Map<str, Set<str>> = Map.new()
+    for t in timeline.tracks {
+        let _ = seen_track_ids.insert(t.id.clone())
+        let tclips: Set<str> = Set.new()
+        for c in t.clips {
+            let _ = seen_clip_ids.insert(c.id.clone())
+            let _ = tclips.insert(c.id.clone())
+        }
+        if t.kind is .Video {
+            video_track_clips.insert(t.id.clone(), move tclips)
+        }
+    }
+    let total_audio_clips: u64 = 0
+    for atrack in tpl.audio_tracks {
+        total_audio_clips += atrack.clips.len()
+        if total_audio_clips > MAX_TEMPLATE_AUDIO_CLIPS {
+            fail .InvalidField { field: "template.audio_tracks", reason: "template exceeds maximum allowed audio clip count" }
+        }
+        atrack.validate(tpl.media, timeline.duration, .Enforced)?
+        if !seen_track_ids.insert(atrack.id.clone()) {
+            fail .InvalidField { field: "template.audio_tracks", reason: "duplicate track id `${atrack.id}` within template" }
+        }
+        for aclip in atrack.clips {
+            if !seen_clip_ids.insert(aclip.id.clone()) {
+                fail .InvalidField { field: "template.audio_tracks", reason: "duplicate clip id `${aclip.id}` within template" }
+            }
+        }
+    }
+
+    if tpl.timed_shapes.len() > MAX_TEMPLATE_SHAPES {
+        fail .InvalidField { field: "template.timed_shapes", reason: "template exceeds maximum allowed timed shape count" }
+    }
+    let seen_shape_ids: Set<str> = Set.new()
+    for shape in tpl.timed_shapes {
+        let _ = shape.validate(timeline.duration, Map.new())?
+        if !seen_shape_ids.insert(shape.id.clone()) {
+            fail .InvalidField { field: "template.timed_shapes", reason: "duplicate timed shape id `${shape.id}` within template" }
+        }
+    }
+
+    if tpl.slots.len() > MAX_TEMPLATE_SLOTS {
+        fail .InvalidField { field: "template.slots", reason: "template exceeds maximum allowed slot count" }
+    }
+    validate_composition_slots(tpl.slots.view_of())?
+    for slot in tpl.slots {
+        let .Some(track_clips) = video_track_clips.get_view(slot.track_id) else {
+            fail .MissingReference { kind: "video track", id: slot.track_id.clone() }
+        }
+        for cid in slot.clip_ids {
+            if !track_clips.contains(cid) {
+                fail .MissingReference { kind: "clip", id: cid.clone() }
+            }
+        }
+    }
+
+    if tpl.sound is .Some(sound) {
+        sound.validate()?
+        if sound.guide_track_id is .Some(_) {
+            fail .InvalidField { field: "template.sound.guide_track_id", reason: "a template cannot store a guide track" }
+        }
+    }
+}
+
+/// Materializes a validated `TemplateDocument` as a standalone `Project` (with one Deliverable)
+/// so the canonical document evaluator and renderer can open and render it directly.
+pub fn TemplateDocument.to_project(tpl: TemplateDocument) -> Project fails { DocError } {
+    tpl.validate()?
+    let project = Project.new(tpl.name, "2026-01-01T00:00:00Z")?
+    for id in sorted_keys(tpl.media) {
+        if tpl.media.get_cloned(id) is .Some(m) {
+            project.media.insert(id.clone(), move m)
+        }
+    }
+    let comp_id = tpl.composition.id.clone()
+    let (w, h) = match tpl.composition.body {
+        .Timed { timeline } => (timeline.width, timeline.height),
+        .Static { .. } => fail .InvalidField { field: "template.composition", reason: "template composition must be timed" },
+    }
+    project.compositions.insert(comp_id.clone(), tpl.composition.clone())
+    if !tpl.audio_tracks.is_empty() {
+        project.audio_tracks.insert(comp_id.clone(), tpl.audio_tracks.clone())
+    }
+    if !tpl.timed_shapes.is_empty() {
+        project.timed_shapes.insert(comp_id.clone(), tpl.timed_shapes.clone())
+    }
+    project.deliverables.insert("deliv-template", Deliverable {
+        id: "deliv-template",
+        name: tpl.name.clone(),
+        composition_id: comp_id.clone(),
+        format: .Mp4,
+        width: w,
+        height: h,
+        copy_docs: [],
+    })
+    let slots_ext = TemplateSlotsExt {}
+    slots_ext.set_slots(comp_id, tpl.slots.clone())
+    write_template_slots_ext(mut project, slots_ext)?
+    if tpl.sound is .Some(sound) {
+        let sound_ext = SoundExt {}
+        sound_ext.compositions.insert(comp_id.clone(), sound.clone())
+        write_sound_ext(mut project, sound_ext)?
+    }
+    project.validate()?
+    project
+}
+
+// ---- Bounded, Strict JSON Codec for template.json ----
+
+/// Decodes and validates an untrusted `template.json` payload, enforcing byte size, JSON depth,
+/// and per-collection count bounds BEFORE allocating collections.
+pub fn TemplateDocument.from_json_bytes(bytes: [u8]) -> TemplateDocument fails { DocError } {
+    if bytes.len > MAX_TEMPLATE_JSON_BYTES {
+        fail .FileTooLarge { actual: bytes.len, max: MAX_TEMPLATE_JSON_BYTES }
+    }
+    validate_json_depth(bytes, MAX_TEMPLATE_JSON_DEPTH)?
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = utf8_valid_up_to(bytes, at)
+            fail .InvalidUtf8 { valid_up_to: valid, detail: "invalid utf-8 sequence at byte $valid" }
+        },
+    }
+    let r = JsonReader.new(text)
+    let tpl = decode_template_document(mut r)?
+    r.expect_eof()?
+    tpl.validate()?
+    tpl
+}
+
+pub fn TemplateDocument.from_json_str(input: str) -> TemplateDocument fails { DocError } {
+    TemplateDocument.from_json_bytes(input)?
+}
+
+pub fn TemplateDocument.to_json_str(tpl: TemplateDocument) -> str fails { DocError } {
+    tpl.validate()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", tpl.schema_version.to_u64())
+    if !tpl.required_features.is_empty() {
+        w.key("requires")
+        w.begin_array()
+        for feat in tpl.required_features { w.str(feat) }
+        w.end_array()
+    }
+    w.field_str("name", tpl.name)
+    w.key("composition")
+    write_composition(tpl.composition, mut w)
+    if !tpl.media.is_empty() {
+        w.key("media")
+        w.begin_object()
+        for id in sorted_keys(tpl.media) {
+            if tpl.media.get_view(id) is .Some(m) {
+                w.key(id)
+                write_smart_media(m, mut w)
+            }
+        }
+        w.end_object()
+    }
+    if !tpl.audio_tracks.is_empty() {
+        w.key("audio_tracks")
+        w.begin_array()
+        for at in tpl.audio_tracks { write_audio_track(at, mut w) }
+        w.end_array()
+    }
+    if !tpl.timed_shapes.is_empty() {
+        w.key("timed_shapes")
+        w.begin_array()
+        for sh in tpl.timed_shapes { write_timed_shape_layer(sh, mut w) }
+        w.end_array()
+    }
+    w.key("slots")
+    write_template_slots(tpl.slots.view_of(), mut w)
+    if tpl.sound is .Some(sound) {
+        w.key("sound")
+        write_composition_sound(sound, mut w)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_template_document(mut r: JsonReader) -> TemplateDocument fails { DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let seen_requires = false
+    let required_features: Vec<str> = []
+    let name: Option<str> = .None
+    let composition: Option<Composition> = .None
+    let seen_media = false
+    let media: Map<str, SmartMedia> = Map.new()
+    let seen_audio = false
+    let audio_tracks: Vec<AudioTrack> = []
+    let seen_shapes = false
+    let timed_shapes: Vec<TimedShapeLayer> = []
+    let slots: Option<Vec<TemplateSlot>> = .None
+    let seen_sound = false
+    let sound: Option<CompositionSound> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(doc_json_read_u32(mut r)?)
+            },
+            "requires" => {
+                if seen_requires { fail malformed(.Data, "duplicate field `requires`") }
+                seen_requires = true
+                required_features = decode_template_requires(mut r)?
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "composition" => {
+                if composition is .Some(_) { fail malformed(.Data, "duplicate field `composition`") }
+                composition = .Some(decode_bounded_template_composition(mut r)?)
+            },
+            "media" => {
+                if seen_media { fail malformed(.Data, "duplicate field `media`") }
+                seen_media = true
+                media = decode_bounded_template_media(mut r)?
+            },
+            "audio_tracks" => {
+                if seen_audio { fail malformed(.Data, "duplicate field `audio_tracks`") }
+                seen_audio = true
+                audio_tracks = decode_bounded_template_audio_tracks(mut r)?
+            },
+            "timed_shapes" => {
+                if seen_shapes { fail malformed(.Data, "duplicate field `timed_shapes`") }
+                seen_shapes = true
+                timed_shapes = decode_bounded_template_shapes(mut r)?
+            },
+            "slots" => {
+                if slots is .Some(_) { fail malformed(.Data, "duplicate field `slots`") }
+                slots = .Some(decode_template_slots(mut r, MAX_TEMPLATE_SLOTS)?)
+            },
+            "sound" => {
+                if seen_sound { fail malformed(.Data, "duplicate field `sound`") }
+                seen_sound = true
+                sound = .Some(decode_composition_sound(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(compv) = composition else { fail malformed(.Data, "missing field `composition`") }
+    let .Some(slotsv) = slots else { fail malformed(.Data, "missing field `slots`") }
+    TemplateDocument {
+        schema_version: sv,
+        required_features: move required_features,
+        name: move namev,
+        composition: move compv,
+        media: move media,
+        audio_tracks: move audio_tracks,
+        timed_shapes: move timed_shapes,
+        slots: move slotsv,
+        sound: move sound,
+    }
+}
+
+fn decode_template_requires(mut r: JsonReader) -> Vec<str> fails { DocError } {
+    r.begin_array()?
+    let out: Vec<str> = []
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        if out.len() >= MAX_TEMPLATE_REQUIRES {
+            fail .InvalidField { field: "template.requires", reason: "too many required capabilities" }
+        }
+        out.push(r.read_str()?)
+    }
+    out
+}
+
+priv fn decode_bounded_template_composition(mut r: JsonReader) -> Composition fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let body: Option<CompositionKind> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "body" => {
+                if body is .Some(_) { fail malformed(.Data, "duplicate field `body`") }
+                body = .Some(decode_bounded_template_body(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(bodyv) = body else { fail malformed(.Data, "missing field `body`") }
+    Composition { id: move idv, name: move namev, body: move bodyv }
+}
+
+priv fn decode_bounded_template_body(mut r: JsonReader) -> CompositionKind fails { DocError } {
+    r.begin_object()?
+    let kind: Option<str> = .None
+    let timeline: Option<Timeline> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "kind" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(r.read_str()?)
+            },
+            "timeline" => {
+                if timeline is .Some(_) { fail malformed(.Data, "duplicate field `timeline`") }
+                timeline = .Some(decode_bounded_template_timeline(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(k) = kind else { fail malformed(.Data, "missing field `kind`") }
+    if k != "timed" {
+        fail .InvalidField { field: "template.composition", reason: "template composition must be a timed composition" }
+    }
+    let .Some(tl) = timeline else { fail malformed(.Data, "missing field `timeline`") }
+    .Timed { timeline: move tl }
+}
+
+priv fn decode_bounded_template_timeline(mut r: JsonReader) -> Timeline fails { DocError } {
+    r.begin_object()?
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let background: Option<ColorRgba> = .None
+    let frame_rate: Option<zonda.time.FrameRate> = .None
+    let duration: Option<zonda.time.Ticks> = .None
+    let tracks: Option<Vec<Track>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "width" => {
+                if width is .Some(_) { fail malformed(.Data, "duplicate field `width`") }
+                width = .Some(r.read_u32()?)
+            },
+            "height" => {
+                if height is .Some(_) { fail malformed(.Data, "duplicate field `height`") }
+                height = .Some(r.read_u32()?)
+            },
+            "background" => {
+                if background is .Some(_) { fail malformed(.Data, "duplicate field `background`") }
+                background = .Some(decode_color_rgba(mut r)?)
+            },
+            "frame_rate" => {
+                if frame_rate is .Some(_) { fail malformed(.Data, "duplicate field `frame_rate`") }
+                frame_rate = .Some(decode_frame_rate(mut r)?)
+            },
+            "duration" => {
+                if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
+                duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "tracks" => {
+                if tracks is .Some(_) { fail malformed(.Data, "duplicate field `tracks`") }
+                tracks = .Some(decode_bounded_template_tracks(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail malformed(.Data, "missing field `height`") }
+    let .Some(bgv) = background else { fail malformed(.Data, "missing field `background`") }
+    let .Some(fpsv) = frame_rate else { fail malformed(.Data, "missing field `frame_rate`") }
+    let .Some(durv) = duration else { fail malformed(.Data, "missing field `duration`") }
+    let .Some(tracksv) = tracks else { fail malformed(.Data, "missing field `tracks`") }
+    Timeline {
+        width: wv,
+        height: hv,
+        background: bgv,
+        frame_rate: fpsv,
+        duration: durv,
+        tracks: move tracksv,
+    }
+}
+
+priv fn decode_bounded_template_tracks(mut r: JsonReader) -> Vec<Track> fails { DocError } {
+    r.begin_array()?
+    let list: Vec<Track> = []
+    let total_clips: u64 = 0
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        if list.len() >= MAX_TEMPLATE_TRACKS {
+            fail .InvalidField { field: "template.composition.tracks", reason: "template exceeds maximum allowed track count" }
+        }
+        list.push(decode_bounded_template_track(mut r, mut total_clips)?)
+    }
+    list
+}
+
+priv fn decode_bounded_template_track(mut r: JsonReader, mut total_clips: u64) -> Track fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let kind: Option<TrackKind> = .None
+    let visible: Option<bool> = .None
+    let clips: Option<Vec<Clip>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "kind" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(parse_track_kind(r.read_str()?)?)
+            },
+            "visible" => {
+                if visible is .Some(_) { fail malformed(.Data, "duplicate field `visible`") }
+                visible = .Some(r.read_bool()?)
+            },
+            "clips" => {
+                if clips is .Some(_) { fail malformed(.Data, "duplicate field `clips`") }
+                r.begin_array()?
+                let clist: Vec<Clip> = []
+                let fc = true
+                while r.next_elem(fc)? {
+                    fc = false
+                    total_clips += 1
+                    if total_clips > MAX_TEMPLATE_CLIPS {
+                        fail .InvalidField { field: "template.composition.clips", reason: "template exceeds maximum allowed clip count" }
+                    }
+                    clist.push(decode_clip(mut r)?)
+                }
+                clips = .Some(move clist)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(kindv) = kind else { fail malformed(.Data, "missing field `kind`") }
+    let .Some(visv) = visible else { fail malformed(.Data, "missing field `visible`") }
+    let .Some(clipsv) = clips else { fail malformed(.Data, "missing field `clips`") }
+    Track { id: move idv, name: move namev, kind: kindv, visible: visv, clips: move clipsv }
+}
+
+priv fn decode_bounded_template_media(mut r: JsonReader) -> Map<str, SmartMedia> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, SmartMedia> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if out.contains(key) { fail malformed(.Data, "duplicate media key `$key`") }
+        if out.len() >= MAX_TEMPLATE_MEDIA {
+            fail .InvalidField { field: "template.media", reason: "template exceeds maximum allowed media count" }
+        }
+        out.insert(move key, decode_smart_media(mut r)?)
+    }
+    out
+}
+
+priv fn decode_bounded_template_audio_tracks(mut r: JsonReader) -> Vec<AudioTrack> fails { DocError } {
+    r.begin_array()?
+    let out: Vec<AudioTrack> = []
+    let total_clips: u64 = 0
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        if out.len() >= MAX_TEMPLATE_AUDIO_TRACKS {
+            fail .InvalidField { field: "template.audio_tracks", reason: "template exceeds maximum allowed audio track count" }
+        }
+        let track = decode_audio_track(mut r)?
+        total_clips += track.clips.len()
+        if total_clips > MAX_TEMPLATE_AUDIO_CLIPS {
+            fail .InvalidField { field: "template.audio_tracks", reason: "template exceeds maximum allowed audio clip count" }
+        }
+        out.push(move track)
+    }
+    out
+}
+
+priv fn decode_bounded_template_shapes(mut r: JsonReader) -> Vec<TimedShapeLayer> fails { DocError } {
+    r.begin_array()?
+    let out: Vec<TimedShapeLayer> = []
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        if out.len() >= MAX_TEMPLATE_SHAPES {
+            fail .InvalidField { field: "template.timed_shapes", reason: "template exceeds maximum allowed timed shape count" }
+        }
+        out.push(decode_timed_shape_layer(mut r)?)
+    }
+    out
+}

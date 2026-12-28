@@ -14,6 +14,7 @@ Make a folder with any name in the top folder of `zonda-library`. Put in it one 
 
 | `kind` | File | At most | Preview |
 |---|---|---|---|
+| `template` | `template.json` + `assets/` | 1 MiB (`template.json`), 25 MiB per asset | optional (`preview.mp4`); thumbnail rendered automatically |
 | `photo` | JPEG, PNG or WebP, saved upright | 25 MiB | |
 | `clip` | MP4 | 50 MiB | always |
 | `sound` (music too) | MP3, M4A, WAV, OGG or FLAC | 25 MiB | only when the sound is over 4 MiB |

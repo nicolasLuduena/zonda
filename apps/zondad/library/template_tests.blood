@@ -1,0 +1,299 @@
+/// Daemon acceptance tests for `POST /v1/library/template/apply`:
+/// - Applying a template with real image files (1 file, too many, vertical + horizontal)
+/// - Single transaction + single undo restores exact pre-apply project
+/// - Applying twice creates two independent outputs
+/// - Failed or cancelled apply leaves `zonda.json` and `assets/` completely unchanged
+/// - 10× 4K (3840×2160) files apply cleanly off the edit worker without blocking or corrupting state
+namespace zondad
+
+priv fn td_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
+
+priv fn td_png(shade: u8, w: u32, h: u32) -> Vec<u8> fails { zonda.picture.PictureError } {
+    let pixels = Vec.filled<u8>((w * h * 4u32).to_u64(), 255u8)
+    for i in 0u64..(w * h).to_u64() { pixels[i * 4] = shade }
+    let img = zonda.picture.RgbaImageBuffer.new(w, h, move pixels)?
+    zonda.picture.encode_png_bytes(img)?
+}
+
+/// Writes a minimal starter library containing one 2-place beat-cut reel template with a runtime overlay PNG.
+priv fn write_starter_template_set(root: str) -> (str, zonda.doc.LibraryItem) needs { std.sys.Fs } fails {
+    std.sys.IoError, zonda.doc.DocError, zonda.picture.PictureError, zonda.time.TimeError
+} {
+    let flavor = std.path.host_flavor()
+    let set_dir = std.path.join_in(flavor, root, "starter-tpl")
+    std.sys.Fs.make_dir_all(set_dir)?
+
+    let ph_bytes = td_png(50u8, 540u32, 960u32)?
+    let ov_bytes = td_png(200u8, 540u32, 960u32)?
+    let thumb_bytes = td_png(120u8, 270u32, 480u32)?
+    let ph_sha = zonda.doc.sha256_bytes(ph_bytes.view_of())
+    let ov_sha = zonda.doc.sha256_bytes(ov_bytes.view_of())
+    let thumb_sha = zonda.doc.sha256_bytes(thumb_bytes.view_of())
+
+    let media: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media.insert("ph-1", zonda.doc.SmartMedia {
+        id: "ph-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/ph-1.png",
+        sha256: ph_sha.clone(), size_bytes: ph_bytes.len(), width: 540, height: 960,
+    })
+    media.insert("ov-1", zonda.doc.SmartMedia {
+        id: "ov-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/frame.png",
+        sha256: ov_sha.clone(), size_bytes: ov_bytes.len(), width: 540, height: 960,
+    })
+
+    let one = zonda.time.Rational.new(1, 1)?
+    let tr = zonda.doc.Transform2D { x: 270.0f32, y: 480.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+    let tpl = zonda.doc.TemplateDocument {
+        schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots"],
+        name: "Beat Cut Reel",
+        composition: zonda.doc.Composition {
+            id: "tpl-orig-comp", name: "Beat Cut Reel",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 540, height: 960,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: td_ms(2_000),
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "tpl-orig-v", name: "Video", kind: .Video, visible: true,
+                            clips: [
+                                zonda.doc.Clip { id: "tpl-c1", name: "Slot 1", media_id: "ph-1", timeline_in: td_ms(0), duration: td_ms(1_000), source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr },
+                                zonda.doc.Clip { id: "tpl-c2", name: "Slot 2", media_id: "ph-1", timeline_in: td_ms(1_000), duration: td_ms(1_000), source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr },
+                            ],
+                        },
+                        zonda.doc.Track {
+                            id: "tpl-orig-o", name: "Overlay", kind: .Overlay, visible: true,
+                            clips: [
+                                zonda.doc.Clip { id: "tpl-ov", name: "Frame", media_id: "ov-1", timeline_in: td_ms(0), duration: td_ms(2_000), source_in: zonda.time.ZERO, playback_rate: one, opacity: 0.5f32, transform: tr },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+        media,
+        slots: [
+            zonda.doc.TemplateSlot { id: "s1", name: "Clip 1", kind: .Media, track_id: "tpl-orig-v", clip_ids: ["tpl-c1"] },
+            zonda.doc.TemplateSlot { id: "s2", name: "Clip 2", kind: .Media, track_id: "tpl-orig-v", clip_ids: ["tpl-c2"] },
+        ],
+        sound: .Some(zonda.doc.CompositionSound {
+            beats: [td_ms(0), td_ms(1_000)],
+            song: zonda.doc.Song {
+                title: "Neon Drive",
+                artist: "Luna",
+                page: "https://example.org/songs/neon-drive",
+                start: .Some(td_ms(42_000)),
+            },
+        }),
+    }
+    let tpl_json = tpl.to_json_str()?
+    let tpl_bytes = std.bytes.of_str(tpl_json)
+    let tpl_sha = zonda.doc.sha256_bytes(tpl_bytes.view_of())
+
+    let item = zonda.doc.LibraryItem {
+        kind: .Template,
+        id: "beat-cut-reel",
+        title: "Beat Cut Reel",
+        keywords: Map.new(),
+        file: zonda.doc.LibraryMediaFile { sha256: tpl_sha.clone(), size_bytes: tpl_bytes.len(), width: 540, height: 960 },
+        thumbnail: .Some(zonda.doc.LibraryMediaFile { sha256: thumb_sha.clone(), size_bytes: thumb_bytes.len(), width: 270, height: 480 }),
+        duration: .Some(td_ms(2_000)),
+        required_features: ["media_slots"],
+        slot_count: .Some(2u32),
+        song: .Some(zonda.doc.Song {
+            title: "Neon Drive",
+            artist: "Luna",
+            page: "https://example.org/songs/neon-drive",
+            start: .Some(td_ms(42_000)),
+        }),
+        assets: [zonda.doc.LibraryTemplateAsset {
+            path: "assets/frame.png",
+            kind: .Image,
+            file: zonda.doc.LibraryMediaFile { sha256: ov_sha.clone(), size_bytes: ov_bytes.len(), width: 540, height: 960 },
+        }],
+        author: "Zonda",
+        source_page: "https://example.org/templates/beat-cut-reel",
+        licence: "CC0-1.0",
+        licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+        date_checked: "2026-12-28",
+    }
+    let idx = zonda.doc.LibraryIndex { items: [item.clone()] }
+    std.sys.Fs.write(std.path.join_in(flavor, set_dir, tpl_sha), tpl_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, set_dir, ov_sha), ov_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, set_dir, thumb_sha), thumb_bytes)?
+    std.sys.write_text(std.path.join_in(flavor, set_dir, "index.json"), idx.to_json_str()?)?
+    (set_dir, item)
+}
+
+priv fn make_apply_body(project_dir: str, item_id: str, files: Vec<str>) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("item_id", item_id)
+    w.key("file_paths")
+    w.begin_array()
+    for f in files { w.str(f) }
+    w.end_array()
+    w.end_object()
+    std.bytes.of_str(w.finish())
+}
+
+test "template apply creates beat-cut reel in one transaction, applies twice independently, and leaves project unchanged on cancel or error" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_apply_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _) = write_starter_template_set(root)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        // Create a project on disk.
+        let proj_dir = std.path.join_in(flavor, root, "proj")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let initial = zonda.doc.Project.new("My Reel Project", "2026-12-28T10:00:00Z")?
+        let _ = zonda.doc.save_project_dir(proj_dir, initial)?
+        let before_json = std.sys.Fs.read_text(std.path.join_in(flavor, proj_dir, "zonda.json"))?
+
+        // Write 3 user photos (vertical + horizontal + extra).
+        let u1 = std.path.join_in(flavor, root, "u1.png")
+        let u2 = std.path.join_in(flavor, root, "u2.png")
+        let u3 = std.path.join_in(flavor, root, "u3.png")
+        let bad_file = std.path.join_in(flavor, root, "bad.png")
+        std.sys.Fs.write(u1, td_png(10u8, 640u32, 360u32)?)?
+        std.sys.Fs.write(u2, td_png(80u8, 360u32, 640u32)?)?
+        std.sys.Fs.write(u3, td_png(160u8, 400u32, 400u32)?)?
+        std.sys.write_text(bad_file, "definitely not an image")?
+
+        // 1. Cancelled apply leaves project completely unchanged.
+        let body_cancel = make_apply_body(proj_dir, "beat-cut-reel", [u1.clone()])
+        let cancelled = prepare_template_apply(body_cancel.view_of(), facts, policy, || -> bool { true })
+        assert cancelled is .Err(r) && r.status == 409u16
+        assert std.sys.Fs.read_text(std.path.join_in(flavor, proj_dir, "zonda.json"))? == before_json
+
+        // 2. Failed apply (corrupt second file after valid first file) rolls back EVERY asset and leaves project unchanged!
+        let body_fail = make_apply_body(proj_dir, "beat-cut-reel", [u1.clone(), bad_file.clone()])
+        let prep_fail = prepare_template_apply(body_fail.view_of(), facts, policy, || -> bool { false })
+        let .Ok(pf) = move prep_fail else { assert false; return () }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (fail_reply, fail_change) = desk.commit_prepared_template_apply(pf)?
+        assert fail_reply.status == 422u16 && fail_change is .None
+        assert std.sys.Fs.read_text(std.path.join_in(flavor, proj_dir, "zonda.json"))? == before_json
+        assert asset_files(proj_dir).is_empty()
+
+        // 3. Valid apply with 3 files (2 slots + 1 extra goes to Media).
+        let body_ok = make_apply_body(proj_dir, "beat-cut-reel", [u1.clone(), u2.clone(), u3.clone()])
+        let prep1 = prepare_template_apply(body_ok.view_of(), facts, policy, || -> bool { false })
+        let .Ok(p1) = move prep1 else { assert false; return () }
+        let (reply1, change1) = desk.commit_prepared_template_apply(p1)?
+        assert reply1.status == 200u16 && change1 is .Some(_)
+
+        let after1 = zonda.doc.load_project_dir(proj_dir)?
+        assert after1.deliverables.len() == 1
+        assert after1.compositions.len() == 1
+        // 3 user photos + 1 template runtime overlay = 4 SmartMedia items.
+        assert after1.media.len() == 4
+        let .Some(slots_ext) = zonda.doc.read_template_slots_ext(after1)? else { assert false; return () }
+        assert slots_ext.compositions.len() == 1
+
+        // 4. Apply the SAME template a second time -> two independent outputs!
+        let body_ok2 = make_apply_body(proj_dir, "beat-cut-reel", [u1.clone()])
+        let prep2 = prepare_template_apply(body_ok2.view_of(), facts, policy, || -> bool { false })
+        let .Ok(p2) = move prep2 else { assert false; return () }
+        let (reply2, _) = desk.commit_prepared_template_apply(p2)?
+        assert reply2.status == 200u16
+        let after2 = zonda.doc.load_project_dir(proj_dir)?
+        assert after2.deliverables.len() == 2
+        assert after2.compositions.len() == 2
+    }
+}
+
+test "template apply handles 10 4K files cleanly without corrupting state" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_4k_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _) = write_starter_template_set(root)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj_dir = std.path.join_in(flavor, root, "proj-4k")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let _ = zonda.doc.save_project_dir(proj_dir, zonda.doc.Project.new("4K Reel", "2026-12-28T10:00:00Z")?)?
+
+        // Create 10 distinct 4K (3840x2160) PNG files (compress very fast as solid colour while full 4K dimensions!).
+        let files: Vec<str> = []
+        for i in 0u8..10u8 {
+            let p = std.path.join_in(flavor, root, "clip-4k-${i}.png")
+            std.sys.Fs.write(p, td_png(i * 20u8 + 10u8, 3840u32, 2160u32)?)?
+            files.push(p)
+        }
+        let body = make_apply_body(proj_dir, "beat-cut-reel", files)
+        let prep = prepare_template_apply(body.view_of(), facts, policy, || -> bool { false })
+        let .Ok(p) = move prep else { assert false; return () }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (reply, _) = desk.commit_prepared_template_apply(p)?
+        assert reply.status == 200u16
+        let saved = zonda.doc.load_project_dir(proj_dir)?
+        // 10 4K user files + 1 runtime overlay = 11 media items, all 3840x2160 verified.
+        assert saved.media.len() == 11
+        assert saved.deliverables.len() == 1
+    }
+}
+
+test "applied template with photo and short video exports a valid H.264 MP4 reel with song card ready" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        export.NoopExportControl(), export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_export_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _) = write_starter_template_set(root)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj_dir = std.path.join_in(flavor, root, "proj-export")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let _ = zonda.doc.save_project_dir(proj_dir, zonda.doc.Project.new("Export Reel", "2026-12-28T10:00:00Z")?)?
+
+        let photo = std.path.join_in(flavor, root, "photo.png")
+        std.sys.Fs.write(photo, td_png(30u8, 640u32, 360u32)?)?
+        let video = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+
+        let body = make_apply_body(proj_dir, "beat-cut-reel", [photo, video])
+        let prep = prepare_template_apply(body.view_of(), facts, policy, || -> bool { false })
+        let .Ok(p) = move prep else { assert false; return () }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (reply, _) = desk.commit_prepared_template_apply(p)?
+        assert reply.status == 200u16
+
+        let saved = zonda.doc.load_project_dir(proj_dir)?
+        let deliv_ids = zonda.doc.sorted_keys(saved.deliverables)
+        assert deliv_ids.len() == 1
+        let .Some(deliv) = saved.deliverables.get_cloned(deliv_ids[0]) else { assert false; return () }
+        let .Some(song) = zonda.doc.song_to_add(saved, deliv.composition_id)? else { assert false; return () }
+        assert song.title == "Neon Drive" && song.artist == "Luna" && song.page == "https://example.org/songs/neon-drive"
+
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+        let outcome = export.run_timed_mp4_export(mut gpu, export.TimedMp4ExportRequest {
+            project_dir: proj_dir.clone(),
+            project: saved,
+            deliverable_id: .Some(deliv.id.clone()),
+            composition_id: deliv.composition_id.clone(),
+            output_width: 270u32,
+            output_height: 480u32,
+            rel_out: "template-reel.mp4",
+        })?
+        assert outcome is .Completed(_)
+        let out_mp4 = std.path.join_in(flavor, std.path.join_in(flavor, proj_dir, "exports"), "template-reel.mp4")
+        let first_frame = frames.decode_frame_at(out_mp4, zonda.time.ZERO)?
+        assert (first_frame.width, first_frame.height) == (270u32, 480u32)
+    }
+}

@@ -1,0 +1,129 @@
+/// UI behavior tests for the Templates row in the Library, "Add your clips" dialog, "Listen" link,
+/// non-blocking 10× 4K apply dispatch & cancellation, and selecting the newly created reel.
+namespace zonda_ui.panels.media
+
+priv fn sample_templates_reply_json() -> str {
+    "{\"configured\":true,\"schema_version\":1,\"offline\":false,\"error_code\":null,\"error\":null,\"items\":[{\"id\":\"beat-cut-reel\",\"kind\":\"template\",\"title\":\"Beat Cut Reel\",\"keywords\":{\"en\":[\"beat\",\"reel\"],\"es\":[\"ritmo\",\"reel\"]},\"file\":{\"sha256\":\"${LIB_UI_SHA_A}\",\"size_bytes\":2048,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${LIB_UI_SHA_B}\",\"size_bytes\":512,\"width\":270,\"height\":480},\"duration\":2116800000,\"requires\":[\"media_slots\"],\"slot_count\":3,\"song\":{\"title\":\"Neon Drive\",\"artist\":\"Luna\",\"page\":\"https://example.org/songs/neon-drive\",\"start\":29635200000},\"author\":\"Zonda\",\"source_page\":\"https://example.org/templates/beat-cut-reel\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"},{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\"],\"es\":[\"atardecer\"]},\"file\":{\"sha256\":\"${LIB_UI_SHA_C}\",\"size_bytes\":4096,\"width\":1920,\"height\":1080},\"thumbnail\":{\"sha256\":\"${LIB_UI_SHA_D}\",\"size_bytes\":512,\"width\":320,\"height\":180},\"author\":\"María López\",\"source_page\":\"https://example.org/photos/sunset\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-20\"}],\"cached_thumbs\":{}}"
+}
+
+test "Templates row appears first in Library, pressing one opens Add your clips with Listen link" {
+    // Works even when the open output is a static poster!
+    let s = media_window("a-poster")?
+    feed_library_index(mut s, sample_templates_reply_json())?
+
+    assert s.tree().find("media-library-row-templates") is .Some(_)
+    assert s.tree().find("media-library-row-photos") is .Some(_)
+    assert s.tree().find("library-item-beat-cut-reel") is .Some(_)
+
+    // Templates row sits above Photos row.
+    let groups = s.app.panels.media.filtered.library_groups
+    assert groups.len() == 2
+    assert groups[0].kind == .Some(.Template)
+    assert groups[1].kind == .Some(.Photo)
+
+    // Clicking the template opens "Add your clips" dialog with song card and "Listen" button.
+    s.play("[{\"key\": \"library-item-beat-cut-reel\"}]")?
+    s.pass(0.016)
+    assert s.app.panels.media.library.template_prompt is .Some(_)
+    assert s.tree().find("media-template-dialog") is .Some(_)
+    assert s.tree().find("media-template-song-name") is .Some(_)
+    assert s.tree().find("btn-template-listen") is .Some(_)
+    assert s.tree().find("btn-template-pick") is .Some(_)
+
+    // Pressing "Listen" dispatches safe OpenPage with the song's URL.
+    let listen_out = zonda_ui.Out.new()
+    let listen_cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.media, .OpenTemplateSongPage("https://example.org/songs/neon-drive"), s.app.desk, mut listen_out, mut listen_cmds)
+    assert listen_out.take().any(|p| p.1 is .OpenPage { url, .. } && url == "https://example.org/songs/neon-drive")
+
+    // Unsafe URLs are never forwarded to OpenPage.
+    let bad_out = zonda_ui.Out.new()
+    on(mut s.app.panels.media, .OpenTemplateSongPage("javascript:alert(1)"), s.app.desk, mut bad_out, mut listen_cmds)
+    assert bad_out.take().is_empty()
+}
+
+test "Add your clips picks files, runs non-blocking apply for 10 4K files, supports cancel, and selects new reel on success" {
+    let s = media_window("a-poster")?
+    feed_library_index(mut s, sample_templates_reply_json())?
+    s.play("[{\"key\": \"library-item-beat-cut-reel\"}]")?
+    s.pass(0.016)
+
+    // 1. Clicking "Choose videos and photos" asks OS file picker with `many: true`.
+    let pick_out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.media, .PickTemplateClips, s.app.desk, mut pick_out, mut cmds)
+    assert pick_out.take().any(|p| p.1 is .PickFiles { tag, many: true, .. } && tag == TAG_TEMPLATE_PICK)
+
+    // 2. Cancelling the file picker (empty paths) does nothing and dispatches no daemon request.
+    let empty_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_TEMPLATE_PICK, paths: [] }, s.app.desk, mut empty_out)
+    assert empty_out.take().is_empty()
+    assert s.app.panels.media.library.template_prompt is .Some(p) && p.applying_tag is .None
+
+    // 3. Picking 10 4K files dispatches ONE non-blocking async Call to /v1/library/template/apply immediately.
+    let ten_files: Vec<str> = []
+    for i in 0u64..10 { ten_files.push("/tmp/4k-clip-${i}.mp4") }
+    let apply_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_TEMPLATE_PICK, paths: ten_files }, s.app.desk, mut apply_out)
+    let call_tag = ""
+    let saw_apply_call = false
+    for (_, ask) in apply_out.take() {
+        if ask is .Call { tag, route, body, .. } && route == "/v1/library/template/apply" {
+            saw_apply_call = true
+            call_tag = tag.clone()
+            assert body is .Some(b) && b.contains("beat-cut-reel") && b.contains("4k-clip-9.mp4")
+        }
+    }
+    assert saw_apply_call
+    assert s.app.panels.media.library.template_prompt is .Some(p) && p.applying_tag == .Some(call_tag.clone())
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("media-template-working") is .Some(_)
+    assert s.tree().find("btn-template-cancel") is .Some(_)
+
+    // 4. Cancelling while applying emits CancelCall and closes the dialog cleanly.
+    let cancel_out = zonda_ui.Out.new()
+    on(mut s.app.panels.media, .CancelTemplateApply, s.app.desk, mut cancel_out, mut cmds)
+    assert cancel_out.take().any(|p| p.1 is .CancelCall { tag } && tag == call_tag)
+    assert s.app.panels.media.library.template_prompt is .None
+    assert s.app.panels.media.requests_in_flight == 0
+    s.scene.invalidate()
+    s.pass(0.016)
+
+    // 5. Re-open, apply, and receive a successful reply -> closes dialog and selects new deliverable & composition!
+    s.play("[{\"key\": \"library-item-beat-cut-reel\"}]")?
+    s.pass(0.016)
+    let apply_out2 = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_TEMPLATE_PICK, paths: ["/tmp/clip1.mp4"] }, s.app.desk, mut apply_out2)
+    let tag2 = match s.app.panels.media.library.template_prompt {
+        .Some(p2) => match p2.applying_tag { .Some(t) => t.clone(), .None => { assert false; return () } }
+        .None => { assert false; return () }
+    }
+    let proj_dir = s.app.desk.project_dir() ?? ""
+    let ok_json = "{\"project_dir\":\"$proj_dir\",\"item_id\":\"beat-cut-reel\",\"deliverable_id\":\"tpl-reel-1\",\"composition_id\":\"tpl-comp-1\",\"media_ids\":[\"clip1\"],\"revision\":2}"
+    let done_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: tag2, result: .Ok(ok_json) }, s.app.desk, mut done_out)
+    assert s.app.panels.media.library.template_prompt is .None
+    let done_asks = done_out.take()
+    assert done_asks.any(|p| p.1 is .SelectDeliverable(.Some(id)) && id == "tpl-reel-1")
+    assert done_asks.any(|p| p.1 is .SelectComposition { id: .Some(cid), .. } && cid == "tpl-comp-1")
+}
+
+test "failed template apply keeps dialog open with plain error and leaves project unchanged" {
+    let s = media_window("a-poster")?
+    feed_library_index(mut s, sample_templates_reply_json())?
+    s.play("[{\"key\": \"library-item-beat-cut-reel\"}]")?
+    s.pass(0.016)
+
+    let apply_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_TEMPLATE_PICK, paths: ["/tmp/bad.txt"] }, s.app.desk, mut apply_out)
+    let tag = match s.app.panels.media.library.template_prompt {
+        .Some(p) => match p.applying_tag { .Some(t) => t.clone(), .None => { assert false; return () } }
+        .None => { assert false; return () }
+    }
+
+    let fail_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag, result: .Err("Only videos and photos can be used with a template.") }, s.app.desk, mut fail_out)
+    assert s.app.panels.media.library.template_prompt is .Some(after) && after.applying_tag is .None && after.error is .Some(_)
+    assert !fail_out.take().any(|p| p.1 is .SelectDeliverable(_))
+}

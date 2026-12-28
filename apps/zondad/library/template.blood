@@ -1,0 +1,545 @@
+/// `POST /v1/library/template/apply`: two-stage non-blocking template application pipeline:
+/// 1. `prepare_template_apply` runs on the non-blocking reader pool (`service_reads`, off `EDIT_WORKERS`):
+///    validates the request, project, and user file paths upfront; loads & verifies `template.json`
+///    (byte size, JSON depth, count caps, no shaders, supported `requires` features) and any
+///    needed runtime assets (size + SHA-256) from the starter library or CDN, staging them in
+///    private per-request temp files. Checks `stopped()` throughout so cancellation aborts early.
+/// 2. `Desk.commit_prepared_template_apply` runs serialized on the project's edit worker:
+///    imports runtime assets & user clips into the project (rolling back every newly created file
+///    in `assets/` on any error), builds ONE atomic `Transaction` via `zonda.proto.plan_apply_template`
+///    (fresh regenerated IDs, beat-cut composition, `ext["zonda.template_slots"]`, `ext["zonda.sound"]`,
+///    and Deliverable), and commits it as a single undoable step.
+namespace zondad
+
+/// Validated, downloaded (or reusable) template runtime asset handed to the edit worker.
+pub struct PreparedTemplateAsset {
+    pub orig_media_id: str,
+    pub path: str,
+    pub kind: zonda.doc.MediaKind,
+    pub sha256: str,
+    pub staged_path: Option<str> = .None,
+    pub ext: str = "png",
+}
+
+/// Validated payload handed from `service_reads` to the project's serialized edit worker.
+pub struct PreparedTemplateApply {
+    pub project_dir: str,
+    pub item: zonda.doc.LibraryItem,
+    pub template: zonda.doc.TemplateDocument,
+    pub file_paths: Vec<str>,
+    pub output_name: Option<str> = .None,
+    pub tx_label: Option<str> = .None,
+    pub runtime_assets: Vec<PreparedTemplateAsset> = [],
+}
+
+/// Removes any staged temp files left on `prepared` (e.g. if the HTTP client disconnected/cancelled
+/// before the edit worker ran).
+pub fn PreparedTemplateApply.discard_staged(p: PreparedTemplateApply) needs { std.sys.Fs } {
+    for asset in p.runtime_assets {
+        if asset.staged_path is .Some(path) {
+            let _ = remove_media_file_quiet(path)
+        }
+    }
+}
+
+/// Hands a finished Stage-1 `/v1/library/add` result to the project's edit queue (or discards
+/// staged files if the client already disconnected).
+fn Front.finish_library_prepared(
+    mut f: Front,
+    who: u64,
+    move result: Result<PreparedLibraryAdd, Reply>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    match move result {
+        .Err(reply) => {
+            let .Some(i) = f.find(who) else { return }
+            f.answer(i, reply)
+            f.settle(i)
+        }
+        .Ok(prepared) => {
+            let .Some(i) = f.find_waiting(who) else {
+                prepared.discard_staged()
+                return
+            }
+            let project = prepared.project_dir.clone()
+            let facts = f.facts()
+            let agent = f.clients[i].agent.clone()
+            f.edits.turns += 1
+            f.edits.open += 1
+            let turn = f.edits.turns
+            let dummy_req = Request { method: .Post, path: LIBRARY_ADD_PATH, query: "", body: std.bytes.Bytes.new(), socket_key: "", limit: MAX_BODY }
+            f.edits.add(project, EditWork {
+                who,
+                turn,
+                request: move dummy_req,
+                facts,
+                tool: .None,
+                agent,
+                library_add: .Some(move prepared),
+            })
+        }
+    }
+}
+
+/// Hands a finished Stage-1 `/v1/library/template/apply` result to the project's edit queue (or
+/// discards staged files if the client already cancelled/disconnected).
+fn Front.finish_library_template_prepared(
+    mut f: Front,
+    who: u64,
+    move result: Result<PreparedTemplateApply, Reply>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    match move result {
+        .Err(reply) => {
+            let .Some(i) = f.find(who) else { return }
+            f.answer(i, reply)
+            f.settle(i)
+        }
+        .Ok(prepared) => {
+            let .Some(i) = f.find_waiting(who) else {
+                prepared.discard_staged()
+                return
+            }
+            let project = prepared.project_dir.clone()
+            let facts = f.facts()
+            let agent = f.clients[i].agent.clone()
+            f.edits.turns += 1
+            f.edits.open += 1
+            let turn = f.edits.turns
+            let dummy_req = Request { method: .Post, path: LIBRARY_TEMPLATE_APPLY_PATH, query: "", body: std.bytes.Bytes.new(), socket_key: "", limit: MAX_BODY }
+            f.edits.add(project, EditWork {
+                who,
+                turn,
+                request: move dummy_req,
+                facts,
+                tool: .None,
+                agent,
+                library_template_apply: .Some(move prepared),
+            })
+        }
+    }
+}
+
+/// Stage 1 (runs off `EDIT_WORKERS`): validates request, project, and user file paths, fetches &
+/// verifies `template.json` and any non-slot runtime assets, and stages them to unique temp files.
+pub fn prepare_template_apply(
+    body: [u8],
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str> = .None,
+) -> Result<PreparedTemplateApply, Reply> needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi
+} {
+    let req = match decode_library_template_apply_request(body) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err.to_reply()),
+    }
+    if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
+
+    // Validate project upfront before touching cache or network.
+    let canon_proj = match (try zonda.doc.canonicalize_existing(req.project_dir)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(EditError.Doc(e).to_reply()),
+    }
+    let snapshot = match (try zonda.doc.load_project_dir(canon_proj)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(EditError.Doc(e).to_reply()),
+    }
+
+    // Pre-validate every user file path exists as an ordinary file (without mutating anything).
+    let canonical_user_files: Vec<str> = Vec.with_capacity(req.file_paths.len())
+    for raw_path in req.file_paths {
+        if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
+        let canon = match (try zonda.doc.canonicalize_existing(raw_path)) {
+            .Ok(p) => p,
+            .Err(_) => return .Err(LibraryError.InvalidRequest { reason: "One of the picked files could not be opened." }.to_reply()),
+        }
+        let st = match (try std.sys.Fs.stat(canon)) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(LibraryError.InvalidRequest { reason: "One of the picked files could not be opened." }.to_reply()),
+        }
+        if !(st.kind is .File) {
+            return .Err(LibraryError.InvalidRequest { reason: "Only video and photo files can be used with a template." }.to_reply())
+        }
+        canonical_user_files.push(move canon)
+    }
+
+    let cache_dir = match resolve_library_cache_dir(facts) {
+        .Ok(dir) => dir,
+        .Err(err) => return .Err(err.to_reply()),
+    }
+    let starter = StarterLibrary.open(facts)
+    let item = match starter.item_or_listed(req.item_id, cache_dir, policy, stopped, base_override) {
+        .Ok(found) => found,
+        .Err(err) => return .Err(err.to_reply()),
+    }
+    if !(item.kind is .Template) {
+        return .Err(LibraryError.InvalidRequest { reason: "That library item is not a template." }.to_reply())
+    }
+    if !zonda.doc.template_features_supported(item.required_features.view_of()) {
+        return .Err(LibraryError.InvalidRequest { reason: "This template requires a newer version of Zonda." }.to_reply())
+    }
+    if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
+
+    // Fetch & strictly verify template.json bytes (size + SHA-256 + untrusted document limits).
+    let tpl_fetched = match starter.bytes(.Template, item.file) {
+        .Some(f) => f,
+        .None => match fetch_hosted_bytes(.Template, item.file, zonda.doc.MAX_TEMPLATE_JSON_BYTES, policy, stopped, base_override) {
+            .Ok(f) => f,
+            .Err(err) => return .Err(err.to_reply()),
+        },
+    }
+    let tpl = match (try zonda.doc.TemplateDocument.from_json_bytes(tpl_fetched.bytes.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => return .Err(LibraryError.MalformedIndex.to_reply()),
+    }
+
+    // Fetch & stage any non-slot runtime assets declared by the template.
+    let runtime_assets: Vec<PreparedTemplateAsset> = []
+    let tmp_dir_opt: Option<str> = .None
+    for orig_id in tpl.runtime_media_ids() {
+        if stopped() {
+            discard_prepared_assets(runtime_assets)
+            return .Err(LibraryError.Cancelled.to_reply())
+        }
+        let .Some(m) = tpl.media.get_view(orig_id) else {
+            discard_prepared_assets(runtime_assets)
+            return .Err(LibraryError.MalformedIndex.to_reply())
+        }
+        let matching_opt = find_matching_template_asset(item.assets.view_of(), m.to_owned())
+        let .Some(idx_asset) = matching_opt else {
+            discard_prepared_assets(runtime_assets)
+            return .Err(LibraryError.HashMismatch.to_reply())
+        }
+        if find_reusable_media_by_sha(canon_proj, snapshot, m.kind, m.sha256) is .Some(_) {
+            runtime_assets.push(PreparedTemplateAsset {
+                orig_media_id: orig_id.clone(),
+                path: m.asset_path.clone(),
+                kind: m.kind,
+                sha256: m.sha256.clone(),
+                staged_path: .None,
+            })
+            continue
+        }
+        let fetch_kind: zonda.doc.LibraryKind = match m.kind {
+            .Image => .Photo,
+            .Video => .Clip,
+            .Audio => .Sound,
+            .Font => {
+                discard_prepared_assets(runtime_assets)
+                return .Err(LibraryError.MalformedIndex.to_reply())
+            },
+        }
+        let fetched = match starter.bytes(fetch_kind, idx_asset.file) {
+            .Some(f) => f,
+            .None => match fetch_hosted_bytes(fetch_kind, idx_asset.file, zonda.doc.MAX_TEMPLATE_ASSET_BYTES, policy, stopped, base_override) {
+                .Ok(f) => f,
+                .Err(err) => {
+                    discard_prepared_assets(runtime_assets)
+                    return .Err(err.to_reply())
+                },
+            },
+        }
+        let td = match tmp_dir_opt {
+            .Some(existing) => existing.clone(),
+            .None => match ensure_library_subdir(cache_dir, LIBRARY_TMP_DIR) {
+                .Ok(d) => { tmp_dir_opt = .Some(d.clone()); d },
+                .Err(err) => {
+                    discard_prepared_assets(runtime_assets)
+                    return .Err(err.to_reply())
+                },
+            },
+        }
+        let staged = match write_unique_temp_private(td, idx_asset.file.sha256, fetched.ext, fetched.bytes.view_of()) {
+            .Ok(p) => p,
+            .Err(err) => {
+                discard_prepared_assets(runtime_assets)
+                return .Err(err.to_reply())
+            },
+        }
+        runtime_assets.push(PreparedTemplateAsset {
+            orig_media_id: orig_id.clone(),
+            path: m.asset_path.clone(),
+            kind: m.kind,
+            sha256: m.sha256.clone(),
+            staged_path: .Some(staged),
+            ext: fetched.ext,
+        })
+    }
+
+    if stopped() {
+        discard_prepared_assets(runtime_assets)
+        return .Err(LibraryError.Cancelled.to_reply())
+    }
+
+    .Ok(PreparedTemplateApply {
+        project_dir: canon_proj,
+        item,
+        template: move tpl,
+        file_paths: move canonical_user_files,
+        output_name: req.output_name,
+        tx_label: req.tx_label,
+        runtime_assets: move runtime_assets,
+    })
+}
+
+/// Stage 2 (runs serialized on the project's edit worker, strictly local I/O):
+/// imports runtime assets and user clips, builds one atomic `Transaction` via
+/// `zonda.proto.plan_apply_template`, and rolls back EVERY created file in `assets/` on failure.
+pub fn Desk.commit_prepared_template_apply(
+    mut d: Desk,
+    prepared: PreparedTemplateApply,
+) -> (Reply, Option<Change>) needs {
+    media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs
+} fails { EditError } {
+    defer prepared.discard_staged()
+    d.open(prepared.project_dir)?
+    let project_before = d.open_project()?
+
+    let newly_created_assets: Vec<str> = []
+    let taken_media: Map<str, zonda.doc.SmartMedia> = project_before.media.clone()
+
+    // 1. Import template runtime assets (non-slot overlays/audio).
+    let runtime_map: Map<str, zonda.proto.TemplateRuntimeAsset> = Map.new()
+    for asset in prepared.runtime_assets {
+        if find_reusable_media_in_map(d.project, taken_media, asset.kind, asset.sha256) is .Some(existing) {
+            let already = project_before.media.contains(existing.id)
+            runtime_map.insert(asset.orig_media_id.clone(), zonda.proto.TemplateRuntimeAsset {
+                media: existing,
+                already_in_project: already,
+            })
+            continue
+        }
+        let .Some(tmp_path) = asset.staged_path else {
+            rollback_all_assets(d.project, newly_created_assets)
+            return (LibraryError.NeedsInternet.to_reply(), .None)
+        }
+        let stem = sanitize_media_stem("${prepared.item.id}-${asset.orig_media_id}", "template-asset")
+        let chosen_id = derive_media_id("${stem}.${asset.ext}", taken_media)
+        let before_files = asset_files(d.project)
+        let asset_name = free_asset_file_name(d.project, stem, asset.ext)
+        let options = media_import.ImportOptions {
+            asset_file_name: .Some(asset_name),
+            is_ai_generated: true,
+            copy: .Always,
+        }
+        let imported_res = try media_import.smart_media_import(d.project, tmp_path, chosen_id, options)
+        let imported = match imported_res {
+            .Ok(m) => m,
+            .Err(_) => {
+                rollback_all_assets(d.project, newly_created_assets)
+                return (LibraryError.CacheIo { detail: "import failed" }.to_reply(), .None)
+            },
+        }
+        if detect_newly_created_asset(d.project, imported, before_files) is .Some(created) {
+            newly_created_assets.push(created)
+        }
+        if imported.kind != asset.kind {
+            rollback_all_assets(d.project, newly_created_assets)
+            return (LibraryError.HashMismatch.to_reply(), .None)
+        }
+        taken_media.insert(imported.id.clone(), imported.clone())
+        runtime_map.insert(asset.orig_media_id.clone(), zonda.proto.TemplateRuntimeAsset {
+            media: imported,
+            already_in_project: false,
+        })
+    }
+
+    // 2. Import user-picked photos and videos in picked order (non-destructive: copy/reflink/path-ref).
+    let picked_list: Vec<zonda.proto.TemplatePickedMedia> = Vec.with_capacity(prepared.file_paths.len())
+    for user_path in prepared.file_paths {
+        let base_name = path_base_name(user_path)
+        let display_name = file_display_stem(base_name)
+        let chosen_id = derive_media_id(base_name, taken_media)
+        let before_files = asset_files(d.project)
+        let imported_res = try media_import.smart_media_import(
+            d.project,
+            user_path,
+            chosen_id,
+            media_import.ImportOptions {},
+        )
+        let imported = match imported_res {
+            .Ok(m) => m,
+            .Err(err) => {
+                rollback_all_assets(d.project, newly_created_assets)
+                return (Reply.error(422u16, "Could not import `${base_name}`: ${err.message()}"), .None)
+            },
+        }
+        if detect_newly_created_asset(d.project, imported, before_files) is .Some(created) {
+            newly_created_assets.push(created)
+        }
+        if !(imported.kind is .Image | .Video) {
+            rollback_all_assets(d.project, newly_created_assets)
+            return (LibraryError.InvalidRequest { reason: "Only videos and photos can be used with a template." }.to_reply(), .None)
+        }
+        // If an identical SmartMedia (same sha256 + kind) was already in the project or earlier in this pick,
+        // reuse its record so we don't duplicate entries unnecessarily while rolling back the duplicate copy.
+        if find_reusable_media_in_map(d.project, taken_media, imported.kind, imported.sha256) is .Some(existing) {
+            if !newly_created_assets.is_empty() && imported.asset_path != existing.asset_path {
+                if newly_created_assets.try_remove(newly_created_assets.len() - 1) is .Some(extra) {
+                    rollback_imported_asset_file(d.project, extra)
+                }
+            }
+            let already = project_before.media.contains(existing.id)
+            picked_list.push(zonda.proto.TemplatePickedMedia {
+                media: existing,
+                display_name,
+                already_in_project: already,
+            })
+            continue
+        }
+        taken_media.insert(imported.id.clone(), imported.clone())
+        picked_list.push(zonda.proto.TemplatePickedMedia {
+            media: imported,
+            display_name,
+            already_in_project: false,
+        })
+    }
+
+    // 3. Plan single atomic Transaction via canonical `zonda.proto.plan_apply_template`.
+    let label = match prepared.tx_label {
+        .Some(lbl) if !zonda.doc.is_blank(lbl) => lbl.clone(),
+        _ => "Apply template `${prepared.item.title}`",
+    }
+    let planned_res = try zonda.proto.plan_apply_template(project_before, zonda.proto.TemplateApplyInput {
+        template: prepared.template.clone(),
+        picked: move picked_list,
+        runtime_assets: move runtime_map,
+        output_name: prepared.output_name.clone(),
+        tx_label: label,
+        licence: .Some(prepared.item.licence_record()),
+    })
+    let plan = match move planned_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            rollback_all_assets(d.project, newly_created_assets)
+            fail EditError.Proto(err)
+        },
+    }
+
+    // 4. Commit atomically; roll back every created asset on failure.
+    let made = try d.commit_media(plan.transaction)
+    if made is .Err(_) {
+        rollback_all_assets(d.project, newly_created_assets)
+    }
+    let (diff, _) = made?
+    let rev = diff.revision
+    let (_, change) = Change.of(d.project, diff)?
+    let json = encode_library_template_apply_reply(TemplateApplyReplyOut {
+        project_dir: d.project.clone(),
+        item_id: prepared.item.id.clone(),
+        deliverable_id: plan.deliverable_id,
+        composition_id: plan.composition_id,
+        media_ids: plan.media_ids,
+        revision: rev,
+        diff: .Some(diff),
+    })
+    (Reply { status: 200, body: json }, .Some(change))
+}
+
+priv fn discard_prepared_assets(assets: Vec<PreparedTemplateAsset>) needs { std.sys.Fs } {
+    for asset in assets {
+        if asset.staged_path is .Some(path) {
+            let _ = remove_media_file_quiet(path)
+        }
+    }
+}
+
+priv fn rollback_all_assets(project_dir: str, created: Vec<str>) needs { std.sys.Fs } {
+    for path in created {
+        rollback_imported_asset_file(project_dir, path)
+    }
+}
+
+priv fn find_matching_template_asset(
+    assets: [zonda.doc.LibraryTemplateAsset],
+    m: zonda.doc.SmartMedia,
+) -> Option<zonda.doc.LibraryTemplateAsset> {
+    for a in assets {
+        if a.path == m.asset_path && a.kind == m.kind && a.file.sha256 == m.sha256 && a.file.size_bytes == m.size_bytes {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_reusable_media_by_sha(
+    project_dir: str,
+    project: zonda.doc.Project,
+    kind: zonda.doc.MediaKind,
+    sha256: str,
+) -> Option<zonda.doc.SmartMedia> needs { std.sys.Fs } {
+    find_reusable_media_in_map(project_dir, project.media, kind, sha256)
+}
+
+priv fn find_reusable_media_in_map(
+    project_dir: str,
+    media: Map<str, zonda.doc.SmartMedia>,
+    kind: zonda.doc.MediaKind,
+    sha256: str,
+) -> Option<zonda.doc.SmartMedia> needs { std.sys.Fs } {
+    for id in zonda.doc.sorted_keys(media) {
+        let .Some(m) = media.get_view(id) else { continue }
+        if m.kind != kind || m.sha256 != sha256 { continue }
+        if (try zonda.doc.resolve_smart_media_path(project_dir, m.to_owned())) is .Ok(path) {
+            if (try std.sys.Fs.stat(path)) is .Ok(st) && (st.kind is .File) {
+                return .Some(m.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn path_base_name(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    match (try std.path.file_name_in(flavor, path)) {
+        .Ok(name) if !name.is_empty() => name,
+        _ => "clip",
+    }
+}
+
+priv fn file_display_stem(file_name: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0u64..file_name.len() {
+        if file_name.byte(i) == '.' { dot = .Some(i) }
+    }
+    let stem = match dot {
+        .Some(pos) if pos > 0 => "${file_name[0..pos]}",
+        _ => file_name.clone(),
+    }
+    if zonda.doc.is_blank(stem) { "Clip" } else { stem }
+}
+
+priv struct TemplateApplyReplyOut {
+    project_dir: str,
+    item_id: str,
+    deliverable_id: str,
+    composition_id: str,
+    media_ids: Vec<str>,
+    revision: u64,
+    diff: Option<zonda.proto.DocumentDiff>,
+}
+
+priv fn encode_library_template_apply_reply(reply: TemplateApplyReplyOut) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", reply.project_dir)
+    w.field_str("item_id", reply.item_id)
+    w.field_str("deliverable_id", reply.deliverable_id)
+    w.field_str("composition_id", reply.composition_id)
+    w.key("media_ids")
+    w.begin_array()
+    for mid in reply.media_ids { w.str(mid) }
+    w.end_array()
+    w.field_u64("revision", reply.revision)
+    if reply.diff is .Some(d) {
+        if (try d.to_json_pretty()) is .Ok(dj) {
+            w.key("diff")
+            match (try w.raw(dj)) {
+                .Ok(_) => {},
+                .Err(_) => w.null(),
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}

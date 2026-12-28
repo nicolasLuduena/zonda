@@ -1,0 +1,261 @@
+/// Unit and adversarial tests for `ext["zonda.template_slots"]`, `TemplateDocument` (`template.json`),
+/// and `LibraryKind.Template` index gating.
+namespace zonda.doc
+
+priv fn tpl_ticks(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
+
+priv fn tpl_sha(ch: str) -> str { ch.repeat(64) }
+
+priv fn tpl_media(id: str, kind: MediaKind, path: str, sha: str, dur_ms: Option<i64> = .None) -> SmartMedia {
+    let sized = kind is .Image | .Video
+    SmartMedia {
+        id: id.clone(),
+        kind,
+        storage: .CopiedAsset,
+        asset_path: path.clone(),
+        sha256: sha.clone(),
+        size_bytes: 1024,
+        width: if sized { 1080 } else { 0 },
+        height: if sized { 1920 } else { 0 },
+        duration: match dur_ms { .Some(ms) => .Some(tpl_ticks(ms)), .None => .None },
+    }
+}
+
+priv fn tpl_clip(id: str, media_id: str, start_ms: i64, dur_ms: i64) -> Clip fails { zonda.time.TimeError } {
+    Clip {
+        id: id.clone(),
+        name: id.clone(),
+        media_id: media_id.clone(),
+        timeline_in: tpl_ticks(start_ms),
+        duration: tpl_ticks(dur_ms),
+        source_in: zonda.time.ZERO,
+        playback_rate: zonda.time.Rational.new(1, 1)?,
+        opacity: 1.0f32,
+        transform: Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+    }
+}
+
+priv fn sample_template() -> TemplateDocument fails { zonda.time.TimeError } {
+    let media: Map<str, SmartMedia> = Map.new()
+    media.insert("ph-1", tpl_media("ph-1", .Image, "assets/ph-1.png", tpl_sha("a")))
+    media.insert("ph-2", tpl_media("ph-2", .Image, "assets/ph-2.png", tpl_sha("b")))
+    media.insert("ov-1", tpl_media("ov-1", .Image, "assets/frame.png", tpl_sha("c")))
+    let vtrack = Track {
+        id: "t-video",
+        name: "Video",
+        kind: .Video,
+        visible: true,
+        clips: [tpl_clip("c-1", "ph-1", 0, 1_500)?, tpl_clip("c-2", "ph-2", 1_500, 1_500)?],
+    }
+    let otrack = Track {
+        id: "t-overlay",
+        name: "Overlay",
+        kind: .Overlay,
+        visible: true,
+        clips: [tpl_clip("c-ov", "ov-1", 0, 3_000)?],
+    }
+    let comp = Composition {
+        id: "comp-tpl",
+        name: "Beat Cut Reel",
+        body: .Timed {
+            timeline: Timeline {
+                width: 1080,
+                height: 1920,
+                background: ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                duration: tpl_ticks(3_000),
+                tracks: [vtrack, otrack],
+            },
+        },
+    }
+    TemplateDocument {
+        schema_version: TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots"],
+        name: "Beat Cut Reel",
+        composition: comp,
+        media,
+        slots: [
+            TemplateSlot { id: "slot-1", name: "Clip 1", kind: .Media, track_id: "t-video", clip_ids: ["c-1"] },
+            TemplateSlot { id: "slot-2", name: "Clip 2", kind: .Media, track_id: "t-video", clip_ids: ["c-2"] },
+        ],
+        sound: .Some(CompositionSound {
+            beats: [tpl_ticks(0), tpl_ticks(1_500)],
+            song: Song {
+                title: "Midnight Pulse",
+                artist: "Aria",
+                page: "https://example.org/songs/midnight-pulse",
+                start: .Some(tpl_ticks(42_000)),
+            },
+        }),
+    }
+}
+
+test "template_slots ext round-trips through Project.ext and rejects malformed inputs" {
+    let p = Project.new("Slots Test", "2026-12-28T10:00:00Z")?
+    let ext = TemplateSlotsExt {}
+    ext.set_slots("comp-1", [
+        TemplateSlot { id: "s1", name: "Intro", kind: .Media, track_id: "t1", clip_ids: ["c1", "c2"] },
+        TemplateSlot { id: "s2", name: "Main", kind: .Media, track_id: "t1", clip_ids: ["c3"] },
+    ])
+    write_template_slots_ext(mut p, ext)?
+    p.validate()?
+
+    let json = p.to_json_pretty()?
+    let loaded = Project.from_json_str(json)?
+    let .Some(read) = read_template_slots_ext(loaded)? else { assert false; return () }
+    assert read.slots("comp-1").len() == 2
+    assert read.slots("comp-1")[0].clip_ids == ["c1", "c2"]
+    assert read.slots("comp-1")[1].name == "Main"
+
+    // Duplicate clip across two slots is refused.
+    let bad = Project.new("Bad", "2026-12-28T10:00:00Z")?
+    bad.ext.insert(
+        TEMPLATE_SLOTS_EXT_NAMESPACE.clone(),
+        "{\"schema_version\":1,\"compositions\":{\"c\":[{\"id\":\"s1\",\"name\":\"A\",\"kind\":\"media\",\"track_id\":\"t\",\"clip_ids\":[\"c1\"]},{\"id\":\"s2\",\"name\":\"B\",\"kind\":\"media\",\"track_id\":\"t\",\"clip_ids\":[\"c1\"]}]}}",
+    )
+    assert (try bad.validate()) is .Err(.InvalidField { .. })
+
+    // Unknown field is refused.
+    let unknown = Project.new("Unknown", "2026-12-28T10:00:00Z")?
+    unknown.ext.insert(
+        TEMPLATE_SLOTS_EXT_NAMESPACE.clone(),
+        "{\"schema_version\":1,\"compositions\":{\"c\":[{\"id\":\"s1\",\"name\":\"A\",\"kind\":\"media\",\"track_id\":\"t\",\"clip_ids\":[\"c1\"],\"extra\":1}]}}",
+    )
+    assert (try unknown.validate()) is .Err(.MalformedJson { .. })
+
+    // Text kind is refused in media-only version.
+    let text_slot = Project.new("TextSlot", "2026-12-28T10:00:00Z")?
+    text_slot.ext.insert(
+        TEMPLATE_SLOTS_EXT_NAMESPACE.clone(),
+        "{\"schema_version\":1,\"compositions\":{\"c\":[{\"id\":\"s1\",\"name\":\"A\",\"kind\":\"text\",\"track_id\":\"t\",\"clip_ids\":[\"c1\"]}]}}",
+    )
+    assert (try text_slot.validate()) is .Err(.MalformedJson { .. })
+}
+
+test "TemplateDocument round-trips, materializes a valid Project, and computes runtime_media_ids" {
+    let tpl = sample_template()?
+    let json = tpl.to_json_str()?
+    let parsed = TemplateDocument.from_json_str(json)?
+    assert parsed == tpl
+    assert parsed.runtime_media_ids() == ["ov-1"]
+
+    let proj = parsed.to_project()?
+    proj.validate()?
+    let frame = eval_with_policy(proj, "comp-tpl", tpl_ticks(500), .Built_in)?
+    assert frame.skipped_effects.is_empty()
+    assert frame.frame.layers.len() == 2
+}
+
+test "hostile templates are refused: traversal paths, shaders, repeated ids, broken refs, huge counts, guide audio, unsupported requires" {
+    // 1. Path traversal / outside folder / PathReference
+    for bad_path in ["../escape.png", "/etc/passwd", "assets/../escape.png", "assets\\win.png", "outside.png"] {
+        let tpl = sample_template()?
+        let m = tpl.media.lookup("ov-1") ?? tpl_media("ov-1", .Image, "assets/frame.png", tpl_sha("c"))
+        m.asset_path = bad_path.clone()
+        tpl.media.insert("ov-1", m)
+        assert (try tpl.validate()) is .Err(_)
+    }
+    let path_ref = sample_template()?
+    let mref = path_ref.media.lookup("ov-1") ?? tpl_media("ov-1", .Image, "assets/frame.png", tpl_sha("c"))
+    mref.storage = .PathReference
+    mref.asset_path = "/tmp/outside.png"
+    path_ref.media.insert("ov-1", mref)
+    assert (try path_ref.validate()) is .Err(.InvalidField { .. })
+
+    // 2. Shaders / unknown ext field in template.json
+    let valid_json = sample_template()?.to_json_str()?
+    let with_shaders = "${valid_json[0..valid_json.len() - 1]},\"shaders\":{}}"
+    assert (try TemplateDocument.from_json_str(with_shaders)) is .Err(.MalformedJson { .. })
+    let with_ext = "${valid_json[0..valid_json.len() - 1]},\"ext\":{}}"
+    assert (try TemplateDocument.from_json_str(with_ext)) is .Err(.MalformedJson { .. })
+
+    // 3. Repeated clip id / slot id
+    let dup_slot = sample_template()?
+    dup_slot.slots[1].id = "slot-1"
+    assert (try dup_slot.validate()) is .Err(.InvalidField { .. })
+
+    let dup_clip_claim = sample_template()?
+    dup_clip_claim.slots[1].clip_ids = ["c-1"]
+    assert (try dup_clip_claim.validate()) is .Err(.InvalidField { .. })
+
+    // 4. Broken reference (slot points to missing clip or non-video track)
+    let broken_clip = sample_template()?
+    broken_clip.slots[0].clip_ids = ["no-such-clip"]
+    assert (try broken_clip.validate()) is .Err(.MissingReference { .. })
+
+    let overlay_slot = sample_template()?
+    overlay_slot.slots[0].track_id = "t-overlay"
+    overlay_slot.slots[0].clip_ids = ["c-ov"]
+    assert (try overlay_slot.validate()) is .Err(.MissingReference { .. })
+
+    // 5. Guide track audio is forbidden in templates
+    let with_guide = sample_template()?
+    with_guide.sound = .Some(CompositionSound { guide_track_id: .Some("a-guide"), beats: [tpl_ticks(0)] })
+    assert (try with_guide.validate()) is .Err(.InvalidField { .. })
+
+    // 6. Unsupported required capability
+    let future_tpl = sample_template()?
+    future_tpl.required_features = ["media_slots", "text_slots"]
+    assert (try future_tpl.validate()) is .Err(.InvalidField { .. })
+
+    // 7. Excessive byte size and JSON depth before decoding
+    let huge = Vec.filled(MAX_TEMPLATE_JSON_BYTES + 1, 32u8)
+    assert (try TemplateDocument.from_json_bytes(huge.view_of())) is .Err(.FileTooLarge { .. })
+
+    let deep = "${"[".repeat(MAX_TEMPLATE_JSON_DEPTH + 4)}${"]".repeat(MAX_TEMPLATE_JSON_DEPTH + 4)}"
+    assert (try TemplateDocument.from_json_str(deep)) is .Err(.NestingTooDeep { .. })
+
+    // 8. Huge slot count refused during decode
+    let many_slots = ""
+    for i in 0u64..(MAX_TEMPLATE_SLOTS + 2) {
+        if i > 0 { many_slots.push(",") }
+        many_slots.push("{\"id\":\"s$i\",\"name\":\"S$i\",\"kind\":\"media\",\"track_id\":\"t-video\",\"clip_ids\":[\"c$i\"]}")
+    }
+    let huge_slots_json = "{\"schema_version\":1,\"name\":\"Huge\",\"composition\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":1080,\"height\":1920,\"background\":{\"r\":0,\"g\":0,\"b\":0,\"a\":255},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1000000,\"tracks\":[]}}},\"slots\":[$many_slots]}"
+    assert (try TemplateDocument.from_json_str(huge_slots_json)) is .Err(.InvalidField { .. })
+}
+
+test "LibraryIndex decodes templates, searches song title/artist, and hides templates needing unsupported features" {
+    let supported_tpl = LibraryItem {
+        kind: .Template,
+        id: "beat-cut-reel",
+        title: "Beat Cut Reel",
+        keywords: Map.new(),
+        file: LibraryMediaFile { sha256: tpl_sha("1"), size_bytes: 2048, width: 1080, height: 1920 },
+        thumbnail: .Some(LibraryMediaFile { sha256: tpl_sha("2"), size_bytes: 4096, width: 270, height: 480 }),
+        duration: .Some(tpl_ticks(3_000)),
+        required_features: ["media_slots"],
+        slot_count: .Some(2u32),
+        song: .Some(Song {
+            title: "Midnight Pulse",
+            artist: "Aria",
+            page: "https://example.org/songs/midnight-pulse",
+            start: .Some(tpl_ticks(42_000)),
+        }),
+        assets: [LibraryTemplateAsset {
+            path: "assets/frame.png",
+            kind: .Image,
+            file: LibraryMediaFile { sha256: tpl_sha("3"), size_bytes: 512, width: 1080, height: 1920 },
+        }],
+        author: "Zonda",
+        source_page: "https://example.org/templates/beat-cut-reel",
+        licence: "CC0-1.0",
+        licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+        date_checked: "2026-12-28",
+    }
+    let idx = LibraryIndex { items: [supported_tpl.clone()] }
+    let encoded = idx.to_json_str()?
+    let (decoded, skipped) = LibraryIndex.from_json_bytes_counting(encoded)?
+    assert skipped == 0 && decoded.items.len() == 1 && decoded.items[0] == supported_tpl
+
+    // Haystack searches song title and artist too.
+    let hay = library_item_search_haystack(decoded.items[0])
+    assert matches_folded_tokens(hay, split_search_tokens("midnight aria").view_of())
+
+    // Inject a second template requiring "text_slots" (unsupported in this version): must be skipped, not shown!
+    let future_raw = "{\"id\":\"future-text-tpl\",\"kind\":\"template\",\"title\":\"Future\",\"keywords\":{},\"file\":{\"sha256\":\"${tpl_sha("4")}\",\"size_bytes\":1024,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${tpl_sha("5")}\",\"size_bytes\":1024,\"width\":270,\"height\":480},\"duration\":705600000,\"requires\":[\"media_slots\",\"text_slots\"],\"slot_count\":2,\"author\":\"Zonda\",\"source_page\":\"https://example.org/t\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}"
+    let mixed = encoded.replace("]}", ",$future_raw]}")
+    let (filtered, skipped_count) = LibraryIndex.from_json_bytes_counting(mixed)?
+    assert skipped_count == 1
+    assert filtered.items.len() == 1 && filtered.items[0].id == "beat-cut-reel"
+}

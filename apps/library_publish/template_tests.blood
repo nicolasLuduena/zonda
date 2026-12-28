@@ -1,0 +1,174 @@
+/// Tests for template verification, deterministic preview rendering, bundling, and hostile template
+/// refusal in `apps/library_publish`.
+namespace library_publish
+
+const GOOD_TEMPLATE_ITEM: str = r#"{
+  "id": "beat-cut-reel",
+  "kind": "template",
+  "title": "Beat Cut Reel",
+  "keywords": { "en": ["beat", "reel"], "es": ["ritmo", "reel"] },
+  "author": "Zonda",
+  "source_page": "https://example.org/templates/beat-cut-reel",
+  "licence": "CC0-1.0",
+  "licence_page": "https://creativecommons.org/publicdomain/zero/1.0/",
+  "date_checked": "2026-12-28",
+  "approved_by": "Nico",
+  "approved_on": "2026-12-28"
+}"#
+
+priv fn lp_try_symlink(target: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.symlink(target, link) {
+        .Ok(_) => true,
+        .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+    }
+}
+
+priv fn lp_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
+
+/// Writes a valid template folder with 2 media places (using placeholder PNGs) and 1 runtime overlay PNG.
+priv fn write_valid_template_folder(
+    root: str,
+    folder: str,
+    item_json: str = GOOD_TEMPLATE_ITEM,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.picture.PictureError, zonda.time.TimeError } {
+    let flavor = std.path.host_flavor()
+    let dir = std.path.join_in(flavor, root, folder)
+    let assets_dir = std.path.join_in(flavor, dir, "assets")
+    std.sys.Fs.make_dir_all(assets_dir)?
+    std.sys.write_text(std.path.join_in(flavor, dir, "item.json"), item_json)?
+
+    let ph1_bytes = test_png(40u8, 540u32, 960u32)?
+    let ph2_bytes = test_png(120u8, 540u32, 960u32)?
+    let ov_bytes = test_png(220u8, 540u32, 960u32)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "ph1.png"), ph1_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "ph2.png"), ph2_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "frame.png"), ov_bytes)?
+
+    let media: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media.insert("ph-1", zonda.doc.SmartMedia {
+        id: "ph-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/ph1.png",
+        sha256: zonda.doc.sha256_bytes(ph1_bytes.view_of()), size_bytes: ph1_bytes.len(), width: 540, height: 960,
+    })
+    media.insert("ph-2", zonda.doc.SmartMedia {
+        id: "ph-2", kind: .Image, storage: .CopiedAsset, asset_path: "assets/ph2.png",
+        sha256: zonda.doc.sha256_bytes(ph2_bytes.view_of()), size_bytes: ph2_bytes.len(), width: 540, height: 960,
+    })
+    media.insert("ov-1", zonda.doc.SmartMedia {
+        id: "ov-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/frame.png",
+        sha256: zonda.doc.sha256_bytes(ov_bytes.view_of()), size_bytes: ov_bytes.len(), width: 540, height: 960,
+    })
+
+    let one = zonda.time.Rational.new(1, 1)?
+    let tr = zonda.doc.Transform2D { x: 270.0f32, y: 480.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+    let vtrack = zonda.doc.Track {
+        id: "v1", name: "Video", kind: .Video, visible: true,
+        clips: [
+            zonda.doc.Clip { id: "c1", name: "Place 1", media_id: "ph-1", timeline_in: lp_ms(0), duration: lp_ms(1_500), source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr },
+            zonda.doc.Clip { id: "c2", name: "Place 2", media_id: "ph-2", timeline_in: lp_ms(1_500), duration: lp_ms(1_500), source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr },
+        ],
+    }
+    let otrack = zonda.doc.Track {
+        id: "o1", name: "Overlay", kind: .Overlay, visible: true,
+        clips: [
+            zonda.doc.Clip { id: "cov", name: "Frame", media_id: "ov-1", timeline_in: lp_ms(0), duration: lp_ms(3_000), source_in: zonda.time.ZERO, playback_rate: one, opacity: 0.5f32, transform: tr },
+        ],
+    }
+    let tpl = zonda.doc.TemplateDocument {
+        schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots"],
+        name: "Beat Cut Reel",
+        composition: zonda.doc.Composition {
+            id: "comp-1", name: "Beat Cut Reel",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 540, height: 960,
+                    background: zonda.doc.ColorRgba.from_u8(10, 20, 30, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: lp_ms(3_000),
+                    tracks: [vtrack, otrack],
+                },
+            },
+        },
+        media,
+        slots: [
+            zonda.doc.TemplateSlot { id: "s1", name: "Clip 1", kind: .Media, track_id: "v1", clip_ids: ["c1"] },
+            zonda.doc.TemplateSlot { id: "s2", name: "Clip 2", kind: .Media, track_id: "v1", clip_ids: ["c2"] },
+        ],
+        sound: .Some(zonda.doc.CompositionSound {
+            beats: [lp_ms(0), lp_ms(1_500)],
+            song: zonda.doc.Song {
+                title: "Midnight Pulse",
+                artist: "Aria",
+                page: "https://example.org/songs/midnight-pulse",
+                start: .Some(lp_ms(42_000)),
+            },
+        }),
+    }
+    std.sys.write_text(std.path.join_in(flavor, dir, "template.json"), tpl.to_json_str()?)?
+    dir
+}
+
+test "check verifies a template opens and renders, makes a deterministic preview, and bundles runtime assets" {
+    provide { std.sys.Host, frames.FramesFfi, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("library_tpl_check_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let _ = write_valid_template_folder(td.path(), "reel")?
+
+        let content = check_content(td.path())?
+        assert content.problems == []
+        assert content.index.items.len() == 1
+        let item = content.index.items[0]
+        assert item.kind is .Template
+        assert item.id == "beat-cut-reel"
+        assert item.slot_count == .Some(2u32)
+        assert item.required_features == ["media_slots"]
+        assert item.duration == .Some(lp_ms(3_000))
+        assert item.song is .Some(song) && song.title == "Midnight Pulse" && song.artist == "Aria"
+        assert item.thumbnail is .Some(th) && (th.width, th.height) == (270u32, 480u32)
+        // Only the non-slot overlay asset is shipped as a runtime asset; slot placeholders are omitted.
+        assert item.assets.len() == 1
+        assert item.assets[0].path == "assets/frame.png"
+        // Deterministic preview: checking a second time yields the exact same thumbnail hash.
+        let again = check_content(td.path())?
+        assert again.index.items[0].thumbnail == item.thumbnail
+
+        // Bundling writes template.json, thumbnail, AND runtime asset into the starter set folder.
+        let bundle_dir = std.path.join_in(std.path.host_flavor(), td.path(), "starter-out")
+        let count = bundle(content, bundle_dir)?
+        assert count == 1
+        assert std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), bundle_dir, item.file.sha256))?
+        assert std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), bundle_dir, item.assets[0].file.sha256))?
+    }
+}
+
+test "check refuses broken, symlinked, tampered, or unreferenced template assets" {
+    provide { std.sys.Host, frames.FramesFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("library_tpl_hostile_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        // 1. Corrupt placeholder image (fails decode/render)
+        let corrupt_dir = write_valid_template_folder(td.path(), "corrupt", GOOD_TEMPLATE_ITEM.replace("beat-cut-reel", "tpl-corrupt"))?
+        let corrupt_path = std.path.join_in(flavor, corrupt_dir, "assets")
+        std.sys.write_text(std.path.join_in(flavor, corrupt_path, "ph1.png"), "not-a-png")?
+
+        // 2. Unreferenced stray file under assets/
+        let stray_dir = write_valid_template_folder(td.path(), "stray", GOOD_TEMPLATE_ITEM.replace("beat-cut-reel", "tpl-stray"))?
+        std.sys.write_text(std.path.join_in(flavor, std.path.join_in(flavor, stray_dir, "assets"), "extra.png"), "junk")?
+
+        // 3. Symlinked asset escaping template folder
+        let outside = std.path.join_in(flavor, td.path(), "outside.png")
+        std.sys.Fs.write(outside, test_png(99u8, 540u32, 960u32)?)?
+        let link_dir = write_valid_template_folder(td.path(), "linked", GOOD_TEMPLATE_ITEM.replace("beat-cut-reel", "tpl-linked"))?
+        let link_target = std.path.join_in(flavor, std.path.join_in(flavor, link_dir, "assets"), "ph1.png")
+        std.sys.Fs.remove(link_target)?
+        let made_link = lp_try_symlink(outside, link_target)?
+
+        let problems = check_content(td.path())?.problems
+        assert problems.any(|p| p.starts_with("corrupt:"))
+        assert problems.any(|p| p.starts_with("stray:") && p.contains("unreferenced"))
+        if made_link {
+            assert problems.any(|p| p.starts_with("linked:") && p.contains("link"))
+        }
+    }
+}

@@ -27,7 +27,7 @@ CC0_SHA256 = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
 MAX_BYTES = 10_000_000
 # What `LIBRARY_LICENCES` in pkg/doc/library.blood accepts.
 LICENCES = ("CC0-1.0", "Public domain")
-KINDS = ("photo", "sticker", "clip", "sound")
+KINDS = ("template", "photo", "sticker", "clip", "sound")
 FIELDS = ("id", "title", "author", "source_page", "licence", "licence_page", "date_checked")
 
 
@@ -88,6 +88,16 @@ def read_items(folder: Path) -> list[dict[str, Any]]:
                 raise StarterLibraryError(f"{name}: `{part}.sha256` must be a string")
             if not is_positive_int(media.get("size_bytes")):
                 raise StarterLibraryError(f"{name}: `{part}.size_bytes` must be a positive integer")
+        if "assets" in item:
+            assets = item["assets"]
+            if not isinstance(assets, list):
+                raise StarterLibraryError(f"{name}: `assets` must be a list")
+            for asset in assets:
+                if not isinstance(asset, dict) or not isinstance(asset.get("file"), dict):
+                    raise StarterLibraryError(f"{name}: each template asset must have a `file` object")
+                af = asset["file"]
+                if not isinstance(af.get("sha256"), str) or not is_positive_int(af.get("size_bytes")):
+                    raise StarterLibraryError(f"{name}: template asset file must have valid `sha256` and `size_bytes`")
     return items
 
 
@@ -117,6 +127,15 @@ def check(folder: Path, notices: Path | None = None) -> list[dict[str, Any]]:
                 raise StarterLibraryError(f"{name}: its {part} {digest} is missing")
             if path.lstat().st_size != size or sha256(path) != digest:
                 raise StarterLibraryError(f"{name}: its {part} {digest} is damaged")
+            expected.add(digest)
+        for asset in item.get("assets", []):
+            af = asset["file"]
+            digest, size = af["sha256"], af["size_bytes"]
+            path = folder / digest
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or not ordinary_file(path):
+                raise StarterLibraryError(f"{name}: its asset {digest} is missing")
+            if path.lstat().st_size != size or sha256(path) != digest:
+                raise StarterLibraryError(f"{name}: its asset {digest} is damaged")
             expected.add(digest)
     cc0_path = folder / CC0_TEXT
     if not ordinary_file(cc0_path) or sha256(cc0_path) != CC0_SHA256:
