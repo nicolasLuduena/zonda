@@ -33,6 +33,7 @@ VERIFY_REPRO = REPO / "packaging" / "linux" / "verify-reproducible.sh"
 VERIFY_TREE = REPO / "packaging" / "linux" / "verify-bundle-tree.sh"
 MACOS_SIGN_BUNDLE = REPO / "packaging" / "macos" / "sign-bundle.sh"
 MACOS_SAFE_EXTRACT = REPO / "packaging" / "macos" / "safe-extract-archive.py"
+STARTER_LIBRARY = REPO / "packaging" / "starter_library.py"
 WIN_STAGE_BUNDLE = REPO / "packaging" / "windows" / "stage-bundle.py"
 WIN_VERIFY_DELAYLOAD = REPO / "packaging" / "windows" / "verify-delayload.py"
 WIN_VC_REDIST = REPO / "packaging" / "windows" / "vc_redist.py"
@@ -293,11 +294,14 @@ class BundleVerificationAndReproducibilityTests(unittest.TestCase):
             "UNICODE-LICENSE.txt",
             "LICENSE-OFL-1.1.txt",
             "LICENSE-Noto-COLRv1.txt",
+            "LICENSE-CC0-1.0.txt",
             "LICENSES-MANIFEST.md",
             "LICENSES-MANIFEST.json",
             "FFMPEG-BUILD-INFO.txt",
         ):
             (root / "share/doc/zonda-ui" / doc_name).write_text("clean notice\n", encoding="utf-8")
+
+        shutil.copytree(REPO / "packaging/library", root / "share/zonda-ui/library", dirs_exist_ok=True)
 
         report_line = 'echo "$HOME leaked" > "$3"' if leak_doctor_home else 'echo "clean redacted report" > "$3"'
         write_exec(
@@ -392,6 +396,40 @@ exit 0
             check=False,
         )
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        # A starter library that is damaged, or lacks a file, or has another, or is too big, fails non-zero.
+        library = ok_root / "share/zonda-ui/library"
+        name = next(p.name for p in sorted(library.iterdir()) if len(p.name) == 64)
+        whole = (library / name).read_bytes()
+        padding = hashlib.sha256(bytes(10_000_000)).hexdigest()
+        for change, message in (
+            (lambda: (library / name).write_bytes(whole + b"x"), "is damaged"),
+            (lambda: (library / name).unlink(), "of its"),
+            (lambda: (library / hashlib.sha256(b"other").hexdigest()).write_bytes(b"other"), "not in its list"),
+            (
+                lambda: (
+                    (library / padding).write_bytes(bytes(10_000_000)),
+                    (library / "index.json").write_text(
+                        (REPO / "packaging/library/index.json").read_text(encoding="utf-8") + f'"sha256":"{padding}"',
+                        encoding="utf-8",
+                    ),
+                ),
+                "not fewer than 10 MB",
+            ),
+        ):
+            with self.subTest(message):
+                change()
+                res = subprocess.run(
+                    [str(VERIFY_TREE), "--root", str(ok_root), "--expected-version", "1.2.3"],
+                    env=env_ok,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(message, res.stderr)
+            shutil.rmtree(library)
+            shutil.copytree(REPO / "packaging/library", library)
 
         # 2. Missing shared library on binary fails non-zero.
         env_miss_bin = self._make_elf_tool_stubs(
@@ -571,6 +609,11 @@ exit 0
                 check=False,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in (stage_dir / "share/zonda-ui/library").iterdir()},
+                {p.name: p.read_bytes() for p in (REPO / "packaging/library").iterdir()},
+            )
+            self.assertTrue((stage_dir / "share/doc/zonda-ui/LICENSE-CC0-1.0.txt").is_file())
             archives.append(archive)
             if idx == 0:
                 time.sleep(1.1)
@@ -972,6 +1015,82 @@ class VcRedistTests(unittest.TestCase):
             self.assertIn("digest mismatch", mismatch.stderr)
 
 
+class StarterLibraryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+        self.lib = _load_py_module("zonda_starter_library_test", STARTER_LIBRARY)
+
+    def test_the_repository_set_is_free_listed_and_small(self):
+        items = self.lib.check(self.lib.SOURCE, self.lib.NOTICES)
+        kinds = [item["kind"] for item in items]
+        self.assertEqual((kinds.count("sound"), kinds.count("sticker"), len(kinds)), (20, 20, 40))
+        self.assertLess(sum(p.stat().st_size for p in self.lib.SOURCE.iterdir()), 10_000_000)
+        manifest = _load_py_module("zonda_audit_starter_test", AUDIT).inspect_starter_library(REPO)
+        self.assertEqual([m["id"] for m in manifest], [item["id"] for item in items])
+
+    def test_check_refuses_what_must_not_ship(self):
+        def edit(index: int, **fields):
+            def change(folder: pathlib.Path):
+                data = json.loads((folder / "index.json").read_text(encoding="utf-8"))
+                data["items"][index].update(fields)
+                (folder / "index.json").write_text(json.dumps(data), encoding="utf-8")
+
+            return change
+
+        first = json.loads((self.lib.SOURCE / "index.json").read_text(encoding="utf-8"))["items"][0]
+        digest = first["file"]["sha256"]
+
+        def link(folder: pathlib.Path):
+            (folder / digest).unlink()
+            (folder / digest).symlink_to(self.lib.SOURCE / digest)
+
+        cases = {
+            "another licence": (edit(0, licence="CC-BY-4.0"), "is not accepted"),
+            "no author": (edit(0, author=" "), "`author` is missing"),
+            "no date": (edit(0, date_checked="soon"), "is not a date"),
+            "other notice": (edit(0, author="Somebody else"), "doesn't list it"),
+            "path as a name": (edit(0, file={"sha256": "../index.json", "size_bytes": 1}), "is missing"),
+            "missing file": (lambda d: (d / digest).unlink(), "is missing"),
+            "link": (link, "is missing"),
+            "damaged file": (lambda d: (d / digest).write_bytes(bytes(first["file"]["size_bytes"])), "is damaged"),
+            "stray file": (lambda d: (d / "notes.txt").write_text("x", encoding="utf-8"), "notes.txt"),
+            "no licence text": (lambda d: (d / "LICENSE-CC0-1.0.txt").unlink(), "is missing or not"),
+            "no list": (lambda d: (d / "index.json").unlink(), "can't be read"),
+            "empty list": (lambda d: (d / "index.json").write_text('{"items": []}', encoding="utf-8"), "has no items"),
+        }
+        for name, (change, message) in cases.items():
+            with self.subTest(name):
+                folder = self.tmp / name.replace(" ", "-")
+                shutil.copytree(self.lib.SOURCE, folder)
+                change(folder)
+                with self.assertRaisesRegex(self.lib.StarterLibraryError, re.escape(message)):
+                    self.lib.check(folder, self.lib.NOTICES)
+
+    def test_the_limit_is_strict(self):
+        total = sum(p.stat().st_size for p in self.lib.SOURCE.iterdir())
+        with mock.patch.object(self.lib, "MAX_BYTES", total + 1):
+            self.lib.check(self.lib.SOURCE)
+        with mock.patch.object(self.lib, "MAX_BYTES", total), self.assertRaisesRegex(
+            self.lib.StarterLibraryError, "fewer than"
+        ):
+            self.lib.check(self.lib.SOURCE)
+
+    def test_every_platform_stages_and_checks_it(self):
+        def text(path: str) -> str:
+            return (REPO / path).read_text(encoding="utf-8")
+
+        self.assertIn('starter_library.py" stage "${STAGE_DIR}/share/zonda-ui/library"', text("packaging/linux/stage-bundle.sh"))
+        self.assertIn('starter_library.py" stage "${APP_DIR}/Contents/Resources/library"', text("packaging/macos/stage-bundle.sh"))
+        # Signing seals Contents/Resources, so the set has to be there before.
+        mac = text("packaging/macos/stage-bundle.sh")
+        self.assertLess(mac.index("starter_library.py"), mac.rindex("codesign --"))
+        self.assertEqual(text(".github/workflows/release-bundle.yml").count("starter_library.py check"), 3)
+        # The daemon looks in the same places.
+        self.assertIn('["share/zonda-ui/library", "Resources/library"]', text("apps/zondad/library/starter.blood"))
+
+
 @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is not installed")
 class SmokeInstallerTests(unittest.TestCase):
     """Run smoke-installer.ps1 against shell scripts that stand in for the Windows programs."""
@@ -1014,9 +1133,9 @@ for arg in "$@"; do
 done
 [ {int(write_log)} = 0 ] || echo "Bundled vc_redist.x64.exe SHA-256: {digest}" > "$log"
 [ {setup_exit} = 0 ] || exit {setup_exit}
-mkdir -p "$dir/bin" "$dir/share/doc/zonda-ui"
+mkdir -p "$dir/bin" "$dir/share/doc/zonda-ui" "$dir/share/zonda-ui/library"
 cd "$dir"
-touch bin/zonda-ui.exe bin/zondad.exe share/doc/zonda-ui/LICENSE share/doc/zonda-ui/LICENSE-FFMPEG.txt
+touch share/zonda-ui/library/index.json bin/zonda-ui.exe bin/zondad.exe share/doc/zonda-ui/LICENSE share/doc/zonda-ui/LICENSE-FFMPEG.txt
 for dll in avcodec-63 avformat-63 avutil-61 swscale-10 swresample-7 libcurl-x64; do touch "bin/$dll.dll"; done
 printf '%s\\n' '#!/bin/bash' "{version_script}" > bin/zonda.exe
 chmod +x bin/zonda.exe
@@ -1065,6 +1184,7 @@ rm -f "{omit}"
                 {"omit": "share/doc/zonda-ui/LICENSE-FFMPEG.txt"},
                 "LICENSE-FFMPEG.txt",
             ),
+            "missing starter library": ({"omit": "share/zonda-ui/library/index.json"}, "index.json"),
             "missing DLL": ({"omit": "bin/libcurl-x64.dll"}, "libcurl*.dll"),
             "no log, stale one present": ({"write_log": False}, "wrote no log"),
             "other redistributable": ({"digest": "cd" * 32}, "does not embed the expected"),
@@ -1603,6 +1723,10 @@ exit 1
         )
         self.assertEqual(res_stage.returncode, 0, res_stage.stdout + res_stage.stderr)
         self.assertTrue(unsigned_zip.is_file())
+        with zipfile.ZipFile(unsigned_zip) as zf:
+            names = {n for n in zf.namelist() if n.startswith("share/zonda-ui/library/") and not n.endswith("/")}
+            self.assertEqual(names, {f"share/zonda-ui/library/{p.name}" for p in (REPO / "packaging/library").iterdir()})
+            self.assertIn("share/doc/zonda-ui/LICENSE-CC0-1.0.txt", zf.namelist())
 
         # Eager import causes --verify-delayload to fail closed.
         res_bad = subprocess.run(
@@ -1691,6 +1815,30 @@ exit 1
             ):
                 zf.writestr(f"bin\\{dll}", b"MZ-fake-dll")
             zf.writestr("share\\doc\\zonda-ui\\LICENSE", "MIT\n")
+            for path in (REPO / "packaging/library").iterdir():
+                if path.name != "index.json":
+                    zf.writestr(f"share\\zonda-ui\\library\\{path.name}", path.read_bytes())
+        no_library_zip = self.tmp / "no-library.zip"
+        shutil.copy(win_slash_zip, no_library_zip)
+        with zipfile.ZipFile(win_slash_zip, "a") as zf:
+            zf.write(REPO / "packaging/library/index.json", "share\\zonda-ui\\library\\index.json")
+        res_no_library = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--from-archive",
+                str(no_library_zip),
+                "--stage-dir",
+                str(self.tmp / "stage-no-library"),
+                "--no-smoke",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_no_library.returncode, 0)
+        self.assertIn("no usable starter library", res_no_library.stderr)
         res_backslash = subprocess.run(
             [
                 sys.executable,

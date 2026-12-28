@@ -43,6 +43,64 @@ flags and per-platform build provenance.
 - Copyright (c) 2012 Red Hat, Inc., with Reserved Font Name Liberation
 - Licensed under the SIL Open Font License, Version 1.1: [LICENSE-OFL-1.1.txt](apps/text/fonts/LICENSE-OFL-1.1.txt)
 
+## Starter Library — CC0 1.0 and public domain
+
+`packaging/library/` holds the sounds and stickers that come with Zonda's releases, in `library/` beside the
+programs. They are free to use for anything, without credit. The text of CC0 1.0 is there too, as
+[LICENSE-CC0-1.0.txt](packaging/library/LICENSE-CC0-1.0.txt).
+
+- **Kenney's sounds** come from his Starter Kits on GitHub, whose READMEs say: "Assets included in this package
+  (2D sprites, 3D models and sound effects) are CC0 licensed". The skid is by Landeplage and "also CC0 licensed".
+- **The recordings of the U.S. National Park Service** (NPS) come from the Yellowstone sound library, which says:
+  "The files available here were recorded in the park and are in the public domain. They may be downloaded and
+  used without limitation; however, please credit the "National Park Service" where appropriate." "Thunder and
+  rain" is the first 30 seconds of its recording; all other files are unchanged.
+- **The stickers** are Openclipart's own 800-pixel PNGs. It says: "Every clipart on Openclipart is released under
+  the Creative Commons Zero 1.0 Public Domain Dedication". The smaller pictures for the list were made from them.
+
+| Title | Kind | Author | Source | Licence | Checked |
+|---|---|---|---|---|---|
+| Break | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-3D-Platformer/blob/3fa8a04b1c01ab23db43123d4ce814a34c3fc7f0/sounds/break.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-3D-Platformer/blob/3fa8a04b1c01ab23db43123d4ce814a34c3fc7f0/README.md) | 2026-12-28 |
+| Car engine | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-Racing/blob/2f2e5f2646dda89cb21d4e8539bab60c6e955dc8/audio/engine.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-Racing/blob/2f2e5f2646dda89cb21d4e8539bab60c6e955dc8/README.md) | 2026-12-28 |
+| Check mark | sticker | leandrosciola | <https://openclipart.org/detail/348732/check-icon> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Coin | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-3D-Platformer/blob/3fa8a04b1c01ab23db43123d4ce814a34c3fc7f0/sounds/coin.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-3D-Platformer/blob/3fa8a04b1c01ab23db43123d4ce814a34c3fc7f0/README.md) | 2026-12-28 |
+| Confetti | sticker | mi_brami | <https://openclipart.org/detail/166721/confetti> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Crackling fire | sound | NPS/Jennifer Jerrett | <https://www.nps.gov/yell/learn/photosmultimedia/sounds-fire.htm> | [Public domain](https://www.nps.gov/yell/learn/photosmultimedia/soundlibrary.htm) | 2026-12-28 |
+| Dawn birdsong | sound | NPS/Jennifer Jerrett | <https://www.nps.gov/yell/learn/photosmultimedia/sounds-dawnchorus.htm> | [Public domain](https://www.nps.gov/yell/learn/photosmultimedia/soundlibrary.htm) | 2026-12-28 |
+| Exclamation mark | sticker | Manuela | <https://openclipart.org/detail/297358/exclamation-mark> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Flame | sticker | ginkgo | <https://openclipart.org/detail/249612/another-fire-flame> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Footsteps | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-3D-Platformer/blob/3fa8a04b1c01ab23db43123d4ce814a34c3fc7f0/sounds/walking.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-3D-Platformer/blob/3fa8a04b1c01ab23db43123d4ce814a34c3fc7f0/README.md) | 2026-12-28 |
+| Gear change | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-FPS/blob/185fd2326d74a5cf858cffc616f87cf9696f9cc0/sounds/weapon_change.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-FPS/blob/185fd2326d74a5cf858cffc616f87cf9696f9cc0/README.md) | 2026-12-28 |
+| Gift box | sticker | Wuzzy | <https://openclipart.org/detail/240382/flat-gift-box-gradient-based> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Gold star | sticker | klainen | <https://openclipart.org/detail/168141/gold-star> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Happy cloud | sticker | Mahua_Sarkar | <https://openclipart.org/detail/281571/baby-cloud> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Impact | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-Racing/blob/2f2e5f2646dda89cb21d4e8539bab60c6e955dc8/audio/impact.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-Racing/blob/2f2e5f2646dda89cb21d4e8539bab60c6e955dc8/README.md) | 2026-12-28 |
+| Jump | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-3D-Platformer/blob/3fa8a04b1c01ab23db43123d4ce814a34c3fc7f0/sounds/jump.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-3D-Platformer/blob/3fa8a04b1c01ab23db43123d4ce814a34c3fc7f0/README.md) | 2026-12-28 |
+| Laser blast | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-FPS/blob/185fd2326d74a5cf858cffc616f87cf9696f9cc0/sounds/blaster.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-FPS/blob/185fd2326d74a5cf858cffc616f87cf9696f9cc0/README.md) | 2026-12-28 |
+| Lightning bolt | sticker | NicholasJudy456 | <https://openclipart.org/detail/257626/lightning-bolt> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Match | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-Match-3/blob/4ddb3d2a50cbf247c79cafe9e7884d7d8f99c012/sounds/tile-match.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-Match-3/blob/4ddb3d2a50cbf247c79cafe9e7884d7d8f99c012/README.md) | 2026-12-28 |
+| Music note | sticker | Benjo2000 | <https://openclipart.org/detail/239751/music-note-on-yellow-cyrcle> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Place down | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-City-Builder/blob/4535092b740b378b700efd9df9e27a631815b84a/sounds/placement-a.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-City-Builder/blob/4535092b740b378b700efd9df9e27a631815b84a/README.md) | 2026-12-28 |
+| Question mark | sticker | barnheartowl | <https://openclipart.org/detail/280803/slightly-styled-question-mark> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Rainbow | sticker | anarres | <https://openclipart.org/detail/182639/rainbow> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Raven call | sound | NPS/David Restivo | <https://www.nps.gov/yell/learn/photosmultimedia/sounds-raven.htm> | [Public domain](https://www.nps.gov/yell/learn/photosmultimedia/soundlibrary.htm) | 2026-12-28 |
+| Red arrow | sticker | qubodup | <https://openclipart.org/detail/330152/red-arrow> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Red heart | sticker | Sicabol | <https://openclipart.org/detail/3241/heart> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Remove | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-City-Builder/blob/4535092b740b378b700efd9df9e27a631815b84a/sounds/removal-a.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-City-Builder/blob/4535092b740b378b700efd9df9e27a631815b84a/README.md) | 2026-12-28 |
+| Robot destroyed | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-FPS/blob/185fd2326d74a5cf858cffc616f87cf9696f9cc0/sounds/enemy_destroy.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-FPS/blob/185fd2326d74a5cf858cffc616f87cf9696f9cc0/README.md) | 2026-12-28 |
+| Speech bubble | sticker | iwanPlays | <https://openclipart.org/detail/348923/cartoon-speech-bubble> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Swap | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-Match-3/blob/4ddb3d2a50cbf247c79cafe9e7884d7d8f99c012/sounds/tile-swap.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-Match-3/blob/4ddb3d2a50cbf247c79cafe9e7884d7d8f99c012/README.md) | 2026-12-28 |
+| Thought bubble | sticker | pascallapalme | <https://openclipart.org/detail/38593/speech-bubble> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Thumbs up | sticker | qubodup | <https://openclipart.org/detail/349028/simple-green-thumbs-up-circle> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Thunder and rain | sound | NPS/Jennifer Jerrett | <https://www.nps.gov/yell/learn/photosmultimedia/sounds-thunder.htm> | [Public domain](https://www.nps.gov/yell/learn/photosmultimedia/soundlibrary.htm) | 2026-12-28 |
+| Tile landing | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-Match-3/blob/4ddb3d2a50cbf247c79cafe9e7884d7d8f99c012/sounds/tile-land.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-Match-3/blob/4ddb3d2a50cbf247c79cafe9e7884d7d8f99c012/README.md) | 2026-12-28 |
+| Town ambience | sound | Kenney | <https://github.com/KenneyNL/Starter-Kit-City-Builder/blob/4535092b740b378b700efd9df9e27a631815b84a/sounds/ambience.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-City-Builder/blob/4535092b740b378b700efd9df9e27a631815b84a/README.md) | 2026-12-28 |
+| Trophy | sticker | sheikh_tuhin | <https://openclipart.org/detail/48937/trophy> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Typing bubble | sticker | qubodup | <https://openclipart.org/detail/355113/rounded-hand-drawn-speech-bubble-left-dot-dot-dot> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Tyre skid | sound | Landeplage | <https://github.com/KenneyNL/Starter-Kit-Racing/blob/2f2e5f2646dda89cb21d4e8539bab60c6e955dc8/audio/skid.ogg> | [CC0-1.0](https://github.com/KenneyNL/Starter-Kit-Racing/blob/2f2e5f2646dda89cb21d4e8539bab60c6e955dc8/README.md) | 2026-12-28 |
+| Winged heart | sticker | pixabella | <https://openclipart.org/detail/21341/gold-heart-with-pink-wings> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+| Yellow arrow | sticker | qubodup | <https://openclipart.org/detail/330156/yellow-arrow> | [CC0-1.0](https://openclipart.org/share) | 2026-12-28 |
+
 ## HarfBuzz — Old MIT License
 
 `apps/text/lib/libzonda_harfbuzz.a` shapes text on the canvas. It is built from HarfBuzz 13.0.0 with

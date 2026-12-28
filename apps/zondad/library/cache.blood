@@ -170,7 +170,7 @@ pub fn load_or_refresh_index(
 }
 
 /// Reads regular file bytes strictly inside `dir`, rejecting symlinks and oversized files.
-priv fn read_bounded_cache_file(dir: str, file_name: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+fn read_bounded_cache_file(dir: str, file_name: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if file_name.is_empty() || file_name.contains("/") || file_name.contains("\\") || file_name == "." || file_name == ".." {
         return .None
     }
@@ -221,16 +221,21 @@ pub fn save_index_meta(cache_dir: str, now_unix_s: i64) -> Result<(), LibraryErr
 /// Returns the canonical path of the cached file if it exists, is not a symlink, matches
 /// `expected.size_bytes`, and passes SHA-256 verification.
 pub fn lookup_library_file(cache_dir: str, shelf: LibraryShelf, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
-    if !zonda.doc.is_valid_lower_sha256(expected.sha256) { return .None }
     let shelf_dir = std.path.join(cache_dir, shelf.dir())
     let real_shelf = std.sys.Fs.resolve(shelf_dir) ?? return .None
     if !path_within_root(real_shelf, cache_dir) { return .None }
-    let file_name = "${expected.sha256}${shelf.ending()}"
-    let candidate = std.path.join(real_shelf, file_name)
+    verified_file_in(real_shelf, shelf.ending(), expected)
+}
+
+/// The canonical path of `<sha256><ending>` in `dir`, which is canonical itself, if it is an ordinary file with exactly
+/// the bytes that `expected` says.
+fn verified_file_in(dir: str, ending: str, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
+    if !zonda.doc.is_valid_lower_sha256(expected.sha256) { return .None }
+    let candidate = std.path.join(dir, "${expected.sha256}$ending")
     let meta = std.sys.Fs.lstat(candidate) ?? return .None
     if !(meta.kind is .File) || meta.len != expected.size_bytes { return .None }
     let real = std.sys.Fs.resolve(candidate) ?? return .None
-    if !path_within_root(real, real_shelf) { return .None }
+    if !path_within_root(real, dir) { return .None }
     let bytes = std.sys.Fs.read(real) ?? return .None
     if bytes.len() != expected.size_bytes { return .None }
     if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != expected.sha256 { return .None }
@@ -245,19 +250,24 @@ pub fn collect_cached_thumb_paths(cache_dir: str, idx: zonda.doc.LibraryIndex) -
     let thumbs_dir = std.path.join(cache_dir, LibraryShelf.Thumbs.dir())
     let real_thumbs = std.sys.Fs.resolve(thumbs_dir) ?? return out
     if !path_within_root(real_thumbs, cache_dir) { return out }
+    collect_thumb_paths_in(real_thumbs, LibraryShelf.Thumbs.ending(), idx, mut out)
+    out
+}
+
+/// Adds the thumbnails of `idx` that are in `dir`, which is canonical, as `<sha256><ending>`.
+fn collect_thumb_paths_in(dir: str, ending: str, idx: zonda.doc.LibraryIndex, mut out: Map<str, str>) needs { std.sys.Fs } {
     for item in idx.items {
         let .Some(thumbnail) = item.thumbnail else { continue }
         let sha = thumbnail.sha256
         if !zonda.doc.is_valid_lower_sha256(sha) || out.contains(sha) { continue }
-        let candidate = std.path.join(real_thumbs, "${sha}${LibraryShelf.Thumbs.ending()}")
+        let candidate = std.path.join(dir, "${sha}$ending")
         let meta = std.sys.Fs.lstat(candidate) ?? continue
         if !(meta.kind is .File) || meta.len != thumbnail.size_bytes { continue }
         let real = std.sys.Fs.resolve(candidate) ?? continue
-        if path_within_root(real, real_thumbs) {
+        if path_within_root(real, dir) {
             out.insert(sha.clone(), real)
         }
     }
-    out
 }
 
 /// Atomically stores verified bytes on a shelf, named by their SHA-256, and enforces its byte limit by evicting the

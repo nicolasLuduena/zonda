@@ -428,6 +428,15 @@ def inspect_fonts(repo_root: pathlib.Path) -> list[dict[str, str]]:
     return entries
 
 
+def inspect_starter_library(repo_root: pathlib.Path) -> list[dict[str, str]]:
+    index = repo_root / "packaging" / "library" / "index.json"
+    if not index.is_file():
+        return []
+    fields = ("id", "title", "kind", "author", "source_page", "licence", "licence_page", "date_checked")
+    items = json.loads(index.read_text(encoding="utf-8"))["items"]
+    return [{**{f: item[f] for f in fields}, "sha256": item["file"]["sha256"]} for item in items]
+
+
 def inspect_vendored_packages(repo_root: pathlib.Path) -> dict[str, Any]:
     pure_vendor = repo_root / "pkg" / "vendor"
     blood_vendor = repo_root / "vendor" / "blood"
@@ -663,16 +672,30 @@ def render_markdown(manifest: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 6. Included Notice Files (`share/doc/zonda-ui/`)",
+            "## 6. Starter Library (`share/zonda-ui/library/`)",
+            "",
+        ]
+    )
+    for item in manifest["starter_library"]:
+        lines.append(
+            f"- {item['title']} ({item['kind']}) by {item['author']} — [{item['licence']}]({item['licence_page']}), "
+            f"checked {item['date_checked']}, <{item['source_page']}> (`sha256:{item['sha256']}`)"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 7. Included Notice Files (`share/doc/zonda-ui/`)",
             "",
             "- `LICENSE` — Zonda MIT License",
             "- `LICENSE-FFMPEG.txt` — FFmpeg LGPL License (when staged with `--ffmpeg-license`)",
-            "- `THIRD-PARTY-NOTICES.md` — Zonda third-party notices (FFmpeg, fonts, HarfBuzz, wgpu-native, Blood, AppImage, Bloodshot)",
+            "- `THIRD-PARTY-NOTICES.md` — Zonda third-party notices (FFmpeg, fonts, HarfBuzz, wgpu-native, Blood, AppImage, Bloodshot, starter library)",
             "- `BLOOD-LICENSE.txt` — Blood MIT License",
             "- `BLOOD-THIRD-PARTY-NOTICES.md` — Blood runtime & vendored packages notices (MIT, Apache-2.0, BSD, Unicode, etc.)",
             "- `UNICODE-LICENSE.txt` — Unicode License V3",
             "- `LICENSE-OFL-1.1.txt` — SIL Open Font License 1.1 (Liberation Fonts)",
             "- `LICENSE-Noto-COLRv1.txt` — SIL Open Font License 1.1 (Noto Color Emoji)",
+            "- `LICENSE-CC0-1.0.txt` — CC0 1.0 Universal (starter library)",
             "- `LICENSES-MANIFEST.md` / `LICENSES-MANIFEST.json` — This generated manifest",
             "- `FFMPEG-BUILD-INFO.txt` — Exact FFmpeg build flags and licensing gate status",
             "",
@@ -792,6 +815,7 @@ def build_manifest(
             "license": "MIT",
         },
         "fonts": inspect_fonts(repo_root),
+        "starter_library": inspect_starter_library(repo_root),
         "vendored": inspect_vendored_packages(repo_root),
         "bundled_shared_libs": bundled_libs,
         "unmapped_shared_libs": unmapped_libs,

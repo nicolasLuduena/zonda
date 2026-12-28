@@ -7,6 +7,7 @@
 #   Contents/Info.plist
 #   Contents/MacOS/{zonda-ui,zondad,zonda}
 #   Contents/Frameworks/*.dylib     (full transitive non-system closure, @rpath / @loader_path)
+#   Contents/Resources/library/     (the sounds and stickers that work without internet)
 #   Contents/Resources/doc/         (LICENSE, notices, font licences, optional LICENSE-FFMPEG.txt)
 set -euo pipefail
 
@@ -443,7 +444,7 @@ if [[ -n "${ZONDA_FFMPEG_DIR:-}" && -x "${ZONDA_FFMPEG_DIR}/bin/ffmpeg" ]]; then
   fi
 fi
 
-# 5. Bundle notices and licences inside Zonda.app/Contents/Resources/doc/ and at archive root.
+# 5. Bundle notices and licences inside Zonda.app/Contents/Resources/doc/ and at archive root, and the starter library.
 [[ -f "${REPO_ROOT}/LICENSE" ]] || die "root LICENSE file not found: ${REPO_ROOT}/LICENSE"
 cp -f "${REPO_ROOT}/LICENSE" "${DOC_DIR}/LICENSE"
 cp -f "${REPO_ROOT}/THIRD-PARTY-NOTICES.md" "${DOC_DIR}/THIRD-PARTY-NOTICES.md"
@@ -453,6 +454,9 @@ ARCHIVE_EXTRA=(LICENSE THIRD-PARTY-NOTICES.md)
 for lic in "${REPO_ROOT}"/apps/text/fonts/LICENSE-*.txt; do
   [[ -f "${lic}" ]] && cp -f "${lic}" "${DOC_DIR}/$(basename "${lic}")"
 done
+cp -f "${REPO_ROOT}/packaging/library/LICENSE-CC0-1.0.txt" "${DOC_DIR}/LICENSE-CC0-1.0.txt"
+python3 "${REPO_ROOT}/packaging/starter_library.py" stage "${APP_DIR}/Contents/Resources/library" \
+  || die "the starter library can't be staged"
 if [[ -n "${FFMPEG_LICENSE}" ]]; then
   [[ -f "${FFMPEG_LICENSE}" ]] || die "FFmpeg license file not found: ${FFMPEG_LICENSE}"
   grep -qi 'GNU LESSER GENERAL PUBLIC LICENSE' "${FFMPEG_LICENSE}" \

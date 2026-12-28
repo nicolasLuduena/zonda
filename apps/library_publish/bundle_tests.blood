@@ -1,0 +1,42 @@
+/// Making the set that comes with the app.
+namespace library_publish
+
+priv fn set_ids(set: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    zonda.doc.LibraryIndex.from_json_bytes(std.sys.Fs.read(std.path.join(set, "index.json"))?)?.items.map(|item| item.id.clone())
+}
+
+test "bundle adds items to the set and replaces them, removes only their old files, and needs no approval" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, frames.FramesFfi, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("library_bundle_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let set = std.path.join(td.path(), "set")
+        let first = std.path.join(td.path(), "first")
+        let second = std.path.join(td.path(), "second")
+        let unapproved = GOOD_ITEM.replace(",\n  \"approved_by\": \"Nico\",\n  \"approved_on\": \"2026-12-21\"", "")
+        assert unapproved != GOOD_ITEM
+        put_item(first, "beach", unapproved, 10u8)?
+        put_item(first, "hill", unapproved.replace("sunset-beach", "hill"), 20u8)?
+        assert !check_content(first)?.problems.is_empty()
+
+        provide { std.sys.Stdio.Capture } { run(.Bundle { set: set.clone() }, first)? }
+        assert set_ids(set)? == ["hill", "sunset-beach"]
+        // Both have a file and a thumbnail.
+        assert std.sys.Fs.list(set)?.len() == 5
+        std.sys.write_text(std.path.join(set, "LICENSE-CC0-1.0.txt"), "text")?
+        let old = zonda.doc.sha256_bytes(std.sys.Fs.read(std.path.join(first, "beach/photo.png"))?)
+        assert std.sys.Fs.exists(std.path.join(set, old))?
+
+        put_item(second, "beach", unapproved, 30u8)?
+        put_item(second, "lake", unapproved.replace("sunset-beach", "lake"), 40u8)?
+        provide { std.sys.Stdio.Capture } { run(.Bundle { set: set.clone() }, second)? }
+        assert set_ids(set)? == ["hill", "lake", "sunset-beach"]
+        assert !std.sys.Fs.exists(std.path.join(set, old))?
+        assert std.sys.Fs.exists(std.path.join(set, "LICENSE-CC0-1.0.txt"))?
+        assert std.sys.Fs.list(set)?.len() == 8
+
+        // Content that isn't ready changes nothing.
+        put_item(second, "sea", unapproved.replace("CC0-1.0", "CC-BY-4.0"), 50u8)?
+        assert (try run(.Bundle { set: set.clone() }, second)) is .Err(_)
+        assert std.sys.Fs.list(set)?.len() == 8
+    }
+}

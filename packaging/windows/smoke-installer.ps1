@@ -15,6 +15,7 @@ $requiredFiles = @(
   'bin\zondad.exe',
   'bin\zonda.exe',
   'share\doc\zonda-ui\LICENSE',
+  'share\zonda-ui\library\index.json',
   'share\doc\zonda-ui\LICENSE-FFMPEG.txt'
 )
 $requiredDlls = @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll', 'libcurl*.dll')

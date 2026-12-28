@@ -137,3 +137,53 @@ test "an exported page has the Library's photo and sticker in it, and undo takes
         assert zonda.doc.load_project_dir(page)?.media.len() == 1
     }
 }
+
+test "with no network, a starter sound is heard and a starter sticker seen in the exported video, and the sticker on a page" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        export.NoopExportControl(), export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_starter_export_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let second = zonda.time.TICKS_PER_SECOND
+        let reel = make_test_timed_project(root, "reel", false)?
+        let page = make_test_project_with_page(root)?
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        let on_reel = Desk { project: reel.clone(), session: .None }
+        for id in ["car-engine", "red-heart"] {
+            let body = "{\"project_dir\":${quoted(reel)},\"item_id\":\"$id\",\"placement\":{\"composition_id\":\"comp-reel\",\"playhead_ticks\":0,\"still_ticks\":${second * 3}}}"
+            let (added, _) = run_library_add(mut on_reel, std.bytes.of_str(body).view_of(), starter_facts(root), policy, .Some(NO_NETWORK))?
+            assert added.status == 200u16
+        }
+        let outcome = export.run_timed_mp4_export(mut gpu, export.TimedMp4ExportRequest {
+            project_dir: reel.clone(), project: zonda.doc.load_project_dir(reel)?, deliverable_id: .None,
+            composition_id: "comp-reel", output_width: 320u32, output_height: 180u32, rel_out: "reel.mp4",
+        })?
+        assert outcome is .Completed(_)
+        let film = std.path.join(reel, "exports/reel.mp4")
+        let frame = frames.decode_frame_at(film, zonda.time.Ticks.new(second))?
+        let (r, g, b) = pixel(render.RgbaImageBuffer.new(frame.width, frame.height, frame.to_rgba8()?)?, frame.width.to_u64() / 2, frame.height.to_u64() / 2)
+        assert r > 120 && g < 90 && b < 90
+        let heard = mix.decode_audio_pcm_48k_stereo(film)?
+        let peak = 0.0f32
+        for i in 0..std.num.min(heard.samples.len(), 288_000) { peak = std.num.max(peak, std.f32.abs(heard.samples[i])) }
+        assert peak > 0.01f32
+
+        let on_page = Desk { project: page.clone(), session: .None }
+        let body = "{\"project_dir\":${quoted(page)},\"item_id\":\"red-heart\",\"placement\":{\"composition_id\":\"comp-1\",\"page_id\":\"page-1\",\"at_x\":540.0,\"at_y\":540.0}}"
+        let (added, _) = run_library_add(mut on_page, std.bytes.of_str(body).view_of(), starter_facts(root), policy, .Some(NO_NETWORK))?
+        assert added.status == 200u16
+        let _ = export.run_static_export(mut gpu, export.StaticExportRequest {
+            project_dir: page.clone(), project: zonda.doc.load_project_dir(page)?, deliverable_id: .Some("d-1"), format: .Png, base_rel_out: .Some("page.png"),
+        })?
+        let (img, _) = zonda.picture.decode_raster_image_bytes(std.sys.Fs.read(std.path.join(page, "exports/page.png"))?)?
+        let (r, g, b) = pixel(render.RgbaImageBuffer.new(img.width, img.height, img.pixels.clone())?, 540, 540)
+        assert r > 120 && g < 90 && b < 90
+    }
+}

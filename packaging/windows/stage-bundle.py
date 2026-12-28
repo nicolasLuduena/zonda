@@ -5,6 +5,7 @@ Layout produced inside <stage-dir>:
   bin/zonda-ui.exe, bin/zondad.exe, bin/zonda.exe
   bin/avcodec-*.dll, avformat-*.dll, avutil-*.dll, swscale-*.dll, swresample-*.dll
   bin/libcurl*.dll
+  share/zonda-ui/library/  (the sounds and stickers that work without internet)
   share/doc/zonda-ui/  (LICENSE, THIRD-PARTY-NOTICES.md, font licences, optional LICENSE-FFMPEG.txt)
 """
 
@@ -748,6 +749,11 @@ def safe_extract_unsigned_archive(archive_path: Path, stage_dir: Path) -> dict[s
             die(f"refusing unsigned archive containing GPL codec DLL {name} (ADR-0006)")
     if not (stage_dir / "share" / "doc" / "zonda-ui" / "LICENSE").is_file():
         die("unsigned archive missing share/doc/zonda-ui/LICENSE")
+    starter_library = _load_sibling_module("../starter_library.py")
+    try:
+        starter_library.check(stage_dir / "share" / "zonda-ui" / "library")
+    except starter_library.StarterLibraryError as exc:
+        die(f"unsigned archive has no usable starter library: {exc}")
     return dlls
 
 
@@ -1085,6 +1091,12 @@ def main(argv: list[str]) -> int:
         if fonts_dir.is_dir():
             for lic in sorted(fonts_dir.glob("LICENSE-*.txt")):
                 shutil.copy2(lic, doc_out / lic.name)
+        starter_library = _load_sibling_module("../starter_library.py")
+        shutil.copy2(starter_library.SOURCE / starter_library.CC0_TEXT, doc_out)
+        try:
+            starter_library.stage(stage_dir / "share" / "zonda-ui" / "library")
+        except starter_library.StarterLibraryError as exc:
+            die(f"the starter library can't be staged: {exc}")
         if args.ffmpeg_license is not None:
             if not args.ffmpeg_license.is_file():
                 die(f"FFmpeg license file not found: {args.ffmpeg_license}")

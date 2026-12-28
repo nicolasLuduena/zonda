@@ -1,0 +1,85 @@
+/// The Library's files that came with the app, for a computer that was never online: an `index.json` and files named by
+/// their SHA-256, exactly as the Library's host has them. They are read where the app was installed and checked like
+/// downloaded ones. `tools/library bundle` makes the folder, and `packaging/starter_library.py` puts it in the bundles.
+namespace zondad
+
+/// The folder, seen from the one that the programs are in: on Linux and Windows, and in a macOS app.
+const STARTER_LIBRARY_PLACES: [str; 2] = ["share/zonda-ui/library", "Resources/library"]
+
+/// What came with the app. Its list is empty when nothing did.
+struct StarterLibrary {
+    /// Canonical, or `""` when there is none.
+    dir: str = "",
+    index: zonda.doc.LibraryIndex = zonda.doc.LibraryIndex {},
+}
+
+/// Where the files that came with `program`, this program's own file, are. `None` when it was not installed with any,
+/// like one that was only built.
+pub fn starter_library_folder(program: str) -> Option<str> needs { std.sys.Fs } {
+    if program == "" { return .None }
+    let flavor = std.path.host_flavor()
+    let real = std.sys.Fs.resolve(program) ?? return .None
+    let bin = std.path.parent_in(flavor, real) ?? return .None
+    let root = std.path.parent_in(flavor, bin) ?? return .None
+    for place in STARTER_LIBRARY_PLACES {
+        let dir = std.path.join(root, place)
+        if std.sys.Fs.exists(std.path.join(dir, LIBRARY_INDEX_FILE)) ?? false { return .Some(dir) }
+    }
+    .None
+}
+
+fn StarterLibrary.open(facts: Facts) -> StarterLibrary needs { std.sys.Fs } {
+    let none = StarterLibrary {}
+    let .Some(folder) = facts.starter_library else { return none }
+    let dir = std.sys.Fs.resolve(folder) ?? return none
+    let index = load_cached_index(dir) ?? return none
+    StarterLibrary { dir, index }
+}
+
+/// The path of this file if it came with the app and is whole.
+fn StarterLibrary.file(s: StarterLibrary, expected: zonda.doc.LibraryMediaFile) -> Option<str> needs { std.sys.Fs } {
+    if s.dir == "" { return .None }
+    verified_file_in(s.dir, "", expected)
+}
+
+/// Adds the pictures of what came with the app, so that they are there without asking for each.
+fn StarterLibrary.collect_thumb_paths(s: StarterLibrary, mut out: Map<str, str>) needs { std.sys.Fs } {
+    if s.dir != "" { collect_thumb_paths_in(s.dir, "", s.index, mut out) }
+}
+
+/// The item with this id: the one that came with the app, as in [[zonda.doc.LibraryIndex.with_shipped]], or the one in
+/// the host's list.
+fn StarterLibrary.item_or_listed(
+    s: StarterLibrary,
+    item_id: str,
+    cache_dir: str,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str>,
+) -> Result<zonda.doc.LibraryItem, LibraryError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    if find_library_item(s.index, item_id) is .Some(item) { return .Ok(item) }
+    let listed = load_or_refresh_index(cache_dir, policy, stopped, base_override)?
+    if listed is .Some(index) && find_library_item(index, item_id) is .Some(item) { return .Ok(item) }
+    .Err(.ItemNotFound { item_id: item_id.clone() })
+}
+
+/// The checked bytes of a file: those that came with the app, or else fetched from the host. One that got damaged on
+/// this computer is fetched too.
+fn StarterLibrary.bytes_or_fetched(
+    s: StarterLibrary,
+    kind: zonda.doc.LibraryKind,
+    expected: zonda.doc.LibraryMediaFile,
+    max_bytes: u64,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str>,
+) -> Result<LibraryFetched, LibraryError> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    if s.dir != "" && read_bounded_cache_file(s.dir, expected.sha256, max_bytes) is .Some(bytes) {
+        if check_library_bytes(kind, expected, bytes.clone()) is .Ok(checked) { return .Ok(checked) }
+    }
+    let base_url = match base_override {
+        .Some(b) => b.clone(),
+        .None => library_base_url(policy)? ?? return .Err(.Unconfigured),
+    }
+    fetch_library_bytes(base_url, kind, expected, max_bytes, policy, stopped)
+}
