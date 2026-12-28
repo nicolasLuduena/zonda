@@ -22,7 +22,10 @@ $requiredDlls = @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.
 $installerPath = (Resolve-Path -LiteralPath $Installer).ProviderPath
 $installDir = Join-Path $WorkDir 'zonda-smoke-installed'
 $installLog = Join-Path $WorkDir 'zonda-smoke-install.log'
-if (Test-Path -LiteralPath $installDir) { Remove-Item -LiteralPath $installDir -Recurse -Force }
+# An earlier run's files must not stand in for this one's.
+foreach ($stale in @($installDir, $installLog)) {
+  if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Recurse -Force }
+}
 
 $installProc = Start-Process -FilePath $installerPath -ArgumentList @(
   '/VERYSILENT',
@@ -53,7 +56,9 @@ foreach ($pattern in $requiredDlls) {
 
 # zonda.iss logs the digest its compiler took of the embedded file.
 $digestLine = "Bundled vc_redist.x64.exe SHA-256: $($VcRedistSha256.ToLowerInvariant())"
-if (-not (Select-String -LiteralPath $installLog -SimpleMatch $digestLine -Quiet)) {
+if (-not (Test-Path -LiteralPath $installLog -PathType Leaf)) {
+  $errors += 'Installer wrote no log, so its vc_redist.x64.exe cannot be checked'
+} elseif (-not (Select-String -LiteralPath $installLog -SimpleMatch $digestLine -Quiet)) {
   $errors += "Installer does not embed the expected vc_redist.x64.exe (log lacks '$digestLine')"
 }
 

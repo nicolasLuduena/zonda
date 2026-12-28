@@ -16,6 +16,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,18 +97,28 @@ def _parse_version_resource(data: bytes) -> tuple[tuple[int, int, int, int], str
     fixed = block.index(FIXED_FILE_INFO_SIGNATURE)
     high, low = struct.unpack_from("<II", block, fixed + 8)
     key = "ProductName\0".encode("utf-16-le")
-    value = block.index(key) + len(key)
+    # A String entry is wLength, wValueLength (in UTF-16 units), wType, key, padding, value.
+    entry = block.index(key) - 6
+    entry_length, value_units = struct.unpack_from("<HH", block, entry)
+    value = entry + 6 + len(key)
     value += -value % 4
-    product = block[value:].decode("utf-16-le", "replace").split("\0", 1)[0]
+    value_end = min(value + 2 * value_units, entry + entry_length)
+    product = block[value:value_end].decode("utf-16-le", "replace").split("\0", 1)[0]
     return (high >> 16, high & 0xFFFF, low >> 16, low & 0xFFFF), product
 
 
-def inspect(path: Path) -> VcRedist:
-    """Check that `path` is a real x64 VC++ redistributable, new enough, and not behind a link."""
+def _refuse_links(path: Path) -> Path:
+    """Return `path` made absolute, refusing it if it or any parent is a link."""
     absolute = path.absolute()
     for part in (absolute, *absolute.parents):
         if part.is_symlink() or getattr(part, "is_junction", bool)():
             raise VcRedistError(f"refusing symlinked {REDIST_NAME}: {path} (link at {part})")
+    return absolute
+
+
+def inspect(path: Path) -> VcRedist:
+    """Check that `path` is a real x64 VC++ redistributable, new enough, and not behind a link."""
+    absolute = _refuse_links(path)
     if not absolute.is_file():
         raise VcRedistError(f"{REDIST_NAME} not found: {path}")
     try:
@@ -202,6 +213,8 @@ def _der_items(data: bytes) -> list[tuple[int, bytes]]:
         pos += 2
         if length & 0x80:
             count = length & 0x7F
+            if count == 0:
+                raise ValueError("indefinite length is not DER")
             length = int.from_bytes(data[pos : pos + count], "big")
             pos += count
         if pos + length > len(data):
@@ -284,6 +297,23 @@ def verify_signature(path: Path) -> None:
     print(f"Verified Microsoft Authenticode signature on {path}")
 
 
+def copy_verified(source: Path, out: Path) -> VcRedist:
+    """Copy `source` to `out`, which only ever appears or changes once the copy is verified."""
+    target = _refuse_links(out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(dir=target.parent, prefix=".vc_redist-", suffix=".exe")
+    os.close(handle)
+    staged = Path(name)
+    try:
+        shutil.copyfile(source, staged)
+        redist = inspect(staged)
+        verify_signature(staged)
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+    return VcRedist(path=target, version=redist.version)
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     commands = ap.add_subparsers(dest="command", required=True)
@@ -296,20 +326,18 @@ def main(argv: list[str]) -> int:
     try:
         if args.command == "locate":
             source = find()
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source.path, args.out)
-            print(f"Copied {source.path} to {args.out}")
-            target = args.out
+            redist = copy_verified(source.path, args.out)
+            print(f"Copied {source.path} to {redist.path}")
         else:
-            target = args.file
-        redist = inspect(target)
+            redist = inspect(args.file)
         digest = hashlib.sha256(redist.path.read_bytes()).hexdigest()
-        if args.command == "verify" and args.sha256 is not None and digest != args.sha256.lower():
-            raise VcRedistError(
-                f"{REDIST_NAME} digest mismatch (expected {args.sha256!r}, got {digest})"
-            )
-        verify_signature(redist.path)
-    except VcRedistError as exc:
+        if args.command == "verify":
+            if args.sha256 is not None and digest != args.sha256.lower():
+                raise VcRedistError(
+                    f"{REDIST_NAME} digest mismatch (expected {args.sha256!r}, got {digest})"
+                )
+            verify_signature(redist.path)
+    except (VcRedistError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"{REDIST_NAME} {'.'.join(map(str, redist.version))} sha256={digest}")

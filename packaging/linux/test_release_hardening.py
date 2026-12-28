@@ -769,10 +769,15 @@ def fake_vc_redist(
     fixed = struct.pack(
         "<IIII", 0xFEEF04BD, 0x10000, version[0] << 16 | version[1], version[2] << 16
     ).ljust(52, b"\0")
-    # A String entry's 6-byte header puts its key 6 bytes past a 4-byte boundary.
-    name = b"\0" * 6 + "ProductName\0".encode("utf-16-le")
-    name += b"\0" * (-len(name) % 4)
-    info = fixed + name + (product + "\0").encode("utf-16-le")
+
+    def string_entry(key: str, value: str) -> bytes:
+        name = (key + "\0").encode("utf-16-le")
+        name += b"\0" * (-(6 + len(name)) % 4)
+        text = (value + "\0").encode("utf-16-le") if value else b""
+        entry = struct.pack("<HHH", 6 + len(name) + len(text), len(text) // 2, 1) + name + text
+        return entry + b"\0" * (-len(entry) % 4)
+
+    info = fixed + string_entry("ProductName", product) + string_entry("Comments", "Visual C++ (x64)")
     rva = 0x1000
     directory = b""
     for key, child in ((16, 0x80000018), (1, 0x80000030), (1033, 0x48)):
@@ -847,6 +852,8 @@ class VcRedistTests(unittest.TestCase):
         x86 = fake_vc_redist(product="Microsoft Visual C++ 2015-2022 Redistributable (x86)")
         self.assert_rejected(self.put("x86.exe", x86), "not the x64")
         self.assert_rejected(self.put("other.exe", fake_vc_redist(product="Tool (x64)")), "not the x64")
+        # An empty ProductName does not borrow the text of the entry after it.
+        self.assert_rejected(self.put("unnamed.exe", fake_vc_redist(product="")), r"not the x64 .*\(''\)")
         self.assert_rejected(self.put("old.exe", fake_vc_redist((14, 29, 30133))), "older than")
 
     def test_inspect_rejects_a_symlinked_file_or_parent(self):
@@ -906,9 +913,41 @@ class VcRedistTests(unittest.TestCase):
             "foreign issuer": ("Valid", microsoft, der_name(("O", "Other CA"))),
             "no certificate": ("Valid", b"", b""),
             "truncated": ("Valid", microsoft[:-3], issuer),
+            "indefinite length": ("Valid", b"\x30\x80" + microsoft[2:] + b"\0\0", issuer),
         }.items():
             with self.subTest(label), self.assertRaises(self.vcr.VcRedistError):
                 self.vcr.check_microsoft_signer(*args)
+
+    def test_der_items_rejects_indefinite_lengths(self):
+        with self.assertRaisesRegex(ValueError, "indefinite length"):
+            self.vcr._der_items(b"\x30\x80\0\0")
+
+    def test_locate_never_writes_through_links_or_leaves_an_unverified_file(self):
+        os.environ["ZONDA_VC_REDIST_X64"] = str(self.put("source.exe", fake_vc_redist()))
+        victim = self.put("victim/vc_redist.x64.exe", b"precious")
+        leaf = self.tmp / "leaf.exe"
+        leaf.symlink_to(victim)
+        (self.tmp / "linked").symlink_to(victim.parent, target_is_directory=True)
+        for out in (leaf, self.tmp / "linked" / "vc_redist.x64.exe", self.tmp / "linked" / "new" / "x.exe"):
+            with self.subTest(out=out):
+                self.assertEqual(self.vcr.main(["locate", "--out", str(out)]), 1)
+                self.assertEqual(victim.read_bytes(), b"precious")
+                self.assertEqual(list(victim.parent.iterdir()), [victim])
+
+        refuse = mock.patch.object(
+            self.vcr, "verify_signature", side_effect=self.vcr.VcRedistError("bad signature")
+        )
+        fresh = self.tmp / "fresh" / "vc_redist.x64.exe"
+        with refuse:
+            for out in (fresh, victim):
+                self.assertEqual(self.vcr.main(["locate", "--out", str(out)]), 1)
+        self.assertEqual(list(fresh.parent.iterdir()), [])
+        self.assertEqual(victim.read_bytes(), b"precious")
+        self.assertEqual(list(victim.parent.iterdir()), [victim])
+
+        self.assertEqual(self.vcr.main(["locate", "--out", str(victim)]), 0)
+        self.assertEqual(victim.read_bytes(), fake_vc_redist())
+        self.assertEqual(list(victim.parent.iterdir()), [victim])
 
     def test_cli_hands_over_a_copy_and_verifies_its_digest(self):
         source = self.put("source.exe", fake_vc_redist())
@@ -948,10 +987,16 @@ class SmokeInstallerTests(unittest.TestCase):
         digest: str = DIGEST,
         omit: str = "none",
         setup_exit: int = 0,
+        write_log: bool = True,
     ) -> tuple[int, str, bool]:
         with tempfile.TemporaryDirectory() as td:
             # The space proves /DIR= and /LOG= are quoted.
             work = pathlib.Path(td).resolve() / "work dir"
+            work.mkdir()
+            # Left by an earlier run: it must not satisfy this run's digest check.
+            (work / "zonda-smoke-install.log").write_text(
+                f"Bundled vc_redist.x64.exe SHA-256: {self.DIGEST}\n", encoding="utf-8"
+            )
             uninstaller = ""
             if uninstall is not None:
                 uninstaller = f"""cat > "$dir/unins000.exe" <<'UNINSTALL'
@@ -967,7 +1012,7 @@ chmod +x "$dir/unins000.exe"
 for arg in "$@"; do
   case "$arg" in /DIR=*) dir="${{arg#/DIR=}}" ;; /LOG=*) log="${{arg#/LOG=}}" ;; esac
 done
-echo "Bundled vc_redist.x64.exe SHA-256: {digest}" > "$log"
+[ {int(write_log)} = 0 ] || echo "Bundled vc_redist.x64.exe SHA-256: {digest}" > "$log"
 [ {setup_exit} = 0 ] || exit {setup_exit}
 mkdir -p "$dir/bin" "$dir/share/doc/zonda-ui"
 cd "$dir"
@@ -1021,6 +1066,7 @@ rm -f "{omit}"
                 "LICENSE-FFMPEG.txt",
             ),
             "missing DLL": ({"omit": "bin/libcurl-x64.dll"}, "libcurl*.dll"),
+            "no log, stale one present": ({"write_log": False}, "wrote no log"),
             "other redistributable": ({"digest": "cd" * 32}, "does not embed the expected"),
         }
         with ThreadPoolExecutor(4) as pool:
