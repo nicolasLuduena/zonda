@@ -75,6 +75,7 @@
 #if defined(__linux__)
 #include <sys/ioctl.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/clonefile.h>
@@ -408,6 +409,16 @@ static inline void zonda_thread_detach(zonda_thread_t t) {
     if (t) CloseHandle(t);
 }
 
+static inline void zonda_thread_yield_to_others(void) {
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+static inline int zonda_cpu_count(void) {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors > 0 ? (int)info.dwNumberOfProcessors : 1;
+}
+
 #else
 
 typedef pthread_mutex_t zonda_mutex_t;
@@ -465,6 +476,21 @@ static inline void zonda_thread_join(zonda_thread_t t) {
 
 static inline void zonda_thread_detach(zonda_thread_t t) {
     pthread_detach(t);
+}
+
+// From now on the calling thread lets others go first when all processors are busy. For good: raising it
+// again takes a privilege. On Linux the threads it starts are like it.
+static inline void zonda_thread_yield_to_others(void) {
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0); // the window has QOS_CLASS_USER_INTERACTIVE
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, 0, 10); // 0: the thread, not the process
+#endif
+}
+
+static inline int zonda_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 && n < INT_MAX ? (int)n : 1;
 }
 
 #endif

@@ -1,0 +1,62 @@
+/// How the pictures of a film's lanes get into the textures that the renderer draws.
+namespace player
+
+/// Makes one more buffer for the lanes to pack pictures into, when they ask for one.
+fn Film.make_pack_buffer(mut f: Film) needs { Media, render.Wgpu, render.WgpuCallbacks, std.Unsafe } {
+    if f.gpu is .None { return }
+    let bytes = Media.film_pack_wants()
+    if bytes > 0 { Media.film_pack_add(f.renderer.make_yuv_buffer(bytes), bytes) }
+}
+
+fn slot_key(slot: u64) -> str { render.yuv_layer_cache_key("film", "$slot") }
+
+/// The textures that hold the pictures of lane `i`.
+fn Film.held_for(f: Film, i: u64) -> Option<u64> {
+    if f.lanes[i].pass is .None { return .None }
+    for n in 0..f.held.len() { if f.held[n] == f.lanes[i].pass { return .Some(n) } }
+    .None
+}
+
+/// Those that it may write its pictures to. The next clip gets those of the one that just ended where they fit,
+/// so that a cut makes none.
+fn Film.slot_for(f: Film, i: u64, width: u32, height: u32) -> u64 {
+    if f.held_for(i) is .Some(own) { return own }
+    let empty: Option<u64> = .None
+    let other: Option<u64> = .None
+    for slot in 0..f.held.len() {
+        if f.held[slot] is .Some(whose) && f.lanes.any(|l| l.pass == .Some(whose)) { continue }
+        let key = slot_key(slot)
+        if f.renderer.has_yuv_of(key, width, height) { return slot }
+        if f.renderer.has_yuv(key) { if other is .None { other = .Some(slot) } } else if empty is .None { empty = .Some(slot) }
+    }
+    empty ?? other ?? i
+}
+
+/// Uploads the picture that lane `i` took last: as a copy on the GPU when the lane has packed it, which costs
+/// next to nothing here.
+fn Film.upload(mut f: Film, i: u64) -> bool needs { Media, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } {
+    let .Some(gpu) = f.gpu else { return false }
+    let w: u64 = 0
+    let h: u64 = 0
+    let bt601: u64 = 0
+    let full: u64 = 0
+    if Media.film_facts(i, mut w, mut h, mut bt601, mut full) == 0 { return false }
+    let (width, height) = (w.to_u32(), h.to_u32())
+    let color_space = if bt601 == 1 { render.YuvColorSpace.Bt601 } else { render.YuvColorSpace.Bt709 }
+    let color_range = if full == 1 { render.YuvColorRange.Full } else { render.YuvColorRange.Limited }
+    let slot = f.slot_for(i, width, height)
+    f.held[slot] = f.lanes[i].pass
+    let key = slot_key(slot)
+    let buffer: u64 = 0
+    let y_stride: u64 = 0
+    let uv_stride: u64 = 0
+    // The renderer has a look at the GPU when it draws.
+    if Media.film_packed(i, mut buffer, mut y_stride, mut uv_stride) == 1 {
+        let from = render.PackedYuv420p { buffer, width, height, y_stride: y_stride.to_u32(), uv_stride: uv_stride.to_u32(), color_space, color_range }
+        let copied = try f.renderer.copy_yuv420p(key, from)
+        if copied is .Ok(_) { f.packed += 1; return true }
+    }
+    let made = try f.renderer.yuv_textures(key, width, height, color_space, color_range)
+    let .Ok(to) = made else { return false }
+    Media.film_write(i, gpu.queue, to.y, to.u, to.v) == 1
+}
