@@ -678,8 +678,15 @@ static void reset_axis_frame(LinuxShell *s) {
     s->axis_stop_h = false;
     s->axis_dx = 0.0;
     s->axis_dy = 0.0;
+    s->axis_has_v120_x = false;
+    s->axis_has_v120_y = false;
     s->axis_v120_x = 0;
     s->axis_v120_y = 0;
+}
+// The wheel stopped turning: the pointer or the mouse went, or a finger scrolls.
+static void reset_axis_rest(LinuxShell *s) {
+    s->axis_rest_x = 0;
+    s->axis_rest_y = 0;
 }
 // Nothing is under a pointer that has left: the scene sees it move outside the window. As on macOS,
 // not while a button is down, when the move would drag what it holds there.
@@ -689,6 +696,7 @@ static void pointer_left(LinuxShell *s) {
     s->ptr_buttons = 0u;
     s->axis_touch_active = false;
     reset_axis_frame(s);
+    reset_axis_rest(s);
     if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
@@ -726,16 +734,18 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
         push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
     }
 }
-// 120ths of a notch as 1/16 pt. The remainder waits in `rest`, so the parts of a notch add up to all of it.
+// 120ths of a notch as 1/16 pt. The remainder waits in `rest`, so the parts of a notch add up to all of it,
+// unless the wheel turns back.
 static int32_t notch_fp16(int64_t v120, int32_t *rest) {
+    if ((v120 < 0) != (*rest < 0)) *rest = 0;
     int64_t n = v120 * WHEEL_NOTCH_PT * 16 + *rest;
     *rest = (int32_t)(n % 120);
     return clamp_fp16((double)(n / 120) / 16.0);
 }
 // A finger's own distance, or a wheel's notches. A compositor that counts no notches says 10 units for each.
-static int32_t axis_fp16(bool fine, double units, int64_t v120, int32_t *rest) {
+static int32_t axis_fp16(bool fine, double units, bool has_v120, int64_t v120, int32_t *rest) {
     if (fine) return clamp_fp16(-units);
-    if (v120 != 0) return notch_fp16(-v120, rest);
+    if (has_v120) return notch_fp16(-v120, rest);
     return clamp_fp16(-units * (WHEEL_NOTCH_PT / 10.0));
 }
 static void flush_axis_frame(LinuxShell *s) {
@@ -746,8 +756,9 @@ static void flush_axis_frame(LinuxShell *s) {
         return;
     }
     bool fine = s->axis_has_source && s->axis_fine;
-    int32_t a = s->axis_has_h ? axis_fp16(fine, s->axis_dx, s->axis_v120_x, &s->axis_rest_x) : 0;
-    int32_t b = s->axis_has_v ? axis_fp16(fine, s->axis_dy, s->axis_v120_y, &s->axis_rest_y) : 0;
+    if (fine) reset_axis_rest(s);
+    int32_t a = s->axis_has_h ? axis_fp16(fine, s->axis_dx, s->axis_has_v120_x, s->axis_v120_x, &s->axis_rest_x) : 0;
+    int32_t b = s->axis_has_v ? axis_fp16(fine, s->axis_dy, s->axis_has_v120_y, s->axis_v120_y, &s->axis_rest_y) : 0;
     uint32_t phase = UI_WHEEL_PHASE_NONE;
     bool emit = false;
     if (fine) {
@@ -805,13 +816,19 @@ static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) s->axis_stop_v = true;
     else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) s->axis_stop_h = true;
 }
+// Far more than an event can hold, and little enough for `notch_fp16`.
+static int64_t sum_v120(int64_t sum, int64_t v) {
+    sum += v;
+    return sum > INT32_MAX ? INT32_MAX : (sum < -INT32_MAX ? -INT32_MAX : sum);
+}
 static void add_notches(LinuxShell *s, uint32_t axis, int64_t v) {
+    if (v == 0) return; // no whole step yet, before v8: the axis says how far
     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
-        s->axis_v120_y += v;
-        s->axis_has_v = true;
+        s->axis_v120_y = sum_v120(s->axis_v120_y, v);
+        s->axis_has_v = s->axis_has_v120_y = true;
     } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
-        s->axis_v120_x += v;
-        s->axis_has_h = true;
+        s->axis_v120_x = sum_v120(s->axis_v120_x, v);
+        s->axis_has_h = s->axis_has_v120_x = true;
     }
 }
 // From v8 on, which has no axis_discrete any more.
@@ -847,7 +864,7 @@ static void release_wl_keyboard(LinuxShell *s) {
 static void release_wl_pointer(LinuxShell *s) {
     // An unplugged mouse sends no leave.
     if (s->ptr_inside) pointer_left(s);
-    else { s->ptr_buttons = 0u; s->axis_touch_active = false; reset_axis_frame(s); }
+    else { s->ptr_buttons = 0u; s->axis_touch_active = false; reset_axis_frame(s); reset_axis_rest(s); }
     if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
     if (!s->wl_ptr) return;
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);

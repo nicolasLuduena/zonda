@@ -213,13 +213,14 @@ static uint32_t bound_seat(uint32_t offered) {
 }
 
 static bool test_wheel_notches(void) {
-    // axis_value120 comes from v8 on. Older compositors get the version they offer.
     CHECK(bound_seat(4u) == 4u && bound_seat(5u) == 5u && bound_seat(7u) == 7u);
-    CHECK(bound_seat(8u) == 8u && bound_seat(10u) == 8u);
 
     LinuxShell s;
     init_shell(&s);
     HostEvent ev[8];
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    // axis_value120 comes from v8 on, and the host wants no newer seat.
+    CHECK(bound_seat(8u) == 8u && bound_seat(10u) == 8u);
     s.wl_seat_ver = 8u;
 
     // Whole notches, both ways and on both axes, whatever the compositor's axis units are.
@@ -269,13 +270,57 @@ static bool test_wheel_notches(void) {
     CHECK(drain_inbox(&s, ev, 8) == 1u);
     CHECK(ev[0].b == clamp_fp16(-5.0) && (ev[0].mods & UI_WHEEL_PRECISE) != 0u);
 
-    // v5 to v7 count whole notches in axis_discrete.
+    // What a part of a notch left is gone when the wheel turns back, the pointer leaves, the mouse is
+    // unplugged, or a finger scrolls: the next 1/120 is 9/16 pt, as the first one is.
+    for (int how = 0; how < 5; how++) {
+        int32_t turn = how == 0 ? 3 : -3; // leaves the most: 96/120 of a 1/16 pt
+        ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, turn);
+        ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, turn);
+        ptr_l.frame(&s, NULL);
+        if (how == 1) pointer_left(&s);
+        else if (how == 2) { s.ptr_inside = false; release_wl_pointer(&s); }
+        else if (how == 3) {
+            ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_FINGER);
+            ptr_l.axis(&s, NULL, 5, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(5.0));
+            ptr_l.frame(&s, NULL);
+        } else if (how == 4) {
+            ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+            ptr_l.axis_stop(&s, NULL, 5, WL_POINTER_AXIS_VERTICAL_SCROLL);
+            ptr_l.frame(&s, NULL);
+        }
+        (void)drain_inbox(&s, ev, 8);
+        ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, -1);
+        ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, -1);
+        ptr_l.frame(&s, NULL);
+        CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].a == 9 && ev[0].b == 9);
+        s.axis_rest_x = s.axis_rest_y = 0;
+    }
+
+    // Parts of one frame that cancel out are no turn, whatever the axis says.
+    ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 60);
+    ptr_l.axis_value120(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, -60);
+    ptr_l.axis(&s, NULL, 6, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(2.5));
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 0u);
+#endif
+
+    // However much one frame says, it ends at what an event can hold, and keeps its direction.
+    for (int i = 0; i < 40000; i++) ptr_l.axis_discrete(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, INT32_MAX);
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].b == clamp_fp16(-1e300));
+    s.axis_rest_y = 0;
+
+    // v5 to v7 count whole notches in axis_discrete. No whole one yet: the axis says how far.
     s.wl_seat_ver = 5u;
     ptr_l.axis_source(&s, NULL, WL_POINTER_AXIS_SOURCE_WHEEL);
     ptr_l.axis_discrete(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, -2);
     ptr_l.axis(&s, NULL, 4, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-30.0));
     ptr_l.frame(&s, NULL);
     CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].b == clamp_fp16(144.0));
+    ptr_l.axis_discrete(&s, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 0);
+    ptr_l.axis(&s, NULL, 7, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(5.0));
+    ptr_l.frame(&s, NULL);
+    CHECK(drain_inbox(&s, ev, 8) == 1u && ev[0].b == clamp_fp16(-36.0));
 
     fini_shell(&s);
     return true;

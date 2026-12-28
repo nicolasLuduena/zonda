@@ -44,7 +44,7 @@ The tests are `apps/gpu_route/bidi_test.c` and the DirectWrite bidi contract che
 The wheel on Linux: a notch is `WHEEL_NOTCH_PT` (`shell_linux.h`) on Wayland and X11. `wayland_linux.c` binds
 `wl_seat` up to v8 and counts in `axis_value120`, before v8 in `axis_discrete`, and without either takes 10 axis
 units for a notch. Touchpads are as upstream. The test is in `apps/input_check/host_test.c`. A change of the
-constant also goes into `kit.wheel_notches`.
+constant also goes into `kit.wheel_notch_pt`.
 Emojis: `pkg/ui/linux/emoji_linux.h` (new) finds them in a text and gets their pictures from the system's
 colour font. `text_linux.c` draws them, `ui_text_measure` in `wgpu_linux.c` measures them the same way, and
 `glyph_fs` in `shaders.wgsl.inc` colours them. Upstream has none on Linux: its only other font is DejaVu Sans
