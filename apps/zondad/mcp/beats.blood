@@ -1,0 +1,44 @@
+/// The tools of an agent that mark the beats of the song and cut clips to them. `zonda.doc` says what beats are and
+/// `zonda.proto` plans the cut, as for the window.
+namespace zondad
+
+/// The project that is open, for a tool that reads it before it edits.
+fn Desk.open_project(d: Desk) -> zonda.doc.Project fails { EditError } {
+    let .Some(open) = d.session else { fail not_open() }
+    open.store.project().clone()
+}
+
+/// The ticks of every beat: none clears them. Unlike other lists of ticks it is long.
+fn ToolArgs.beat_list(a: ToolArgs, name: str) -> Vec<i64> fails { Failure } {
+    let raw = a.fields.get_cloned(name) ?? "null"
+    if raw == "null" { fail Failure { message: "missing required argument `$name`" } }
+    let r = zonda.doc.JsonReader.new(raw)
+    if (try { r.begin_array()?; r.next_elem(true)? }) == .Ok(false) { return [] }
+    a.tick_list(name, zonda.doc.MAX_BEATS)? ?? []
+}
+
+priv fn film_of(project: zonda.doc.Project, composition_id: str) -> zonda.doc.Timeline fails { EditError } {
+    let .Some(c) = project.compositions.get_view(composition_id) else { fail not_found("composition `$composition_id` not found") }
+    let .Timed { timeline } = c.body else { fail EditError.Refused { status: 400, message: "composition `$composition_id` is not timed" } }
+    timeline.clone()
+}
+
+priv fn beats_transaction(label: str, move commands: Vec<zonda.proto.Command>) -> zonda.proto.Transaction fails { EditError } {
+    try { zonda.proto.Transaction.new(label, move commands)? } catch { e => fail EditError.Proto(e) }
+}
+
+fn set_beats_tx(project: zonda.doc.Project, composition_id: str, ticks: Vec<i64>, even: bool) -> zonda.proto.Transaction fails { EditError } {
+    let film = film_of(project, composition_id)?
+    let given = [zonda.time.Ticks.new(t) for t in ticks]
+    let beats = if even { zonda.doc.even_out(given, film.duration) } else { zonda.doc.sorted_beats(given) }
+    let cmd = try { zonda.proto.set_beats_command(project, composition_id, beats)? } catch { e => fail EditError.Doc(e) }
+    beats_transaction(if beats.is_empty() { "Clear beats" } else { "Set beats" }, [cmd])?
+}
+
+fn cut_to_beat_tx(project: zonda.doc.Project, composition_id: str, clip_ids: Vec<str>, per_clip: u64) -> zonda.proto.Transaction fails { EditError } {
+    let film = film_of(project, composition_id)?
+    let commands = try { zonda.proto.plan_cut_to_beats(project, composition_id, film, clip_ids, per_clip)? } catch {
+        e => fail EditError.Refused { status: 400, message: e.message() }
+    }
+    beats_transaction("Cut to the beat", move commands)?
+}
