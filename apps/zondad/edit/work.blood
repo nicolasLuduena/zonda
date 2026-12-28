@@ -16,6 +16,8 @@ struct EditWork {
     found: Option<FilesFound> = .None,
     /// Prepared Library photo ready for fast local import + atomic commit.
     library_add: Option<PreparedLibraryAdd> = .None,
+    /// Prepared Library template ready for atomic apply on the edit worker.
+    library_template_apply: Option<PreparedTemplateApply> = .None,
 }
 
 /// What comes back, the session too. `folder` is the project that this belongs to: another one than
@@ -36,6 +38,7 @@ fn work_edits(
     skills_state_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
     chats: std.sync.Mutex<Chats>,
+    cells: Vec<std.sync.Atomic<u64>>,
     waker: std.sys.Waker,
 ) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
@@ -72,7 +75,7 @@ fn work_edits(
             waker.wake()
             continue
         }
-        let EditWork { who, turn, request, facts, tool, heard, library_add, .. } = move work
+        let EditWork { who, turn, request, facts, tool, heard, library_add, library_template_apply, .. } = move work
         let rooms = ChatDesk { chats, done, waker, port: 0, guard: "", config_dir: facts.config_dir.clone() }
         // A transcription belongs to the turn it was asked for in, which may be over by now.
         let during: Option<str> = match heard { .Some(h) => .Some(h.plan.during.clone()), .None => .None }
@@ -82,6 +85,16 @@ fn work_edits(
             transcript_answer(tool, move added)
         } else if library_add is .Some(prepared) {
             let committed = try desk.commit_prepared_library_add(prepared)
+            match move committed { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
+        } else if library_template_apply is .Some(prepared) {
+            let cell = prepared.cancel_cell
+            let ticket = prepared.cancel_ticket
+            let copy_policy = preferences_or_default(facts.config_dir).import_policy()
+            let committed = try desk.commit_prepared_template_apply(
+                prepared,
+                || -> bool { (ticket != 0 && agent_cell(cells, cell) != ticket) || agent_cell(cells, STOP_CELL) != 0 },
+                copy_policy,
+            )
             match move committed { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
         } else {
             match tool {

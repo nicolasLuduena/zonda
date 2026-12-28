@@ -599,14 +599,30 @@ media-search-clear = Clear search
 media-search-empty = No matching media found.
 media-section-yours = Yours
 media-section-library = Library
+media-library-row-templates = Templates
 media-library-row-photos = Photos
 media-library-row-clips = Clips
 media-library-row-sounds = Sounds
 media-library-row-stickers = Stickers
+media-library-kind-template = Template
 media-library-kind-photo = Photo
 media-library-kind-clip = Clip
 media-library-kind-sound = Sound
 media-library-kind-sticker = Sticker
+media-template-title = Add your clips
+media-template-subtitle = Pick videos and photos to fill this template. Zonda cuts them to the beat.
+media-template-places = { $count ->
+    [one] 1 place
+   *[other] { $count } places
+}
+media-template-pick = Choose videos and photos
+media-template-applying = Creating reel…
+media-template-cancel = Cancel
+media-template-listen = Listen
+media-template-close = Close
+media-template-tx-apply = Apply template { $name }
+media-template-applied-notice = Created { $name }
+media-template-err-apply = Could not create reel: { $reason }
 media-library-preview-coming = Getting the preview…
 media-library-about = About this item
 media-library-about-author = Author

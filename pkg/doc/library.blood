@@ -58,13 +58,13 @@ pub fn is_accepted_library_licence(licence: str) -> bool {
 
 /// What a Library item is, in the order in which the Library shows them. Music is a `Sound`.
 @derive(Copy, Eq, Show)
-pub enum LibraryKind { Photo, Clip, Sound, Sticker }
+pub enum LibraryKind { Template, Photo, Clip, Sound, Sticker }
 
-pub const LIBRARY_KINDS: [LibraryKind; 4] = [LibraryKind.Photo, LibraryKind.Clip, LibraryKind.Sound, LibraryKind.Sticker]
+pub const LIBRARY_KINDS: [LibraryKind; 5] = [LibraryKind.Template, LibraryKind.Photo, LibraryKind.Clip, LibraryKind.Sound, LibraryKind.Sticker]
 
 /// The kind's name in `index.json` and `item.json`.
 pub fn LibraryKind.as_str(kind: LibraryKind) -> str {
-    match kind { .Photo => "photo", .Clip => "clip", .Sound => "sound", .Sticker => "sticker" }
+    match kind { .Template => "template", .Photo => "photo", .Clip => "clip", .Sound => "sound", .Sticker => "sticker" }
 }
 
 /// The kind with this name, or `None` for one that only a newer version knows.
@@ -77,14 +77,28 @@ pub fn LibraryKind.parse(name: str) -> Option<LibraryKind> {
 
 /// What the file of such an item is once it is in a project.
 pub fn LibraryKind.media_kind(kind: LibraryKind) -> MediaKind {
-    match kind { .Photo | .Sticker => .Image, .Clip => .Video, .Sound => .Audio }
+    match kind { .Template | .Clip => .Video, .Photo | .Sticker => .Image, .Sound => .Audio }
 }
 
 /// Clips and sounds take time, so they only fit in a video and have a duration.
 pub fn LibraryKind.runs_in_time(kind: LibraryKind) -> bool { kind is .Clip | .Sound }
 
 pub fn LibraryKind.max_file_bytes(kind: LibraryKind) -> u64 {
-    if kind is .Clip { MAX_LIBRARY_CLIP_BYTES } else { MAX_LIBRARY_PHOTO_BYTES }
+    match kind {
+        .Template => MAX_TEMPLATE_JSON_BYTES,
+        .Clip => MAX_LIBRARY_CLIP_BYTES,
+        _ => MAX_LIBRARY_PHOTO_BYTES,
+    }
+}
+
+/// A content-addressed runtime asset shipped with a Library template (for example an overlay PNG
+/// or non-place audio clip).
+@derive(Eq, Show)
+pub struct LibraryTemplateAsset {
+    /// Relative POSIX asset path under `assets/` matching `SmartMedia.asset_path` in `template.json`.
+    pub path: str
+    pub kind: MediaKind
+    pub file: LibraryMediaFile
 }
 
 /// Content-addressed file of a Library index item. A sound has no size in pixels: both are 0.
@@ -109,8 +123,16 @@ pub struct LibraryItem {
     pub thumbnail: Option<LibraryMediaFile> = .None
     /// The small file that plays while a clip or a large sound is pointed at.
     pub preview: Option<LibraryMediaFile> = .None
-    /// How long a clip or a sound is.
+    /// How long a template, clip, or sound is.
     pub duration: Option<zonda.time.Ticks> = .None
+    /// Template-only: capabilities required by this template (wire key `"requires"`). Items needing unsupported features are hidden.
+    pub required_features: Vec<str> = []
+    /// Template-only: number of media places in the template.
+    pub slot_count: Option<u32> = .None
+    /// Template-only: song metadata (name, artist, Listen page, start time) shown on the card.
+    pub song: Option<Song> = .None
+    /// Template-only: content-addressed runtime assets needed alongside `template.json`.
+    pub assets: Vec<LibraryTemplateAsset> = []
     pub author: str
     pub source_page: str
     pub licence: str
@@ -178,6 +200,7 @@ pub fn LibraryIndex.with_shipped(idx: LibraryIndex, shipped: LibraryIndex) -> Li
 /// What plays while the item is pointed at: its preview, or a sound that is small enough itself.
 /// `None` for what has nothing to play.
 pub fn LibraryItem.played_file(item: LibraryItem) -> Option<LibraryMediaFile> {
+    if item.kind is .Template { return item.preview.clone() }
     if !item.kind.runs_in_time() { return .None }
     if item.preview is .Some(preview) { return .Some(preview.clone()) }
     .Some(item.file.clone())
@@ -359,19 +382,64 @@ priv fn LibraryItem.validate_files(item: LibraryItem) fails { DocError } {
         .None if is_seen => fail .InvalidField { field: "library.item.thumbnail", reason: "the thumbnail is missing" },
         .None => (),
     }
-    let is_timed = item.kind.runs_in_time()
-    let has_length = if item.duration is .Some(d) { is_timed && d > zonda.time.ZERO } else { !is_timed }
+    let has_duration = item.kind.runs_in_time() || item.kind is .Template
+    let has_length = if item.duration is .Some(d) { has_duration && d > zonda.time.ZERO } else { !has_duration }
     if !has_length {
-        fail .InvalidField { field: "library.item.duration", reason: "clips and sounds have a duration, and nothing else has" }
+        fail .InvalidField { field: "library.item.duration", reason: "templates, clips and sounds have a duration, and nothing else has" }
     }
     match item.preview {
-        .Some(preview) if item.kind.runs_in_time() => preview.validate(MAX_LIBRARY_PREVIEW_BYTES, "library.item.preview", is_seen)?,
-        .Some(_) => fail .InvalidField { field: "library.item.preview", reason: "only clips and sounds have a preview" },
+        .Some(preview) if item.kind.runs_in_time() || item.kind is .Template => preview.validate(MAX_LIBRARY_PREVIEW_BYTES, "library.item.preview", is_seen)?,
+        .Some(_) => fail .InvalidField { field: "library.item.preview", reason: "only templates, clips and sounds have a preview" },
         .None if item.kind is .Clip => fail .InvalidField { field: "library.item.preview", reason: "a clip needs a preview" },
         .None if item.kind is .Sound && item.file.size_bytes > MAX_LIBRARY_PREVIEW_BYTES => {
             fail .InvalidField { field: "library.item.preview", reason: "a sound over ${MAX_LIBRARY_PREVIEW_BYTES / (1024 * 1024)} MiB needs a preview" }
         },
         .None => (),
+    }
+    if item.kind is .Template {
+        validate_template_requires_syntax(item.required_features.view_of(), "library.item.requires")?
+        if !template_features_supported(item.required_features.view_of()) {
+            fail .InvalidField { field: "library.item.requires", reason: "template requires an unsupported feature" }
+        }
+        let .Some(sc) = item.slot_count else {
+            fail .InvalidField { field: "library.item.slot_count", reason: "a template needs at least one media place" }
+        }
+        if sc == 0u32 || sc.to_u64() > MAX_TEMPLATE_SLOTS {
+            fail .InvalidField { field: "library.item.slot_count", reason: "template slot_count is out of range" }
+        }
+        if item.song is .Some(song) {
+            if song.is_empty() {
+                fail .InvalidField { field: "library.item.song", reason: "template song record cannot be empty" }
+            }
+            song.validate()?
+        }
+        if item.assets.len() > MAX_TEMPLATE_MEDIA {
+            fail .InvalidField { field: "library.item.assets", reason: "template has too many runtime assets" }
+        }
+        let seen_paths: Set<str> = Set.new()
+        for asset in item.assets {
+            validate_relative_asset_path(asset.path)?
+            if !seen_paths.insert(asset.path.clone()) {
+                fail .InvalidField { field: "library.item.assets", reason: "duplicate template asset path `${asset.path}`" }
+            }
+            if asset.kind is .Font {
+                fail .InvalidField { field: "library.item.assets", reason: "template runtime assets cannot include fonts" }
+            }
+            asset.file.validate(MAX_TEMPLATE_ASSET_BYTES, "library.item.assets", asset.kind != .Audio)?
+        }
+    } else {
+        if !item.required_features.is_empty() {
+            fail .InvalidField { field: "library.item.requires", reason: "only templates may declare required capabilities" }
+        }
+        if item.slot_count is .Some(_) {
+            fail .InvalidField { field: "library.item.slot_count", reason: "only templates may declare slot_count" }
+        }
+        if item.song is .Some(_) {
+            fail .InvalidField { field: "library.item.song", reason: "only templates may declare a song" }
+        }
+        if !item.assets.is_empty() {
+            fail .InvalidField { field: "library.item.assets", reason: "only templates may declare runtime assets" }
+        }
     }
 }
 

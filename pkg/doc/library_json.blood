@@ -69,7 +69,8 @@ priv fn decode_library_items(mut r: JsonReader, mut skipped: u64) -> Vec<Library
             fail .InvalidField { field: "library.items", reason: "index exceeds maximum allowed item count" }
         }
         let raw_item = r.read_raw_value()?
-        if LibraryKind.parse(peek_item_kind(raw_item)?) is .Some(kind) {
+        let (kind_name, supported_requires) = peek_item_kind_and_requires(raw_item)?
+        if supported_requires && LibraryKind.parse(kind_name) is .Some(kind) {
             let ir = JsonReader.new(raw_item)
             let item = decode_library_item(mut ir, kind)?
             ir.expect_eof()?
@@ -81,17 +82,27 @@ priv fn decode_library_items(mut r: JsonReader, mut skipped: u64) -> Vec<Library
     out
 }
 
-/// Scans a bounded item JSON object to read and validate its `"kind"` field.
-priv fn peek_item_kind(raw_item: str) -> str fails { DocError } {
+/// Scans a bounded item JSON object to read and validate its `"kind"` and optional `"requires"` fields.
+/// Returns `(kind, all_required_features_supported)` so items needing unsupported capabilities are
+/// skipped cleanly just like unknown item kinds.
+priv fn peek_item_kind_and_requires(raw_item: str) -> (str, bool) fails { DocError } {
     let r = JsonReader.new(raw_item)
     r.begin_object()?
     let kind: Option<str> = .None
+    let seen_requires = false
+    let supported = true
     let first = true
     while r.next_key(first)? is .Some(key) {
         first = false
         if key == "kind" {
             if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
             kind = .Some(r.read_str()?)
+        } else if key == "requires" {
+            if seen_requires { fail malformed(.Data, "duplicate field `requires`") }
+            seen_requires = true
+            let reqs = decode_template_requires(mut r)?
+            validate_template_requires_syntax(reqs.view_of(), "library.item.requires")?
+            supported = template_features_supported(reqs.view_of())
         } else {
             let _ = r.read_raw_value()?
         }
@@ -101,7 +112,7 @@ priv fn peek_item_kind(raw_item: str) -> str fails { DocError } {
     if is_blank(k) || contains_nul(k) || contains_control(k) {
         fail .InvalidField { field: "library.item.kind", reason: "item kind must be a non-empty string" }
     }
-    k
+    (k, supported)
 }
 
 priv fn decode_library_item(mut r: JsonReader, kind: LibraryKind) -> LibraryItem fails { DocError } {
@@ -114,6 +125,12 @@ priv fn decode_library_item(mut r: JsonReader, kind: LibraryKind) -> LibraryItem
     let thumbnail: Option<LibraryMediaFile> = .None
     let preview: Option<LibraryMediaFile> = .None
     let duration: Option<zonda.time.Ticks> = .None
+    let seen_requires = false
+    let required_features: Vec<str> = []
+    let slot_count: Option<u32> = .None
+    let song: Option<Song> = .None
+    let seen_assets = false
+    let assets: Vec<LibraryTemplateAsset> = []
     let author: Option<str> = .None
     let source_page: Option<str> = .None
     let licence: Option<str> = .None
@@ -155,6 +172,24 @@ priv fn decode_library_item(mut r: JsonReader, kind: LibraryKind) -> LibraryItem
             "duration" => {
                 if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
                 duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "requires" => {
+                if seen_requires { fail malformed(.Data, "duplicate field `requires`") }
+                seen_requires = true
+                required_features = decode_template_requires(mut r)?
+            },
+            "slot_count" => {
+                if slot_count is .Some(_) { fail malformed(.Data, "duplicate field `slot_count`") }
+                slot_count = .Some(r.read_u32()?)
+            },
+            "song" => {
+                if song is .Some(_) { fail malformed(.Data, "duplicate field `song`") }
+                song = .Some(decode_library_song(mut r)?)
+            },
+            "assets" => {
+                if seen_assets { fail malformed(.Data, "duplicate field `assets`") }
+                seen_assets = true
+                assets = decode_library_template_assets(mut r)?
             },
             "author" => {
                 if author is .Some(_) { fail malformed(.Data, "duplicate field `author`") }
@@ -198,6 +233,10 @@ priv fn decode_library_item(mut r: JsonReader, kind: LibraryKind) -> LibraryItem
         thumbnail,
         preview,
         duration,
+        required_features: move required_features,
+        slot_count,
+        song: move song,
+        assets: move assets,
         author: move authorv,
         source_page: move srcv,
         licence: move licv,
@@ -307,6 +346,30 @@ pub fn write_library_item(item: LibraryItem, mut w: std.json.Writer) {
         write_library_media_file(preview, mut w)
     }
     if item.duration is .Some(duration) { w.field_i64("duration", duration.value) }
+    if !item.required_features.is_empty() {
+        w.key("requires")
+        w.begin_array()
+        for feat in item.required_features { w.str(feat) }
+        w.end_array()
+    }
+    if item.slot_count is .Some(sc) { w.field_u64("slot_count", sc.to_u64()) }
+    if item.song is .Some(song) {
+        w.key("song")
+        write_library_song(song, mut w)
+    }
+    if !item.assets.is_empty() {
+        w.key("assets")
+        w.begin_array()
+        for asset in item.assets {
+            w.begin_object()
+            w.field_str("path", asset.path)
+            w.field_str("kind", asset.kind.as_str())
+            w.key("file")
+            write_library_media_file(asset.file, mut w)
+            w.end_object()
+        }
+        w.end_array()
+    }
     w.field_str("author", item.author)
     w.field_str("source_page", item.source_page)
     w.field_str("licence", item.licence)
@@ -324,6 +387,65 @@ priv fn write_library_media_file(f: LibraryMediaFile, mut w: std.json.Writer) {
         w.field_u64("height", f.height.to_u64())
     }
     w.end_object()
+}
+
+priv fn write_library_song(s: Song, mut w: std.json.Writer) {
+    w.begin_object()
+    write_song_fields(s, mut w)
+    w.end_object()
+}
+
+priv fn decode_library_song(mut r: JsonReader) -> Song fails { DocError } {
+    r.begin_object()?
+    let song = Song {}
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !decode_song_field(key, mut r, mut song)? {
+            fail malformed(.Data, "unknown field `$key`")
+        }
+    }
+    song
+}
+
+priv fn decode_library_template_assets(mut r: JsonReader) -> Vec<LibraryTemplateAsset> fails { DocError } {
+    r.begin_array()?
+    let out: Vec<LibraryTemplateAsset> = []
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        if out.len() >= MAX_TEMPLATE_MEDIA {
+            fail .InvalidField { field: "library.item.assets", reason: "template has too many runtime assets" }
+        }
+        r.begin_object()?
+        let path: Option<str> = .None
+        let kind: Option<MediaKind> = .None
+        let file: Option<LibraryMediaFile> = .None
+        let kf = true
+        while r.next_key(kf)? is .Some(key) {
+            kf = false
+            match key {
+                "path" => {
+                    if path is .Some(_) { fail malformed(.Data, "duplicate field `path`") }
+                    path = .Some(r.read_str()?)
+                },
+                "kind" => {
+                    if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                    kind = .Some(parse_media_kind(r.read_str()?)?)
+                },
+                "file" => {
+                    if file is .Some(_) { fail malformed(.Data, "duplicate field `file`") }
+                    file = .Some(decode_library_media_file(mut r)?)
+                },
+                _ => fail malformed(.Data, "unknown field `$key`"),
+            }
+        }
+        let .Some(pv) = path else { fail malformed(.Data, "missing field `path`") }
+        let .Some(kv) = kind else { fail malformed(.Data, "missing field `kind`") }
+        let .Some(fv) = file else { fail malformed(.Data, "missing field `file`") }
+        out.push(LibraryTemplateAsset { path: move pv, kind: kv, file: move fv })
+    }
+    out
 }
 
 // ---- JSON Codec for Project.ext["zonda.library"] ----

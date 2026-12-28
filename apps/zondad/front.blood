@@ -148,6 +148,8 @@ enum Job {
     Plan_media { who: u64, path: str, body: std.bytes.Bytes, settings: PlanSettings },
     /// Stage 1 of `/v1/library/add`: validates, downloads & verifies off `EDIT_WORKERS`.
     Library_prepare { who: u64, request: Request, facts: Facts },
+    /// Stage 1 of `/v1/library/template/apply`: validates, fetches & verifies off `EDIT_WORKERS`.
+    Library_template_prepare { who: u64, request: Request, facts: Facts, cell: u64, ticket: u64 },
 }
 /// Dedicated secret-refresh job routed to its own unstarvable worker channel.
 struct SecretRefreshJob {
@@ -161,6 +163,8 @@ enum Done {
     Media_planned { who: u64, plan: MediaPlan },
     /// Stage 1 of `/v1/library/add` finished on the reader pool.
     Library_prepared { who: u64, result: Result<PreparedLibraryAdd, Reply> },
+    /// Stage 1 of `/v1/library/template/apply` finished on the reader pool.
+    Library_template_prepared { who: u64, result: Result<PreparedTemplateApply, Reply> },
     Job_progress { number: u64, value: f32 },
     Job_ended { number: u64, caller: u64 = NO_CLIENT, outcome: JobOutcome, voice_outcome: Option<VoiceOutcome> = .None },
     Edited { done: EditDone },
@@ -604,6 +608,10 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request, chats: std.sync.M
                 f.service_reads.push(Job.Library_prepare { who: f.name(i), request: move request, facts: f.facts() })
                 return
             }
+            if group == "library" && request.path == LIBRARY_TEMPLATE_APPLY_PATH {
+                f.apply_library_template(i, move request)
+                return
+            }
             if group == "library" && request.path == LIBRARY_PREVIEW_PATH {
                 f.preview_library(i, move request)
                 return
@@ -710,37 +718,8 @@ fn Front.finished(
             f.media_planned(i, plan)
             f.settle(i)
         }
-        .Library_prepared { who, result } => {
-            match move result {
-                .Err(reply) => {
-                    let .Some(i) = f.find(who) else { return }
-                    f.answer(i, reply)
-                    f.settle(i)
-                }
-                .Ok(prepared) => {
-                    let .Some(i) = f.find_waiting(who) else {
-                        prepared.discard_staged()
-                        return
-                    }
-                    let project = prepared.project_dir.clone()
-                    let facts = f.facts()
-                    let agent = f.clients[i].agent.clone()
-                    f.edits.turns += 1
-                    f.edits.open += 1
-                    let turn = f.edits.turns
-                    let dummy_req = Request { method: .Post, path: LIBRARY_ADD_PATH, query: "", body: std.bytes.Bytes.new(), socket_key: "", limit: MAX_BODY }
-                    f.edits.add(project, EditWork {
-                        who,
-                        turn,
-                        request: move dummy_req,
-                        facts,
-                        tool: .None,
-                        agent,
-                        library_add: .Some(move prepared),
-                    })
-                }
-            }
-        }
+        .Library_prepared { who, result } => f.finish_library_prepared(who, move result)
+        .Library_template_prepared { who, result } => f.finish_library_template_prepared(who, move result)
         .Job_progress { number, value } => f.job_progressed(number, value),
         .Job_ended { number, caller, outcome, voice_outcome } => f.job_ended(number, outcome, caller, voice_outcome),
         .Edited { done: ended } => f.edited(move ended),

@@ -1,0 +1,555 @@
+/// Template item verification and deterministic preview rendering for `apps/library_publish`.
+/// Checks that a template folder's `template.json` and `assets/` pass all untrusted-input rules,
+/// open as a valid Zonda Project, evaluate across every place, and render a deterministic preview.
+namespace library_publish
+
+/// Reads and verifies a `kind: "template"` folder: `template.json`, optional `preview.mp4`, and
+/// `assets/...`. Verifies every declared asset opens & decodes, checks the template opens and
+/// renders cleanly, and generates its deterministic thumbnail preview.
+fn read_template_files(dir: str) -> ItemFiles needs { frames.FramesFfi, media_import.MediaImportFfi, std.sys.Fs } fails { Refusal } {
+    let flavor = std.path.host_flavor()
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        e => fail Refusal { message: "its folder can't be read: ${e.kind.message()}" },
+    }
+    let has_template_json = false
+    let has_assets_dir = false
+    let previews: Vec<str> = []
+    for e in entries {
+        if e.name == ITEM_JSON || e.name.starts_with(".") { continue }
+        if e.kind is .Symlink {
+            fail Refusal { message: "${e.name} is a link, which a template cannot contain" }
+        }
+        if e.name == zonda.doc.TEMPLATE_FILE_NAME {
+            if !(e.kind is .File) { fail Refusal { message: "${zonda.doc.TEMPLATE_FILE_NAME} is not an ordinary file" } }
+            has_template_json = true
+        } else if e.name == zonda.doc.ASSETS_DIR_NAME {
+            if !(e.kind is .Dir) { fail Refusal { message: "${zonda.doc.ASSETS_DIR_NAME} is not an ordinary folder" } }
+            has_assets_dir = true
+        } else if e.name.starts_with("$PREVIEW_STEM.") {
+            if !(e.kind is .File) { fail Refusal { message: "${e.name} is not an ordinary file" } }
+            previews.push(e.name.clone())
+        } else {
+            fail Refusal { message: "unexpected file or folder `${e.name}` in template folder" }
+        }
+    }
+    if !has_template_json {
+        fail Refusal { message: "it needs a `${zonda.doc.TEMPLATE_FILE_NAME}` file" }
+    }
+    if previews.len() > 1 {
+        fail Refusal { message: "it has more than one preview" }
+    }
+
+    let tpl_path = std.path.join_in(flavor, dir, zonda.doc.TEMPLATE_FILE_NAME)
+    let tpl_bytes = read_ordinary_file(tpl_path, zonda.doc.MAX_TEMPLATE_JSON_BYTES, zonda.doc.TEMPLATE_FILE_NAME)?
+    let tpl = try { zonda.doc.TemplateDocument.from_json_bytes(tpl_bytes.view_of())? } catch {
+        e => fail Refusal { message: "${zonda.doc.TEMPLATE_FILE_NAME} can't be used: ${plain(e)}" },
+    }
+    let timeline = match tpl.composition.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail Refusal { message: "a template must be a timed composition" },
+    }
+
+    // Collect every ordinary file under `assets/` (refusing symlinks) and verify exact match with `tpl.media`.
+    let disk_assets: Set<str> = Set.new()
+    if has_assets_dir {
+        let assets_root = std.path.join_in(flavor, dir, zonda.doc.ASSETS_DIR_NAME)
+        collect_template_asset_files(assets_root, zonda.doc.ASSETS_DIR_NAME, 0u64, mut disk_assets)?
+    }
+
+    let decoded_images: Map<str, zonda.picture.RgbaImageBuffer> = Map.new()
+    let asset_abs_paths: Map<str, str> = Map.new()
+    let asset_mimes: Map<str, str> = Map.new()
+    let declared_paths: Set<str> = Set.new()
+
+    for media_id in zonda.doc.sorted_keys(tpl.media) {
+        let .Some(m) = tpl.media.get_view(media_id) else { continue }
+        let _ = declared_paths.insert(m.asset_path.clone())
+        let abs = resolve_template_asset_path(dir, m.asset_path)?
+        let bytes = read_ordinary_file(abs, zonda.doc.MAX_TEMPLATE_ASSET_BYTES, m.asset_path)?
+        if bytes.len() != m.size_bytes {
+            fail Refusal { message: "${m.asset_path}: file size (${bytes.len()}) does not match template.json (${m.size_bytes})" }
+        }
+        let actual_sha = zonda.doc.sha256_bytes(bytes.view_of())
+        if actual_sha != m.sha256 {
+            fail Refusal { message: "${m.asset_path}: sha256 does not match template.json" }
+        }
+        let mime = verify_template_media_asset(abs, m.to_owned(), bytes.view_of(), mut decoded_images)?
+        asset_abs_paths.insert(media_id.clone(), abs)
+        asset_mimes.insert(media_id.clone(), mime)
+    }
+
+    for rel in disk_assets.items_view() {
+        if !declared_paths.contains(rel) {
+            fail Refusal { message: "unreferenced asset `$rel` in template folder" }
+        }
+    }
+
+    // Open as a full Project and verify evaluation across start, every slot midpoint, and end frame.
+    let project = try { tpl.to_project()? } catch {
+        e => fail Refusal { message: "template project failed validation: ${plain(e)}" },
+    }
+    let comp_id = tpl.composition.id.clone()
+    let _ = try { zonda.doc.eval_audio_plan(project, comp_id, .Export)? } catch {
+        e => fail Refusal { message: "template audio plan failed: ${plain(e)}" },
+    }
+    let check_ticks = template_check_ticks(tpl, timeline)?
+    let preview_frame: Option<zonda.doc.EvaluatedFrame> = .None
+    for tick in check_ticks {
+        let ev = try { zonda.doc.eval_with_policy(project, comp_id, tick, .Built_in)? } catch {
+            e => fail Refusal { message: "template failed to evaluate at tick ${tick.value}: ${plain(e)}" },
+        }
+        if !ev.skipped_effects.is_empty() {
+            fail Refusal { message: "template contains disallowed shader effects" }
+        }
+        if preview_frame is .None || (preview_frame is .Some(pf) && pf.layers.is_empty() && !ev.frame.layers.is_empty()) {
+            preview_frame = .Some(move ev.frame)
+        }
+    }
+    let .Some(frame) = move preview_frame else {
+        fail Refusal { message: "template produced no renderable frame" }
+    }
+
+    // Render the evaluated frame into a deterministic preview image and encode its thumbnail.
+    let rendered = render_template_preview_frame(frame, decoded_images, asset_abs_paths)?
+    let small = small_picture(move rendered, zonda.doc.TEMPLATE_FILE_NAME)?
+
+    let tpl_sha = zonda.doc.sha256_bytes(tpl_bytes.view_of())
+    let tpl_file = zonda.doc.LibraryMediaFile {
+        sha256: tpl_sha.clone(),
+        size_bytes: tpl_bytes.len(),
+        width: timeline.width,
+        height: timeline.height,
+    }
+    let uploads: Vec<ContentFile> = [
+        ContentFile { sha256: tpl_sha, mime_type: "application/json", source: .Path(tpl_path) },
+        preview_upload(small),
+    ]
+
+    let preview_opt: Option<zonda.doc.LibraryMediaFile> = if previews.is_empty() {
+        .None
+    } else {
+        let pv = read_timed(dir, previews[0], .Clip, zonda.doc.MAX_LIBRARY_PREVIEW_BYTES)?
+        let _ = first_frame(std.path.join_in(flavor, dir, previews[0]), previews[0], pv.duration)?
+        uploads.push(pv.upload)
+        .Some(pv.file)
+    }
+
+    // Collect runtime assets (non-slot assets that must be shipped with the template).
+    let runtime_assets: Vec<zonda.doc.LibraryTemplateAsset> = []
+    for media_id in tpl.runtime_media_ids() {
+        let .Some(m) = tpl.media.get_view(media_id) else { continue }
+        let .Some(abs) = asset_abs_paths.get_cloned(media_id) else { continue }
+        let mime = asset_mimes.lookup(media_id) ?? "application/octet-stream"
+        runtime_assets.push(zonda.doc.LibraryTemplateAsset {
+            path: m.asset_path.clone(),
+            kind: m.kind,
+            file: zonda.doc.LibraryMediaFile {
+                sha256: m.sha256.clone(),
+                size_bytes: m.size_bytes,
+                width: m.width,
+                height: m.height,
+            },
+        })
+        uploads.push(ContentFile {
+            sha256: m.sha256.clone(),
+            mime_type: mime,
+            source: .Path(abs),
+        })
+    }
+
+    let song_opt: Option<zonda.doc.Song> = match tpl.sound {
+        .Some(s) if !s.song.is_empty() => .Some(s.song.clone()),
+        _ => .None,
+    }
+
+    ItemFiles {
+        file: tpl_file,
+        thumbnail: .Some(preview_file(small)),
+        preview: preview_opt,
+        duration: .Some(timeline.duration),
+        required_features: tpl.required_features.clone(),
+        slot_count: .Some(tpl.slots.len().to_u32()),
+        song: song_opt,
+        assets: move runtime_assets,
+        uploads: move uploads,
+    }
+}
+
+priv fn collect_template_asset_files(
+    dir: str,
+    rel_prefix: str,
+    depth: u64,
+    mut out: Set<str>,
+) needs { std.sys.Fs } fails { Refusal } {
+    if depth > 8 {
+        fail Refusal { message: "template `assets/` folder is nested too deeply" }
+    }
+    let flavor = std.path.host_flavor()
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        e => fail Refusal { message: "can't read `$rel_prefix`: ${e.kind.message()}" },
+    }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let child_rel = "$rel_prefix/${e.name}"
+        if e.kind is .Symlink {
+            fail Refusal { message: "$child_rel is a link, which a template cannot contain" }
+        }
+        let child_abs = std.path.join_in(flavor, dir, e.name)
+        if e.kind is .Dir {
+            collect_template_asset_files(child_abs, child_rel, depth + 1, mut out)?
+        } else if e.kind is .File {
+            let _ = out.insert(child_rel)
+        } else {
+            fail Refusal { message: "$child_rel is not an ordinary file" }
+        }
+    }
+}
+
+priv fn resolve_template_asset_path(root_dir: str, rel_path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    if (try zonda.doc.validate_relative_asset_path(rel_path)) is .Err(e) {
+        fail Refusal { message: "$rel_path: ${plain(e)}" }
+    }
+    let flavor = std.path.host_flavor()
+    let canon_root = try { zonda.doc.canonicalize_existing(root_dir)? } catch {
+        e => fail Refusal { message: "template folder can't be read: ${plain(e)}" },
+    }
+    let cur = canon_root.clone()
+    for seg in rel_path.split("/") {
+        if seg.is_empty() { continue }
+        let candidate = std.path.join_in(flavor, cur, seg)
+        let st = try { std.sys.Fs.lstat(candidate)? } catch {
+            e => fail Refusal { message: "$rel_path can't be read: ${e.kind.message()}" },
+        }
+        if st.kind is .Symlink {
+            fail Refusal { message: "$rel_path is a link, which a template cannot contain" }
+        }
+        let verified = try { zonda.doc.verify_existing_child_within_root(cur, seg)? } catch {
+            e => fail Refusal { message: "$rel_path escapes the template folder: ${plain(e)}" },
+        }
+        let .Some(next) = verified else {
+            fail Refusal { message: "$rel_path is missing from the template folder" }
+        }
+        cur = move next
+    }
+    cur
+}
+
+priv fn verify_template_media_asset(
+    abs: str,
+    m: zonda.doc.SmartMedia,
+    bytes: [u8],
+    mut decoded_images: Map<str, zonda.picture.RgbaImageBuffer>,
+) -> str needs { frames.FramesFfi, media_import.MediaImportFfi } fails { Refusal } {
+    match m.kind {
+        .Image => {
+            let .Some(format) = zonda.doc.library_file_type(.Photo, bytes) else {
+                fail Refusal { message: "${m.asset_path} can't be used: must be a JPEG, PNG or WebP" }
+            }
+            let (pw, ph, _, _) = try { zonda.doc.probe_image_bytes(bytes, bytes.len, m.asset_path)? } catch {
+                e => fail Refusal { message: "${m.asset_path} can't be used: ${plain(e)}" },
+            }
+            if pw != m.width || ph != m.height {
+                fail Refusal { message: "${m.asset_path}: image dimensions (${pw}x${ph}) do not match template.json (${m.width}x${m.height})" }
+            }
+            let (pixels, _) = try { zonda.picture.decode_raster_image_bytes(bytes)? } catch {
+                e => fail Refusal { message: "${m.asset_path} can't be decoded: ${e.message()}" },
+            }
+            if pixels.width != m.width || pixels.height != m.height {
+                fail Refusal { message: "${m.asset_path}: decoded dimensions do not match header" }
+            }
+            decoded_images.insert(m.id.clone(), move pixels)
+            format.mime_type
+        },
+        .Video => {
+            let .Some(format) = zonda.doc.library_file_type(.Clip, bytes) else {
+                fail Refusal { message: "${m.asset_path} can't be used: must be an MP4" }
+            }
+            let (found, vw, vh, dur) = try { media_import.probe_container(abs)? } catch {
+                _ => fail Refusal { message: "${m.asset_path} can't be opened" },
+            }
+            if found != .Video {
+                fail Refusal { message: "${m.asset_path} is not a video" }
+            }
+            if vw != m.width || vh != m.height {
+                fail Refusal { message: "${m.asset_path}: video dimensions (${vw}x${vh}) do not match template.json (${m.width}x${m.height})" }
+            }
+            let .Some(length) = dur else {
+                fail Refusal { message: "${m.asset_path}: video has no duration" }
+            }
+            let .Some(declared) = m.duration else {
+                fail Refusal { message: "${m.asset_path}: video in template.json must declare its duration" }
+            }
+            if declared != length {
+                fail Refusal { message: "${m.asset_path}: video duration (${declared.value}) does not match probed duration (${length.value})" }
+            }
+            let near_end = zonda.time.Ticks.new(std.num.max(length.value - NEAR_END_TICKS, 0i64))
+            let _ = try {
+                let _ = frames.decode_frame_at(abs, zonda.time.ZERO)?
+                frames.decode_frame_at(abs, near_end)?
+            } catch {
+                _ => fail Refusal { message: "${m.asset_path}: video frames could not be decoded" },
+            }
+            format.mime_type
+        },
+        .Audio => {
+            let .Some(format) = zonda.doc.library_file_type(.Sound, bytes) else {
+                fail Refusal { message: "${m.asset_path} can't be used: must be MP3, M4A, WAV, OGG or FLAC" }
+            }
+            let (found, _, _, dur) = try { media_import.probe_container(abs)? } catch {
+                _ => fail Refusal { message: "${m.asset_path} can't be opened" },
+            }
+            let .Some(length) = dur else {
+                fail Refusal { message: "${m.asset_path} is not a readable audio file" }
+            }
+            if found != .Audio {
+                fail Refusal { message: "${m.asset_path} is not a readable audio file" }
+            }
+            let .Some(declared) = m.duration else {
+                fail Refusal { message: "${m.asset_path}: audio in template.json must declare its duration" }
+            }
+            if declared != length {
+                fail Refusal { message: "${m.asset_path}: audio duration (${declared.value}) does not match probed duration (${length.value})" }
+            }
+            format.mime_type
+        },
+        .Font => fail Refusal { message: "${m.asset_path}: fonts are not supported in media-only templates" },
+    }
+}
+
+/// Computes representative ticks across the timeline (t = 0, midpoint of each slot, and last frame).
+priv fn template_check_ticks(
+    tpl: zonda.doc.TemplateDocument,
+    timeline: zonda.doc.Timeline,
+) -> Vec<zonda.time.Ticks> fails { Refusal } {
+    let ticks: Vec<zonda.time.Ticks> = [zonda.time.ZERO]
+    let slot_clip_set: Set<str> = Set.new()
+    for slot in tpl.slots {
+        for cid in slot.clip_ids { let _ = slot_clip_set.insert(cid.clone()) }
+    }
+    for track in timeline.tracks {
+        for clip in track.clips {
+            if slot_clip_set.contains(clip.id) {
+                let mid = zonda.time.Ticks.new(clip.timeline_in.value + clip.duration.value / 2)
+                if mid < timeline.duration && !ticks.contains(mid) {
+                    ticks.push(mid)
+                }
+            }
+        }
+    }
+    let frames_total = try { timeline.frame_count()? } catch {
+        e => fail Refusal { message: "template timeline frame count failed: ${plain(e)}" },
+    }
+    if frames_total > 1 {
+        let last = try { timeline.frame_tick(frames_total - 1)? } catch {
+            e => fail Refusal { message: "template timeline last frame tick failed: ${plain(e)}" },
+        }
+        if last < timeline.duration && !ticks.contains(last) {
+            ticks.push(last)
+        }
+    }
+    ticks
+}
+
+/// Deterministically software-renders an evaluated template frame to straight RGBA8 pixels at
+/// thumbnail scale (`<= THUMBNAIL_SIDE` longest side) so preview generation is identical across
+/// platforms and needs no GPU.
+priv fn render_template_preview_frame(
+    frame: zonda.doc.EvaluatedFrame,
+    decoded_images: Map<str, zonda.picture.RgbaImageBuffer>,
+    asset_abs_paths: Map<str, str>,
+) -> zonda.picture.RgbaImageBuffer needs { frames.FramesFfi } fails { Refusal } {
+    let cw = frame.canvas_width
+    let ch = frame.canvas_height
+    let (out_w, out_h) = preview_dimensions(cw, ch, THUMBNAIL_SIDE)
+    let sx = out_w.to_f64() / std.num.max(cw, 1u32).to_f64()
+    let sy = out_h.to_f64() / std.num.max(ch, 1u32).to_f64()
+
+    let pixels = Vec.filled<u8>((out_w.to_u64() * out_h.to_u64()) * 4u64, 0u8)
+    let bg_r = f32_to_u8(frame.background.r)
+    let bg_g = f32_to_u8(frame.background.g)
+    let bg_b = f32_to_u8(frame.background.b)
+    let bg_a = f32_to_u8(frame.background.a)
+    for i in 0u64..(out_w.to_u64() * out_h.to_u64()) {
+        pixels[i * 4] = bg_r
+        pixels[i * 4 + 1] = bg_g
+        pixels[i * 4 + 2] = bg_b
+        pixels[i * 4 + 3] = bg_a
+    }
+
+    for layer in frame.layers {
+        match layer {
+            .Image(img) => {
+                if decoded_images.get_view(img.media_id) is .Some(src) {
+                    composite_raster(mut pixels, out_w, out_h, src, img.transform, img.opacity, sx, sy)
+                }
+            },
+            .Video(vid) => {
+                let .Some(abs) = asset_abs_paths.get_cloned(vid.media_id) else {
+                    fail Refusal { message: "template references missing video `${vid.media_id}`" }
+                }
+                let src = try {
+                    let dec = frames.decode_frame_at(abs, vid.source_time)?
+                    zonda.picture.RgbaImageBuffer.new(dec.width, dec.height, dec.to_rgba8()?)?
+                } catch {
+                    _ => fail Refusal { message: "template video `${vid.media_id}` failed to decode during render" },
+                }
+                composite_raster(mut pixels, out_w, out_h, src, vid.transform, vid.opacity, sx, sy)
+            },
+            .Shape(sh) => {
+                if sh.shape.fill is .Solid(color) {
+                    composite_solid_shape(mut pixels, out_w, out_h, sh.shape.geometry, sh.transform, color, sh.opacity, sx, sy)
+                }
+            },
+            .Audio(_) => {},
+            _ => {},
+        }
+    }
+
+    try { zonda.picture.RgbaImageBuffer.new(out_w, out_h, move pixels)? } catch {
+        e => fail Refusal { message: "template preview buffer failed: ${e.message()}" },
+    }
+}
+
+priv fn preview_dimensions(cw: u32, ch: u32, max_side: u64) -> (u32, u32) {
+    let w = std.num.max(cw, 1u32).to_u64()
+    let h = std.num.max(ch, 1u32).to_u64()
+    if w <= max_side && h <= max_side { return (w.to_u32(), h.to_u32()) }
+    if w >= h {
+        let nh = std.num.max((h * max_side + w / 2) / w, 1u64)
+        (max_side.to_u32(), nh.to_u32())
+    } else {
+        let nw = std.num.max((w * max_side + h / 2) / h, 1u64)
+        (nw.to_u32(), max_side.to_u32())
+    }
+}
+
+priv fn f32_to_u8(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0f32, 1.0f32)
+    std.f32.round(c * 255.0f32).to_u8()
+}
+
+/// Composites `src` over `dst` (`out_w` x `out_h` RGBA8) using inverse transform mapping.
+priv fn composite_raster(
+    mut dst: Vec<u8>,
+    out_w: u32,
+    out_h: u32,
+    src: zonda.picture.RgbaImageBuffer,
+    tr: zonda.doc.Transform2D,
+    opacity: f32,
+    sx: f64,
+    sy: f64,
+) {
+    let op = std.f32.clamp(opacity, 0.0f32, 1.0f32).to_f64()
+    if op <= 0.0 || tr.scale_x == 0.0f32 || tr.scale_y == 0.0f32 { return }
+    let rad = tr.rotation_deg.to_f64() * 3.141592653589793 / 180.0
+    let cos_r = std.f64.cos(-rad)
+    let sin_r = std.f64.sin(-rad)
+    let sw = src.width.to_f64()
+    let sh = src.height.to_f64()
+    let half_sw = sw * 0.5
+    let half_sh = sh * 0.5
+    let inv_sx = 1.0 / tr.scale_x.to_f64()
+    let inv_sy = 1.0 / tr.scale_y.to_f64()
+    let cx = tr.x.to_f64()
+    let cy = tr.y.to_f64()
+
+    for py in 0u64..out_h.to_u64() {
+        let canvas_y = (py.to_f64() + 0.5) / sy
+        let dy = canvas_y - cy
+        for px in 0u64..out_w.to_u64() {
+            let canvas_x = (px.to_f64() + 0.5) / sx
+            let dx = canvas_x - cx
+            let local_x = (dx * cos_r - dy * sin_r) * inv_sx + half_sw
+            let local_y = (dx * sin_r + dy * cos_r) * inv_sy + half_sh
+            if local_x < 0.0 || local_y < 0.0 || local_x >= sw || local_y >= sh { continue }
+            let ix = local_x.to_u64()
+            let iy = local_y.to_u64()
+            if ix >= src.width.to_u64() || iy >= src.height.to_u64() { continue }
+            let si = (iy * src.width.to_u64() + ix) * 4u64
+            let sa = (src.pixels[si + 3].to_f64() / 255.0) * op
+            if sa <= 0.0 { continue }
+            let di = (py * out_w.to_u64() + px) * 4u64
+            blend_over_pixel(mut dst, di, src.pixels[si], src.pixels[si + 1], src.pixels[si + 2], sa)
+        }
+    }
+}
+
+priv fn composite_solid_shape(
+    mut dst: Vec<u8>,
+    out_w: u32,
+    out_h: u32,
+    geometry: zonda.doc.ShapeGeometry,
+    tr: zonda.doc.Transform2D,
+    color: zonda.doc.ColorRgba,
+    opacity: f32,
+    sx: f64,
+    sy: f64,
+) {
+    let sa = std.f32.clamp(color.a * opacity, 0.0f32, 1.0f32).to_f64()
+    if sa <= 0.0 || tr.scale_x == 0.0f32 || tr.scale_y == 0.0f32 { return }
+    let r = f32_to_u8(color.r)
+    let g = f32_to_u8(color.g)
+    let b = f32_to_u8(color.b)
+    let rad = tr.rotation_deg.to_f64() * 3.141592653589793 / 180.0
+    let cos_r = std.f64.cos(-rad)
+    let sin_r = std.f64.sin(-rad)
+    let inv_sx = 1.0 / tr.scale_x.to_f64()
+    let inv_sy = 1.0 / tr.scale_y.to_f64()
+    let cx = tr.x.to_f64()
+    let cy = tr.y.to_f64()
+
+    for py in 0u64..out_h.to_u64() {
+        let dy = (py.to_f64() + 0.5) / sy - cy
+        for px in 0u64..out_w.to_u64() {
+            let dx = (px.to_f64() + 0.5) / sx - cx
+            let lx = (dx * cos_r - dy * sin_r) * inv_sx
+            let ly = (dx * sin_r + dy * cos_r) * inv_sy
+            let inside = match geometry {
+                .Rect { width, height, corner_radius } => {
+                    let hw = width.to_f64() * 0.5
+                    let hh = height.to_f64() * 0.5
+                    let ax = std.f64.abs(lx)
+                    let ay = std.f64.abs(ly)
+                    if ax > hw || ay > hh {
+                        false
+                    } else {
+                        let min_h = if hw < hh { hw } else { hh }
+                        let cr = std.f64.clamp(corner_radius.to_f64(), 0.0, min_h)
+                        let qx = ax - (hw - cr)
+                        let qy = ay - (hh - cr)
+                        !(qx > 0.0 && qy > 0.0) || (qx * qx + qy * qy <= cr * cr)
+                    }
+                },
+                .Ellipse { width, height } => {
+                    let rx = width.to_f64() * 0.5
+                    let ry = height.to_f64() * 0.5
+                    if rx <= 0.0 || ry <= 0.0 {
+                        false
+                    } else {
+                        let nx = lx / rx
+                        let ny = ly / ry
+                        nx * nx + ny * ny <= 1.0
+                    }
+                },
+                .Line { .. } => false,
+            }
+            if !inside { continue }
+            let di = (py * out_w.to_u64() + px) * 4u64
+            blend_over_pixel(mut dst, di, r, g, b, sa)
+        }
+    }
+}
+
+priv fn blend_over_pixel(mut dst: Vec<u8>, di: u64, sr: u8, sg: u8, sb: u8, sa: f64) {
+    let inv = 1.0 - sa
+    let da = dst[di + 3].to_f64() / 255.0
+    let out_a = sa + da * inv
+    if out_a <= 0.0 { return }
+    let r = (sr.to_f64() * sa + dst[di].to_f64() * da * inv) / out_a
+    let g = (sg.to_f64() * sa + dst[di + 1].to_f64() * da * inv) / out_a
+    let b = (sb.to_f64() * sa + dst[di + 2].to_f64() * da * inv) / out_a
+    dst[di] = std.f64.clamp(r + 0.5, 0.0, 255.0).to_u8()
+    dst[di + 1] = std.f64.clamp(g + 0.5, 0.0, 255.0).to_u8()
+    dst[di + 2] = std.f64.clamp(b + 0.5, 0.0, 255.0).to_u8()
+    dst[di + 3] = std.f64.clamp(out_a * 255.0 + 0.5, 0.0, 255.0).to_u8()
+}

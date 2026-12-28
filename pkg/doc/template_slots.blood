@@ -1,0 +1,347 @@
+/// Template Slot metadata per composition, stored under `Project.ext["zonda.template_slots"]`.
+/// Identifies which clips in a timed composition are named media places (`TemplateSlot`) that
+/// were filled from a template (and may later be replaced).
+namespace zonda.doc
+
+/// Namespaced key under `Project.ext` holding Template Slots by composition id.
+pub const TEMPLATE_SLOTS_EXT_NAMESPACE: str = "zonda.template_slots"
+
+/// Current schema version for `Project.ext["zonda.template_slots"]`.
+pub const TEMPLATE_SLOTS_EXT_SCHEMA_VERSION: u32 = 1
+
+/// Maximum number of compositions recorded in `Project.ext["zonda.template_slots"]`.
+pub const MAX_TEMPLATE_SLOTS_COMPOSITIONS: u64 = 1_024
+
+/// Maximum number of Template Slots in a single composition.
+pub const MAX_TEMPLATE_SLOTS_PER_COMPOSITION: u64 = 128
+
+/// Maximum number of clips that a single Template Slot may span (for example when a short video
+/// repeats multiple times to fill a longer place).
+pub const MAX_TEMPLATE_SLOT_CLIPS: u64 = 2_048
+
+/// Maximum UTF-8 byte length of a Template Slot display label.
+pub const MAX_TEMPLATE_SLOT_LABEL_BYTES: u64 = 256
+
+/// What kind of content a Template Slot holds. Media places only in this version; text places
+/// are deferred to a later schema/feature.
+@derive(Copy, Eq, Show)
+pub enum TemplateSlotKind {
+    Media
+}
+
+pub fn TemplateSlotKind.as_str(k: TemplateSlotKind) -> str {
+    match k { .Media => "media" }
+}
+
+pub fn parse_template_slot_kind(s: str) -> TemplateSlotKind fails { DocError } {
+    match s {
+        "media" => .Media,
+        _ => fail malformed(.Data, "unknown TemplateSlotKind variant `$s`"),
+    }
+}
+
+/// A named placeholder in a timed composition and the clip(s) on a video track that fill it.
+@derive(Eq, Show)
+pub struct TemplateSlot {
+    pub id: str
+    pub name: str
+    pub kind: TemplateSlotKind = .Media
+    pub track_id: str
+    pub clip_ids: Vec<str>
+}
+
+pub fn TemplateSlot.validate(s: TemplateSlot) fails { DocError } {
+    validate_identifier(s.id, "template_slot.id")?
+    if s.id.len() > 128 {
+        fail .InvalidField { field: "template_slot.id", reason: "slot id exceeds maximum allowed length" }
+    }
+    validate_label(s.name, "template_slot.name")?
+    if contains_control(s.name) {
+        fail .InvalidField { field: "template_slot.name", reason: "slot name cannot contain control characters" }
+    }
+    if s.name.len() > MAX_TEMPLATE_SLOT_LABEL_BYTES {
+        fail .InvalidField { field: "template_slot.name", reason: "slot name exceeds maximum allowed length" }
+    }
+    validate_identifier(s.track_id, "template_slot.track_id")?
+    if s.clip_ids.is_empty() {
+        fail .InvalidField { field: "template_slot.clip_ids", reason: "template slot must reference at least one clip" }
+    }
+    if s.clip_ids.len() > MAX_TEMPLATE_SLOT_CLIPS {
+        fail .InvalidField { field: "template_slot.clip_ids", reason: "template slot references too many clips" }
+    }
+    let seen: Set<str> = Set.new()
+    for cid in s.clip_ids {
+        validate_identifier(cid, "template_slot.clip_ids")?
+        if !seen.insert(cid.clone()) {
+            fail .InvalidField { field: "template_slot.clip_ids", reason: "duplicate clip id `$cid` in template slot" }
+        }
+    }
+}
+
+/// Payload stored under `Project.ext["zonda.template_slots"]`: ordered Template Slots by composition id.
+@derive(Eq, Show)
+pub struct TemplateSlotsExt {
+    pub schema_version: u32 = TEMPLATE_SLOTS_EXT_SCHEMA_VERSION
+    pub compositions: Map<str, Vec<TemplateSlot>> = Map.new()
+}
+
+pub fn TemplateSlotsExt.is_empty(ext: TemplateSlotsExt) -> bool {
+    ext.compositions.is_empty()
+}
+
+pub fn TemplateSlotsExt.validate(ext: TemplateSlotsExt) fails { DocError } {
+    if ext.schema_version != TEMPLATE_SLOTS_EXT_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: ext.schema_version,
+            expected: TEMPLATE_SLOTS_EXT_SCHEMA_VERSION,
+        }
+    }
+    if ext.compositions.is_empty() {
+        fail .InvalidField {
+            field: "template_slots.compositions",
+            reason: "template slots extension compositions map cannot be empty",
+        }
+    }
+    if ext.compositions.len() > MAX_TEMPLATE_SLOTS_COMPOSITIONS {
+        fail .InvalidField {
+            field: "template_slots.compositions",
+            reason: "too many compositions in template slots extension",
+        }
+    }
+    for comp_id in sorted_keys(ext.compositions) {
+        validate_identifier(comp_id, "template_slots.composition_id")?
+        let .Some(slots) = ext.compositions.get_view(comp_id) else { continue }
+        validate_composition_slots(slots.view_of())?
+    }
+}
+
+/// Validates the ordered Template Slots of a single composition (non-empty, bounded, unique ids,
+/// no clip claimed by more than one slot).
+pub fn validate_composition_slots(slots: [TemplateSlot]) fails { DocError } {
+    if slots.is_empty() {
+        fail .InvalidField {
+            field: "template_slots",
+            reason: "composition template slots list cannot be empty",
+        }
+    }
+    if slots.len > MAX_TEMPLATE_SLOTS_PER_COMPOSITION {
+        fail .InvalidField {
+            field: "template_slots",
+            reason: "too many template slots in composition",
+        }
+    }
+    let seen_slot_ids: Set<str> = Set.new()
+    let seen_clip_ids: Set<str> = Set.new()
+    for slot in slots {
+        slot.validate()?
+        if !seen_slot_ids.insert(slot.id.clone()) {
+            fail .InvalidField {
+                field: "template_slots",
+                reason: "duplicate template slot id `${slot.id}` within composition",
+            }
+        }
+        for cid in slot.clip_ids {
+            if !seen_clip_ids.insert(cid.clone()) {
+                fail .InvalidField {
+                    field: "template_slots",
+                    reason: "clip `$cid` cannot belong to more than one template slot",
+                }
+            }
+        }
+    }
+}
+
+/// Returns the ordered Template Slots for `composition_id`, or empty when none are recorded.
+pub fn TemplateSlotsExt.slots(ext: TemplateSlotsExt, composition_id: str) -> Vec<TemplateSlot> {
+    let .Some(list) = ext.compositions.get_view(composition_id) else { return [] }
+    list.to_owned()
+}
+
+/// Sets the ordered Template Slots for `composition_id`; an empty list removes the entry.
+pub fn TemplateSlotsExt.set_slots(mut ext: TemplateSlotsExt, composition_id: str, move slots: Vec<TemplateSlot>) {
+    if slots.is_empty() {
+        let _ = ext.compositions.remove(composition_id)
+    } else {
+        ext.compositions.insert(composition_id.clone(), move slots)
+    }
+}
+
+/// Removes all Template Slot records for `composition_id`. Returns `true` if any entry was removed.
+pub fn TemplateSlotsExt.forget_composition(mut ext: TemplateSlotsExt, composition_id: str) -> bool {
+    ext.compositions.remove(composition_id) is .Some(_)
+}
+
+/// Serializes `ext` to its canonical `Project.ext["zonda.template_slots"]` JSON value, or `.None`
+/// when empty so projects without template slots omit the key completely.
+pub fn TemplateSlotsExt.to_ext_value(ext: TemplateSlotsExt) -> Option<str> fails { DocError } {
+    if ext.is_empty() { return .None }
+    ext.validate()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", ext.schema_version.to_u64())
+    w.key("compositions")
+    w.begin_object()
+    for comp_id in sorted_keys(ext.compositions) {
+        let .Some(slots) = ext.compositions.get_view(comp_id) else { continue }
+        w.key(comp_id)
+        write_template_slots(slots.view_of(), mut w)
+    }
+    w.end_object()
+    w.end_object()
+    let r = JsonReader.new(w.finish())
+    let value = r.read_canonical_value()?
+    r.expect_eof()?
+    .Some(value)
+}
+
+/// Reads and strictly validates `Project.ext["zonda.template_slots"]` if present.
+pub fn read_template_slots_ext(project: Project) -> Option<TemplateSlotsExt> fails { DocError } {
+    let .Some(raw) = project.ext.lookup(TEMPLATE_SLOTS_EXT_NAMESPACE) else { return .None }
+    let r = JsonReader.new(raw)
+    let parsed = decode_template_slots_ext(mut r)?
+    r.expect_eof()?
+    parsed.validate()?
+    .Some(move parsed)
+}
+
+/// Writes `ext` into `Project.ext["zonda.template_slots"]`, or removes the key when `ext` is empty.
+pub fn write_template_slots_ext(mut project: Project, ext: TemplateSlotsExt) fails { DocError } {
+    match ext.to_ext_value()? {
+        .Some(value) => project.ext.insert(TEMPLATE_SLOTS_EXT_NAMESPACE.clone(), move value),
+        .None => { let _ = project.ext.remove(TEMPLATE_SLOTS_EXT_NAMESPACE) },
+    }
+}
+
+// ---- Strict JSON Codec ----
+
+pub fn write_template_slot(slot: TemplateSlot, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", slot.id)
+    w.field_str("name", slot.name)
+    w.field_str("kind", slot.kind.as_str())
+    w.field_str("track_id", slot.track_id)
+    w.key("clip_ids")
+    w.begin_array()
+    for cid in slot.clip_ids { w.str(cid) }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn write_template_slots(slots: [TemplateSlot], mut w: std.json.Writer) {
+    w.begin_array()
+    for slot in slots { write_template_slot(slot, mut w) }
+    w.end_array()
+}
+
+pub fn decode_template_slot(mut r: JsonReader) -> TemplateSlot fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let kind: Option<TemplateSlotKind> = .None
+    let track_id: Option<str> = .None
+    let clip_ids: Option<Vec<str>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "kind" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(parse_template_slot_kind(r.read_str()?)?)
+            },
+            "track_id" => {
+                if track_id is .Some(_) { fail malformed(.Data, "duplicate field `track_id`") }
+                track_id = .Some(r.read_str()?)
+            },
+            "clip_ids" => {
+                if clip_ids is .Some(_) { fail malformed(.Data, "duplicate field `clip_ids`") }
+                r.begin_array()?
+                let list: Vec<str> = []
+                let fc = true
+                while r.next_elem(fc)? {
+                    fc = false
+                    if list.len() >= MAX_TEMPLATE_SLOT_CLIPS {
+                        fail .InvalidField { field: "template_slot.clip_ids", reason: "template slot references too many clips" }
+                    }
+                    list.push(r.read_str()?)
+                }
+                clip_ids = .Some(move list)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(kindv) = kind else { fail malformed(.Data, "missing field `kind`") }
+    let .Some(tidv) = track_id else { fail malformed(.Data, "missing field `track_id`") }
+    let .Some(cidsv) = clip_ids else { fail malformed(.Data, "missing field `clip_ids`") }
+    let slot = TemplateSlot { id: move idv, name: move namev, kind: kindv, track_id: move tidv, clip_ids: move cidsv }
+    slot.validate()?
+    slot
+}
+
+pub fn decode_template_slots(mut r: JsonReader, max_slots: u64 = MAX_TEMPLATE_SLOTS_PER_COMPOSITION) -> Vec<TemplateSlot> fails { DocError } {
+    r.begin_array()?
+    let out: Vec<TemplateSlot> = []
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        if out.len() >= max_slots {
+            fail .InvalidField { field: "template_slots", reason: "too many template slots in composition" }
+        }
+        out.push(decode_template_slot(mut r)?)
+    }
+    validate_composition_slots(out.view_of())?
+    out
+}
+
+priv fn decode_template_slots_ext(mut r: JsonReader) -> TemplateSlotsExt fails { DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let compositions: Option<Map<str, Vec<TemplateSlot>>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(doc_json_read_u32(mut r)?)
+            },
+            "compositions" => {
+                if compositions is .Some(_) { fail malformed(.Data, "duplicate field `compositions`") }
+                compositions = .Some(decode_template_slots_compositions(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
+    let .Some(comps) = compositions else { fail malformed(.Data, "missing field `compositions`") }
+    TemplateSlotsExt { schema_version: sv, compositions: move comps }
+}
+
+priv fn decode_template_slots_compositions(mut r: JsonReader) -> Map<str, Vec<TemplateSlot>> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, Vec<TemplateSlot>> = Map.new()
+    let count = 0u64
+    let first = true
+    while r.next_key(first)? is .Some(comp_id) {
+        first = false
+        if out.contains(comp_id) { fail malformed(.Data, "duplicate field `$comp_id`") }
+        count += 1
+        if count > MAX_TEMPLATE_SLOTS_COMPOSITIONS {
+            fail .InvalidField { field: "template_slots.compositions", reason: "too many compositions in template slots extension" }
+        }
+        out.insert(comp_id, decode_template_slots(mut r)?)
+    }
+    if out.is_empty() {
+        fail .InvalidField { field: "template_slots.compositions", reason: "template slots extension compositions map cannot be empty" }
+    }
+    out
+}

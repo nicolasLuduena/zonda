@@ -1,0 +1,295 @@
+/// "Add your clips" dialog for applying a Library template: displays template summary, song
+/// title/artist with a safe "Listen" link, one primary "Choose videos and photos" button, and
+/// non-blocking progress + Cancel while `zondad` creates the new beat-cut reel.
+namespace zonda_ui.panels.media
+
+pub const TAG_TEMPLATE_PICK: str = "media-template-pick"
+pub const TAG_TEMPLATE_LISTEN_PREFIX: str = "media-template-listen "
+
+/// Active state of the "Add your clips" dialog for a selected Library template.
+pub struct TemplatePrompt {
+    pub item: zonda.doc.LibraryItem
+    /// Tag of the in-flight `POST /v1/library/template/apply` request, if currently applying.
+    pub applying_tag: Option<str> = .None
+    /// Plain-sentence error message from a failed apply attempt (project remains unchanged).
+    pub error: Option<str> = .None
+}
+
+/// Decoded payload of `POST /v1/library/template/apply`.
+@derive(Eq, Show)
+pub struct TemplateApplyReply {
+    pub project_dir: str
+    pub item_id: str
+    pub deliverable_id: str
+    pub composition_id: str
+    pub revision: u64
+}
+
+/// Builds the strict JSON request payload for `POST /v1/library/template/apply`.
+pub fn build_template_apply_body(
+    project_dir: str,
+    item_id: str,
+    file_paths: [str],
+    tx_label: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("item_id", item_id)
+    w.key("file_paths")
+    w.begin_array()
+    for p in file_paths { w.str(p) }
+    w.end_array()
+    w.field_str("tx_label", tx_label)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_template_apply_reply(body: str) -> TemplateApplyReply fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(body)
+    r.begin_object()?
+    let project_dir = ""
+    let item_id = ""
+    let deliverable_id = ""
+    let composition_id = ""
+    let revision: u64 = 0
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "project_dir" => project_dir = r.read_str()?
+            "item_id" => item_id = r.read_str()?
+            "deliverable_id" => deliverable_id = r.read_str()?
+            "composition_id" => composition_id = r.read_str()?
+            "revision" => revision = r.read_u64()?
+            _ => { let _ = r.read_raw_value()? }
+        }
+    }
+    r.expect_eof()?
+    TemplateApplyReply { project_dir, item_id, deliverable_id, composition_id, revision }
+}
+
+/// Opens the "Add your clips" dialog for template `item_id`.
+fn open_template_prompt(mut s: State, item_id: str) {
+    let _ = s.dismiss_hover()
+    s.menu = .None
+    s.library.about = .None
+    let .Some(entry) = s.find_library_entry(item_id) else { return }
+    if !(entry.item.kind is .Template) { return }
+    s.library.template_prompt = .Some(TemplatePrompt { item: entry.item })
+}
+
+/// Starts a non-blocking `POST /v1/library/template/apply` request on the background bridge thread
+/// with the user's picked video/photo files (never blocking the UI thread, even for 10× 4K files).
+fn start_template_apply(mut s: State, paths: Vec<str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if paths.is_empty() { return }
+    let .Some(m) = desk.mirror else { return }
+    let .Some(prompt) = s.library.template_prompt.clone() else { return }
+    if prompt.applying_tag is .Some(_) { return }
+
+    let tx_label = desk.say_about("media-template-tx-apply", "name", prompt.item.title)
+    let body = build_template_apply_body(m.project_dir, prompt.item.id, paths.view_of(), tx_label)
+    dismiss_turn_compare_if_active(desk, mut out)
+    out.ask(.Say(""))
+    s.model.error = .None
+    s.model.notice = .None
+    let tag = next_tag(mut s, "media-template-apply")
+    s.in_flight.insert(tag.clone(), .TemplateApply {
+        project_dir: m.project_dir.clone(),
+        item_id: prompt.item.id.clone(),
+        title: prompt.item.title.clone(),
+    })
+    s.requests_in_flight = zonda.client.saturating_add_u64(s.requests_in_flight, 1)
+    s.sync_media_busy()
+    prompt.applying_tag = .Some(tag.clone())
+    prompt.error = .None
+    s.library.template_prompt = .Some(move prompt)
+    out.call_project_edit(desk, tag, "/v1/library/template/apply", .Some(body))
+}
+
+/// Cancels any in-flight template apply request and closes the "Add your clips" dialog, leaving
+/// the project unchanged.
+fn cancel_template_prompt(mut s: State, mut out: zonda_ui.Out) {
+    if s.library.template_prompt is .Some(prompt) {
+        if prompt.applying_tag is .Some(tag) {
+            out.ask(.CancelCall { tag: tag.clone() })
+            if s.in_flight.remove(tag) is .Some(_) {
+                s.requests_in_flight = s.requests_in_flight.saturating_sub(1)
+                s.sync_media_busy()
+            }
+        }
+    }
+    s.library.template_prompt = .None
+}
+
+/// Handles template-apply messages on `panels.media.State`. Returns `true` when handled.
+fn on_template_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
+    match msg {
+        .OpenTemplate(id) => { open_template_prompt(mut s, id); true }
+        .PickTemplateClips => {
+            if s.library.template_prompt is .Some(prompt) && prompt.applying_tag is .None {
+                out.ask(.PickFiles {
+                    tag: TAG_TEMPLATE_PICK,
+                    title: desk.say("media-template-title"),
+                    extensions: ["mp4", "mov", "m4v", "mkv", "webm", "avi", "jpg", "jpeg", "png", "webp"],
+                    many: true,
+                })
+            }
+            true
+        }
+        .OpenTemplateSongPage(url) => {
+            if zonda.doc.is_plain_page(url) {
+                out.ask(.OpenPage { tag: "$TAG_TEMPLATE_LISTEN_PREFIX$url", url: url.clone() })
+            }
+            true
+        }
+        .CancelTemplateApply | .CloseTemplate => { cancel_template_prompt(mut s, mut out); true }
+        _ => false,
+    }
+}
+
+/// Handles a `POST /v1/library/template/apply` daemon response.
+fn handle_template_apply_answer(
+    mut s: State,
+    tag: str,
+    project_dir: str,
+    title: str,
+    result: Result<str, str>,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    // Drop stale answers from another project before mutating any active template prompt.
+    if !desk.is_open(project_dir) { return }
+    let matches_prompt = s.library.template_prompt is .Some(p) && p.applying_tag == .Some(tag.clone())
+    match result {
+        .Ok(body) => {
+            let decoded = try decode_template_apply_reply(body)
+            match move decoded {
+                .Ok(reply) => {
+                    if !desk.is_open(reply.project_dir) { return }
+                    if matches_prompt { s.library.template_prompt = .None }
+                    dismiss_turn_compare_if_active(desk, mut out)
+                    out.ask(.Say(""))
+                    s.model.error = .None
+                    s.model.notice = .Some(desk.say_about("media-template-applied-notice", "name", title))
+                    sync_headless_mirror_if_needed(desk, mut out, reply.project_dir, reply.revision, .None)
+                    out.ask(.SelectDeliverable(.Some(reply.deliverable_id.clone())))
+                    out.ask(.SelectComposition { id: .Some(reply.composition_id.clone()), page_id: .None })
+                }
+                .Err(_) => {
+                    if matches_prompt { set_template_prompt_error(mut s, desk.say("media-library-err-unavailable")) }
+                }
+            }
+        }
+        .Err(reason) => {
+            let msg = desk.say_about("media-template-err-apply", "reason", reason)
+            out.ask(.Say(msg.clone()))
+            if matches_prompt {
+                set_template_prompt_error(mut s, msg)
+            } else if s.library.template_prompt is .None {
+                s.model.notice = .None
+                s.model.error = .Some(move msg)
+            }
+        }
+    }
+}
+
+/// Clears the in-flight tag when a template apply request is refused by the shell.
+fn clear_template_applying(mut s: State, tag: str) {
+    if s.library.template_prompt is .Some(held) && held.applying_tag == .Some(tag.clone()) {
+        let p = held.clone()
+        p.applying_tag = .None
+        s.library.template_prompt = .Some(move p)
+    }
+}
+
+priv fn set_template_prompt_error(mut s: State, msg: str) {
+    if s.library.template_prompt is .Some(held) {
+        let p = held.clone()
+        p.applying_tag = .None
+        p.error = .Some(msg.clone())
+        s.library.template_prompt = .Some(move p)
+    }
+}
+
+/// Renders the centered "Add your clips" dialog over the window.
+pub fn view_template_dialog(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(prompt) = s.library.template_prompt else { return }
+    let t = desk.theme
+    let item = prompt.item
+    let applying = prompt.applying_tag is .Some(_)
+    let spec = kit.DialogSpec { width: 420.0, dismiss_on_scrim: !applying, dismiss_on_escape: false }
+    let room = spec.width - 2.0 * kit.SPACE_MD
+    kit.dialog(mut v, "media-template-dialog", true, desk.say("media-template-title"), spec, t, Msg.CloseTemplate) { mut v =>
+        v.col("media-template-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }) { mut v =>
+            probe.name(mut v, "media-template-body")
+
+            // Template header: thumbnail + title + duration/places summary.
+            v.row("template-summary", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
+                library_picture(mut v, desk, item, true, 72.0, 96.0)
+                v.col("template-info", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+                    v.text_box("media-template-name", item.title, .Fill, .Hug, v.style(ui.Style { font: kit.font_ui_medium(), color: .Some(t.text_primary) }))
+                    probe.name(mut v, "media-template-name")
+                    let details: Vec<str> = []
+                    if item.slot_count is .Some(sc) {
+                        details.push(count_words(desk, "media-template-places", sc.to_u64()))
+                    }
+                    if item.duration is .Some(d) {
+                        details.push(zonda_ui.panels.player.format_length(d))
+                    }
+                    if !details.is_empty() {
+                        v.text_box("media-template-meta", std.text.join(details, " · "), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+                        probe.name(mut v, "media-template-meta")
+                    }
+                    v.text_box("media-template-subtitle", desk.say("media-template-subtitle"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                }
+            }
+
+            // Song card with safe "Listen" link when the template has a song record.
+            if item.song is .Some(song) && !song.is_empty() {
+                let song_name = (zonda.doc.SongToAdd { title: song.title.clone(), artist: song.artist.clone() }).name()
+                let has_page = !song.page.is_empty() && zonda.doc.is_plain_page(song.page)
+                if !song_name.is_empty() || has_page {
+                    let card_style = v.style(ui.Style {
+                        bg: .Some(t.bg_surface_raised),
+                        radius: kit.RADIUS_CONTROL,
+                        pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS),
+                    })
+                    v.row("media-template-song-card", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM, style: card_style }) { mut v =>
+                        probe.name(mut v, "media-template-song-card")
+                        v.col("song-text", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+                            if !song_name.is_empty() {
+                                v.text_box("media-template-song-name", song_name, .Fill, .Hug, v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.text_primary) }))
+                                probe.name(mut v, "media-template-song-name")
+                            }
+                            if song.start is .Some(at) {
+                                v.text_box("media-template-song-start", desk.say_about("export-song-start", "time", zonda.doc.song_time(at)), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+                            }
+                        }
+                        if has_page {
+                            kit.button(mut v, "btn-template-listen", desk.say("media-template-listen"), zonda_ui.QUIET, t, Msg.OpenTemplateSongPage(song.page.clone()))
+                        }
+                    }
+                }
+            }
+
+            if prompt.error is .Some(err) {
+                zonda_ui.banner(mut v, "media-template-error", .Error, err, room, desk, text_msg)
+            }
+
+            // Primary action: one button ("Choose videos and photos") or non-blocking progress + Cancel.
+            v.row("media-template-actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
+                if applying {
+                    v.text_box("media-template-working", desk.say("media-template-applying"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                    probe.name(mut v, "media-template-working")
+                    kit.button(mut v, "btn-template-cancel", desk.say("media-template-cancel"), kit.ButtonSpec { kind: .Secondary }, t, Msg.CancelTemplateApply)
+                } else {
+                    v.col("pick-wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        kit.button(mut v, "btn-template-pick", desk.say("media-template-pick"), kit.ButtonSpec { kind: .Primary, fill: true }, t, Msg.PickTemplateClips)
+                    }
+                    kit.button(mut v, "btn-template-close", desk.say("media-template-close"), kit.ButtonSpec { kind: .Quiet }, t, Msg.CloseTemplate)
+                }
+            }
+        }
+    }
+}
