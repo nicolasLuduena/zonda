@@ -1,0 +1,224 @@
+/// Every message that the window asks for by its key is in both languages. `Desk.say` answers with the key itself when
+/// there is none, so a misspelled or missing one would be shown to people. Reads the code of this package.
+namespace zonda_ui
+
+/// What takes the key of a message first.
+priv const ASKERS: [str; 4] = ["say(", "say_with(", "say_about(", "format_key("]
+
+/// Text in quotes in the first argument of the call whose arguments begin at `from`.
+priv fn quoted_in_argument(code: str, from: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let depth: u64 = 0
+    let at = from
+    while at < code.len() {
+        let c = code.byte(at)
+        if c == '"' {
+            let end = end_of_quote(code, at)
+            // What is asked for inside a call, as in `say(text_key("ai-name", ai))`, isn't the key itself.
+            if !is_inside_call(code, from, at) { found.push("${code[at + 1..end]}") }
+            at = end + 1
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' { if depth == 0 { break }; depth -= 1 }
+        if c == ',' && depth == 0 { break }
+        at += 1
+    }
+    found
+}
+
+/// Where the quote closes that opens at `at`. What stands in `${..}` may have quotes of its own.
+priv fn end_of_quote(code: str, at: u64) -> u64 {
+    let i = at + 1
+    let holes: u64 = 0
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '$' && i + 1 < code.len() && code.byte(i + 1) == '{' { holes += 1; i += 2; continue }
+        if holes > 0 && c == '}' { holes -= 1 }
+        if holes == 0 && c == '"' { return i }
+        i += 1
+    }
+    code.len()
+}
+
+/// Whether a parenthesis that follows a name is open between `from` and `at`.
+priv fn is_inside_call(code: str, from: u64, at: u64) -> bool {
+    let open: Vec<bool> = []
+    let i = from
+    while i < at {
+        let c = code.byte(i)
+        if c == '"' { i = end_of_quote(code, i) + 1; continue }
+        if c == '(' { open.push(i > from && is_name(code.byte(i - 1))) }
+        if c == ')' && !open.is_empty() { let _ = open.try_remove(open.len() - 1) }
+        i += 1
+    }
+    open.any { is_call => is_call }
+}
+
+priv fn is_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// The code without the lines that are only a comment.
+priv fn without_comments(text: str) -> str {
+    let kept: Vec<str> = []
+    for one in text.lines() { if !one.trim().starts_with("//") { kept.push(one.clone()) } }
+    std.text.join(kept, "\n")
+}
+
+/// The keys that `code` asks for, as they are written there.
+priv fn keys_asked(code: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for asker in ASKERS {
+        let from: u64 = 0
+        loop {
+            let hit = try code.find_from(asker, from)
+            let .Ok(at) = hit else { break }
+            from = at + asker.len()
+            // Not the end of another name.
+            if at > 0 && is_name(code.byte(at - 1)) { continue }
+            for one in quoted_in_argument(code, from) { keys.push(one.clone()) }
+        }
+    }
+    keys
+}
+
+/// The functions that are called for a key, as `label_key` in `say(tab.label_key())`.
+priv fn key_makers(code: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for asker in ASKERS {
+        let from: u64 = 0
+        loop {
+            let hit = try code.find_from(asker, from)
+            let .Ok(at) = hit else { break }
+            from = at + asker.len()
+            let i = from
+            while i < code.len() && (is_name(code.byte(i)) || code.byte(i) == '.') { i += 1 }
+            if i == code.len() || code.byte(i) != '(' { continue }
+            let called = "${code[from..i]}"
+            let parts = called.split(".")
+            let name = "${parts[parts.len() - 1]}"
+            if name.ends_with("key") && !names.contains(name) { names.push(move name) }
+        }
+    }
+    names
+}
+
+/// The keys in the body of every function of these names.
+priv fn keys_made(code: str, makers: Vec<str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for name in makers {
+        let from: u64 = 0
+        loop {
+            let hit = try code.find_from("$name(", from)
+            let .Ok(at) = hit else { break }
+            from = at + name.len()
+            // Only where it is declared, alone or of a type.
+            let start = at
+            while start > 0 && (is_name(code.byte(start - 1)) || code.byte(start - 1) == '.') { start -= 1 }
+            if start != at && code.byte(at - 1) != '.' || start < 3 || code[start - 3..start] != "fn " { continue }
+            let open = try code.find_from("{", at)
+            let .Ok(i) = open else { continue }
+            let depth: u64 = 0
+            while i < code.len() {
+                let c = code.byte(i)
+                if c == '"' {
+                    let end = end_of_quote(code, i)
+                    let one = "${code[i + 1..end]}"
+                    if one.contains("-") && !one.contains(" ") { keys.push(one) }
+                    i = end + 1
+                    continue
+                }
+                if c == '{' { depth += 1 }
+                if c == '}' { depth -= 1; if depth == 0 { break } }
+                i += 1
+            }
+        }
+    }
+    keys
+}
+
+/// Whether `key`, which may have places to fill in, can be one of `ids`. `what-$x` needs one that begins so.
+priv fn is_there(key: str, ids: Vec<str>) -> bool {
+    let .Ok(cut) = try key.find("$") else { return ids.contains(key) }
+    let begin = "${key[..cut]}"
+    let end = after_last_hole(key)
+    ids.any { id => id.len() > begin.len() + end.len() && id.starts_with(begin) && id.ends_with(end) }
+}
+
+/// What stands after the last `$name` or `${..}`.
+priv fn after_last_hole(key: str) -> str {
+    let i: u64 = 0
+    let after: u64 = 0
+    while i < key.len() {
+        if key.byte(i) != '$' { i += 1; continue }
+        i += 1
+        if i < key.len() && key.byte(i) == '{' {
+            while i < key.len() && key.byte(i) != '}' { i += 1 }
+            i += 1
+        } else { while i < key.len() && is_name(key.byte(i)) { i += 1 } }
+        after = i
+    }
+    "${key[std.num.min(after, key.len())..]}"
+}
+
+priv fn ids_of(texts: [str]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for text in texts {
+        for one in text.lines() {
+            if one == "" || one.starts_with(" ") || one.starts_with("#") { continue }
+            let cut = try one.find(" =")
+            if cut is .Ok(at) { ids.push("${one[..at]}") }
+        }
+    }
+    ids
+}
+
+priv fn code_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    for one in std.sys.Fs.list(dir)? {
+        let at = std.path.join(dir, one.name)
+        if one.kind is .Dir { for more in code_files(at)? { files.push(more.clone()) } }
+        else if one.name.ends_with(".blood") && !one.name.ends_with("_tests.blood") { files.push(at) }
+    }
+    files
+}
+
+test "the keys that code asks for are found, also in a choice and with a place to fill in" {
+    let code = "desk.say(\"a-b\"); d.say_about(if x { \"c\" } else { \"d\" }, \"name\", \"no\"); say_with(\"e-$${f(\"no\")}-g\", args); essay(\"no\"); say(text_key(\"no\", y)); say((\"h\"))"
+    let found = keys_asked(code)
+    found.sort()
+    assert found == ["a-b", "c", "d", "e-$${f(\"no\")}-g", "h"]
+    assert is_there("e-$$x-g", ["e-1-g"]) && !is_there("e-$$x-g", ["e-1", "e--g"]) && !is_there("a", ["a-b"])
+}
+
+test "the functions that a key comes from are found, and what they answer" {
+    let code = "say(tab.label_key()); say(kind_key(x)); fn Tab.label_key(t: Tab) -> str { match t { .A => \"tab-a\", .B => \"tab-b\" } }\nfn kind_key(k: K) -> str { \"kind-$$k\" }\nfn element_key(k: K) -> str { \"no-key\" }"
+    let makers = key_makers(code)
+    makers.sort()
+    assert makers == ["kind_key", "label_key"]
+    assert keys_made(code, makers) == ["kind-$$k", "tab-a", "tab-b"]
+}
+
+test "every message that the window asks for is in English and in Spanish" {
+    provide { std.sys.SystemFs } {
+        let up = if std.sys.Fs.exists("apps/zonda_ui")? { "" } else { "../" }
+        let (en, es) = (ids_of([zonda.i18n.EN_FTL, EXTRA_EN_FTL]), ids_of([zonda.i18n.ES_FTL, EXTRA_ES_FTL]))
+        // By name and text. The names of the tabs and the splitters come from `pkg/layout`.
+        let files: Vec<(str, str)> = []
+        for dir in ["${up}apps/zonda_ui", "${up}pkg/layout"] { for at in code_files(dir)? { files.push((at.clone(), without_comments(std.sys.Fs.read_text(at)?))) } }
+        let makers: Vec<str> = []
+        for (_, code) in files { for name in key_makers(code) { if !makers.contains(name) { makers.push(name.clone()) } } }
+        let (asked, made, missing) = (0u64, 0u64, Vec.new<str>())
+        for (file, code) in files {
+            let direct = keys_asked(code)
+            let through = keys_made(code, makers)
+            asked += direct.len()
+            made += through.len()
+            for key in direct { if key != "" && !(is_there(key, en) && is_there(key, es)) { missing.push("$key in $file") } }
+            for key in through { if !(is_there(key, en) && is_there(key, es)) { missing.push("$key in $file") } }
+        }
+        assert missing == []
+        // It would find nothing wrong if it found nothing.
+        assert asked > 1000 && made > 100
+    }
+}

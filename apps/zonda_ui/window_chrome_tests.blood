@@ -1,0 +1,145 @@
+/// What belongs to the window as a whole: shortcuts next to text fields, a key that isn't saved yet while the drawer
+/// changes, the notice above what scrolls, the chip of the jobs, and the names of the tabs.
+namespace zonda_ui
+
+priv const PLAIN_PASTE: str = "[{\"type\": \"key\", \"name\": \"v\", \"ctrl\": true, \"shift\": true}]"
+
+priv fn chord(mut s: probe.Stage<Shell, Msg>, letter: str, shift: bool) fails { probe.Refused } {
+    s.play("[{\"type\": \"key\", \"name\": \"$letter\", \"ctrl\": true, \"shift\": $shift}]")?
+}
+
+test "Ctrl+Shift+V pastes into the text field that has the keyboard, and opens the videos without one" {
+    let s = window_with_project()?
+    s.play(PLAIN_PASTE)?
+    assert s.app.desk.overlay == .Some(.VideoGen)
+
+    // The message box, whose clipboard is read by the window.
+    let s = window_with_project()?
+    s.play("[{\"key\": \"chat-composer-input\"}]")?
+    s.app.errands.clear()
+    s.play(PLAIN_PASTE)?
+    assert s.app.desk.overlay is .None
+    assert s.app.errands.any { e => e.ask is .ReadClipboard { .. } }
+
+    // The fields of one line. In its own drawer the shortcut would have closed it.
+    for (letter, shift, overlay, field) in [
+        ("g", true, Overlay.ImageGen, "image-gen-prompt-input"), ("v", true, .VideoGen, "video-gen-prompt-input"),
+        ("k", true, .Settings(.Advanced), "providers-secret-name-input"), ("k", false, .Palette, "command-palette-input")
+    ] {
+        let s = window_with_project()?
+        chord(mut s, letter, shift)?
+        assert s.app.desk.overlay == .Some(overlay)
+        if overlay == .ImageGen {
+            // Without a tool there is nothing to write to.
+            s.app.panels.generate.image_gen.set_tools([zonda_ui.panels.generate.MediaToolSummary { id: "t", name: "Tool", kind: "image_gen", backend_kind: "subprocess" }])
+            redraw(mut s)
+        }
+        s.play("[{\"key\": \"$field\"}]")?
+        s.scene.clipboard = "Pasted"
+        s.play(PLAIN_PASTE)?
+        assert s.app.desk.overlay == .Some(overlay)
+        assert s.get(field)?.text == .Some("Pasted")
+    }
+}
+
+priv fn type_key(mut s: probe.Stage<Shell, Msg>) fails { probe.Refused } {
+    chord(mut s, "k", true)?
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"sk-unsaved\", \"every\": 0.01}]")?
+}
+
+priv fn unsaved_key(s: probe.Stage<Shell, Msg>) -> str { s.app.panels.providers.drawer.value_input.as_str() }
+
+test "a key that isn't saved yet is there again after another drawer, and gone once the settings are closed" {
+    for (letter, shift, overlay) in [("e", false, Overlay.Export), ("p", true, .Palette), ("g", true, .ImageGen), ("h", true, .TimeTravel)] {
+        // With the keyboard in the field, and beside it.
+        for beside in [false, true] {
+            let s = window_with_project()?
+            type_key(mut s)?
+            if beside { s.play("[{\"key\": \"providers-secret-name-input\"}]")? }
+            chord(mut s, letter, shift)?
+            assert s.app.desk.overlay == .Some(overlay)
+            s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+            assert s.app.desk.overlay is .None
+            chord(mut s, "k", true)?
+            assert s.app.desk.overlay == .Some(.Settings(.Advanced)) && unsaved_key(s) == "sk-unsaved"
+            assert !s.tree().json().contains("sk-unsaved")
+        }
+    }
+    // The shortcut of the videos types into the field, but their drawer opens from elsewhere too.
+    let s = window_with_project()?
+    type_key(mut s)?
+    s.app.show(.VideoGen)
+    s.app.show(.Settings(.Advanced))
+    assert unsaved_key(s) == "sk-unsaved"
+    // Another section of the settings is no reason to forget it. Closing them there is.
+    s.app.show(.Settings(.Look))
+    assert unsaved_key(s) == "sk-unsaved"
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None && unsaved_key(s) == ""
+}
+
+test "the notice stays above what scrolls in the right pane, in every tab" {
+    let s = window_with_project()?
+    let long = std.text.join(["A line of the copy that takes some room." for _ in 0u64..80u64], "\n\n")
+    for tab in [zonda.layout.ChatPaneTab.Chat, .CopyDoc, .Inspector] {
+        s.app.on(.Tab(tab), mut ui.Cmds.new<Msg>())
+        s.app.desk.notice = .Some(Notice { text: "Disk full" })
+        s.scene.invalidate()
+        s.pass(0.1)
+        let at = s.get("shell-error-banner")?.rect
+        let (tabs, room) = (s.get("chat-pane-tabs")?.rect, s.get("slot-chat-content")?.rect)
+        assert at[1] >= tabs[1] + tabs[3] && at[1] + at[3] <= room[1]
+        s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": -900}]")?
+        assert s.get("shell-error-banner")?.rect == at && s.tree().warnings == []
+    }
+    // One that says a lot doesn't take the pane away.
+    s.app.desk.notice = .Some(Notice { text: long })
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get("slot-chat-content")?.rect[3] > 200.0
+    s.app.desk.notice = .Some(Notice { text: "Disk full" })
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"key\": \"shell-error-banner-dismiss\"}]")?
+    assert s.app.desk.notice is .None && s.tree().find("shell-error-banner") is .None
+}
+
+test "the chip of the jobs follows every event of a job, with nothing else changing" {
+    let s = window_with_project()?
+    let steps: [(str, str, Option<str>); 5] = [
+        ("a", "\"queued\"", .Some("Media Jobs (1)")), ("a", "\"running\",\"progress\":0.5", .Some("Media Jobs (1)"))
+        ("b", "\"queued\"", .Some("Media Jobs (2)")), ("a", "\"cancelled\"", .Some("Media Jobs (1)")), ("b", "\"cancelled\"", .None)
+    ]
+    let n: u64 = 0
+    for (job, state, chip) in steps {
+        n += 1
+        s.app.take_in(.Live(.MediaJobEvent { project_dir: DIR, sequence: n, job_json: "{\"job_id\":\"$job\",\"project_dir\":\"$DIR\",\"tool_id\":\"t\",\"tool_kind\":\"image_gen\",\"backend_kind\":\"http_async\",\"state\":{\"state\":$state},\"created_at\":\"2026-12-20T00:00:00Z\",\"updated_at\":\"2026-12-20T00:00:0${n}Z\"}" }))
+        redraw(mut s)
+        let now: Option<str> = if s.tree().find("media-job-status-chip") is .Some(e) { e.label } else { .None }
+        assert now == chip
+    }
+}
+
+test "the names of the tabs fit in the narrowest right pane, in both languages and with a mark" {
+    for locale in ["en", "es"] {
+        let s = window_with_project()?
+        s.app.set_locale(locale)
+        // The reel has a transcript, so all four tabs are there.
+        s.app.do_ask(.CopyDocs, .SelectDeliverable(.Some("b-reel")))
+        s.app.desk.layout.set_right_width(zonda.layout.MIN_RIGHT_WIDTH)
+        s.app.on(.Tab(.Inspector), mut ui.Cmds.new<Msg>())
+        redraw(mut s)
+        let t = s.tree()
+        let bar = s.get("chat-pane-tabs")?.rect
+        assert near_width(bar[2]) && t.warnings == []
+        let end = bar[0]
+        for one in zonda.layout.ALL_CHAT_PANE_TABS {
+            let tab = s.get(one.element_key())?
+            assert tab.label == .Some(s.app.desk.say(one.label_key()))
+            assert tab.rect[0] >= end && tab.rect[0] + tab.rect[2] <= bar[0] + bar[2]
+            end = tab.rect[0] + tab.rect[2]
+        }
+    }
+}
+
+priv fn near_width(w: f64) -> bool { (w - zonda.layout.MIN_RIGHT_WIDTH.to_f64()).abs() < 1.0 }
