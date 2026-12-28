@@ -571,6 +571,7 @@ media-relink-tooltip = Look in a folder or file for the missing media
 media-consolidate-button = Copy into project
 media-consolidate-tooltip = Copy linked files into the project
 media-import-success-notice = Imported { $name }
+media-import-undrawn-notice = Imported { $name }, but these parts of it are not drawn: { $parts }
 media-relink-success-notice = { $count ->
     [one] Relinked 1 media asset
    *[other] Relinked { $count } media assets
