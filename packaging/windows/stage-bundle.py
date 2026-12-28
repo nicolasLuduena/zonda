@@ -355,137 +355,6 @@ def find_iscc() -> str:
     raise AssertionError("unreachable")
 
 
-def _vc_redist_version_key(path: Path) -> tuple[int, tuple[int, ...], str]:
-    """Sort key preferring highest numeric MSVC redist version dir, then v143/v142."""
-    parent = path.parent.name.lower()
-    if re.fullmatch(r"\d+(?:\.\d+)+", parent):
-        return (2, tuple(int(tok) for tok in parent.split(".")), str(path))
-    m = re.fullmatch(r"v(\d+)", parent)
-    if m:
-        return (1, (int(m.group(1)),), str(path))
-    return (0, (), str(path))
-
-
-def _validate_vc_redist_file(path: Path) -> Path:
-    if not path.is_file():
-        die(f"vc_redist.x64.exe not found: {path}")
-    if path.is_symlink():
-        die(f"refusing symlinked vc_redist.x64.exe: {path}")
-    size = path.stat().st_size
-    if size < 2:
-        die(f"vc_redist.x64.exe is empty or truncated: {path}")
-    with path.open("rb") as f:
-        magic = f.read(2)
-    if magic != b"MZ":
-        die(f"vc_redist.x64.exe is not a valid Windows PE executable (missing MZ header): {path}")
-    return path
-
-
-def find_vc_redist_x64(explicit: Path | None = None) -> Path:
-    """Locate Microsoft's official x64 Visual C++ Redistributable installer (vc_redist.x64.exe)."""
-    if explicit is not None:
-        return _validate_vc_redist_file(explicit)
-
-    env_override = os.environ.get("ZONDA_VC_REDIST_X64")
-    if env_override:
-        return _validate_vc_redist_file(Path(env_override))
-
-    candidates: list[Path] = []
-
-    vc_redist_dir = os.environ.get("VCToolsRedistDir")
-    if vc_redist_dir:
-        base = Path(vc_redist_dir)
-        candidates.extend([base / "vc_redist.x64.exe", base.parent / "vc_redist.x64.exe"])
-
-    vs_roots: list[Path] = []
-    pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
-    vswhere = pf86 / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-    if vswhere.is_file():
-        try:
-            res = subprocess.run(
-                [
-                    str(vswhere),
-                    "-latest",
-                    "-products",
-                    "*",
-                    "-property",
-                    "installationPath",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    p = line.strip()
-                    if p:
-                        vs_roots.append(Path(p))
-        except OSError:
-            pass
-
-    pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-    for prog_dir in (pf, pf86):
-        for year in ("2026", "2025", "2022", "2019"):
-            for edition in ("Enterprise", "Professional", "Community", "BuildTools"):
-                vs_roots.append(prog_dir / "Microsoft Visual Studio" / year / edition)
-
-    seen_roots: set[Path] = set()
-    for root in vs_roots:
-        if root in seen_roots or not root.is_dir():
-            continue
-        seen_roots.add(root)
-        msvc_redist = root / "VC" / "Redist" / "MSVC"
-        if not msvc_redist.is_dir():
-            continue
-        for cand in msvc_redist.glob("*/vc_redist.x64.exe"):
-            if cand.is_file() and not cand.is_symlink():
-                candidates.append(cand)
-        direct = msvc_redist / "vc_redist.x64.exe"
-        if direct.is_file() and not direct.is_symlink():
-            candidates.append(direct)
-
-    valid = [c for c in candidates if c.is_file() and not c.is_symlink()]
-    if valid:
-        valid.sort(key=_vc_redist_version_key, reverse=True)
-        return _validate_vc_redist_file(valid[0])
-
-    die(
-        "Microsoft vc_redist.x64.exe not found under Visual Studio VC\\Redist\\MSVC "
-        "(pass --vc-redist <path> or set ZONDA_VC_REDIST_X64)"
-    )
-    raise AssertionError("unreachable")
-
-
-def verify_microsoft_authenticode(target: Path, label: str) -> None:
-    """Verify on Windows that `target` carries a valid Microsoft Corporation Authenticode signature."""
-    if os.name != "nt":
-        return
-    pwsh = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
-    script = (
-        "$ErrorActionPreference = 'Stop'; "
-        "$sig = Get-AuthenticodeSignature -LiteralPath $env:ZONDA_VERIFY_TARGET; "
-        "$subj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }; "
-        "Write-Output \"status=$($sig.Status) subject=$subj\"; "
-        "if ($sig.Status -ne 'Valid') { exit 2 }; "
-        "if ($subj -notmatch '(^|,\\s*)CN=Microsoft Corporation(,|$)') { exit 3 }"
-    )
-    env = os.environ.copy()
-    env["ZONDA_VERIFY_TARGET"] = str(target.resolve())
-    res = subprocess.run(
-        [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if res.returncode != 0:
-        die(
-            f"Microsoft Authenticode verification failed for {label} ({target}) "
-            f"(exit {res.returncode}): stdout={res.stdout.strip()!r} stderr={res.stderr.strip()!r}"
-        )
-    print(f"Verified Microsoft Authenticode signature on {label}: {res.stdout.strip()}")
-
-
 def sign_and_verify_file(
     signtool: str,
     target: Path,
@@ -791,7 +660,7 @@ def _smoke_check_live_daemon(bin_dir: Path, minimal_env: dict[str, str]) -> None
 def smoke_check(stage_dir: Path, expected_version: str | None) -> None:
     bin_dir = stage_dir / "bin"
     # Minimal PATH containing only Windows system dirs so all bundled DLLs must resolve from bin/.
-    minimal_env = _load_verify_delayload_module().build_system32_only_env()
+    minimal_env = _load_sibling_module("verify-delayload.py").build_system32_only_env()
 
     for staged_name, _, prefix in PROGRAMS:
         exe = bin_dir / staged_name
@@ -882,13 +751,14 @@ def safe_extract_unsigned_archive(archive_path: Path, stage_dir: Path) -> dict[s
     return dlls
 
 
-def _load_verify_delayload_module():
-    helper_path = Path(__file__).resolve().parent / "verify-delayload.py"
-    if not helper_path.is_file():
-        die(f"missing delay-load verifier helper: {helper_path}")
-    spec = importlib.util.spec_from_file_location("zonda_verify_delayload", helper_path)
+def _load_sibling_module(filename: str):
+    path = Path(__file__).resolve().parent / filename
+    if not path.is_file():
+        die(f"missing packaging helper: {path}")
+    name = "zonda_" + path.stem.replace("-", "_")
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        die(f"failed to load delay-load verifier module from {helper_path}")
+        die(f"failed to load packaging helper {path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
@@ -902,10 +772,12 @@ def verify_stage_delayload(
     readobj: Path | None = None,
 ) -> None:
     """Verify all staged executables delay-load FFmpeg/libcurl via `llvm-readobj --coff-imports`."""
-    verifier = _load_verify_delayload_module()
+    verifier = _load_sibling_module("verify-delayload.py")
     bin_dir = stage_dir / "bin"
     # `dll_names` holds only the DLLs that must be delay-loaded; bin/ may stage others.
-    bundled_dlls = tuple(sorted(p.name for p in bin_dir.iterdir() if p.suffix.lower() == ".dll"))
+    bundled_dlls = tuple(
+        sorted(p.name for p in bin_dir.iterdir() if p.is_file() and p.suffix.lower() == ".dll")
+    )
     try:
         tool = readobj or verifier.find_llvm_readobj()
         for staged_name, _, _ in PROGRAMS:
@@ -969,7 +841,7 @@ def build_installer(
     installer_path: Path,
     icon_path: Path,
     app_version: str,
-    vc_redist_path: Path,
+    vc_redist_path: Path | None,
 ) -> None:
     if installer_path.suffix.lower() != ".exe":
         die(f"--installer path must end with .exe: {installer_path}")
@@ -977,8 +849,12 @@ def build_installer(
     if not iss_path.is_file():
         die(f"Inno Setup script not found: {iss_path}")
 
-    vc_redist = _validate_vc_redist_file(vc_redist_path)
-    verify_microsoft_authenticode(vc_redist, "vc_redist.x64.exe")
+    vc_redist_module = _load_sibling_module("vc_redist.py")
+    try:
+        vc_redist = vc_redist_module.find(vc_redist_path)
+        vc_redist_module.verify_signature(vc_redist.path)
+    except vc_redist_module.VcRedistError as exc:
+        die(str(exc))
 
     iscc = find_iscc()
     installer_path.parent.mkdir(parents=True, exist_ok=True)
@@ -990,7 +866,9 @@ def build_installer(
         f"/DMyAppVersion={app_version}",
         f"/DStageDir={stage_dir.resolve()}",
         f"/DIconFile={icon_path.resolve()}",
-        f"/DVcRedistFile={vc_redist.resolve()}",
+        f"/DVcRedistFile={vc_redist.path}",
+        f"/DVcRedistMinMajor={vc_redist.version[0]}",
+        f"/DVcRedistMinMinor={vc_redist.version[1]}",
         f"/O{installer_path.parent.resolve()}",
         f"/F{installer_path.stem}",
         str(iss_path.resolve()),
@@ -1249,7 +1127,7 @@ def main(argv: list[str]) -> int:
         if os.name == "nt":
             smoke_check(stage_dir, args.expected_version)
             if args.verify_delayload:
-                verifier = _load_verify_delayload_module()
+                verifier = _load_sibling_module("verify-delayload.py")
                 try:
                     banner = verifier.smoke_system32_only(
                         bin_out / "zonda.exe",
@@ -1286,9 +1164,8 @@ def main(argv: list[str]) -> int:
     if args.installer is not None:
         assert icon_path is not None
         app_version = resolve_app_version(repo_root, args.version or args.expected_version)
-        vc_redist_path = find_vc_redist_x64(args.vc_redist)
         build_installer(
-            repo_root, stage_dir, args.installer, icon_path, app_version, vc_redist_path
+            repo_root, stage_dir, args.installer, icon_path, app_version, args.vc_redist
         )
         if signing_enabled:
             signtool = find_signtool()

@@ -708,6 +708,9 @@ jobs:
           }
           $version = (python scripts/release-changeset.py version).Trim()
           $installer = "out/bundle/windows/Zonda-$version-windows-x64-setup.exe"
+          $vcRedist = 'out/bundle/redist/vc_redist.x64.exe'
+          python packaging/windows/vc_redist.py locate --out $vcRedist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python packaging/windows/stage-bundle.py `
             --stage-dir out/bundle/windows/stage `
             --dll-dir "$env:ZONDA_FFMPEG_BIN" `
@@ -715,73 +718,16 @@ jobs:
             --ffmpeg-license "$env:ZONDA_FFMPEG_LICENSE" `
             --expected-version "$version" `
             --verify-delayload `
+            --vc-redist $vcRedist `
             --installer "$installer"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $installDir = Join-Path $env:RUNNER_TEMP 'ci-win-installed'
-          $installLog = Join-Path $env:RUNNER_TEMP 'ci-win-install.log'
-          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
-          $installProc = Start-Process -FilePath $installer -ArgumentList @(
-            '/VERYSILENT',
-            '/SUPPRESSMSGBOXES',
-            '/NORESTART',
-            '/CURRENTUSER',
-            "/DIR=$installDir",
-            "/LOG=$installLog"
-          ) -Wait -PassThru
-          if ($installProc.ExitCode -ne 0) {
-            if (Test-Path $installLog) { Get-Content -LiteralPath $installLog | Select-Object -Last 60 }
-            Write-Output "::error::Silent per-user installer exited with code $($installProc.ExitCode)"
-            exit 1
-          }
-          try {
-            $instBin = Join-Path $installDir 'bin'
-            foreach ($req in @('bin\zonda-ui.exe', 'bin\zondad.exe', 'bin\zonda.exe', 'share\doc\zonda-ui\LICENSE')) {
-              if (-not (Test-Path -LiteralPath (Join-Path $installDir $req) -PathType Leaf)) {
-                Write-Output "::error::Installed directory missing required file: $req"
-                exit 1
-              }
-            }
-            $savedPath = $env:PATH
-            try {
-              $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-              $verOut = (& (Join-Path $instBin 'zonda.exe') --version).Trim()
-              if ($LASTEXITCODE -ne 0 -or $verOut -ne "zonda $version") {
-                Write-Output "::error::Installed zonda.exe --version mismatch (exit=$LASTEXITCODE, out='$verOut', expected='zonda $version')"
-                exit 1
-              }
-            } finally {
-              $env:PATH = $savedPath
-            }
-          } finally {
-            $uninstError = ''
-            $uninst = Join-Path $installDir 'unins000.exe'
-            if (-not (Test-Path -LiteralPath $uninst -PathType Leaf)) {
-              $uninstError = 'Installed directory missing uninstaller unins000.exe'
-            } else {
-              $uninstProc = Start-Process -FilePath $uninst -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
-              if ($uninstProc.ExitCode -ne 0) {
-                $uninstError = "Silent uninstaller exited with code $($uninstProc.ExitCode)"
-              } else {
-                # The uninstaller deletes itself from a temporary copy that can briefly outlive it.
-                $deadline = (Get-Date).AddSeconds(30)
-                do {
-                  $leftover = @(Get-ChildItem -LiteralPath $installDir -Recurse -Force -File -ErrorAction SilentlyContinue)
-                  if ($leftover.Count -eq 0) { break }
-                  Start-Sleep -Milliseconds 500
-                } while ((Get-Date) -lt $deadline)
-                if ($leftover.Count -ne 0) {
-                  $uninstError = "Silent uninstaller left $($leftover.Count) installed file(s): $(($leftover | Select-Object -First 10 -ExpandProperty FullName) -join ', ')"
-                }
-              }
-            }
-            # Fallback cleanup only: the uninstall result above is already decided.
-            if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir -ErrorAction SilentlyContinue }
-            if ($uninstError) {
-              Write-Output "::error::$uninstError"
-              exit 1
-            }
-          }
+          & ./packaging/windows/smoke-installer.ps1 `
+            -Installer $installer `
+            -Version $version `
+            -VcRedistSha256 (Get-FileHash -Algorithm SHA256 -LiteralPath $vcRedist).Hash `
+            -WorkDir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Save Blood object cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

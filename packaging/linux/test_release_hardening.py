@@ -14,6 +14,7 @@ import pathlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -21,6 +22,8 @@ import tempfile
 import time
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 AUDIT = REPO / "packaging" / "linux" / "audit-licenses.py"
@@ -32,6 +35,8 @@ MACOS_SIGN_BUNDLE = REPO / "packaging" / "macos" / "sign-bundle.sh"
 MACOS_SAFE_EXTRACT = REPO / "packaging" / "macos" / "safe-extract-archive.py"
 WIN_STAGE_BUNDLE = REPO / "packaging" / "windows" / "stage-bundle.py"
 WIN_VERIFY_DELAYLOAD = REPO / "packaging" / "windows" / "verify-delayload.py"
+WIN_VC_REDIST = REPO / "packaging" / "windows" / "vc_redist.py"
+WIN_SMOKE_INSTALLER = REPO / "packaging" / "windows" / "smoke-installer.ps1"
 WIN_INNO_SCRIPT = REPO / "packaging" / "windows" / "zonda.iss"
 RELEASE_WORKFLOW = REPO / ".github" / "workflows" / "release-bundle.yml"
 CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
@@ -755,6 +760,282 @@ def _load_py_module(name: str, path: pathlib.Path):
     return mod
 
 
+def fake_vc_redist(
+    version: tuple[int, int, int] = (14, 44, 35211),
+    product: str = "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
+    machine: int = 0x014C,
+) -> bytes:
+    """Minimal PE with a version resource. Microsoft's real x64 package is an i386 PE as well."""
+    fixed = struct.pack(
+        "<IIII", 0xFEEF04BD, 0x10000, version[0] << 16 | version[1], version[2] << 16
+    ).ljust(52, b"\0")
+    # A String entry's 6-byte header puts its key 6 bytes past a 4-byte boundary.
+    name = b"\0" * 6 + "ProductName\0".encode("utf-16-le")
+    name += b"\0" * (-len(name) % 4)
+    info = fixed + name + (product + "\0").encode("utf-16-le")
+    rva = 0x1000
+    directory = b""
+    for key, child in ((16, 0x80000018), (1, 0x80000030), (1033, 0x48)):
+        directory += struct.pack("<IIHHHHII", 0, 0, 0, 0, 0, 1, key, child)
+    resources = directory + struct.pack("<IIII", rva + 0x58, len(info), 0, 0) + info
+    optional = struct.pack("<H", 0x10B).ljust(96, b"\0") + struct.pack("<IIIIII", 0, 0, 0, 0, rva, len(resources))
+    section = b".rsrc\0\0\0" + struct.pack("<IIII", len(resources), rva, len(resources), 0x200) + b"\0" * 16
+    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, len(optional), 0)
+    head = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0" + coff + optional + section
+    return head.ljust(0x200, b"\0") + resources
+
+
+def der_name(*attributes: tuple[str, str]) -> bytes:
+    """Encode an X.501 Name from (short attribute name, value) pairs."""
+    oids = {"C": "550406", "CN": "550403", "O": "55040a"}
+
+    def item(tag: int, content: bytes) -> bytes:
+        assert len(content) < 256
+        length = bytes([len(content)]) if len(content) < 128 else bytes([0x81, len(content)])
+        return bytes([tag]) + length + content
+
+    return item(
+        0x30,
+        b"".join(
+            item(0x31, item(0x30, item(6, bytes.fromhex(oids[k])) + item(0x0C, v.encode())))
+            for k, v in attributes
+        ),
+    )
+
+
+class VcRedistTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name).resolve()
+        self.vcr = _load_py_module("zonda_vc_redist_test", WIN_VC_REDIST)
+        self.program_files = self.tmp / "pf"
+        # Only this test's directories are searched, whatever the host has installed.
+        env = {"ProgramFiles": str(self.program_files), "ProgramFiles(x86)": str(self.tmp / "pf86")}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in ("ZONDA_VC_REDIST_X64", "VCToolsRedistDir"):
+            os.environ.pop(key, None)
+
+    def put(self, relative: str, content: bytes) -> pathlib.Path:
+        path = self.tmp / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    def put_vs(self, year: str, folder: str, version: tuple[int, int, int]) -> pathlib.Path:
+        base = f"pf/Microsoft Visual Studio/{year}/Enterprise/VC/Redist/MSVC/{folder}"
+        return self.put(f"{base}/vc_redist.x64.exe", fake_vc_redist(version))
+
+    def assert_rejected(self, path: pathlib.Path, message: str) -> None:
+        with self.assertRaisesRegex(self.vcr.VcRedistError, message):
+            self.vcr.inspect(path)
+
+    def test_inspect_reads_the_pe_version_and_rejects_impostors(self):
+        good = self.put("good.exe", fake_vc_redist((14, 44, 35211)))
+        self.assertEqual(self.vcr.inspect(good).version, (14, 44, 35211, 0))
+        amd64 = self.put("amd64.exe", fake_vc_redist(machine=0x8664))
+        self.assertEqual(self.vcr.inspect(amd64).version, (14, 44, 35211, 0))
+
+        self.assert_rejected(self.tmp / "absent.exe", "not found")
+        self.assert_rejected(self.put("two-bytes.exe", b"MZ"), "not a valid Windows PE")
+        self.assert_rejected(self.put("text.exe", b"NOT-A-PE"), "missing MZ")
+        self.assert_rejected(self.put("no-pe.exe", b"MZ" + b"\0" * 200), "missing PE signature")
+        self.assert_rejected(self.put("cut.exe", fake_vc_redist()[:0x210]), "not a valid Windows PE")
+        self.assert_rejected(self.put("arm.exe", fake_vc_redist(machine=0xAA64)), "machine type")
+        x86 = fake_vc_redist(product="Microsoft Visual C++ 2015-2022 Redistributable (x86)")
+        self.assert_rejected(self.put("x86.exe", x86), "not the x64")
+        self.assert_rejected(self.put("other.exe", fake_vc_redist(product="Tool (x64)")), "not the x64")
+        self.assert_rejected(self.put("old.exe", fake_vc_redist((14, 29, 30133))), "older than")
+
+    def test_inspect_rejects_a_symlinked_file_or_parent(self):
+        real = self.put("real/vc_redist.x64.exe", fake_vc_redist())
+        leaf = self.tmp / "leaf.exe"
+        leaf.symlink_to(real)
+        self.assert_rejected(leaf, "symlinked")
+        (self.tmp / "linked").symlink_to(self.tmp / "real", target_is_directory=True)
+        self.assert_rejected(self.tmp / "linked" / "vc_redist.x64.exe", "symlinked")
+
+    def test_find_prefers_the_active_toolchain_then_the_highest_file_version(self):
+        with self.assertRaisesRegex(self.vcr.VcRedistError, "not found under Visual Studio"):
+            self.vcr.find()
+
+        vs2019 = self.put_vs("2019", "14.29.30133", (14, 29, 30133))
+        with self.assertRaisesRegex(self.vcr.VcRedistError, "not found under Visual Studio"):
+            self.vcr.find()
+
+        # A v143 folder beats a numeric one when its file is newer, and 14.29 never competes.
+        older = self.put_vs("2022", "14.38.33135", (14, 38, 33135))
+        newest = self.put_vs("2022", "v143", (14, 44, 35211))
+        self.assertEqual(self.vcr.find().path, newest)
+
+        os.environ["VCToolsRedistDir"] = str(older.parent)
+        self.assertEqual(self.vcr.find().path, older)
+        # An active toolchain too old for the binaries falls back to a newer runtime.
+        os.environ["VCToolsRedistDir"] = str(vs2019.parent)
+        self.assertEqual(self.vcr.find().path, newest)
+
+    def test_find_uses_or_rejects_an_explicit_choice_without_falling_back(self):
+        self.put_vs("2022", "14.44.35112", (14, 44, 35211))
+        chosen = self.put("chosen.exe", fake_vc_redist((14, 40, 33810)))
+        os.environ["ZONDA_VC_REDIST_X64"] = str(chosen)
+        self.assertEqual(self.vcr.find().path, chosen)
+        explicit = self.put("explicit.exe", fake_vc_redist((14, 42, 34433)))
+        self.assertEqual(self.vcr.find(explicit).path, explicit)
+        os.environ["ZONDA_VC_REDIST_X64"] = str(self.put("broken.exe", b"MZ"))
+        with self.assertRaises(self.vcr.VcRedistError):
+            self.vcr.find()
+
+    def test_signer_check_reads_certificate_attributes_not_display_text(self):
+        microsoft = der_name(("C", "US"), ("O", "Microsoft Corporation"), ("CN", "Microsoft Corporation"))
+        issuer = der_name(("O", "Microsoft Corporation"), ("CN", "Microsoft Code Signing PCA 2011"))
+        self.vcr.check_microsoft_signer("Valid", microsoft, issuer)
+
+        spoofed = der_name(("CN", "Attacker"), ("O", "Evil, CN=Microsoft Corporation, Inc"))
+        two_names = der_name(
+            ("O", "Microsoft Corporation"), ("CN", "Attacker"), ("CN", "Microsoft Corporation")
+        )
+        wrong_org = der_name(("O", "Evil"), ("CN", "Microsoft Corporation"))
+        for label, args in {
+            "bad status": ("HashMismatch", microsoft, issuer),
+            "unsigned": ("NotSigned", b"", b""),
+            "quoted value": ("Valid", spoofed, issuer),
+            "second common name": ("Valid", two_names, issuer),
+            "organization": ("Valid", wrong_org, issuer),
+            "foreign issuer": ("Valid", microsoft, der_name(("O", "Other CA"))),
+            "no certificate": ("Valid", b"", b""),
+            "truncated": ("Valid", microsoft[:-3], issuer),
+        }.items():
+            with self.subTest(label), self.assertRaises(self.vcr.VcRedistError):
+                self.vcr.check_microsoft_signer(*args)
+
+    def test_cli_hands_over_a_copy_and_verifies_its_digest(self):
+        source = self.put("source.exe", fake_vc_redist())
+        copy = self.tmp / "handoff" / "vc_redist.x64.exe"
+
+        def run(*args: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-B", str(WIN_VC_REDIST), *map(str, args)],
+                env={**os.environ, "ZONDA_VC_REDIST_X64": str(source)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        located = run("locate", "--out", copy)
+        self.assertEqual(located.returncode, 0, located.stderr)
+        self.assertEqual(copy.read_bytes(), source.read_bytes())
+        self.assertEqual(run("verify", copy, "--sha256", sha256(source).upper()).returncode, 0)
+        for wrong in ("0" * 64, ""):
+            mismatch = run("verify", copy, "--sha256", wrong)
+            self.assertEqual(mismatch.returncode, 1)
+            self.assertIn("digest mismatch", mismatch.stderr)
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "PowerShell is not installed")
+class SmokeInstallerTests(unittest.TestCase):
+    """Run smoke-installer.ps1 against shell scripts that stand in for the Windows programs."""
+
+    DIGEST = "ab" * 32
+    REMOVE_ALL = 'rm -rf "$dir"/*'
+
+    def smoke(
+        self,
+        *,
+        version_script: str = "echo 'zonda 1.2.3'",
+        uninstall: str | None = REMOVE_ALL,
+        digest: str = DIGEST,
+        omit: str = "none",
+        setup_exit: int = 0,
+    ) -> tuple[int, str, bool]:
+        with tempfile.TemporaryDirectory() as td:
+            # The space proves /DIR= and /LOG= are quoted.
+            work = pathlib.Path(td).resolve() / "work dir"
+            uninstaller = ""
+            if uninstall is not None:
+                uninstaller = f"""cat > "$dir/unins000.exe" <<'UNINSTALL'
+#!/bin/bash
+dir="$(dirname "$0")"
+{uninstall}
+UNINSTALL
+chmod +x "$dir/unins000.exe"
+"""
+            write_exec(
+                work / "setup.exe",
+                f"""#!/bin/bash
+for arg in "$@"; do
+  case "$arg" in /DIR=*) dir="${{arg#/DIR=}}" ;; /LOG=*) log="${{arg#/LOG=}}" ;; esac
+done
+echo "Bundled vc_redist.x64.exe SHA-256: {digest}" > "$log"
+[ {setup_exit} = 0 ] || exit {setup_exit}
+mkdir -p "$dir/bin" "$dir/share/doc/zonda-ui"
+cd "$dir"
+touch bin/zonda-ui.exe bin/zondad.exe share/doc/zonda-ui/LICENSE share/doc/zonda-ui/LICENSE-FFMPEG.txt
+for dll in avcodec-63 avformat-63 avutil-61 swscale-10 swresample-7 libcurl-x64; do touch "bin/$dll.dll"; done
+printf '%s\\n' '#!/bin/bash' "{version_script}" > bin/zonda.exe
+chmod +x bin/zonda.exe
+rm -f "{omit}"
+{uninstaller}""",
+            )
+            res = subprocess.run(
+                [
+                    "pwsh",
+                    "-NoProfile",
+                    "-File",
+                    str(WIN_SMOKE_INSTALLER),
+                    "-Installer",
+                    str(work / "setup.exe"),
+                    "-Version",
+                    "1.2.3",
+                    "-VcRedistSha256",
+                    self.DIGEST.upper(),
+                    "-WorkDir",
+                    str(work),
+                    "-UninstallTimeoutSeconds",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            leftovers = (work / "zonda-smoke-installed").exists()
+            return res.returncode, res.stdout + res.stderr, leftovers
+
+    def test_smoke_reports_every_kind_of_failure_and_always_cleans_up(self):
+        cases = {
+            "good": ({}, None),
+            "slow uninstaller": (
+                {"uninstall": f"(sleep 1; {self.REMOVE_ALL}) >/dev/null 2>&1 &"},
+                None,
+            ),
+            "setup fails": ({"setup_exit": 5}, "installer exited with code 5"),
+            "no uninstaller": ({"uninstall": None}, "missing uninstaller unins000.exe"),
+            "uninstaller fails": ({"uninstall": "exit 7"}, "uninstaller exited with code 7"),
+            "uninstaller does nothing": ({"uninstall": "exit 0"}, "uninstaller left"),
+            "silent crash": ({"version_script": "exit 9"}, "exit=9"),
+            "wrong version": ({"version_script": "echo zonda 9"}, "--version mismatch"),
+            "missing FFmpeg licence": (
+                {"omit": "share/doc/zonda-ui/LICENSE-FFMPEG.txt"},
+                "LICENSE-FFMPEG.txt",
+            ),
+            "missing DLL": ({"omit": "bin/libcurl-x64.dll"}, "libcurl*.dll"),
+            "other redistributable": ({"digest": "cd" * 32}, "does not embed the expected"),
+        }
+        with ThreadPoolExecutor(4) as pool:
+            results = {name: pool.submit(self.smoke, **kw) for name, (kw, _) in cases.items()}
+        for name, (_, message) in cases.items():
+            with self.subTest(name):
+                code, output, leftovers = results[name].result()
+                self.assertFalse(leftovers, output)
+                if message is None:
+                    self.assertEqual(code, 0, output)
+                else:
+                    self.assertEqual(code, 1, output)
+                    self.assertIn(message, output)
+
+
 class WindowsDelayLoadAndStagingTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -915,6 +1196,21 @@ class WindowsDelayLoadAndStagingTests(unittest.TestCase):
         )
         self.assertTrue(any("unbundled-foo.dll" in e for e in errs_delay), errs_delay)
 
+    def test_verify_delayload_rejects_disallowed_vcredist_delay_imports(self):
+        imports = self.vdl.parse_coff_imports(
+            self._sample_readobj(["KERNEL32.dll"], ["VCRUNTIME140.dll"])
+        )
+        for bundled in (None, ()):
+            errs = self.vdl.verify_imports(imports, check_runtime_deps=True, bundled_dlls=bundled)
+            self.assertEqual(len(errs), 1, errs)
+            self.assertIn("VCRUNTIME140.dll", errs[0])
+            self.assertEqual(
+                self.vdl.verify_imports(
+                    imports, check_runtime_deps=True, bundled_dlls=bundled, allow_vcredist=True
+                ),
+                [],
+            )
+
     def test_verify_delayload_api_sets_match_exact_contracts(self):
         for name in (
             "api-ms-win-crt-runtime-l1-1-0.dll",
@@ -986,6 +1282,11 @@ class WindowsDelayLoadAndStagingTests(unittest.TestCase):
 
         with self.assertRaises(SystemExit):
             stage.verify_stage_delayload(self.tmp / "stage", restricted, readobj=readobj)
+        # A directory with a DLL's name bundles nothing.
+        (bin_dir / "local-helper.dll").mkdir()
+        with self.assertRaises(SystemExit):
+            stage.verify_stage_delayload(self.tmp / "stage", restricted, readobj=readobj)
+        (bin_dir / "local-helper.dll").rmdir()
         (bin_dir / "local-helper.dll").write_bytes(b"MZ")
         stage.verify_stage_delayload(self.tmp / "stage", restricted, readobj=readobj)
 
@@ -1009,6 +1310,21 @@ class WindowsDelayLoadAndStagingTests(unittest.TestCase):
         self.assertIn("MSI_ERROR_SUCCESS_REBOOT_REQUIRED = 3010", iss_text)
         # Both launch paths share ResultCode, and a 3010 outlives PrepareToInstall via NeedRestart.
         self.assertEqual(iss_text.count("ewWaitUntilTerminated, ResultCode)"), 2)
+        self.assertEqual(iss_text.count("RedistParams, ExpandConstant('{sys}'), SW_SHOW"), 2)
+        self.assertIn(
+            "  if WizardSilent() then\n    RedistParams := '/install /quiet /norestart'\n"
+            "  else\n    RedistParams := '/install /passive /norestart';",
+            iss_text,
+        )
+        for dll in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"):
+            self.assertIn(f"FileExists(ExpandConstant('{{sys}}\\{dll}'))", iss_text)
+        # The extracted file is checked before it runs, and the runtime is checked again after.
+        hash_at = iss_text.index("GetSHA256OfFile(RedistPath), VC_REDIST_SHA256) <> 0")
+        self.assertLess(hash_at, iss_text.index("if not Exec(RedistPath"))
+        runas_at = iss_text.index("ShellExec('runas'")
+        self.assertLess(hash_at, runas_at)
+        self.assertLess(runas_at, iss_text.index("if not IsVcRedistInstalled() then"))
+        self.assertIn("#define VcRedistSha256 GetSHA256OfFile(VcRedistFile)", iss_text)
         shell_exec_at = iss_text.index("ShellExec('runas'")
         reboot_at = iss_text.index("if ResultCode = MSI_ERROR_SUCCESS_REBOOT_REQUIRED then")
         self.assertLess(shell_exec_at, reboot_at)
@@ -1089,7 +1405,7 @@ exit 0
 
         # Valid MZ vc_redist passes /DVcRedistFile=... to ISCC and produces installer.
         fake_redist = self.tmp / "vc_redist.x64.exe"
-        fake_redist.write_bytes(b"MZ-FAKE-VCREDIST")
+        fake_redist.write_bytes(fake_vc_redist((14, 44, 35211)))
         res_ok = subprocess.run(
             [
                 sys.executable,
@@ -1117,7 +1433,9 @@ exit 0
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
         self.assertTrue(out_inst.is_file())
         iscc_args = captured_args.read_text(encoding="utf-8")
-        self.assertIn(f"/DVcRedistFile={fake_redist.resolve()}", iscc_args)
+        self.assertIn(f"/DVcRedistFile={fake_redist}", iscc_args)
+        self.assertIn("/DVcRedistMinMajor=14\n", iscc_args)
+        self.assertIn("/DVcRedistMinMinor=44\n", iscc_args)
 
     def test_verify_delayload_cli_and_system32_smoke_helper(self):
         fake_cli = self.tmp / "zonda_cli.exe"
@@ -1519,6 +1837,9 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIsInstance(doc, dict)
         return raw, doc
 
+    def _job_run(self, job: dict) -> str:
+        return "\n".join(str(step.get("run", "")) for step in job["steps"])
+
     def _job_text(self, job: dict) -> str:
         return json.dumps(job, sort_keys=True)
 
@@ -1730,9 +2051,31 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("--allow-vcredist", self._job_text(jobs["build-windows-bins"]))
         self.assertIn("--check-runtime-deps", win_verify_run)
         self.assertIn("--allow-vcredist", win_verify_run)
-        self.assertIn("/VERYSILENT", win_verify_run)
-        self.assertIn("/CURRENTUSER", win_verify_run)
-        self.assertIn("unins000.exe", win_verify_run)
+
+        # bundle-windows picks and verifies vc_redist.x64.exe once and hands over its digest.
+        # sign-windows checks it before importing secrets and bundles that file. verify-windows
+        # checks the digest, Microsoft's signature, and that the installer embeds that file.
+        self.assertIn("vc_redist_sha256", jobs["bundle-windows"]["outputs"])
+        bundle_run = self._job_run(jobs["bundle-windows"])
+        self.assertIn("vc_redist.py locate --out $vcRedist", bundle_run)
+        self.assertIn("'out/bundle/unsigned/vc_redist.x64.exe'", bundle_run)
+        handed_over = "${{ needs.bundle-windows.outputs.vc_redist_sha256 }}"
+        sign_steps = jobs["sign-windows"]["steps"]
+        checks = [i for i, st in enumerate(sign_steps) if "vc_redist.py verify" in str(st.get("run"))]
+        imports_cert = [i for i, st in enumerate(sign_steps) if "Import-PfxCertificate" in str(st.get("run"))]
+        self.assertEqual((len(checks), len(imports_cert)), (1, 1))
+        self.assertLess(checks[0], imports_cert[0])
+        self.assertEqual(sign_steps[checks[0]]["env"]["EXPECTED_VC_REDIST_SHA"], handed_over)
+        self.assertIn('--sha256 "$env:EXPECTED_VC_REDIST_SHA"', sign_steps[checks[0]]["run"])
+        self.assertIn("'--vc-redist', (Join-Path $env:RUNNER_TEMP", self._job_run(jobs["sign-windows"]))
+        self.assertNotIn("vc_redist.py locate", self._job_run(jobs["sign-windows"]))
+        verify_env = next(
+            st["env"] for st in jobs["verify-windows"]["steps"] if "vc_redist.py verify" in str(st.get("run"))
+        )
+        self.assertEqual(verify_env["EXPECTED_VC_REDIST_SHA"], handed_over)
+        self.assertIn('--sha256 "$env:EXPECTED_VC_REDIST_SHA"', win_verify_run)
+        self.assertIn("-VcRedistSha256 $env:EXPECTED_VC_REDIST_SHA", win_verify_run)
+        self.assertNotIn("secrets.", self._job_text(jobs["verify-windows"]))
 
         # (e) PR CI (ci.yml) exercises --verify-delayload, checks fetch-win-sdks.py exit code,
         # provisions llvm-readobj.exe, and runs tools/test_fetch_win_sdks.py.
@@ -1745,21 +2088,16 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("python tools/fetch-win-sdks.py --github-env\\nif ($LASTEXITCODE -ne 0)", xp_build_text)
         self.assertIn("python3 tools/test_fetch_win_sdks.py", self._job_text(ci_doc["jobs"]["tools-and-scripts"]))
 
-        # (f) Both Windows install smokes fail on a missing or no-op uninstaller, and decide that
-        # before the fallback directory cleanup can hide it.
-        ci_win_run = "\n".join(
-            str(step.get("run", "")) for step in ci_doc["jobs"]["cross-platform-build"]["steps"]
-        )
+        # (f) Both workflows run the one shared install smoke and stop when it fails.
+        ci_win_run = self._job_run(ci_doc["jobs"]["cross-platform-build"])
         for label, run_text in (("ci.yml", ci_win_run), ("release-bundle.yml", win_verify_run)):
             with self.subTest(workflow=label):
-                block = run_text[run_text.index("$uninst = Join-Path $installDir 'unins000.exe'") :]
-                idx_missing = block.index("Installed directory missing uninstaller unins000.exe")
-                idx_leftover = block.index("Get-ChildItem -LiteralPath $installDir -Recurse -Force -File")
-                idx_cleanup = block.index("Remove-Item -Recurse -Force $installDir")
-                idx_fail = block.index("if ($uninstError) {")
-                self.assertLess(idx_missing, idx_leftover)
-                self.assertLess(idx_leftover, idx_cleanup)
-                self.assertLess(idx_cleanup, idx_fail)
+                self.assertRegex(
+                    run_text,
+                    r"& \./packaging/windows/smoke-installer\.ps1 `\n(?:.+`\n)+.+\n"
+                    r"if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}",
+                )
+                self.assertNotIn("unins000.exe", run_text)
 
 
 if __name__ == "__main__":

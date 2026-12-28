@@ -362,9 +362,18 @@ def verify_imports(
                 disallowed_vc.append(dll)
             elif kind == "unknown":
                 unknown_eager.append(dll)
+        missing_delay_bundle: list[str] = []
+        for dll in imports.delay:
+            kind = classify_import_dll(
+                dll, bundled_dlls=bundled_lower, allow_vcredist=allow_vcredist
+            )
+            if kind == "vcredist_disallowed":
+                disallowed_vc.append(dll)
+            elif kind == "unknown" and bundled_dlls is not None:
+                missing_delay_bundle.append(dll)
         if disallowed_vc:
             errors.append(
-                "eagerly imported Visual C++ Redistributable DLL(s) not present on clean Windows "
+                "imported Visual C++ Redistributable DLL(s) not present on clean Windows "
                 f"(require vc_redist.x64.exe prerequisite or app-local bundling): {', '.join(disallowed_vc)}"
             )
         if unknown_eager:
@@ -372,20 +381,11 @@ def verify_imports(
                 "unexpected non-OS eager DLL import(s) not bundled in bin/: "
                 f"{', '.join(unknown_eager)}"
             )
-
-        if bundled_dlls is not None:
-            missing_delay_bundle: list[str] = []
-            for dll in imports.delay:
-                kind = classify_import_dll(
-                    dll, bundled_dlls=bundled_lower, allow_vcredist=allow_vcredist
-                )
-                if kind not in ("os", "bundled", "vcredist"):
-                    missing_delay_bundle.append(dll)
-            if missing_delay_bundle:
-                errors.append(
-                    "DelayImport DLL(s) neither clean Windows OS DLLs nor present in bin/: "
-                    f"{', '.join(missing_delay_bundle)}"
-                )
+        if missing_delay_bundle:
+            errors.append(
+                "DelayImport DLL(s) neither clean Windows OS DLLs nor present in bin/: "
+                f"{', '.join(missing_delay_bundle)}"
+            )
 
     return errors
 

@@ -1,6 +1,7 @@
 ; Inno Setup 6 installer script for Zonda (Windows x64).
 ; Invoked by packaging/windows/stage-bundle.py --installer <path>:
-;   ISCC.exe /DMyAppVersion=<ver> /DStageDir=<stage> /DIconFile=<ico> /DVcRedistFile=<vc_redist.x64.exe> /O<dir> /F<base> zonda.iss
+;   ISCC.exe /DMyAppVersion=<ver> /DStageDir=<stage> /DIconFile=<ico> /DVcRedistFile=<vc_redist.x64.exe>
+;     /DVcRedistMinMajor=<maj> /DVcRedistMinMinor=<min> /O<dir> /F<base> zonda.iss
 
 #ifndef MyAppVersion
   #error "MyAppVersion must be defined (e.g. /DMyAppVersion=0.5.0)"
@@ -15,11 +16,12 @@
   #error "VcRedistFile must be defined (path to Microsoft-signed vc_redist.x64.exe)"
 #endif
 #ifndef VcRedistMinMajor
-  #define VcRedistMinMajor "14"
+  #error "VcRedistMinMajor must be defined (major version of VcRedistFile)"
 #endif
 #ifndef VcRedistMinMinor
-  #define VcRedistMinMinor "30"
+  #error "VcRedistMinMinor must be defined (minor version of VcRedistFile)"
 #endif
+#define VcRedistSha256 GetSHA256OfFile(VcRedistFile)
 
 [Setup]
 AppId={{B6E14A4D-7E6B-4C94-9C43-4F0D573A8C11}
@@ -75,7 +77,8 @@ Filename: "{app}\bin\zonda-ui.exe"; Description: "{cm:LaunchProgram,Zonda}"; Fla
 [Code]
 const
   VC_REDIST_REG_KEY = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
-  VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe';
+  VC_REDIST_URL = 'https://aka.ms/vc14/vc_redist.x64.exe';
+  VC_REDIST_SHA256 = '{#VcRedistSha256}';
   VC_REDIST_MIN_MAJOR = {#VcRedistMinMajor};
   VC_REDIST_MIN_MINOR = {#VcRedistMinMinor};
   WIN_ERROR_CANCELLED = 1223;
@@ -94,7 +97,9 @@ var
   Minor: Cardinal;
 begin
   Result := False;
-  if not FileExists(ExpandConstant('{sys}\vcruntime140.dll')) then
+  if not FileExists(ExpandConstant('{sys}\vcruntime140.dll')) or
+    not FileExists(ExpandConstant('{sys}\vcruntime140_1.dll')) or
+    not FileExists(ExpandConstant('{sys}\msvcp140.dll')) then
     Exit;
 
   if not RegQueryDWordValue(HKLM64, VC_REDIST_REG_KEY, 'Installed', Installed) then
@@ -111,11 +116,6 @@ begin
     ((Major = VC_REDIST_MIN_MAJOR) and (Minor >= VC_REDIST_MIN_MINOR));
 end;
 
-function NeedsVcRedist(): Boolean;
-begin
-  Result := not IsVcRedistInstalled();
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   RedistPath: string;
@@ -123,7 +123,9 @@ var
   ResultCode: Integer;
 begin
   Result := '';
-  if not NeedsVcRedist() then
+  // packaging/windows/smoke-installer.ps1 reads this line.
+  Log('Bundled vc_redist.x64.exe SHA-256: ' + VC_REDIST_SHA256);
+  if IsVcRedistInstalled() then
   begin
     Log('Microsoft Visual C++ x64 Redistributable is already installed; skipping vc_redist.x64.exe.');
     Exit;
@@ -133,15 +135,25 @@ begin
   ExtractTemporaryFile('vc_redist.x64.exe');
   RedistPath := ExpandConstant('{tmp}\vc_redist.x64.exe');
 
+  // Interactive installs show the prerequisite's own progress window; it never asks anything.
   if WizardSilent() then
     RedistParams := '/install /quiet /norestart'
   else
     RedistParams := '/install /passive /norestart';
 
   try
+    if CompareText(GetSHA256OfFile(RedistPath), VC_REDIST_SHA256) <> 0 then
+    begin
+      Result :=
+        'The extracted Microsoft Visual C++ x64 Redistributable installer is damaged or was modified.' + #13#10 + #13#10 +
+        'Please download Zonda Setup again, or install the redistributable manually from:' + #13#10 +
+        VC_REDIST_URL;
+      Exit;
+    end;
+
     if IsAdmin() then
     begin
-      if not Exec(RedistPath, RedistParams, '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then
+      if not Exec(RedistPath, RedistParams, ExpandConstant('{sys}'), SW_SHOW, ewWaitUntilTerminated, ResultCode) then
       begin
         Result :=
           'Failed to launch the bundled Microsoft Visual C++ x64 Redistributable installer (' +
@@ -155,7 +167,7 @@ begin
     else
     begin
       // Per-user install (PrivilegesRequired=lowest): elevate only for vc_redist.x64.exe.
-      if not ShellExec('runas', RedistPath, RedistParams, '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then
+      if not ShellExec('runas', RedistPath, RedistParams, ExpandConstant('{sys}'), SW_SHOW, ewWaitUntilTerminated, ResultCode) then
       begin
         if ResultCode = WIN_ERROR_CANCELLED then
         begin
