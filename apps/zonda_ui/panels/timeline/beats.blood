@@ -1,0 +1,494 @@
+/// The beats of the song: tapped while it plays, then a row of marks under the ruler that can be pulled, evened out and
+/// taken away, and that clips are cut to. What a beat is and how it is stored is `zonda.doc`'s; the cut is planned by
+/// `zonda.proto.plan_cut_to_beats`.
+namespace zonda_ui.panels.timeline
+
+priv const TAG_BEATS: str = "timeline-beats"
+priv const TAG_CUT: str = "timeline-cut-to-beat"
+
+/// How many beats a clip can be given from the window.
+pub const BEATS_PER_CLIP: [u64; 4] = [1u64, 2, 4, 8]
+
+priv const BEAT_ROW_H: f32 = kit.SPACE_LG
+priv const BEAT_W: f32 = 2.0
+/// So close to a mark a press takes hold of it.
+priv const BEAT_GRAB: f32 = 8.0
+/// Marks closer than this are drawn as one: a song has thousands.
+priv const LEAST_BEAT_GAP: f32 = 3.0
+
+/// The beats that are being tapped.
+@derive(Eq, Show)
+pub struct Tapping {
+    composition_id: str
+    /// When each was heard, by the film's time.
+    taps: Vec<zonda.time.Ticks> = []
+    /// Presses of the key whose moment the player hasn't told yet.
+    waiting: u64 = 0
+}
+
+/// A mark that is being pulled.
+@derive(Copy, Eq, Show)
+pub struct BeatDrag { from: zonda.time.Ticks, to: zonda.time.Ticks, moved: bool = false }
+
+/// What works on the beats.
+@derive(Copy, Eq, Show)
+pub enum BeatAct {
+    StartTaps
+    /// The key was pressed. The shell tells when that was: see `State.time_taps`.
+    Tap
+    /// The pad was pressed at this time of the monotonic clock.
+    TapAt { ns: u64 }
+    FinishTaps
+    DropTaps
+    ToggleEven
+    /// A press in the row of marks, or a pull of one. `rail_w` is how wide the row is.
+    Drag { fraction: f32, dx: f32, rail_w: f32, kind: ui.DragKind }
+    /// Picks the next beat, or the one before.
+    Pick(i64)
+    Nudge(i64)
+    Remove
+    EvenOut
+    Clear
+    /// Moves the beats as far as the song was moved, or doesn't.
+    Follow
+    Stay
+    OpenCuts
+    CloseCuts
+    Cut { which: u64, hand: zonda_ui.Hand }
+}
+
+/// The ways to cut the picked clips, worked out once for a state of the project.
+pub struct Cuts { pub choices: Vec<Option<zonda_ui.Choice>> = [], pub too_few: bool = false }
+
+pub fn State.is_tapping(s: State) -> bool { s.tapping is .Some(_) }
+
+/// Whether something above the ruler wants to know more of the pointer than a click: the pad, or the ways to cut.
+fn State.hears_pointer(s: State) -> bool { s.is_tapping() || s.cuts is .Some(_) }
+
+/// How many presses of the key wait for `tapped`.
+pub fn State.waiting_taps(s: State) -> u64 { if s.tapping is .Some(t) { t.waiting } else { 0 } }
+
+/// Notes a beat at the moment that was heard when it was tapped.
+pub fn State.tapped(mut s: State, at: zonda.time.Ticks) {
+    let .Some(now) = s.tapping.clone() else { return }
+    if now.taps.len() < zonda.doc.MAX_BEATS { now.taps.push(at) }
+    s.tapping = .Some(move now)
+}
+
+/// The presses that waited have their moments now, or were only the key repeating itself.
+pub fn State.taps_told(mut s: State) {
+    let .Some(now) = s.tapping.clone() else { return }
+    now.waiting = 0
+    s.tapping = .Some(move now)
+}
+
+/// Pads pressed since the last refresh, by the monotonic clock.
+pub fn State.take_pad_presses(mut s: State) -> Vec<u64> { std.mem.replace(mut s.pad_presses, []) }
+
+/// The picked beat, the row of marks and everything about it is let go.
+pub fn State.leave_beats(mut s: State) {
+    s.beats_open = false
+    s.picked_beat = .None
+    s.beat_drag = .None
+    s.cuts = .None
+}
+
+/// No clip is picked any more. The beats are left with [[leave_beats]].
+pub fn State.let_go(mut s: State) {
+    s.selected_clip = .None
+    s.also_picked = []
+    s.cuts = .None
+}
+
+/// Whether the marks are what the actions above the ruler are about.
+pub fn State.has_beats_open(s: State) -> bool { s.beats_open }
+
+/// Forgets what is only about the composition that was open.
+fn State.forget_beats(mut s: State) {
+    s.leave_beats()
+    s.tapping = .None
+    s.pad_presses = []
+    s.also_picked = []
+    s.picked_through = .None
+    s.song_moved = .None
+}
+
+priv struct OpenFilm { project: zonda.doc.Project, id: str, timeline: zonda.doc.Timeline, beats: Vec<zonda.time.Ticks> }
+
+priv fn open_film(desk: zonda_ui.Desk) -> Option<OpenFilm> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(id) = desk.active_composition_id() else { return .None }
+    let .Some(timeline) = get_timed_timeline(m.project, id) else { return .None }
+    .Some(OpenFilm { project: m.project.clone(), beats: desk.sound_of(m.project).beats(id), id, timeline })
+}
+
+/// Makes these all the beats, as one step to undo.
+priv fn store_beats(film: OpenFilm, beats: Vec<zonda.time.Ticks>, says: str, mut out: zonda_ui.Out) {
+    if beats == film.beats { return }
+    let made = try zonda.proto.set_beats_command(film.project, film.id, beats)
+    if made is .Ok(cmd) { let _ = dispatch_tx(TAG_BEATS, make_single_tx(says, cmd.clone()), mut out) }
+}
+
+/// The beats once `taps` are added to `old`: what was marked from the first tap on is done anew.
+pub fn beats_with_taps(old: Vec<zonda.time.Ticks>, taps: Vec<zonda.time.Ticks>, even: bool, end: zonda.time.Ticks) -> Vec<zonda.time.Ticks> {
+    let new = if even { zonda.doc.even_out(taps, end) } else { zonda.doc.sorted_beats(taps) }
+    if new.is_empty() { return old.clone() }
+    // The same beat tapped a little later is still the same one.
+    let room = if new.len() > 1 { (new[1].value - new[0].value) / 2 } else { 0i64 }
+    let all = [b for b in old if b.value < new[0].value - room]
+    for b in new { all.push(b) }
+    zonda.doc.sorted_beats(all)
+}
+
+/// Keeps what was tapped. The film may play on or have come to its end.
+pub fn State.finish_taps(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(done) = std.mem.replace(mut s.tapping, .None) else { return }
+    let .Some(film) = open_film(desk) else { return }
+    if film.id != done.composition_id || done.taps.is_empty() { return }
+    store_beats(film, beats_with_taps(film.beats, done.taps, s.evens_out, film.timeline.duration), desk.say("beats-tx-tap"), mut out)
+}
+
+priv fn on_beats(mut s: State, act: BeatAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match act {
+        .StartTaps => if open_film(desk) is .Some(film) {
+            s.let_go()
+            s.leave_beats()
+            s.song_moved = .None
+            s.tapping = .Some(Tapping { composition_id: film.id.clone() })
+            out.ask(.LetGo)
+            out.ask(.PlayThrough(true))
+        }
+        .Tap => if s.tapping.clone() is .Some(t) { let now = t.clone(); now.waiting += 1; s.tapping = .Some(move now) }
+        .TapAt { ns } => if s.is_tapping() { s.pad_presses.push(ns) }
+        .FinishTaps => { s.finish_taps(desk, mut out); out.ask(.PlayThrough(false)) }
+        .DropTaps => { s.tapping = .None; out.ask(.PlayThrough(false)) }
+        .ToggleEven => s.evens_out = !s.evens_out
+        .Drag { fraction, dx, rail_w, kind } => drag_beat(mut s, fraction, dx, rail_w, kind, desk, mut out)
+        .Pick(by) => if open_film(desk) is .Some(film) {
+            let beats = film.beats.clone()
+            let .Some(near) = zonda.doc.nearest_beat(beats, s.picked_beat ?? desk.playhead) else { return }
+            let to = if s.picked_beat is .None { near.to_i64() } else { near.to_i64() + by }
+            s.beats_open = true
+            s.picked_beat = .Some(beats[std.num.clamp(to, 0, beats.len().to_i64() - 1).to_u64()])
+        }
+        .Nudge(by) => if open_film(desk) is .Some(film) && s.picked_beat is .Some(at) {
+            move_beat(mut s, film, at, zonda.time.Ticks.new(at.value.saturating_add(by.saturating_mul(edit_step_ticks(film.timeline.frame_rate, 1).value))), desk, mut out)
+        }
+        .Remove => if open_film(desk) is .Some(film) && s.picked_beat is .Some(at) {
+            s.picked_beat = .None
+            store_beats(film, [b for b in film.beats if b != at], desk.say("beats-tx-remove"), mut out)
+        }
+        .EvenOut => if open_film(desk) is .Some(film) {
+            s.picked_beat = .None
+            store_beats(film, zonda.doc.even_out(film.beats, film.timeline.duration), desk.say("beats-tx-even"), mut out)
+        }
+        .Clear => if open_film(desk) is .Some(film) {
+            s.leave_beats()
+            store_beats(film, [], desk.say("beats-tx-clear"), mut out)
+        }
+        .Follow => if s.song_moved is .Some(by) && open_film(desk) is .Some(film) {
+            s.song_moved = .None
+            s.picked_beat = .None
+            store_beats(film, zonda.doc.shifted_beats(film.beats, by), desk.say("beats-tx-follow"), mut out)
+        }
+        .Stay => s.song_moved = .None
+        .OpenCuts => s.cuts = cuts_now(s, desk)
+        .CloseCuts => { s.cuts = .None; out.ask(.EndPreview) }
+        .Cut { which, hand } => {
+            if hand is .Leave { out.ask(.EndPreview); return }
+            let .Some(cuts) = s.cuts else { return }
+            let choice: Option<zonda_ui.Choice> = if which < cuts.choices.len() { cuts.choices[which].clone() } else { Option<zonda_ui.Choice>.None }
+            if hand is .Point { out.point(choice); return }
+            out.keep(choice)
+            s.cuts = .None
+        }
+    }
+}
+
+/// Moves one beat, as far as the beats beside it let it.
+priv fn move_beat(mut s: State, film: OpenFilm, from: zonda.time.Ticks, to: zonda.time.Ticks, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let beats = film.beats.clone()
+    let .Some(i) = beats.find_index(|b| b == from) else { return }
+    let at = beat_between(beats, i, to, film.timeline.duration)
+    s.picked_beat = .Some(at)
+    beats[i] = at
+    store_beats(film, beats, desk.say("beats-tx-move"), mut out)
+}
+
+priv fn beat_between(beats: Vec<zonda.time.Ticks>, i: u64, to: zonda.time.Ticks, end: zonda.time.Ticks) -> zonda.time.Ticks {
+    let first = if i == 0 { 0i64 } else { beats[i - 1].value + 1 }
+    let last = if i + 1 < beats.len() { beats[i + 1].value - 1 } else { std.num.max(end.value, first) }
+    zonda.time.Ticks.new(std.num.clamp(to.value, first, std.num.max(last, first)))
+}
+
+priv fn drag_beat(mut s: State, fraction: f32, dx: f32, rail_w: f32, kind: ui.DragKind, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if kind is .Cancel { s.beat_drag = .None; return }
+    let .Some(film) = open_film(desk) else { return }
+    if !(rail_w > 0.0) || !std.f32.is_finite(dx) { return }
+    let part = s.part(film.timeline.duration)
+    let per_pt = part.span.to_f64() / rail_w.to_f64()
+    let beats = film.beats.clone()
+    if kind is .Start {
+        s.let_go()
+        s.leave_beats()
+        out.ask(.LetGo)
+        let at = part.moment(fraction)
+        s.beats_open = true
+        if zonda.doc.nearest_beat(beats, at) is .Some(i) && (beats[i].value - at.value).abs().to_f64() <= BEAT_GRAB.to_f64() * per_pt {
+            s.picked_beat = .Some(beats[i])
+            s.beat_drag = .Some(BeatDrag { from: beats[i], to: beats[i] })
+        }
+        return
+    }
+    let .Some(held) = s.beat_drag else { return }
+    let drag = held
+    if drag.moved || std.f32.abs(dx) >= CLIP_DRAG_THRESHOLD_PT {
+        drag.moved = true
+        let to = drag.from.value.saturating_add((dx.to_f64() * per_pt).round().to_i64())
+        // The playhead is where one stopped to listen.
+        if !desk.held.opt && std.f64.abs(to.to_f64() - desk.playhead.value.to_f64()) <= CLIP_SNAP_PT.to_f64() * per_pt { to = desk.playhead.value }
+        if beats.find_index(|b| b == drag.from) is .Some(i) { drag.to = beat_between(beats, i, zonda.time.Ticks.new(to), film.timeline.duration) }
+    }
+    if kind is .Move { s.beat_drag = .Some(drag); return }
+    s.beat_drag = .None
+    if drag.moved { move_beat(mut s, film, drag.from, drag.to, desk, mut out) }
+}
+
+/// `at`, or the frame of a beat that is within `near` ticks of it.
+priv fn at_beat(beats: Vec<zonda.time.Ticks>, timeline: zonda.doc.Timeline, at: zonda.time.Ticks, near: f64) -> zonda.time.Ticks {
+    let .Some(i) = zonda.doc.nearest_beat(beats, at) else { return at }
+    let .Ok(frame) = (try timeline.frame_rate.nearest_frame_start(beats[i])) else { return at }
+    if frame <= timeline.duration && (frame.value - at.value).abs().to_f64() <= near { frame } else { at }
+}
+
+priv fn clip_start(project: zonda.doc.Project, composition_id: str, sel: SelectedTimelineClip) -> zonda.time.Ticks {
+    for track in project.audio_tracks_for(composition_id) { if track.id == sel.track_id { for c in track.clips { if c.id == sel.clip_id { return c.timeline_in } } } }
+    zonda.time.ZERO
+}
+
+/// The guide song goes elsewhere, so the marks for it no longer fit. Offers to move them as far.
+priv fn note_song_moved(mut s: State, project: zonda.doc.Project, composition_id: str, sel: SelectedTimelineClip, from: zonda.time.Ticks, to: zonda.time.Ticks) {
+    if !sel.is_audio || !zonda.doc.is_guide_track(project, composition_id, sel.track_id) || zonda.doc.beats_of(project, composition_id).is_empty() { return }
+    // Moved twice before an answer, the beats are off by both.
+    let by = to.value.saturating_sub(from.value).saturating_add((s.song_moved ?? zonda.time.ZERO).value)
+    s.song_moved = if by == 0 { Option<zonda.time.Ticks>.None } else { .Some(zonda.time.Ticks.new(by)) }
+}
+
+/// The project is another one: what was picked may be gone, and the cuts were worked out for the old one.
+priv fn mind_beats(mut s: State, desk: zonda_ui.Desk) {
+    mind_also_picked(mut s, desk)
+    if s.cuts is .Some(_) { s.cuts = cuts_now(s, desk) }
+    if !s.beats_open && s.song_moved is .None { return }
+    let beats = if open_film(desk) is .Some(film) { film.beats.clone() } else { [] }
+    if beats.is_empty() { s.leave_beats(); s.song_moved = .None; return }
+    if s.picked_beat is .Some(at) && !beats.contains(at) { s.picked_beat = .None }
+}
+
+// ---- Several clips, and cutting them
+
+/// Picks every clip from the picked one to this one in the order of the film, on the same track. Anywhere else, and among
+/// captions, which nothing here can do anything to together, it picks only this one.
+priv fn pick_through(mut s: State, track_id: str, clip_id: str, is_audio: bool, desk: zonda_ui.Desk) {
+    let first = s.selected_clip.clone()
+    let .Some(from) = first else { s.select_timeline_clip(track_id, clip_id, is_audio); return }
+    if from.track_id != track_id || from.is_audio || is_audio || track_id == TEXT_TRACK_ID || track_id == SHAPE_TRACK_ID { s.select_timeline_clip(track_id, clip_id, is_audio); return }
+    let .Some(film) = open_film(desk) else { return }
+    for track in film.timeline.tracks {
+        if track.id != track_id { continue }
+        if track.kind is .Caption { s.select_timeline_clip(track_id, clip_id, is_audio); return }
+        // An edit leaves them in any order.
+        let clips = track.clips.clone()
+        clips.sort_by(|a, b| a.timeline_in.value.cmp(b.timeline_in.value))
+        let (a, b) = (clips.find_index(|c| c.id == from.clip_id), clips.find_index(|c| c.id == clip_id))
+        let (.Some(i), .Some(j)) = (a, b) else { return }
+        s.leave_beats()
+        s.also_picked = [clips[k].id.clone() for k in std.num.min(i, j)..std.num.max(i, j) + 1 if k != i]
+    }
+}
+
+/// The picked clips that are still there.
+priv fn mind_also_picked(mut s: State, desk: zonda_ui.Desk) {
+    if s.also_picked.is_empty() { return }
+    let .Some(sel) = s.selected_clip.clone() else { s.also_picked = []; return }
+    let .Some(film) = open_film(desk) else { s.also_picked = []; return }
+    let kept: Vec<str> = []
+    for track in film.timeline.tracks { if track.id == sel.track_id { for id in s.also_picked { if track.clips.any(|c| c.id == id) { kept.push(id.clone()) } } } }
+    s.also_picked = kept
+}
+
+/// Whether the picked clips are ones that can be cut to beats, and there are any.
+priv fn can_cut(clip: TimelineClipView, beats: Vec<zonda.time.Ticks>) -> bool { !beats.is_empty() && clip.lane_kind is .Video | .Overlay }
+
+priv fn cuts_now(s: State, desk: zonda_ui.Desk) -> Option<Cuts> {
+    let .Some(film) = open_film(desk) else { return .None }
+    let .Some(sel) = resolve_selected_clip(film.project, film.id, s.selected_clip) else { return .None }
+    let ids: Vec<str> = [sel.clip_id.clone()]
+    for id in s.also_picked { ids.push(id.clone()) }
+    let cuts = Cuts {}
+    for per_clip in BEATS_PER_CLIP {
+        match (try zonda.proto.plan_cut_to_beats(film.project, film.id, film.timeline, ids, per_clip)) {
+            .Ok(commands) => {
+                let args = zonda.i18n.Args.new()
+                args.number("count", per_clip.to_i64())
+                cuts.choices.push(zonda_ui.Choice.of_all(TAG_CUT, desk.say_with("beats-cut-shown", args), desk.say("beats-tx-cut"), commands.clone()))
+            }
+            .Err(why) => { if why is .TooFewBeats { .. } { cuts.too_few = true }; cuts.choices.push(.None) }
+        }
+    }
+    .Some(move cuts)
+}
+
+// ---- What is seen
+
+/// The row of marks, once there are any.
+priv fn view_beat_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, beats: Vec<zonda.time.Ticks>, look: Look) {
+    let t = desk.theme
+    v.row("timeline-beat-row", ui.Box { w: .Fill, h: .Fixed { pt: BEAT_ROW_H }, gap: TIMELINE_LANE_GAP, align: .Center }) { mut v =>
+        v.row("title", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fill, align: .Center }) { mut v =>
+            zonda_ui.line(mut v, "words", desk.say("beats-row"), kit.sans(kit.TYPE_SMALL_PT, ui.FACE_MEDIUM), t.text_secondary, TIMELINE_LABEL_W)
+        }
+        v.stack("timeline-beats", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, style: v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_SMALL, clip_children: true }) }) { mut v =>
+            v.on_drag(|ev| { .Some(Msg.Beats(.Drag { fraction: ev.ratio_x(), dx: ev.dx, rail_w: ev.rect.w, kind: ev.kind })) })
+            v.on_key(.Left, ui.Mods {}, Msg.Beats(.Pick(-1)))
+            v.on_key(.Right, ui.Mods {}, Msg.Beats(.Pick(1)))
+            probe.name(mut v, "timeline-beats")
+            probe.note(mut v, .Label, "${desk.say("beats-row")}, ${beat_count(desk, beats.len())}")
+            probe.note(mut v, .Help, desk.say("beats-row-tip"))
+            paint_beats(mut v, s, beats, look, t)
+        }
+    }
+}
+
+priv fn paint_beats(mut v: ui.View<Msg>, s: State, beats: Vec<zonda.time.Ticks>, look: Look, t: kit.Theme) {
+    let i = zonda.doc.nearest_beat(beats, zonda.time.Ticks.new(look.part.from)) ?? return
+    let last = -LEAST_BEAT_GAP
+    let picked = s.picked_beat
+    while i < beats.len() {
+        let place = look.part.place(beats[i].value)
+        if place > 1.0 { break }
+        i += 1
+        if place < 0.0 || picked == .Some(beats[i - 1]) { continue }
+        let x = (place * look.rail_w.to_f64()).to_f32()
+        if x - last < LEAST_BEAT_GAP { continue }
+        last = x
+        let _ = v.paint_rect(ui.PaintRect { at: beat_rect(x, false, look.rail_w), fill: t.text_secondary, radius: 0.0 })
+    }
+    let .Some(at) = picked else { return }
+    let shown = if s.beat_drag is .Some(d) && d.from == at { d.to } else { at }
+    let place = look.part.place(shown.value)
+    if place < 0.0 || place > 1.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: beat_rect((place * look.rail_w.to_f64()).to_f32(), true, look.rail_w), fill: t.accent, radius: 0.0 })
+}
+
+priv fn beat_rect(x: f32, is_picked: bool, rail_w: f32) -> ui.Rect {
+    let (w, h) = if is_picked { (2.0 * BEAT_W, BEAT_ROW_H) } else { (BEAT_W, BEAT_ROW_H - 2.0 * kit.SPACE_HAIR) }
+    ui.Rect.new(std.f32.clamp(x - w * 0.5, 0.0, std.num.max(rail_w - w, 0.0)), (BEAT_ROW_H - h) * 0.5, w, h)
+}
+
+priv fn beat_count(desk: zonda_ui.Desk, count: u64) -> str {
+    let args = zonda.i18n.Args.new()
+    args.number("count", count.cast_signed())
+    desk.say_with("beats-count", args)
+}
+
+/// One thing to press in the row above the ruler.
+priv struct BeatButton { key: str, words: str, act: BeatAct, kind: kit.ButtonKind = .Quiet, enabled: bool = true, tip: str = "" }
+
+/// What is asked or said, then what to do about it, at the end of the row. The words give way first.
+priv fn view_beat_strip(mut v: ui.View<Msg>, desk: zonda_ui.Desk, key: str, says: str, buttons: Vec<BeatButton>, look: Look, pad: bool = false) {
+    let t = desk.theme
+    let font = kit.font_small()
+    let all = TIMELINE_LABEL_W + TIMELINE_LANE_GAP + look.rail_w
+    let taken = if pad { kit.button_width(mut v, desk.say("beats-pad"), kit.ButtonSpec { kind: .Secondary, size: .Sm }) + kit.SPACE_XS } else { 0.0f32 }
+    for b in buttons { taken += kit.button_width(mut v, b.words, kit.ButtonSpec { kind: b.kind, size: .Sm }) + kit.SPACE_XS }
+    v.row(key, ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+        probe.name(mut v, key)
+        let room = all - taken - kit.SPACE_XS
+        if room >= 24.0 {
+            v.row("$key-words", ui.Box { w: .Fixed { pt: room }, h: .Fill, align: .Center }) { mut v =>
+                probe.name(mut v, "$key-words")
+                zonda_ui.line(mut v, "line", says, font, t.text_secondary, room)
+            }
+        }
+        if pad { view_pad(mut v, desk) }
+        for b in buttons { kit.button(mut v, b.key, b.words, kit.ButtonSpec { kind: b.kind, size: .Sm, disabled: !b.enabled, tooltip: b.tip.clone() }, t, Msg.Beats(b.act)) }
+    }
+}
+
+/// Taps with the pointer. It counts from the press, and a button would wait until it is let go.
+priv fn view_pad(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let spec = kit.ButtonSpec { kind: .Secondary, size: .Sm }
+    let w = kit.button_width(mut v, desk.say("beats-pad"), spec)
+    v.row("btn-beats-pad", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: kit.CONTROL_SM }, align: .Center, justify: .Center, style: v.style(kit.button_style(t, .Secondary, kit.state_of(false))) }) { mut v =>
+        probe.name(mut v, "btn-beats-pad")
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, desk.say("beats-pad"))
+        probe.note(mut v, .Help, desk.say("beats-pad-tip"))
+        zonda_ui.line(mut v, "label", desk.say("beats-pad"), kit.button_font(.Secondary, .Sm), t.text_primary, w)
+    }
+    v.on_input { move ev => if ev.kind is .Down { button: .Left, .. } { .Send(Msg.Beats(.TapAt { ns: ev.time_ns })) } else { .Pass } }
+}
+
+/// What the row above the ruler says about beats. False: it is about something else.
+priv fn view_beat_actions(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, beats: Vec<zonda.time.Ticks>, look: Look) -> bool {
+    if s.tapping is .Some(now) {
+        let says = if now.taps.is_empty() { desk.say("beats-tapping") } else { "${desk.say("beats-tapping")} · ${beat_count(desk, now.taps.len())}" }
+        view_beat_strip(mut v, desk, "beats-tapping", says, [
+            BeatButton { key: "btn-beats-even", words: desk.say("beats-even"), act: .ToggleEven, kind: if s.evens_out { .Selected } else { .Quiet }, tip: desk.say("beats-even-tip") }
+            BeatButton { key: "btn-beats-cancel", words: desk.say("beats-cancel"), act: .DropTaps }
+            BeatButton { key: "btn-beats-done", words: desk.say("beats-done"), act: .FinishTaps, kind: .Primary }
+        ], look, true)
+        return true
+    }
+    if s.clip_drag is .Some(d) && d.moved { return false }
+    if s.song_moved is .Some(_) {
+        view_beat_strip(mut v, desk, "beats-song-moved", desk.say("beats-song-moved"), [
+            BeatButton { key: "btn-beats-stay", words: desk.say("beats-stay"), act: .Stay }
+            BeatButton { key: "btn-beats-follow", words: desk.say("beats-follow"), act: .Follow, kind: .Primary }
+        ], look)
+        return true
+    }
+    if s.beats_open && !beats.is_empty() {
+        if s.beat_drag is .Some(d) && d.moved {
+            view_drag_words(mut v, desk, zonda_ui.panels.player.format_clock(d.to, look.duration), d.to, look)
+            return true
+        }
+        view_beat_strip(mut v, desk, "beats-actions", beat_count(desk, beats.len()), [
+            BeatButton { key: "btn-beats-remove", words: desk.say("beats-remove"), act: .Remove, enabled: s.picked_beat is .Some(_), tip: desk.say("beats-remove-tip") }
+            BeatButton { key: "btn-beats-even-out", words: desk.say("beats-even"), act: .EvenOut, enabled: beats.len() > 1, tip: desk.say("beats-even-tip") }
+            BeatButton { key: "btn-beats-again", words: desk.say("beats-tap"), act: .StartTaps, tip: desk.say("beats-tap-tip") }
+            BeatButton { key: "btn-beats-clear", words: desk.say("beats-clear"), act: .Clear, kind: .Danger }
+        ], look)
+        return true
+    }
+    if s.cuts is .Some(cuts) && s.selected_clip is .Some(_) { view_cuts(mut v, desk, cuts, look); return true }
+    false
+}
+
+priv fn view_cuts(mut v: ui.View<Msg>, desk: zonda_ui.Desk, cuts: Cuts, look: Look) {
+    let t = desk.theme
+    let is_none = cuts.choices.all(|c| c is .None)
+    let says = desk.say(if !is_none { "beats-cut-ask" } else if cuts.too_few { "beats-cut-too-few" } else { "beats-cut-cannot" })
+    let back = desk.say("beats-cancel")
+    let taken = kit.button_width(mut v, back, zonda_ui.QUIET) + kit.SPACE_XS
+    for per_clip in BEATS_PER_CLIP { taken += kit.button_width(mut v, beat_count(desk, per_clip), kit.ButtonSpec { kind: .Secondary, size: .Sm }) + kit.SPACE_XS }
+    let room = TIMELINE_LABEL_W + TIMELINE_LANE_GAP + look.rail_w - (if is_none { kit.button_width(mut v, back, zonda_ui.QUIET) + kit.SPACE_XS } else { taken }) - kit.SPACE_XS
+    v.row("beats-cuts", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+        probe.name(mut v, "beats-cuts")
+        if room >= 24.0 {
+            v.row("beats-cuts-words", ui.Box { w: .Fixed { pt: room }, h: .Fill, align: .Center }) { mut v =>
+                probe.name(mut v, "beats-cuts-words")
+                zonda_ui.line(mut v, "line", says, kit.font_small(), t.text_secondary, room)
+            }
+        }
+        if !is_none {
+            for i in 0..BEATS_PER_CLIP.len {
+                let enabled = i < cuts.choices.len() && cuts.choices[i] is .Some(_)
+                kit.button(mut v, "btn-beats-cut-${BEATS_PER_CLIP[i]}", beat_count(desk, BEATS_PER_CLIP[i]), kit.ButtonSpec { kind: .Secondary, size: .Sm, disabled: !enabled, tooltip: if enabled { "" } else { desk.say("beats-cut-too-few") } }, t, Msg.Beats(.Cut { which: i, hand: .Press }))
+                if enabled { zonda_ui.while_pointed(mut v, desk, Msg.Beats(.Cut { which: i, hand: .Point }), Msg.Beats(.Cut { which: i, hand: .Leave })) }
+            }
+        }
+        kit.button(mut v, "btn-beats-cut-back", back, zonda_ui.QUIET, t, Msg.Beats(.CloseCuts))
+    }
+}
