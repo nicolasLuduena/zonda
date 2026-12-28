@@ -2,6 +2,18 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.9.0] - 2026-12-28
+
+### Features
+
+- The Media Library now has video clips, sounds, music and stickers beside its photos. Point at one to see or hear it, and click or drag it to add it to your project.
+- Agents now see which AI image, video, voiceover, sound, cutout and caption tools are ready, in their session context and in `media_status`, and calls without a connected service name the ones to connect in Settings.
+
+### Fixes & Improvements
+
+- The mouse wheel scrolls 72 pt per notch on Linux, two to three times as far as before, and high-resolution wheels scroll in proportion. The timeline and the slides move in steady steps per notch.
+- Playback of four stacked 1080p60 videos keeps up with a 120 Hz display, also at cuts.
+
 ## [0.8.0] - 2026-12-28
 
 ### Features
