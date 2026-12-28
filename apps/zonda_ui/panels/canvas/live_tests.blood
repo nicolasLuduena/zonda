@@ -75,6 +75,26 @@ fn LiveLab.answer(l: LiveLab, round: u64, id: str) needs { std.sys.Fs } {
     let _ = l.news.try_send(PictureNews { round, media_id: id.clone(), asset_path: "assets/$id.png", picture: move picture })
 }
 
+/// Reads and brings pictures until none is lacking, at most so many. Says how many were asked for.
+fn LiveLab.serve(mut l: LiveLab, most: u64) -> u64 needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let read: u64 = 0
+    let _ = l.tend()
+    while l.app.panels.canvas.is_loading() && read <= most {
+        l.trade()
+        if l.wish() is .Some(w) { l.answer(w.0, w.1); read += 1 }
+        l.trade()
+        let _ = l.tend()
+    }
+    read
+}
+
+/// How many of the pictures of a page are on the GPU.
+fn LiveLab.count(l: LiveLab, page: u64, of: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..of { if l.texture("m$page-$k") != 0 { n += 1 } }
+    n
+}
+
 /// Where the picture is on the GPU, or 0.
 fn LiveLab.texture(l: LiveLab, id: str) -> u64 { if l.app.panels.canvas.live.renderer is .Some(r) { r.image_texture_handle(id) ?? 0 } else { 0 } }
 
@@ -104,7 +124,7 @@ test "a deck of many pages keeps only so many pictures, with a reader and withou
     }
 }
 
-test "the pictures of the pages beside take only so much, or one of them more" {
+test "the pictures of the pages beside take only so much" {
     provide {
         ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
         player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
@@ -119,6 +139,72 @@ test "the pictures of the pages beside take only so much, or one of them more" {
         // All of the open page are needed.
         l.go(1)
         assert l.app.panels.canvas.live.near.len() == 3
+    }
+}
+
+test "pictures that are larger than the project says take no more of the GPU" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        // 64 MB each, and the project says 4 bytes.
+        let l = LiveLab.open("spoof", lt_project([3u64, 6], 1)?)?
+        defer { LiveLab.close(move l) }
+        let png = lt_png(4096, 4096, LT_RED)?
+        for k in 0u64..3 { l.write("m0-$k", png)? }
+        for k in 0u64..6 { l.write("m1-$k", png)? }
+        l.trade()
+        l.go(0)
+        // Each is read once, also those that have no room.
+        assert l.serve(20) == 9
+        assert l.count(0, 3) == 3 && l.count(1, 6) == 4
+        // The open page has all of its own. Back on the first one, those of the second make room.
+        l.go(1)
+        let _ = l.serve(20)
+        assert l.count(1, 6) == 6
+        l.go(0)
+        for _ in 0u64..3 { l.app.panels.canvas.live.scene = .None; let _ = l.tend() }
+        assert l.serve(20) <= 6
+        assert l.count(0, 3) == 3
+        assert l.app.panels.canvas.live.renderer is .Some(r) && r.cached_image_bytes() <= render.MAX_IMAGE_CACHE_BYTES
+    }
+}
+
+test "a page beside with very many pictures brings only as many as there is room for" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("crowd", lt_project([1u64, 270], 4)?)?
+        defer { LiveLab.close(move l) }
+        let png = lt_png(4, 4, LT_RED)?
+        l.write("m0-0", png)?
+        for k in 0u64..270 { l.write("m1-$k", png)? }
+        l.trade()
+        l.go(0)
+        assert l.serve(400) == 256
+        assert l.texture("m0-0") != 0
+        assert l.app.panels.canvas.live.renderer is .Some(r) && r.cached_image_count() == render.MAX_CACHED_IMAGES
+    }
+}
+
+test "a page that waits for a reader that stops reads its picture itself" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+    } {
+        let l = LiveLab.open("stopped", lt_project([1u64], 64)?)?
+        defer { LiveLab.close(move l) }
+        l.write("m0-0", lt_png(64, 64, LT_RED)?)?
+        l.trade()
+        l.go(0)
+        l.trade()
+        assert l.app.panels.canvas.live.asked.len() == 1 && l.app.panels.canvas.awaits_page()
+        stop_picture_jobs(l.jobs)
+        l.trade()
+        assert l.app.panels.canvas.live.asked.is_empty() && !l.app.panels.canvas.awaits_page()
+        let _ = l.tend()
+        assert l.app.panels.canvas.live.on && l.texture("m0-0") != 0
     }
 }
 

@@ -13,7 +13,7 @@ priv const PICTURE_BYTES: u64 = 4_194_304
 /// So many photos of the open page wait for the reader at a time. Of the pages beside it, one.
 priv const PICTURES_ASKED: u64 = 2
 
-/// Pictures of the pages beside take so much of the GPU, or one of them more.
+/// Pictures of the pages beside take at most so much of the GPU.
 priv const AHEAD_BYTES: u64 = 268_435_456
 /// So many GPUs in a row may be lost under a page before it is given up.
 priv const GPUS_LOST: u64 = 3
@@ -81,7 +81,7 @@ pub struct LivePage {
     priv project_dir: str = ""
     /// What the texture shows.
     priv state: Option<LiveState> = .None
-    priv scene: Option<zonda.doc.EvaluatedScene> = .None
+    scene: Option<zonda.doc.EvaluatedScene> = .None
     priv guides: Option<GuideOverlayConfig> = .None
     /// For what the files of the fonts were looked at, and whether a layer was being pulled.
     priv fonts: Option<(LiveState, bool)> = .None
@@ -96,12 +96,12 @@ pub struct LivePage {
     near: Vec<NearPicture> = []
     priv near_for: Option<LiveState> = .None
     priv knows_beside: bool = false
-    /// By `picture_key`: those that the reader has to read, those that it can't, and those on the GPU whose file is
-    /// another one since.
+    /// By `picture_key`: those that the reader has to read, those that it isn't asked for again (it can't read them,
+    /// or they were read ahead once), and those on the GPU whose file is another one since.
     asked: Set<str> = Set.new()
     /// What was asked for in another round doesn't count.
     round: u64 = 0
-    priv unreadable: Set<str> = Set.new()
+    priv settled: Set<str> = Set.new()
     priv stale: Set<str> = Set.new()
     /// Read, and on their way to the GPU. After that they are only to be let go.
     came: Vec<render.ImageUpload> = []
@@ -168,13 +168,32 @@ priv fn near_picture(img: zonda.doc.EvaluatedImageLayer, own: bool) -> NearPictu
     NearPicture { media_id: img.media_id.clone(), asset_path: img.asset_path.clone(), bytes: w * h * 4, own }
 }
 
+/// Whether a picture of a page beside of so many bytes has its place next to the others: `own` and `ahead` say what those take.
+priv fn has_room_ahead(own: u64, ahead: u64, bytes: u64) -> bool { ahead + bytes <= AHEAD_BYTES && own + ahead + bytes <= render.MAX_IMAGE_CACHE_BYTES }
+
 /// Counts it among the pictures that are needed, unless it is there already or those beside the page take too much.
+/// That goes by the sizes in the project, which may be wrong: `fits_ahead` looks at the real ones.
 priv fn LivePage.add_near(mut l: LivePage, move p: NearPicture) {
     if l.is_near(picture_key(p.media_id, p.asset_path), false) { return }
-    let ahead: u64 = 0
-    for one in l.near { if !one.own { ahead += one.bytes } }
-    if !p.own && ahead > 0 && ahead + p.bytes > AHEAD_BYTES { return }
+    if !p.own {
+        let (own, ahead) = (0u64, 0u64)
+        for one in l.near { if one.own { own += one.bytes } else { ahead += one.bytes } }
+        if l.near.len() >= render.MAX_CACHED_IMAGES || !has_room_ahead(own, ahead, p.bytes) { return }
+    }
     l.near.push(move p)
+}
+
+/// Whether a picture of a page beside that was read may go to the GPU, next to those that are there.
+priv fn LivePage.fits_ahead(l: LivePage, read: render.ReadImage) -> bool {
+    let (own, ahead) = (0u64, 0u64)
+    if l.renderer is .Some(r) {
+        for p in l.near {
+            if p.media_id == read.media_id { continue }
+            let bytes = r.image_bytes_of(p.media_id)
+            if p.own { own += bytes } else { ahead += bytes }
+        }
+    }
+    has_room_ahead(own, ahead, read.byte_count())
 }
 
 /// Asks for everything anew, and takes no answer from before.
@@ -187,7 +206,7 @@ priv fn LivePage.start_over(mut l: LivePage) needs { render.Wgpu } {
 /// Whether the reader still has to bring this picture. What it can't read is left to the renderer, which says why.
 priv fn LivePage.lacks(l: LivePage, media_id: str, asset_path: str) -> bool {
     let key = picture_key(media_id, asset_path)
-    if !l.has_reader || l.unreadable.contains(key) { return false }
+    if !l.has_reader || l.settled.contains(key) { return false }
     if l.stale.contains(key) { return true }
     !(l.renderer is .Some(r) && r.has_image(l.project_dir, media_id, asset_path))
 }
@@ -212,7 +231,7 @@ pub fn State.is_loading(s: State) -> bool {
 
 /// Takes in the pictures that were read, and asks for those that are lacking: the open page's first.
 pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: std.sync.Channel<PictureNews>) {
-    s.live.has_reader = true
+    s.live.has_reader = !jobs.is_closed()
     while news.try_recv() is .Ok(one) {
         let PictureNews { round, media_id, asset_path, picture } = move one
         let key = picture_key(media_id, asset_path)
@@ -220,12 +239,14 @@ pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: s
         let awaited = round == s.live.round && s.live.asked.remove(key)
         // A file that is still written can't be decoded: the good picture from before stays.
         let .Some(read) = move picture else {
-            if awaited { let _ = s.live.stale.remove(key); let _ = s.live.unreadable.insert(key) }
+            if awaited { let _ = s.live.stale.remove(key); let _ = s.live.settled.insert(key) }
             continue
         }
         if awaited && s.live.is_near(key, false) { s.live.came.push(render.ImageUpload { read: move read }) } else { s.live.spent.push(move read) }
     }
     for read in move std.mem.replace(mut s.live.spent, []) { let _ = jobs.try_send(.Free(move read)) }
+    // Nobody answers any more: a draw reads what it lacks itself.
+    if !s.live.has_reader { s.live.asked = Set.new(); return }
     for own in [true, false] {
         // The pixels of one that nobody waits for are enough.
         if !own && !s.live.came.is_empty() { return }
@@ -238,8 +259,7 @@ pub fn State.pump_live(mut s: State, jobs: std.sync.Channel<PictureJob>, news: s
             match jobs.try_send(.Read { round: s.live.round, project_dir: s.live.project_dir.clone(), media_id: p.media_id.clone(), asset_path: p.asset_path.clone() }) {
                 .Ok(()) => { let _ = s.live.asked.insert(key) }
                 .Err(.Full { .. }) => return
-                // Nobody reads any more: a draw does it itself.
-                .Err(.Closed { .. }) => { s.live.has_reader = false; return }
+                .Err(.Closed { .. }) => { s.live.has_reader = false; s.live.asked = Set.new(); return }
             }
         }
     }
@@ -257,7 +277,7 @@ priv fn LivePage.look_around(mut l: LivePage, now: LiveState, active: ActiveStat
         // A file may be another one since.
         if l.near_for is .Some(was) && (was.revision != now.revision || was.loaded != now.loaded) { l.start_over() }
         if l.has_reader { for p in before { if p.own { l.add_near(NearPicture { own: false, ..p.clone() }) } } }
-        l.unreadable = Set.new()
+        l.settled = Set.new()
         l.near_for = .Some(now.clone())
     } else {
         for scene in scenes_beside(active, desk) { for img in pictures_of(scene) { l.add_near(near_picture(img, false)) } }
@@ -355,20 +375,23 @@ priv fn LivePage.take_pictures(mut l: LivePage, sh: ui.Window) needs { ui.LinuxG
         let own = at < l.came.len()
         if !own { at = 0 }
         let key = picture_key(l.came[at].read.media_id, l.came[at].read.asset_path)
-        let done: Result<bool, render.RenderError> = try {
+        // Once is enough: one that has to make room later would be read again and again.
+        let is_refused = !own && l.came[at].row == 0 && !l.fits_ahead(l.came[at].read)
+        let done: Result<bool, render.RenderError> = if is_refused { .Ok(true) } else { try {
             let gpu = l.take_gpu(sh)?
             let .Some(held) = std.mem.replace(mut l.renderer, .None) else { fail render.RenderError.DeviceNotInitialized }
             let renderer = move held
             let part = try renderer.upload_image_part(gpu.queue, mut l.came[at], if own { std.u64.MAX } else { PICTURE_BYTES })
             l.renderer = .Some(move renderer)
             part?
-        }
+        } }
         if done is .Ok(false) { return }
         if done is .Err(e) {
             // Nothing is wrong with the picture then. It goes to the next GPU.
             if (e is .DeviceLost { .. } || l.has_lost_gpu()) && l.lost < GPUS_LOST { l.leave_gpu(); l.lost += 1; return }
-            let _ = l.unreadable.insert(key.clone())
+            let _ = l.settled.insert(key.clone())
         }
+        if !own { let _ = l.settled.insert(key.clone()) }
         let _ = l.stale.remove(key)
         let gone: Option<render.ImageUpload> = try l.came.remove(at)
         if gone is .Some(up) { up.drop(); l.spent.push(move up.read) }
@@ -390,8 +413,8 @@ priv fn LivePage.take_gpu(mut l: LivePage, sh: ui.Window) -> LiveGpu needs { ui.
         let og = match std.mem.replace(mut l.offscreen, .None) {
             .Some(held) => {
                 if held.is_lost() {
-                    held.close()
                     l.leave_gpu()
+                    held.close()
                     render.OffscreenGpu.new()?
                 } else { move held }
             }
@@ -405,7 +428,8 @@ priv fn LivePage.take_gpu(mut l: LivePage, sh: ui.Window) -> LiveGpu needs { ui.
     let renderer = std.mem.replace(mut l.renderer, .None) ?? render.SceneRenderer.new()
     let _ = renderer.ensure_device(gpu.key, gpu.device)
     let held: Set<str> = Set.new()
-    for p in l.near { let _ = held.insert(p.media_id.clone()) }
+    // Those of the pages beside stay as long as there is room.
+    for p in l.near { if p.own { let _ = held.insert(p.media_id.clone()) } }
     renderer.hold_images(held)
     l.renderer = .Some(move renderer)
     gpu
