@@ -34,6 +34,8 @@ struct CachedTexture {
     /// When it was uploaded or drawn last, and in which frame it was drawn. 0: in none yet.
     used: u64 = 0u64
     drawn: u64 = 0u64
+    width: u32
+    height: u32
     texture: u64
     view: u64
     bind_group: u64
@@ -721,7 +723,7 @@ fn GpuState.upload_image_with_source(
 
     let texture = g.image_texture(width, height)
     write_image_rows(queue, texture, width, 0u32, height, rgba8_srgb)
-    g.keep_image(media_id, move source, texture, expected)
+    g.keep_image(media_id, move source, texture, width, height)
 }
 
 fn GpuState.image_texture(g: GpuState, width: u32, height: u32) -> u64 needs { Wgpu } {
@@ -745,7 +747,7 @@ priv fn write_image_rows(queue: u64, texture: u64, width: u32, y: u32, rows: u32
 }
 
 /// From now on the picture of `media_id` is `texture`. Others make room for it.
-fn GpuState.keep_image(mut g: GpuState, media_id: str, move source: Option<ImageSource>, texture: u64, bytes: u64) needs { Wgpu, std.Unsafe } {
+fn GpuState.keep_image(mut g: GpuState, media_id: str, move source: Option<ImageSource>, texture: u64, width: u32, height: u32) needs { Wgpu, std.Unsafe } {
     let view = Wgpu.view(texture, 0u64)
     let entries: [BindGroupEntry; 2] = [
         BindGroupEntry { binding: 0u32, view },
@@ -758,7 +760,9 @@ fn GpuState.keep_image(mut g: GpuState, media_id: str, move source: Option<Image
 
     if g.textures.remove(media_id) is .Some(old) { old.drop() }
     g.uses += 1u64
-    g.textures.insert(media_id.clone(), CachedTexture { source: move source, bytes, used: g.uses, texture, view, bind_group })
+    g.textures.insert(media_id.clone(), CachedTexture {
+        source: move source, bytes: width.to_u64() * height.to_u64() * 4u64, used: g.uses, width, height, texture, view, bind_group,
+    })
     g.evict_images(media_id)
 }
 
@@ -843,7 +847,7 @@ pub fn SceneRenderer.upload_image_part(mut r: SceneRenderer, queue: u64, mut up:
     write_image_rows(queue, up.texture, w, up.row, rows, up.read.image.pixels[from..from + rows.to_u64() * stride])
     up.row += rows
     if up.row < h { return false }
-    r.gpu.keep_image(up.read.media_id, .Some(up.read.source.clone()), up.texture, bytes)
+    r.gpu.keep_image(up.read.media_id, .Some(up.read.source.clone()), up.texture, w, h)
     up.texture = 0u64
     true
 }
@@ -888,8 +892,9 @@ fn GpuState.prepare_image_layer(
     mut g: GpuState,
     queue: u64,
     project_dir: str,
+    frame: EvaluatedFrame,
     layer: EvaluatedImageLayer,
-    keep_first_images: bool,
+    flags: PrepareFlags,
 ) needs { Wgpu, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     g.check_alive(queue)?
     let max_d = g.max_dim()
@@ -899,22 +904,26 @@ fn GpuState.prepare_image_layer(
     let path = std.path.join(project_dir, layer.asset_path)
     g.use_image(layer.media_id)
 
+    let keep_first_images = flags.keep_first_images
     let has_picture = false
+    // Whether that is an SVG in another size than this frame shows.
+    let is_other_size = false
     let last_stamp: Option<FileStamp> = .None
     if g.textures.get_view(layer.media_id) is .Some(tex) {
         if tex.source is .Some(src) {
             if src.path == path {
                 has_picture = true
                 last_stamp = src.stamp
+                is_other_size = src.asked is .Some(size) && size != frame.svg_size(layer, flags.view_scale, max_d)
             }
         }
     }
-    if has_picture && keep_first_images { return }
+    if has_picture && keep_first_images && !is_other_size { return }
 
     let resolved_res = try resolve_project_asset_path(project_dir, layer.asset_path)
     // Read stamp before pixels so a replacement during decode is caught on the next call.
     let stamp = FileStamp.read(path)
-    if resolved_res.is_ok() && stamp.is_some() && has_picture && last_stamp == stamp {
+    if resolved_res.is_ok() && stamp.is_some() && has_picture && last_stamp == stamp && !is_other_size {
         return
     }
 
@@ -923,14 +932,16 @@ fn GpuState.prepare_image_layer(
         fail RenderError.InvalidField { field: "asset_path", reason: "`${layer.asset_path}` changed during the export" }
     }
 
+    let asked: Option<(u32, u32)> = .None
     let load_res = try {
         let file = resolved_res?
         let bytes = read_image_file_bounded(file)?
         if has_picture && is_cut_off_jpeg(bytes.view_of()) {
             fail RenderError.ImageDecode { message: "the JPEG ends before its last pixels" }
         }
-        let decoded = decode_image_bytes_bounded(bytes.view_of())?
-        let src = ImageSource { path: path.clone(), stamp, reported: .None }
+        if zonda.picture.is_svg(bytes) { asked = .Some(frame.svg_size(layer, flags.view_scale, max_d)) }
+        let decoded = if asked is .Some(size) { draw_svg(bytes, size)? } else { decode_image_bytes_bounded(bytes.view_of())? }
+        let src = ImageSource { path: path.clone(), stamp, reported: .None, asked }
         g.upload_image_with_source(queue, layer.media_id, .Some(move src), decoded.width, decoded.height, decoded.pixels.view_of())?
         g.use_image(layer.media_id)
     }
@@ -938,7 +949,7 @@ fn GpuState.prepare_image_layer(
         .Ok(()) => if keep_first_images { g.first_stamps.insert(path.clone(), stamp) },
         .Err(err) => {
             if has_picture {
-                g.keep_last_picture(layer.media_id, stamp, err)
+                g.keep_last_picture(layer.media_id, stamp, asked, err)
             } else {
                 fail err
             }
@@ -950,6 +961,7 @@ priv fn GpuState.keep_last_picture(
     mut g: GpuState,
     media_id: str,
     stamp: Option<FileStamp>,
+    asked: Option<(u32, u32)>,
     err: RenderError,
 ) needs { std.sys.Stdio } {
     let .Some(tex) = g.textures.remove(media_id) else { return }
@@ -958,6 +970,7 @@ priv fn GpuState.keep_last_picture(
         .Some(src) => {
             let new_reported = src.reported
             let new_stamp = src.stamp
+            let new_asked = src.asked
             if new_reported != .Some(stamp) {
                 std.sys.Stdio.eprintln("render: still drawing the last picture of `${src.path}`: ${err.message()}")
                 new_reported = .Some(stamp)
@@ -970,8 +983,10 @@ priv fn GpuState.keep_last_picture(
             }
             if stamp.is_some() && bad_contents {
                 new_stamp = stamp
+                // It isn't tried again in this size either.
+                new_asked = asked
             }
-            .Some(ImageSource { path: move src.path, stamp: new_stamp, reported: new_reported })
+            .Some(ImageSource { path: move src.path, stamp: new_stamp, reported: new_reported, asked: new_asked })
         },
     }
     g.textures.insert(media_id.clone(), CachedTexture {
@@ -979,23 +994,41 @@ priv fn GpuState.keep_last_picture(
         bytes: tex.bytes,
         used: tex.used,
         drawn: tex.drawn,
+        width: tex.width,
+        height: tex.height,
         texture: tex.texture,
         view: tex.view,
         bind_group: tex.bind_group,
     })
 }
 
-/// Loads, decodes (bounded), and uploads all image assets required by `frame` from `<project>/assets/`.
+/// Loads, decodes (bounded), and uploads all image assets required by `frame` from `<project>/assets/`, for a target of
+/// the size of the canvas.
 pub fn SceneRenderer.prepare_frame_images_from_project(
     mut r: SceneRenderer,
     queue: u64,
     project_dir: str,
     frame: EvaluatedFrame,
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    r.prepare_frame_images_for(queue, project_dir, frame, ViewportDrawParams.full_target(frame.canvas_width, frame.canvas_height, FORMAT_RGBA8_UNORM, true))?
+}
+
+/// The same for a frame that is drawn with `params`: an SVG is as sharp as those need it.
+pub fn SceneRenderer.prepare_frame_images_for(
+    mut r: SceneRenderer,
+    queue: u64,
+    project_dir: str,
+    frame: EvaluatedFrame,
+    params: ViewportDrawParams,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+    let flags = PrepareFlags {
+        keep_first_images: r.keep_first_images, skip_unimplemented: r.skip_unimplemented_slots
+        view_scale: std.f64.max(params.rect[2].to_f64() / frame.canvas_width.to_f64(), params.rect[3].to_f64() / frame.canvas_height.to_f64())
+    }
     if frame.needs_compositing() {
-        r.prepare_drawn_layers(queue, project_dir, composite_plan(frame)?.frame)?
+        r.prepare_drawn_layers(queue, project_dir, composite_plan(frame)?.frame, flags)?
     } else {
-        r.prepare_drawn_layers(queue, project_dir, frame)?
+        r.prepare_drawn_layers(queue, project_dir, frame, flags)?
     }
 }
 
@@ -1004,17 +1037,16 @@ priv fn SceneRenderer.prepare_drawn_layers(
     queue: u64,
     project_dir: str,
     frame: EvaluatedFrame,
+    flags: PrepareFlags,
 ) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     if !r.has_gpu { fail RenderError.DeviceNotInitialized }
     r.gpu.check_alive(queue)?
     r.gpu.frames += 1u64
-    let keep_first = r.keep_first_images
-    let skip = r.skip_unimplemented_slots
 
     r.text_slot.begin_prepare_frame(frame)?
     for layer in frame.layers {
         match layer {
-            .Image(img) => r.gpu.prepare_image_layer(queue, project_dir, img, keep_first)?,
+            .Image(img) => r.gpu.prepare_image_layer(queue, project_dir, frame, img, flags)?,
             .Video(_) => {},
             .Audio(_) => {},
             .Shape(sh) => sh.validate()?,
@@ -1024,8 +1056,7 @@ priv fn SceneRenderer.prepare_drawn_layers(
             .Transition(_) => {},
         }
     }
-    let prep_flags = PrepareFlags { keep_first_images: keep_first, skip_unimplemented: skip }
-    r.effects_slot.prepare_frame_effects(mut r.gpu, mut r.text_slot, queue, project_dir, frame, prep_flags)?
+    r.effects_slot.prepare_frame_effects(mut r.gpu, mut r.text_slot, queue, project_dir, frame, flags)?
 }
 
 pub fn SceneRenderer.prepare_scene_from_project(
@@ -1302,7 +1333,7 @@ pub fn SceneRenderer.render_frame_to_target(
     if guides is .Some(cfg) { let _ = cfg.validate_active()? }
     if frame.draws_ahead() { r.submit_copies(queue)? }
     r.begin_frame()
-    r.prepare_frame_images_from_project(queue, project_dir, frame)?
+    r.prepare_frame_images_for(queue, project_dir, frame, params)?
 
     r.gpu.check_alive(queue)?
     let device = r.gpu.device

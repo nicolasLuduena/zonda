@@ -1,0 +1,58 @@
+/// How large an SVG is drawn into its texture: as it shows in the frame, whatever size the file says.
+namespace render
+
+/// Filters work on whole pictures. Those of an SVG have at most so many pixels, unless the file says more itself.
+const MAX_FILTERED_SVG_PIXELS: f64 = 16_777_216.0
+
+/// The next of eight steps between a scale and its double, so that a layer that grows isn't drawn anew for every
+/// frame. Whole numbers up to 16 are steps themselves.
+fn raster_step(scale: f64) -> f64 {
+    if !(scale > 0.0) { return 0.0 }
+    // Beyond that every picture is as large as one can be, and `scale` may be infinite.
+    if scale > 1_000_000.0 { return 1_000_000.0 }
+    let below = std.f64.exp2(std.f64.floor(std.f64.log2(scale)))
+    // Less than a thousandth is what `f32` made of a step.
+    below * std.f64.ceil(scale / below * 8.0 - 0.001) / 8.0
+}
+
+/// The size for an SVG that `layer` shows, and maybe other layers of `frame`, on a target that has `view_scale` times
+/// the pixels of the canvas along a side. One texture serves them all.
+fn EvaluatedFrame.svg_size(f: EvaluatedFrame, layer: EvaluatedImageLayer, view_scale: f64, max_dim: u32) -> (u32, u32) {
+    let scale = [0.0f64, 0.0]
+    for l in f.layers {
+        match l {
+            .Image(img) => widen(mut scale, img, layer.media_id)
+            .Filtered(fl) => if fl.source is .Some(.Image(img)) { widen(mut scale, img, layer.media_id) }
+            .Transition(tr) => {
+                if tr.from is .Some(from) && from.source is .Image(img) { widen(mut scale, img, layer.media_id) }
+                if tr.to is .Some(to) && to.source is .Image(img) { widen(mut scale, img, layer.media_id) }
+            }
+            _ => {}
+        }
+    }
+    (raster_side(layer.source_width, scale[0] * view_scale, max_dim), raster_side(layer.source_height, scale[1] * view_scale, max_dim))
+}
+
+priv fn widen(mut scale: [f64; 2], img: EvaluatedImageLayer, media_id: str) {
+    if img.media_id != media_id { return }
+    scale[0] = std.f64.max(scale[0], std.f64.abs(img.transform.scale_x.to_f64()))
+    scale[1] = std.f64.max(scale[1], std.f64.abs(img.transform.scale_y.to_f64()))
+}
+
+priv fn raster_side(own: u32, scale: f64, max_dim: u32) -> u32 {
+    let most = std.num.min(max_dim, MAX_CANVAS_DIMENSION).to_f64()
+    std.f64.clamp(std.f64.ceil(own.to_f64() * raster_step(scale)), 1.0, most).to_u32()
+}
+
+/// The size in which the filters of an image layer work: that of the file, or for an SVG that of its texture.
+fn CachedTexture.filter_size(t: CachedTexture, img: EvaluatedImageLayer) -> (u32, u32) {
+    if !(t.source is .Some(src) && src.asked is .Some(_)) { return (img.source_width, img.source_height) }
+    let own = img.source_width.to_f64() * img.source_height.to_f64()
+    let by = std.f64.min(1.0, std.f64.sqrt(std.f64.max(MAX_FILTERED_SVG_PIXELS, own) / (t.width.to_f64() * t.height.to_f64())))
+    (std.num.max((t.width.to_f64() * by).to_u32(), 1), std.num.max((t.height.to_f64() * by).to_u32(), 1))
+}
+
+fn draw_svg(bytes: [u8], size: (u32, u32)) -> RgbaImageBuffer fails { RenderError } {
+    let drawn = try { zonda.picture.render_svg(bytes, size.0, size.1)? } catch { e => fail map_picture_error(e) }
+    from_picture_buffer(move drawn)?
+}
