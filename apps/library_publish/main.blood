@@ -1,0 +1,114 @@
+/// `tools/library`: checks the Library's content and publishes it.
+namespace library_publish
+
+const USAGE: str = r#"usage: tools/library check DIR
+       tools/library publish DIR [--dry-run]
+
+check    refuses content that isn't ready. Needs neither the network nor a key.
+publish  checks, lists what is added, changed and removed, and uploads it. With --dry-run it only lists.
+
+publish reads these from the environment:
+  ZONDA_LIBRARY_STORE_URL          https://<account>.r2.cloudflarestorage.com/<bucket>
+  ZONDA_LIBRARY_ACCESS_KEY_ID
+  ZONDA_LIBRARY_SECRET_ACCESS_KEY
+
+The guide is docs/library-publishing.md.
+"#
+
+@derive(Copy, Eq, Show)
+enum Action {
+    Check
+    Publish { dry_run: bool }
+    Help
+}
+
+/// What to do and with which content folder, or `None` when the words make no sense.
+fn parse_args(args: [str]) -> Option<(Action, str)> {
+    let dry_run = false
+    let words: Vec<str> = []
+    for a in args {
+        match a {
+            "--help" | "-h" => return .Some((.Help, "")),
+            "--dry-run" => dry_run = true,
+            _ => {
+                if a.starts_with("-") { return .None }
+                words.push(a.clone())
+            },
+        }
+    }
+    if words.len() != 2 { return .None }
+    match words[0] {
+        "check" if !dry_run => .Some((.Check, words[1].clone())),
+        "publish" => .Some((.Publish { dry_run }, words[1].clone())),
+        _ => .None,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let .Some((action, dir)) = parse_args(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        if action is .Help {
+            say(USAGE)
+            return 0u8
+        }
+        if (try run(action, dir)) is .Err(e) {
+            std.sys.Stdio.eprintln("library: ${e.message}")
+            return 1u8
+        }
+        0u8
+    }
+}
+
+fn run(action: Action, dir: str) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, zonda.https_client.HttpsFfi
+} fails { Refusal } {
+    let content = check_content(dir)?
+    if !content.problems.is_empty() {
+        for problem in content.problems { std.sys.Stdio.eprintln(problem) }
+        fail Refusal { message: "problems found: ${content.problems.len()}. Nothing was published" }
+    }
+    say("${content.index.items.len()} items are ready\n")
+    let .Publish { dry_run } = action else { return }
+
+    let store = store_from_environment()?
+    let old = store.published()?
+    let plan = Plan.of(content, old)
+    say(plan.text())
+    if dry_run || plan.is_empty() {
+        say("Nothing was uploaded\n")
+        return
+    }
+    let uploaded = publish(store, content, old)?
+    say("Published. Files uploaded: $uploaded\n")
+}
+
+fn store_from_environment() -> Store needs { std.sys.Env } fails { Refusal } {
+    let url = variable("ZONDA_LIBRARY_STORE_URL")?
+    if url.ends_with("/") { url = "${url[0..url.len() - 1]}" }
+    Store {
+        url,
+        key: AccessKey {
+            id: variable("ZONDA_LIBRARY_ACCESS_KEY_ID")?,
+            secret: variable("ZONDA_LIBRARY_SECRET_ACCESS_KEY")?,
+        },
+        // As in the daemon, only tests may reach a store on this computer.
+        policy: if std.sys.Env.var("ZT_LOOPBACK") == .Some("1") {
+            zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        } else {
+            zonda.tools.HttpEndpointPolicy.strict()
+        },
+    }
+}
+
+fn variable(name: str) -> str needs { std.sys.Env } fails { Refusal } {
+    let value = (std.sys.Env.var(name) ?? "").trim()
+    if value == "" { fail Refusal { message: "$name is not set" } }
+    value.clone()
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(text))) is .Err(_) { std.sys.Stdio.eprintln("library: can't write the output") }
+}

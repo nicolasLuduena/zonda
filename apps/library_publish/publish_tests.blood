@@ -1,0 +1,243 @@
+/// Publishing to a store on this computer that checks signatures and conditions as S3 does.
+namespace library_publish
+
+priv fn mock_store_py() -> str {
+    r#"import hashlib, hmac, http.server, json, os, sys
+
+root, log_path, port_path, mode_path = sys.argv[1:5]
+KEY_ID, SECRET = "test-key-id", "test-secret-value"
+
+def mac(key, text):
+    return hmac.new(key, text.encode(), hashlib.sha256).digest()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def answer(self, status, body=b"", etag=None):
+        self.send_response(status)
+        if etag:
+            self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def signed(self, body):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("AWS4-HMAC-SHA256 "):
+            return False
+        parts = dict(p.strip().split("=", 1) for p in auth.split(" ", 1)[1].split(","))
+        key_id, day, region, service, last = parts["Credential"].split("/")
+        names = parts["SignedHeaders"].split(";")
+        digest = hashlib.sha256(body).hexdigest()
+        if key_id != KEY_ID or "host" not in names or self.headers["x-amz-content-sha256"] != digest:
+            return False
+        lines = "".join(f"{n}:{self.headers[n].strip()}\n" for n in names)
+        request = "\n".join([self.command, self.path, "", lines, ";".join(names), digest])
+        text = "\n".join(["AWS4-HMAC-SHA256", self.headers["x-amz-date"], f"{day}/{region}/{service}/{last}", hashlib.sha256(request.encode()).hexdigest()])
+        key = mac(mac(mac(mac(("AWS4" + SECRET).encode(), day), region), service), last)
+        return hmac.compare_digest(mac(key, text).hex(), parts["Signature"])
+    def handle_one(self, body):
+        if not self.signed(body):
+            return self.answer(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
+        bucket, _, name = self.path.lstrip("/").partition("/")
+        if bucket != "library":
+            return self.answer(404, b"<Error><Code>NoSuchBucket</Code></Error>")
+        path = os.path.join(root, os.path.basename(name))
+        held = open(path, "rb").read() if os.path.exists(path) else None
+        etag = '"' + hashlib.md5(held).hexdigest() + '"' if held is not None else None
+        if self.command == "GET":
+            return self.answer(404, b"<Error><Code>NoSuchKey</Code></Error>") if held is None else self.answer(200, held, etag)
+        mode = open(mode_path).read().strip()
+        if mode == "fail_files" and name != "index.json":
+            return self.answer(500)
+        if mode == "race" and name == "index.json":
+            return self.answer(412)
+        if self.headers.get("If-None-Match") == "*" and held is not None:
+            return self.answer(412)
+        if self.headers.get("If-Match") not in (None, etag):
+            return self.answer(412)
+        with open(path, "wb") as f:
+            f.write(body)
+        with open(log_path, "a") as f:
+            f.write(name + " " + self.headers["Content-Type"] + "\n")
+        self.answer(200)
+    def do_GET(self):
+        self.handle_one(b"")
+    def do_PUT(self):
+        self.handle_one(self.rfile.read(int(self.headers["Content-Length"])))
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_path + ".tmp", "w") as f:
+    f.write(str(srv.server_address[1]))
+os.replace(port_path + ".tmp", port_path)
+srv.serve_forever()
+"#
+}
+
+/// A content folder, a store that runs on this computer, and what the store holds.
+priv struct Bench {
+    content: str
+    held: str
+    log: str
+    mode: str
+    store: Store
+}
+
+priv fn start_bench(root: str) -> (std.sys.IoChild, Bench) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let bench = Bench {
+        content: std.path.join(root, "content"),
+        held: std.path.join(root, "held"),
+        log: std.path.join(root, "puts.txt"),
+        mode: std.path.join(root, "mode.txt"),
+        store: Store {
+            url: "",
+            key: AccessKey { id: "test-key-id", secret: "test-secret-value" },
+            policy: zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
+        },
+    }
+    std.sys.Fs.make_dir_all(bench.content)?
+    std.sys.Fs.make_dir_all(bench.held)?
+    std.sys.write_text(bench.log, "")?
+    std.sys.write_text(bench.mode, "ok")?
+    let script = std.path.join(root, "store.py")
+    let port_path = std.path.join(root, "port.txt")
+    std.sys.write_text(script, mock_store_py())?
+    let cmd = std.sys.command("python3")
+    cmd.args = [script, bench.held.clone(), bench.log.clone(), port_path.clone(), bench.mode.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    for _ in 0..250u64 {
+        let port = std.sys.Fs.read_text(port_path) ?? ""
+        if port != "" {
+            bench.store.url = "http://127.0.0.1:$port/library"
+            return (move child, bench)
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.IoChild.abort(move child)
+    fail Refusal { message: "the mock store did not start" }
+}
+
+priv fn Bench.add(b: Bench, id: str, shade: u8) needs { std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError } {
+    put_item(b.content, id, GOOD_ITEM.replace("sunset-beach", id), shade)?
+}
+
+/// Publishes the content folder. Answers the plan's text and how many files went up.
+priv fn Bench.publish(b: Bench) -> (str, u64) needs { std.sys.Clock, std.sys.Fs, zonda.https_client.HttpsFfi } fails { Refusal } {
+    let content = check_content(b.content)?
+    let old = b.store.published()?
+    let text = Plan.of(content, old).text()
+    (text, publish(b.store, content, old)?)
+}
+
+priv fn Bench.put_count(b: Bench) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(b.log)?.lines().len()
+}
+
+priv fn Bench.held_ids(b: Bench) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let index = zonda.doc.LibraryIndex.from_json_bytes(std.sys.Fs.read(std.path.join(b.held, "index.json"))?)?
+    let out: Vec<str> = []
+    for item in index.items { out.push(item.id.clone()) }
+    out
+}
+
+test "publishing adds, then does nothing, then changes and removes what the plan says" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("library_publish_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, b) = start_bench(td.path())?
+        defer { std.sys.IoChild.abort(move child) }
+        b.add("beach", 10u8)?
+        b.add("wood", 20u8)?
+
+        // Looking at the plan uploads nothing.
+        assert Plan.of(check_content(b.content)?, b.store.published()?).text() == "add     beach\nadd     wood\n2 to add, 0 to change, 0 to remove, 0 unchanged\n"
+        assert b.put_count()? == 0
+
+        assert b.publish()? == ("add     beach\nadd     wood\n2 to add, 0 to change, 0 to remove, 0 unchanged\n", 4u64)
+        assert b.held_ids()? == ["beach", "wood"]
+        // Two photos, two thumbnails, and the list after all of them.
+        let puts = std.sys.Fs.read_text(b.log)?.lines()
+        assert puts.len() == 5
+        assert puts[4] == "index.json application/json"
+
+        assert b.publish()? == ("0 to add, 0 to change, 0 to remove, 2 unchanged\n", 0u64)
+        assert b.put_count()? == 5
+
+        let wood_file = zonda.doc.sha256_bytes(std.sys.Fs.read(std.path.join(b.content, "wood/photo.png"))?)
+        std.sys.Fs.remove_tree(std.path.join(b.content, "wood"))?
+        std.sys.write_text(std.path.join(b.content, "beach/item.json"), GOOD_ITEM.replace("sunset-beach", "beach").replace("Sunset Beach", "Quiet Beach"))?
+        assert b.publish()? == ("change  beach\nremove  wood\n0 to add, 1 to change, 1 to remove, 0 unchanged\n", 0u64)
+        assert b.held_ids()? == ["beach"]
+        assert std.sys.Fs.exists(std.path.join(b.held, wood_file))?
+        assert b.put_count()? == 6
+    }
+}
+
+test "a failed upload leaves the published list, and running again finishes" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("library_publish_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, b) = start_bench(td.path())?
+        defer { std.sys.IoChild.abort(move child) }
+        b.add("beach", 10u8)?
+        assert b.publish()?.1 == 2
+        b.add("wood", 20u8)?
+
+        std.sys.write_text(b.mode, "fail_files")?
+        assert (try b.publish()) is .Err(_)
+        assert b.held_ids()? == ["beach"]
+
+        std.sys.write_text(b.mode, "race")?
+        let raced = try b.publish()
+        assert raced is .Err(e) && e.message.contains("someone else published")
+        assert b.held_ids()? == ["beach"]
+
+        // The files are there since the last try, so only the list is left.
+        std.sys.write_text(b.mode, "ok")?
+        assert b.publish()?.1 == 0
+        assert b.held_ids()? == ["beach", "wood"]
+    }
+}
+
+test "a file that the store already has is never overwritten" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("library_publish_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, b) = start_bench(td.path())?
+        defer { std.sys.IoChild.abort(move child) }
+        b.add("beach", 10u8)?
+        let held = std.path.join(b.held, zonda.doc.sha256_bytes(std.sys.Fs.read(std.path.join(b.content, "beach/photo.png"))?))
+        std.sys.write_text(held, "first")?
+        assert b.publish()?.1 == 1
+        assert std.sys.Fs.read_text(held)? == "first"
+    }
+}
+
+test "publishing refuses problems, a list it can't read whole, a wrong key and a wrong bucket" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("library_publish_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, b) = start_bench(td.path())?
+        defer { std.sys.IoChild.abort(move child) }
+        b.add("beach", 10u8)?
+
+        let wrong_key = Store { url: b.store.url.clone(), key: AccessKey { id: "test-key-id", secret: "another-secret" }, policy: b.store.policy }
+        let refused = try wrong_key.published()
+        assert refused is .Err(e) && e.message == "the store answered 403 when reading the published list. Check the access key"
+        let wrong_bucket = Store { url: b.store.url.replace("/library", "/other"), key: AccessKey { id: "test-key-id", secret: "test-secret-value" }, policy: b.store.policy }
+        assert (try wrong_bucket.published()) is .Err(_)
+        // Outside tests, only HTTPS to a public address will do.
+        let strict = Store { url: b.store.url.clone(), key: AccessKey { id: "test-key-id", secret: "test-secret-value" } }
+        assert (try strict.published()) is .Err(_)
+
+        put_item(b.content, "wood", GOOD_ITEM.replace("sunset-beach", "wood").replace("Nico", ""), 20u8)?
+        assert (try b.publish()) is .Err(_)
+        std.sys.Fs.remove_tree(std.path.join(b.content, "wood"))?
+
+        std.sys.write_text(std.path.join(b.held, "index.json"), r#"{"schema_version":1,"items":[{"id":"drum","kind":"sound"}]}"#)?
+        let newer = try b.publish()
+        assert newer is .Err(e) && e.message.contains("doesn't know")
+        std.sys.write_text(std.path.join(b.held, "index.json"), "{")?
+        assert (try b.publish()) is .Err(_)
+        assert b.put_count()? == 0
+    }
+}

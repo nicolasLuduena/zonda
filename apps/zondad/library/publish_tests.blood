@@ -1,0 +1,49 @@
+/// The daemon reads what `tools/library` publishes.
+namespace zondad
+
+test "the app lists, previews and adds a photo that tools/library published" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let td = std.test.TempDir.with_prefix("zondad_lib_publish_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let item_dir = std.path.join(root, "content/beach")
+        std.sys.Fs.make_dir_all(item_dir)?
+        std.sys.Fs.write(std.path.join(item_dir, "photo.png"), lib_test_png(220u8, 40u8, 30u8, 960u32, 540u32)?)?
+        std.sys.write_text(std.path.join(item_dir, "item.json"), r#"{
+            "id": "sunset-beach", "kind": "photo", "title": "Sunset Beach",
+            "keywords": { "en": ["beach"], "es": ["playa"] },
+            "author": "María López", "source_page": "https://example.org/p1",
+            "licence": "CC0-1.0", "licence_page": "https://creativecommons.org/publicdomain/zero/1.0/",
+            "date_checked": "2026-12-20", "approved_by": "Nico", "approved_on": "2026-12-21"
+        }"#)?
+        let content = library_publish.check_content(std.path.join(root, "content"))?
+        assert content.problems == []
+        let store = library_publish.Store {
+            url: "${srv.base_url}/library",
+            key: library_publish.AccessKey { id: "id", secret: "secret" },
+            policy,
+        }
+        assert library_publish.publish(store, content, store.published()?)? == 2
+
+        let facts = lib_facts(root)
+        let base: Option<str> = .Some(srv.base_url.clone())
+        let list = handle_library_index(facts, policy, base)
+        assert list.status == 200u16 && list.body.contains("\"sunset-beach\"") && list.body.contains("\"playa\"")
+        let preview = handle_library_thumbnail(std.bytes.of_str("{\"item_id\":\"sunset-beach\"}").view_of(), facts, policy, LIBRARY_THUMB_CACHE_MAX_BYTES, base)
+        assert preview.status == 200u16
+
+        let project = make_test_project_with_page(root)?
+        let desk = Desk { project: project.clone(), session: .None }
+        let body = "{\"project_dir\":${quoted(project)},\"item_id\":\"sunset-beach\",\"placement\":{\"composition_id\":\"comp-1\",\"page_id\":\"page-1\",\"at_x\":540.0,\"at_y\":540.0}}"
+        let (added, _) = run_library_add(mut desk, std.bytes.of_str(body).view_of(), facts, policy, base)?
+        assert added.status == 200u16
+        assert zonda.doc.load_project_dir(project)?.media.len() == 1
+    }
+}

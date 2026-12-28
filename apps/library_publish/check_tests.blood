@@ -1,0 +1,135 @@
+/// What `check` accepts and refuses in a content folder.
+namespace library_publish
+
+const GOOD_ITEM: str = r#"{
+  "id": "sunset-beach",
+  "kind": "photo",
+  "title": "Sunset Beach",
+  "keywords": { "en": ["sunset", "beach"], "es": ["atardecer", "playa"] },
+  "author": "María López",
+  "source_page": "https://example.org/photos/sunset",
+  "licence": "CC0-1.0",
+  "licence_page": "https://creativecommons.org/publicdomain/zero/1.0/",
+  "date_checked": "2026-12-20",
+  "approved_by": "Nico",
+  "approved_on": "2026-12-21"
+}"#
+
+/// A PNG of one colour, so pictures with different `shade`s are different files.
+fn test_png(shade: u8, w: u32, h: u32) -> Vec<u8> fails { zonda.picture.PictureError } {
+    let pixels = Vec.filled<u8>((w * h * 4u32).to_u64(), 255u8)
+    for i in 0..(w * h).to_u64() { pixels[i * 4] = shade }
+    let img = zonda.picture.RgbaImageBuffer.new(w, h, move pixels)?
+    zonda.picture.encode_png_bytes(img)?
+}
+
+fn put_item(root: str, folder: str, json: str, shade: u8) needs { std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError } {
+    let dir = std.path.join(root, folder)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "item.json"), json)?
+    std.sys.Fs.write(std.path.join(dir, "photo.png"), test_png(shade, 960u32, 540u32)?)?
+}
+
+/// The problems of a content folder with one item, whose `item.json` is [[GOOD_ITEM]] with `from` replaced by `to`.
+priv fn problems_after(from: str, to: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError, Refusal } {
+    let td = std.test.TempDir.with_prefix("library_check_")?
+    defer std.test.TempDir.close_quiet(move td)
+    assert GOOD_ITEM.contains(from)
+    put_item(td.path(), "beach", GOOD_ITEM.replace(from, to), 10u8)?
+    check_content(td.path())?.problems
+}
+
+test "a good item becomes an index entry with its own size, hash and thumbnail" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("library_check_")?
+        defer std.test.TempDir.close_quiet(move td)
+        put_item(td.path(), "beach", GOOD_ITEM, 10u8)?
+        std.sys.write_text(std.path.join(td.path(), "README.md"), "How we work")?
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), ".git"))?
+        std.sys.write_text(std.path.join(td.path(), "beach/.DS_Store"), "x")?
+
+        let content = check_content(td.path())?
+        assert content.problems == []
+        assert content.index.items.len() == 1
+        let item = content.index.items[0]
+        let bytes = std.sys.Fs.read(std.path.join(td.path(), "beach/photo.png"))?
+        assert item.id == "sunset-beach"
+        assert item.keywords.get("es")? == ["atardecer", "playa"]
+        assert item.file.sha256 == zonda.doc.sha256_bytes(bytes)
+        assert item.file.size_bytes == bytes.len()
+        assert (item.file.width, item.file.height) == (960u32, 540u32)
+        assert (item.thumbnail.width, item.thumbnail.height) == (480u32, 270u32)
+    }
+}
+
+test "check refuses an item without its licence, source, approval or words, and names it" {
+    provide { std.sys.Host } {
+        assert problems_after("\"licence\": \"CC0-1.0\",", "")? == ["beach: `licence` is missing"]
+        assert problems_after("CC0-1.0", "CC-BY-4.0")? == ["beach: the licence `CC-BY-4.0` is not accepted (use CC0-1.0 or Public domain)"]
+        assert problems_after("\"licence_page\": \"https://creativecommons.org/publicdomain/zero/1.0/\",", "")? == ["beach: `licence_page` is missing"]
+        assert problems_after("\"source_page\": \"https://example.org/photos/sunset\",", "")? == ["beach: `source_page` is missing"]
+        assert problems_after("https://example.org/photos/sunset", " ")? == ["beach: `source_page` is missing"]
+        assert problems_after("\"approved_by\": \"Nico\",", "")? == ["beach: nobody has approved it (`approved_by`)"]
+        assert problems_after(",\n  \"approved_on\": \"2026-12-21\"", "")? == ["beach: `approved_on` is missing"]
+        assert problems_after("2026-12-21", "yesterday")?[0].starts_with("beach: approved_on: ")
+        assert problems_after("\"es\": [\"atardecer\", \"playa\"]", "\"es\": []")? == ["beach: it has no `es` search words"]
+        assert problems_after("\"en\": [\"sunset\", \"beach\"], ", "")? == ["beach: it has no `en` search words"]
+        assert problems_after("https://example.org/photos/sunset", "http://example.org/x")?[0].contains("https")
+        assert problems_after("\"photo\"", "\"sound\"")? == ["beach: the kind `sound` is not supported"]
+        assert problems_after("\"title\"", "\"titel\"")?[0].starts_with("beach: item.json can't be read")
+        assert problems_after("{", "[")?[0].starts_with("beach: item.json can't be read")
+    }
+}
+
+test "check names both items that share an id or a file" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("library_check_")?
+        defer std.test.TempDir.close_quiet(move td)
+        put_item(td.path(), "a", GOOD_ITEM, 10u8)?
+        put_item(td.path(), "b", GOOD_ITEM, 20u8)?
+        put_item(td.path(), "c", GOOD_ITEM.replace("sunset-beach", "other"), 10u8)?
+        assert check_content(td.path())?.problems == [
+            "b: its id `sunset-beach` is already used by a",
+            "c: it has the same file as a",
+        ]
+    }
+}
+
+test "check refuses a missing, extra, broken, linked or oversized file" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("library_check_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        for folder in ["broken", "cut", "extra", "huge", "link", "none"] {
+            put_item(root, folder, GOOD_ITEM.replace("sunset-beach", folder), folder.byte(0))?
+        }
+        std.sys.write_text(std.path.join(root, "broken/photo.png"), "not a picture")?
+        let whole = test_png(77u8, 960u32, 540u32)?
+        std.sys.Fs.write(std.path.join(root, "cut/photo.png"), whole.slice(0, whole.len() / 2))?
+        std.sys.write_text(std.path.join(root, "extra/notes.txt"), "hi")?
+        std.sys.Fs.write(std.path.join(root, "huge/photo.png"), Vec.filled<u8>(zonda.doc.MAX_LIBRARY_PHOTO_BYTES + 1, 0u8))?
+        std.sys.Fs.remove(std.path.join(root, "link/photo.png"))?
+        std.sys.Fs.symlink(std.path.join(root, "extra/photo.png"), std.path.join(root, "link/photo.png"))?
+        std.sys.Fs.remove(std.path.join(root, "none/photo.png"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "nojson"))?
+
+        let problems = check_content(root)?.problems
+        assert problems.len() == 7
+        assert problems[0].starts_with("broken: photo.png can't be used: ")
+        assert problems[1].starts_with("cut: photo.png can't be used: ")
+        assert problems[2] == "extra: it needs exactly one file besides item.json, but has 2"
+        assert problems[3] == "huge: photo.png is larger than 25 MiB"
+        assert problems[4] == "link: photo.png is not an ordinary file"
+        assert problems[5].starts_with("nojson: item.json can't be read")
+        assert problems[6] == "none: it needs exactly one file besides item.json, but has 0"
+    }
+}
+
+test "a folder without items or that isn't there is refused" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("library_check_")?
+        defer std.test.TempDir.close_quiet(move td)
+        assert (try check_content(td.path())) is .Err(_)
+        assert (try check_content(std.path.join(td.path(), "gone"))) is .Err(_)
+    }
+}

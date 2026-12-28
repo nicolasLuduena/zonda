@@ -1,0 +1,64 @@
+# Publishing the Library
+
+The Library's content lives in its own repository, `zonda-library`. `tools/library`, in this repository, checks a checkout of it and publishes it:
+
+```sh
+tools/library check ../zonda-library
+tools/library publish ../zonda-library --dry-run
+tools/library publish ../zonda-library
+```
+
+## Add an item
+
+Make a folder with any name in the top folder of `zonda-library`. Put in it one photo (JPEG, PNG or WebP, at most 25 MiB, saved upright) and an `item.json`:
+
+```json
+{
+  "id": "sunset-beach",
+  "kind": "photo",
+  "title": "Sunset Beach",
+  "keywords": { "en": ["sunset", "beach"], "es": ["atardecer", "playa"] },
+  "author": "María López",
+  "source_page": "https://example.org/photos/sunset",
+  "licence": "CC0-1.0",
+  "licence_page": "https://creativecommons.org/publicdomain/zero/1.0/",
+  "date_checked": "2026-12-20",
+  "approved_by": "Nico",
+  "approved_on": "2026-12-21"
+}
+```
+
+- `id` is the item's name for good. Projects remember it, so don't change it or use it again for something else.
+- `licence` is `CC0-1.0` or `Public domain`. Nothing else is accepted, since nobody has to credit an item in their video.
+- `date_checked` is the day somebody read the licence on `licence_page`.
+- The size, hash and thumbnail are worked out for you.
+
+Files in the top folder, and names that start with a dot, are ignored. Every other folder there has to be an item.
+
+## Approve it
+
+The person who approves an item looks at the photo, its source and its licence, and then fills in `approved_by` and `approved_on`. An item without them is refused.
+
+`check` says everything that is wrong, one line for each problem, and exits with 1. It needs neither the network nor a key, so it can run on every pull request of `zonda-library`.
+
+## Publish
+
+Set these in the environment. The key is a Cloudflare R2 API token that may read and write objects in this one bucket. It is never written to disk or printed.
+
+| Variable | Value |
+|---|---|
+| `ZONDA_LIBRARY_STORE_URL` | `https://<account>.r2.cloudflarestorage.com/<bucket>` |
+| `ZONDA_LIBRARY_ACCESS_KEY_ID` | The token's access key id |
+| `ZONDA_LIBRARY_SECRET_ACCESS_KEY` | The token's secret access key |
+
+`publish --dry-run` lists what would be added, changed and removed. `publish` lists the same and does it.
+
+- Files are stored under their SHA-256 and never overwritten. The list, `index.json`, goes last. If something fails on the way, the app still sees the old list: run `publish` again and it carries on.
+- When someone else published in the meantime, it stops instead of undoing their work. Run it again.
+- The app looks for a new list at most once a day, so new photos can take a day to appear.
+
+## Remove an item
+
+Delete its folder and publish. It leaves the list, but its files stay in the bucket, so apps with an older list keep working. Projects that use it have their own copy.
+
+If a file has to go for good, for example for a legal reason, publish without the item first and then delete its files in Cloudflare's dashboard. Their names are the `sha256` values in the last `index.json` that had the item.

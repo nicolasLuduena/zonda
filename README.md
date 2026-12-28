@@ -86,6 +86,7 @@ harness/soak/run studio out/zondad --ui out/zonda_ui --mock-acp out/zonda-mock-a
 - [`AGENTS.md`](AGENTS.md) — Workspace layout, build/test commands, `tools/desk` headless Sway runner, and Blood conventions
 - [`GLOSSARY.md`](GLOSSARY.md) — Canonical domain terminology
 - [`docs/adr/`](docs/adr/README.md) — Domain architecture ADRs
+- [`docs/library-publishing.md`](docs/library-publishing.md) — How to add, approve, publish and remove Library items
 - [`docs/blood/`](docs/blood/) — Blood implementation ADRs (`docs/blood/adr/`) and port reports
 - [`tools/sanitizers/README.md`](tools/sanitizers/README.md) — C sanitizer runner (`tools/check-c-sanitizers`), coverage, and third-party suppression policy
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history

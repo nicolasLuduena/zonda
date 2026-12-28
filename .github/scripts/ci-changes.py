@@ -72,7 +72,7 @@ MEDIA_PACKAGES = {
     "player_check",
 }
 KIT_PACKAGES = {"kit", "kit_gallery", "probe", "probe_demo"}
-DAEMON_CLI_PACKAGES = {"zondad", "zonda_cli", "mock_acp", "mock_media_tool"}
+DAEMON_CLI_PACKAGES = {"zondad", "zonda_cli", "library_publish", "mock_acp", "mock_media_tool"}
 UI_PACKAGES = {"zonda_ui"}
 RELEASE_BIN_PACKAGES = {"zondad", "zonda_cli", "zonda_ui"}
 
