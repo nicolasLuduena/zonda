@@ -125,13 +125,9 @@ pub fn Desk.handle_library_template_replace_clip(
     d.open(req.project_dir)?
     let project_before = d.open_project()?
 
-    // Verify target clip is an active Media Template Slot BEFORE importing any file into `assets/`.
-    let slots_ext = match (try zonda.doc.read_template_slots_ext(project_before)) {
-        .Ok(.Some(ext)) => ext,
-        _ => return (LibraryError.InvalidRequest { reason: "That clip is not a template place." }.to_reply(), .None),
-    }
-    if slots_ext.media_slot_for_clip(req.composition_id, req.track_id, req.clip_id) is .None {
-        return (LibraryError.InvalidRequest { reason: "That clip is not a template place." }.to_reply(), .None)
+    // Verify target clip is an active, live Media Template Slot on a timed track BEFORE importing into `assets/`.
+    if verify_live_template_slot_clip(project_before, req.composition_id, req.track_id, req.clip_id) is .Err(err) {
+        return (err.to_reply(), .None)
     }
 
     let base_name = path_base_name(req.file_path)
@@ -159,7 +155,8 @@ pub fn Desk.handle_library_template_replace_clip(
     // Reuse identical existing SmartMedia (same kind + sha256) and clean up any duplicate copy.
     let (target_media, already_in_project, rollback_path): (zonda.doc.SmartMedia, bool, Option<str>) =
         if find_reusable_media_in_map(d.project, project_before.media, imported.kind, imported.sha256) is .Some(existing) {
-            if created_asset is .Some(extra) && extra != existing.asset_path {
+            let existing_full = std.path.join(d.project, existing.asset_path)
+            if created_asset is .Some(extra) && extra != existing_full {
                 rollback_imported_asset_file(d.project, extra)
             }
             (existing, true, .None)
@@ -234,4 +231,38 @@ priv fn encode_library_template_replace_clip_reply(
     }
     w.end_object()
     w.finish()
+}
+
+/// Verifies that `(composition_id, track_id, clip_id)` is an active Media Template Slot whose
+/// clip still exists on a timed visual track in `project`, returning the target track's kind.
+fn verify_live_template_slot_clip(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+) -> Result<zonda.doc.TrackKind, LibraryError> {
+    let .Some(comp) = project.compositions.get_view(composition_id) else {
+        return .Err(.InvalidRequest { reason: "That clip is not a template place." })
+    }
+    let .Timed { timeline } = comp.body else {
+        return .Err(.InvalidRequest { reason: "Only clips in a video can be replaced." })
+    }
+    let slots_ext = match (try zonda.doc.read_template_slots_ext(project)) {
+        .Ok(.Some(ext)) => ext,
+        _ => return .Err(.InvalidRequest { reason: "That clip is not a template place." }),
+    }
+    if slots_ext.media_slot_for_clip(composition_id, track_id, clip_id) is .None {
+        return .Err(.InvalidRequest { reason: "That clip is not a template place." })
+    }
+    for tr in timeline.tracks {
+        if tr.id != track_id { continue }
+        if !(tr.kind is .Video | .Overlay) {
+            return .Err(.InvalidRequest { reason: "That clip is not a template place." })
+        }
+        for c in tr.clips {
+            if c.id == clip_id { return .Ok(tr.kind) }
+        }
+        return .Err(.InvalidRequest { reason: "That clip is no longer on the timeline." })
+    }
+    .Err(.InvalidRequest { reason: "That clip is no longer on the timeline." })
 }

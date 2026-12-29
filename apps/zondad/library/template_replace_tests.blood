@@ -397,7 +397,7 @@ test "library add with replace_track_id and replace_clip_id swaps a template slo
 
         let prep_add = prepare_library_add(add_body.view_of(), facts, policy, || false)
         let .Ok(pa) = move prep_add else { assert false; return () }
-        let (add_reply, add_change) = desk.commit_prepared_library_add(pa)?
+        let (add_reply, add_change) = desk.commit_prepared_library_add(pa, || false)?
         assert add_reply.status == 200u16 && add_change is .Some(_)
 
         let after = zonda.doc.load_project_dir(proj_dir)?
@@ -420,5 +420,170 @@ test "library add with replace_track_id and replace_clip_id swaps a template slo
         let (undo_reply, _) = desk.change(.Undo)?
         assert undo_reply.status == 200u16
         assert zonda.doc.load_project_dir(proj_dir)?.to_json_pretty()? == before.to_json_pretty()?
+    }
+}
+
+test "library index reports remote_configured=false without host and detects warm-cache offline when probe_offline is set" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_warm_off_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, starter_item) = write_starter_template_set(root)?
+
+        // Add a second starter template whose runtime asset is missing from disk.
+        let broken = zonda.doc.LibraryItem {
+            id: "missing-asset-tpl",
+            title: "Missing Asset",
+            assets: [zonda.doc.LibraryTemplateAsset {
+                path: "assets/absent.png",
+                kind: .Image,
+                file: zonda.doc.LibraryMediaFile {
+                    sha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                    size_bytes: 64u64, width: 540u32, height: 960u32,
+                },
+            }],
+            ..starter_item.clone()
+        }
+        let starter_idx = zonda.doc.LibraryIndex { items: [starter_item.clone(), broken] }
+        std.sys.write_text(std.path.join_in(flavor, set_dir, "index.json"), starter_idx.to_json_str()?)?
+
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        // 1. Unconfigured host (base_override = .None): remote_configured=false and local_template_ids excludes broken starter.
+        let r_unconf = handle_library_index(facts, policy, || false, .None)
+        assert r_unconf.status == 200u16
+        assert r_unconf.body.contains("\"remote_configured\":false")
+        assert read_local_template_ids(r_unconf.body)? == ["beat-cut-reel"]
+
+        // 2. Warm <24h cache with a cloud-only template while offline (unreachable host):
+        let .Ok(cache_dir) = resolve_library_cache_dir(facts) else { assert false; return () }
+        let cloud_tpl = zonda.doc.LibraryItem {
+            id: "cloud-warm-tpl",
+            title: "Cloud Warm",
+            file: zonda.doc.LibraryMediaFile {
+                sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                size_bytes: 1024u64, width: 1080u32, height: 1920u32,
+            },
+            assets: [],
+            ..starter_item.clone()
+        }
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let _ = save_cached_index(cache_dir, zonda.doc.LibraryIndex { items: [cloud_tpl] }, now_s)
+
+        // Default (probe_offline=false): keeps warm cache without hitting network (offline=false).
+        let r_warm = handle_library_index(facts, policy, || false, .Some("http://127.0.0.1:1"), false)
+        assert r_warm.status == 200u16 && r_warm.body.contains("\"offline\":false")
+
+        // First-screen probe (probe_offline=true): detects offline because a cloud-only template exists.
+        let r_probe = handle_library_index(facts, policy, || false, .Some("http://127.0.0.1:1"), true)
+        assert r_probe.status == 200u16 && r_probe.body.contains("\"offline\":true")
+        assert read_local_template_ids(r_probe.body)? == ["beat-cut-reel"]
+    }
+}
+
+test "library add rejects static composition, sound item, and non-slot replace targets before network fetch or asset import" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_add_guards_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, starter_tpl) = write_starter_template_set(root)?
+
+        // Seed cached remote index with a cloud-only photo AND a cloud-only sound (neither file exists locally!).
+        let facts = starter_facts(root, set_dir)
+        let .Ok(cache_dir) = resolve_library_cache_dir(facts) else { assert false; return () }
+        let cloud_photo = zonda.doc.LibraryItem {
+            kind: .Photo,
+            id: "cloud-photo",
+            title: "Cloud Photo",
+            keywords: Map.new(),
+            file: zonda.doc.LibraryMediaFile {
+                sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                size_bytes: 2048u64, width: 1280u32, height: 720u32,
+            },
+            thumbnail: .Some(zonda.doc.LibraryMediaFile {
+                sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                size_bytes: 256u64, width: 320u32, height: 180u32,
+            }),
+            author: "Zonda",
+            source_page: "https://example.org/p",
+            licence: "CC0-1.0",
+            licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+            date_checked: "2026-12-28",
+        }
+        let cloud_sound = zonda.doc.LibraryItem {
+            kind: .Sound,
+            id: "cloud-sound",
+            title: "Cloud Sound",
+            keywords: Map.new(),
+            file: zonda.doc.LibraryMediaFile {
+                sha256: "9999999999999999999999999999999999999999999999999999999999999999",
+                size_bytes: 4096u64,
+            },
+            duration: .Some(td_ms(1_500)),
+            author: "Zonda",
+            source_page: "https://example.org/s",
+            licence: "CC0-1.0",
+            licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+            date_checked: "2026-12-28",
+        }
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let _ = save_cached_index(cache_dir, zonda.doc.LibraryIndex { items: [starter_tpl, cloud_photo, cloud_sound] }, now_s)
+
+        // Create a project with both a static composition and an applied timed template composition.
+        let proj_dir = std.path.join_in(flavor, root, "proj-guards")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let p = zonda.doc.Project.new("Guards", "2026-12-28T10:00:00Z")?
+        p.compositions.insert("comp-static", zonda.doc.Composition {
+            id: "comp-static", name: "Poster",
+            body: .Static { pages: [zonda.doc.Page { id: "page-1", name: "P1", width: 320u32, height: 240u32, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), layers: [] }] },
+        })
+        let _ = zonda.doc.save_project_dir(proj_dir, p)?
+        let photo1 = std.path.join_in(flavor, root, "p1.png")
+        std.sys.Fs.write(photo1, td_png(40u8, 320u32, 320u32)?)?
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let prep_tpl = prepare_template_apply(make_apply_body(proj_dir, "beat-cut-reel", [photo1]).view_of(), facts, policy, || false)
+        let .Ok(pt) = move prep_tpl else { assert false; return () }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (apply_r, _) = desk.commit_prepared_template_apply(pt, || false)?
+        assert apply_r.status == 200u16
+
+        let saved = zonda.doc.load_project_dir(proj_dir)?
+        let before_assets = asset_files(proj_dir)
+        let timed_comp_id = for k in zonda.doc.sorted_keys(saved.compositions) { if k != "comp-static" { break k } } else { "" }
+        assert timed_comp_id != ""
+        let .Some(slots_ext) = zonda.doc.read_template_slots_ext(saved)? else { assert false; return () }
+        let slot1 = slots_ext.slots(timed_comp_id)[0].clone()
+        let dead_host: Option<str> = .Some("http://127.0.0.1:1")
+
+        // 1. Static composition with replace_track_id/replace_clip_id -> 400 BEFORE network fetch!
+        let w1 = std.json.Writer.new()
+        w1.begin_object(); w1.field_str("project_dir", proj_dir); w1.field_str("item_id", "cloud-photo")
+        w1.key("placement"); w1.begin_object(); w1.field_str("composition_id", "comp-static"); w1.field_str("replace_track_id", "v1"); w1.field_str("replace_clip_id", "c1"); w1.end_object(); w1.end_object()
+        assert prepare_library_add(std.bytes.of_str(w1.finish()).view_of(), facts, policy, || false, dead_host) is .Err(r1) && r1.status == 400u16
+
+        // 2. Sound item targeting a valid template media slot -> 400 BEFORE network fetch!
+        let w2 = std.json.Writer.new()
+        w2.begin_object(); w2.field_str("project_dir", proj_dir); w2.field_str("item_id", "cloud-sound")
+        w2.key("placement"); w2.begin_object(); w2.field_str("composition_id", timed_comp_id); w2.field_str("replace_track_id", slot1.track_id); w2.field_str("replace_clip_id", slot1.clip_ids[0]); w2.end_object(); w2.end_object()
+        assert prepare_library_add(std.bytes.of_str(w2.finish()).view_of(), facts, policy, || false, dead_host) is .Err(r2) && r2.status == 400u16
+
+        // 3. Invalid/non-slot replace_clip_id -> 400 BEFORE network fetch!
+        let w3 = std.json.Writer.new()
+        w3.begin_object(); w3.field_str("project_dir", proj_dir); w3.field_str("item_id", "cloud-photo")
+        w3.key("placement"); w3.begin_object(); w3.field_str("composition_id", timed_comp_id); w3.field_str("replace_track_id", slot1.track_id); w3.field_str("replace_clip_id", "no-such-clip"); w3.end_object(); w3.end_object()
+        assert prepare_library_add(std.bytes.of_str(w3.finish()).view_of(), facts, policy, || false, dead_host) is .Err(r3) && r3.status == 400u16
+
+        // 4. Stale template slot clip_id (clip removed from track while still in template_slots) on replace-clip -> 400 BEFORE importing into assets/!
+        let _ = desk.commit_media(zonda.proto.Transaction.new("Remove clip", [
+            .RemoveClip { composition_id: timed_comp_id.clone(), track_id: slot1.track_id.clone(), clip_id: slot1.clip_ids[0].clone() },
+        ])?)?
+        let fresh_photo = std.path.join_in(flavor, root, "fresh-unused.png")
+        std.sys.Fs.write(fresh_photo, td_png(175u8, 320u32, 320u32)?)?
+        let (r_stale, c_stale) = desk.handle_library_template_replace_clip(tr_body(proj_dir, timed_comp_id, slot1.track_id, slot1.clip_ids[0], fresh_photo).view_of(), .Always)?
+        assert r_stale.status == 400u16 && c_stale is .None
+        assert asset_files(proj_dir) == before_assets
     }
 }

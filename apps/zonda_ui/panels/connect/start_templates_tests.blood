@@ -9,13 +9,13 @@ priv const TPL_SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 priv const TPL_SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 priv const TPL_SHA_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
-priv fn start_tpl_item(id: str, title: str, sha: str, slots: u32 = 3u32) -> str {
-    "{\"id\":\"$id\",\"kind\":\"template\",\"title\":\"$title\",\"keywords\":{\"en\":[\"reel\"],\"es\":[\"reel\"]},\"file\":{\"sha256\":\"$sha\",\"size_bytes\":2048,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${TPL_SHA_B}\",\"size_bytes\":512,\"width\":270,\"height\":480},\"duration\":2116800000,\"requires\":[\"media_slots\"],\"slot_count\":$slots,\"author\":\"Zonda\",\"source_page\":\"https://example.org/templates/$id\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}"
+priv fn start_tpl_item(id: str, title: str, sha: str, slots: u32 = 3u32, reqs: str = "[\"media_slots\"]") -> str {
+    "{\"id\":\"$id\",\"kind\":\"template\",\"title\":\"$title\",\"keywords\":{\"en\":[\"reel\"],\"es\":[\"reel\"]},\"file\":{\"sha256\":\"$sha\",\"size_bytes\":2048,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${TPL_SHA_B}\",\"size_bytes\":512,\"width\":270,\"height\":480},\"duration\":2116800000,\"requires\":$reqs,\"slot_count\":$slots,\"author\":\"Zonda\",\"source_page\":\"https://example.org/templates/$id\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}"
 }
 
-priv fn start_tpl_index(items: Vec<str>, offline: bool, local_ids: Vec<str>) -> str {
+priv fn start_tpl_index(items: Vec<str>, offline: bool, local_ids: Vec<str>, remote_configured: bool = true) -> str {
     let local_json = std.text.join(["\"$id\"" for id in local_ids], ",")
-    "{\"configured\":true,\"schema_version\":1,\"offline\":${if offline { "true" } else { "false" }},\"error_code\":null,\"error\":null,\"items\":[${std.text.join(items, ",")}],\"cached_thumbs\":{},\"local_template_ids\":[$local_json]}"
+    "{\"configured\":true,\"remote_configured\":${if remote_configured { "true" } else { "false" }},\"schema_version\":1,\"offline\":${if offline { "true" } else { "false" }},\"error_code\":null,\"error\":null,\"items\":[${std.text.join(items, ",")}],\"cached_thumbs\":{},\"local_template_ids\":[$local_json]}"
 }
 
 priv fn feed_start_library(mut b: Bench, json: str) fails { zonda.doc.DocError } {
@@ -50,14 +50,55 @@ test "first screen offers templates online, and shows only locally available tem
     assert !b.has("start-templates")
     assert b.has("start-title")
     assert b.s.tree().warnings == []
+
+    // 4. Unsupported required_features are always hidden (online and offline), and unconfigured host
+    //    (remote_configured=false) hides any starter template not in local_template_ids.
+    let mixed: Vec<str> = [
+        start_tpl_item("beat-cut-reel", "Beat Cut Reel", TPL_SHA_A, 3u32),
+        start_tpl_item("future-3d", "Future 3D", TPL_SHA_B, 2u32, "[\"media_slots\",\"future_3d_engine\"]"),
+        start_tpl_item("broken-starter", "Broken Starter", TPL_SHA_C, 2u32),
+    ]
+    feed_start_library(mut b, start_tpl_index(mixed, false, ["beat-cut-reel"], false))?
+    assert b.has("start-template-beat-cut-reel")
+    assert !b.has("start-template-future-3d")
+    assert !b.has("start-template-broken-starter")
+    feed_start_library(mut b, start_tpl_index(mixed, false, ["beat-cut-reel"], true))?
+    assert !b.has("start-template-future-3d")
+    assert b.has("start-template-broken-starter")
 }
 
-test "safe_template_project_name sanitizes unsafe titles and preserves plain names" {
+test "safe_template_project_name sanitizes unsafe titles, Windows-forbidden chars, and reserved device names" {
     assert safe_template_project_name("Beat Cut Reel", "Reel") == "Beat Cut Reel"
     assert safe_template_project_name("  Spring / Drop \\ 2026 \n ", "Reel") == "Spring Drop 2026"
+    assert safe_template_project_name("Summer: Top 5?", "Reel") == "Summer Top 5"
+    assert safe_template_project_name("Promo...", "Reel") == "Promo"
+    assert safe_template_project_name("AUX", "Reel") == "Reel"
+    assert safe_template_project_name("com1.reel", "Reel") == "Reel"
+    assert safe_template_project_name("LPT9", "Reel") == "Reel"
     assert safe_template_project_name("..", "Reel") == "Reel"
     assert safe_template_project_name(".", "Reel") == "Reel"
     assert safe_template_project_name("   ///   ", "Reel") == "Reel"
+}
+
+test "connect clears making_template on Refused and return to start screen without breaking new-project handoff" {
+    let b = Bench.open(false, zonda_ui.LaunchConfig { check_agents: false })?
+    feed_start_library(mut b, start_tpl_index([start_tpl_item("beat-cut-reel", "Beat Cut Reel", TPL_SHA_A)], true, ["beat-cut-reel"]))?
+    // First screen asks daemon for /v1/library/index?probe_offline=1 on connect.
+    assert b.s.app.errands.any(|e| e.from == .Media && e.ask is .Call { route, body: .None, .. } && route == "/v1/library/index?probe_offline=1")
+
+    // Refused new-project unlocks start cards immediately.
+    b.press("start-template-beat-cut-reel")?
+    assert b.s.app.panels.connect.making_template == .Some("beat-cut-reel")
+    b.s.app.tell(.Some(.Connect), .Refused { tag: "new-project", project_dir: "" })
+    b.rest()
+    assert b.s.app.panels.connect.making_template is .None
+
+    // ProjectChanged back to mirror=None also clears in-flight state.
+    b.press("start-template-beat-cut-reel")?
+    assert b.s.app.panels.connect.making_template == .Some("beat-cut-reel")
+    b.s.app.tell(.Some(.Connect), .ProjectChanged)
+    b.rest()
+    assert b.s.app.panels.connect.making_template is .None
 }
 
 test "pressing a first-screen template by mouse or keyboard creates a uniquely named project and opens Add your clips" {
@@ -301,9 +342,24 @@ test "new user with no account and no AI picks a template on first screen, adds 
         zonda_ui.panels.media.hear(mut b.s.app.panels.media, .Answer { tag: apply_tag, result: .Ok(apply_reply) }, b.s.app.desk, mut done_out)
         assert b.s.app.panels.media.library.template_prompt is .None
 
-        // 5. Export the reel with zero AI involvement!
+        // 5. Export the reel with zero AI involvement, wait for completion via WS + /v1/exports/get, and verify output file on disk!
+        let ws = client.connect_ws(.Some(real_proj.clone()))?
+        defer ws.close()
         let export_req = "{\"project_dir\":${zonda_ui.json_text(real_proj)},\"deliverable_id\":${zonda_ui.json_text(decoded.deliverable_id)}}"
         let export_started = client.call("/v1/exports/start", .Some(export_req))?
-        assert export_started.contains("\"job_id\"")
+        let .Ok((_, started_job)) = zonda_ui.panels.export.decode_export_job_envelope(export_started) else { assert false; return () }
+        let finished_path = ""
+        for _ in 0u64..120u64 {
+            let get_req = "{\"project_dir\":${zonda_ui.json_text(real_proj)},\"job_id\":${zonda_ui.json_text(started_job.job_id)}}"
+            let poll_json = client.call("/v1/exports/get", .Some(get_req))?
+            let .Ok((_, rec)) = zonda_ui.panels.export.decode_export_job_envelope(poll_json) else { assert false; return () }
+            if rec.progress.state == .Completed {
+                if !rec.output_paths.is_empty() { finished_path = rec.output_paths[0].clone() }
+                break
+            }
+            assert !(rec.progress.state is .Failed | .Cancelled)
+            let _ = try ws.next_event(2_000u64)
+        }
+        assert !finished_path.is_empty() && std.sys.Fs.exists(finished_path)?
     }
 }

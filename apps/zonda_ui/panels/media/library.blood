@@ -54,6 +54,8 @@ pub struct LibraryState {
     /// True once `zondad` has a Library to show: a host, or the files that came with the app (false keeps the section
     /// hidden).
     pub configured: bool = false
+    /// True when a remote Library host is configured (false when only shipped starter items exist).
+    pub remote_configured: bool = true
     /// True while a `GET /v1/library/index` request is currently in flight.
     pub loading_index: bool = false
     pub offline: bool = false
@@ -83,6 +85,7 @@ pub struct LibraryState {
 @derive(Eq, Show)
 pub struct LibraryIndexReply {
     pub configured: bool
+    pub remote_configured: bool = true
     pub offline: bool
     pub error_code: Option<str> = .None
     pub items: Vec<zonda.doc.LibraryItem> = []
@@ -219,6 +222,7 @@ pub fn State.rebuild_filtered(mut s: State, desk: zonda_ui.Desk) {
 /// Applies a decoded `GET /v1/library/index` reply to panel state and refreshes search results.
 pub fn State.apply_library_index(mut s: State, reply: LibraryIndexReply, desk: zonda_ui.Desk) {
     s.library.configured = reply.configured
+    s.library.remote_configured = reply.remote_configured
     s.library.offline = reply.offline
     s.library.error_code = reply.error_code.clone()
     if !reply.items.is_empty() || s.library.entries.is_empty() {
@@ -245,9 +249,11 @@ pub const MAX_START_SCREEN_TEMPLATES: u64 = 6
 /// Offline, offers ONLY templates verified available locally so no dead online-only card appears.
 pub fn State.start_screen_templates(s: State) -> Vec<LibraryEntry> {
     let out: Vec<LibraryEntry> = []
+    let local_only = s.library.offline || !s.library.remote_configured
     for entry in s.library.entries {
         if !(entry.item.kind is .Template) { continue }
-        if s.library.offline && !s.library.local_template_ids.contains(entry.item.id) { continue }
+        if !zonda.doc.template_features_supported(entry.item.required_features.view_of()) { continue }
+        if local_only && !s.library.local_template_ids.contains(entry.item.id) { continue }
         out.push(entry.clone())
         if out.len() >= MAX_START_SCREEN_TEMPLATES { break }
     }
@@ -282,10 +288,10 @@ pub fn State.request_start_screen_template_thumbs(mut s: State, desk: zonda_ui.D
 
 /// Dispatches `GET /v1/library/index` when the Media tab is opened (avoiding duplicate in-flight
 /// requests while allowing `zondad`'s 24-hour cache freshness check on reopen).
-pub fn request_library_index(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+pub fn request_library_index(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, probe_offline: bool = false) {
     if !desk.is_connected() || s.library.loading_index { return }
     s.library.loading_index = true
-    out.call(TAG_LIBRARY_INDEX, "/v1/library/index")
+    out.call(TAG_LIBRARY_INDEX, if probe_offline { "/v1/library/index?probe_offline=1" } else { "/v1/library/index" })
 }
 
 /// Called when the Media tab is opened or becomes visible while connected: asks `zondad` for the
@@ -408,6 +414,7 @@ pub fn decode_library_index_reply(body: str) -> LibraryIndexReply fails { zonda.
     let r = zonda.doc.JsonReader.new(body)
     r.begin_object()?
     let configured = false
+    let remote_configured = true
     let offline = false
     let error_code: Option<str> = .None
     let raw_items: Option<str> = .None
@@ -419,6 +426,7 @@ pub fn decode_library_index_reply(body: str) -> LibraryIndexReply fails { zonda.
         first = false
         match key {
             "configured" => configured = r.read_bool()?
+            "remote_configured" => remote_configured = r.read_bool()?
             "schema_version" => schema_version = r.read_u32()?
             "offline" => offline = r.read_bool()?
             "error_code" => error_code = read_nullable_json_str(mut r)?
@@ -450,7 +458,7 @@ pub fn decode_library_index_reply(body: str) -> LibraryIndexReply fails { zonda.
     } else {
         []
     }
-    LibraryIndexReply { configured, offline, error_code, items, local_template_ids, cached_thumbs }
+    LibraryIndexReply { configured, remote_configured, offline, error_code, items, local_template_ids, cached_thumbs }
 }
 
 pub fn decode_library_file_reply(body: str) -> LibraryFileReply fails { zonda.doc.DocError } {

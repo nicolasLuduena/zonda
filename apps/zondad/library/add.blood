@@ -101,10 +101,25 @@ pub fn prepare_library_add_request(
     if item.kind is .Template {
         return .Err(LibraryError.InvalidRequest { reason: "Templates must be applied with your clips." }.to_reply())
     }
-    if !missing_placement_target && req.placement is .Some(place) && item.kind.runs_in_time() {
-        match snapshot.compositions.get_view(place.composition_id) {
-            .Some(comp) => if !(comp.body is .Timed { .. }) { return .Err(LibraryError.NeedsVideo.to_reply()) },
-            .None => if mcp_library is .Some(_) { missing_placement_target = true } else { return .Err(LibraryError.NeedsVideo.to_reply()) },
+    if !missing_placement_target && req.placement is .Some(place) {
+        if place.replace_track_id is .Some(rtid) && place.replace_clip_id is .Some(rcid) {
+            if !(item.kind is .Photo | .Clip | .Sticker) {
+                return .Err(LibraryError.InvalidRequest { reason: "Only videos and photos can replace a template clip." }.to_reply())
+            }
+            match verify_live_template_slot_clip(snapshot, place.composition_id, rtid, rcid) {
+                .Ok(tk) => {
+                    if tk is .Overlay && item.kind is .Clip {
+                        return .Err(LibraryError.InvalidRequest { reason: "Overlay tracks only accept still images." }.to_reply())
+                    }
+                }
+                .Err(err) => return .Err(err.to_reply()),
+            }
+        }
+        if item.kind.runs_in_time() {
+            match snapshot.compositions.get_view(place.composition_id) {
+                .Some(comp) => if !(comp.body is .Timed { .. }) { return .Err(LibraryError.NeedsVideo.to_reply()) },
+                .None => if mcp_library is .Some(_) { missing_placement_target = true } else { return .Err(LibraryError.NeedsVideo.to_reply()) },
+            }
         }
     }
 
@@ -188,10 +203,23 @@ pub fn Desk.commit_prepared_library_add(
     let project_before = d.open_project()?
 
     if prepared.placement is .Some(place) {
+        if place.replace_track_id is .Some(rtid) && place.replace_clip_id is .Some(rcid) {
+            if !(item.kind is .Photo | .Clip | .Sticker) {
+                return (LibraryError.InvalidRequest { reason: "Only videos and photos can replace a template clip." }.to_reply(), .None)
+            }
+            if verify_live_template_slot_clip(project_before, place.composition_id, rtid, rcid) is .Ok(tk) {
+                if tk is .Overlay && item.kind is .Clip {
+                    return (LibraryError.InvalidRequest { reason: "Overlay tracks only accept still images." }.to_reply(), .None)
+                }
+            }
+        }
         if validate_library_placement_target(project_before, place) is .Err(err) {
             let targets: Vec<str> = [thing_key(["composition", place.composition_id.clone()])]
             if place.page_id is .Some(pid) {
                 targets.push(thing_key(["page", place.composition_id.clone(), pid.clone()]))
+            }
+            if place.replace_track_id is .Some(rtid) && place.replace_clip_id is .Some(rcid) {
+                targets.push(thing_key(["clip", place.composition_id.clone(), rtid.clone(), rcid.clone()]))
             }
             fail d.explained(targets, err)
         }
@@ -336,6 +364,15 @@ priv fn validate_library_placement_target(
 ) -> Result<(), EditError> {
     let .Some(comp) = project.compositions.get_view(place.composition_id) else {
         return .Err(EditError.Doc(.MissingReference { kind: "composition", id: place.composition_id.clone() }))
+    }
+    if place.replace_track_id is .Some(rtid) && place.replace_clip_id is .Some(rcid) {
+        if comp.body is .Static { .. } {
+            return .Err(EditError.Refused { status: 400u16, message: "Only clips in a video can be replaced." })
+        }
+        if verify_live_template_slot_clip(project, place.composition_id, rtid, rcid) is .Err(err) {
+            return .Err(EditError.Refused { status: err.http_status(), message: err.plain_message() })
+        }
+        return .Ok(())
     }
     if comp.body is .Static { pages } {
         if place.page_id is .Some(pid) {

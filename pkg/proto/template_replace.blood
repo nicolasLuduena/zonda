@@ -79,6 +79,12 @@ pub fn plan_replace_template_slot_clip(
             reason: "template media places live on visual tracks",
         }
     }
+    if track.kind is .Overlay && !(input.picked.media.kind is .Image) {
+        fail .InvalidField {
+            field: "template.replace.track_id",
+            reason: "overlay tracks only accept still images",
+        }
+    }
 
     let slots_ext = match (try zonda.doc.read_template_slots_ext(project)) {
         .Ok(.Some(ext)) => ext,
@@ -228,17 +234,18 @@ pub fn plan_replace_template_slot_clip(
     // 5. Preserve `ext["zonda.motion"]` (including continuous `clip_spans` across looped repeats).
     if (try zonda.doc.read_motion_ext(project)) is .Ok(.Some(motion_ext)) {
         let preserved_motion: Option<zonda.doc.ItemMotion> = .None
-        let had_any_motion = false
+        let had_motion = false
+        let had_clip_span = false
         for rc in replaced_clips {
             if motion_ext.of(input.composition_id, .clip(rc.id)) is .Some(im) {
-                had_any_motion = true
+                had_motion = true
                 if preserved_motion is .None { preserved_motion = .Some(im) }
             }
             if motion_ext.clip_span(input.composition_id, rc.id) is .Some(_) {
-                had_any_motion = true
+                had_clip_span = true
             }
         }
-        if had_any_motion {
+        if (had_motion || had_clip_span) && (ids_changed || had_clip_span) {
             for rc in replaced_clips {
                 motion_ext.set(input.composition_id, .clip(rc.id), .None)
             }
@@ -462,36 +469,53 @@ priv fn remap_shader_effects_for_slot_replace(
         }
     }
 
-    // 2. Remap transition endpoints referencing any replaced clip ID on `track_id`.
+    // 2. Remap transition endpoints referencing any replaced clip ID on `track_id`, dropping
+    //    internal transitions that would collapse into an invalid self-transition.
     if ext.transitions.get_cloned(comp_id) is .Some(tr_list) {
         let tr_changed = false
+        let kept: Vec<zonda.doc.ClipTransitionBinding> = []
         for i in 0u64..tr_list.len() {
             let tr = tr_list[i].clone()
-            if tr.from_track_id == track_id && replaced.contains(tr.from_clip_id) {
+            let from_in_slot = tr.from_track_id == track_id && replaced.contains(tr.from_clip_id)
+            let to_in_slot = tr.to_track_id == track_id && replaced.contains(tr.to_clip_id)
+            if from_in_slot && to_in_slot {
+                tr_changed = true
+                continue
+            }
+            if from_in_slot {
                 let target_id = if find_clip_on_timeline(timeline, tr.to_track_id, tr.to_clip_id) is .Some(peer) {
                     pick_overlapping_new_clip(new_clips, peer, true) ?? new_clips[new_clips.len - 1u64].id.clone()
                 } else {
                     new_clips[new_clips.len - 1u64].id.clone()
                 }
                 if tr.from_clip_id != target_id {
-                    tr_list[i].from_clip_id = target_id
+                    tr.from_clip_id = target_id
                     tr_changed = true
                 }
             }
-            if tr.to_track_id == track_id && replaced.contains(tr.to_clip_id) {
+            if to_in_slot {
                 let target_id = if find_clip_on_timeline(timeline, tr.from_track_id, tr.from_clip_id) is .Some(peer) {
                     pick_overlapping_new_clip(new_clips, peer, false) ?? new_clips[0].id.clone()
                 } else {
                     new_clips[0].id.clone()
                 }
                 if tr.to_clip_id != target_id {
-                    tr_list[i].to_clip_id = target_id
+                    tr.to_clip_id = target_id
                     tr_changed = true
                 }
             }
+            if tr.from_track_id == tr.to_track_id && tr.from_clip_id == tr.to_clip_id {
+                tr_changed = true
+                continue
+            }
+            kept.push(move tr)
         }
         if tr_changed {
-            ext.transitions.insert(comp_id.clone(), move tr_list)
+            if kept.is_empty() {
+                let _ = ext.transitions.remove(comp_id)
+            } else {
+                ext.transitions.insert(comp_id.clone(), move kept)
+            }
             changed = true
         }
     }
