@@ -1,0 +1,128 @@
+/// Settings UI tests for the Bloodshot install/update card and Settings search (#502).
+namespace zonda_ui.panels.settings
+
+fn answer_bloodshot_status(mut app: zonda_ui.Shell, json: str) {
+    app.tell(.Some(.Settings), .Answer {
+        tag: app.panels.settings.services.bloodshot.status_tag(),
+        result: .Ok(json.clone()),
+    })
+}
+
+fn answer_bloodshot_check(mut app: zonda_ui.Shell, json: str) {
+    app.tell(.Some(.Settings), .Answer {
+        tag: app.panels.settings.services.bloodshot.check_tag(),
+        result: .Ok(json.clone()),
+    })
+}
+
+fn answer_bloodshot_install(mut app: zonda_ui.Shell, json: str) {
+    app.tell(.Some(.Settings), .Answer {
+        tag: app.panels.settings.services.bloodshot.install_tag(),
+        result: .Ok(json.clone()),
+    })
+}
+
+priv fn bs_asked_at(mut b: Bench, route: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in b.s.app.errands {
+        if one.ask is .Call { route: at, body, .. } && at == route {
+            out.push(if body is .Some(text) { text.clone() } else { "" })
+        }
+    }
+    b.s.app.errands.clear()
+    out
+}
+
+pub fn bloodshot_status_json(status: BloodshotStatus) -> str {
+    std.json.encode(status)
+}
+
+test "Bloodshot card supports install, update, up-to-date, broken repair, PATH, unsupported, and errors in en and es" {
+    for tag in ["en", "es"] {
+        let b = Bench.services(tag)?
+        // 1. Not installed -> click Install Bloodshot -> busy -> installed.
+        answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "not_installed", can_manage: true }))
+        b.rest()
+        assert b.has("service-bloodshot") && b.has("btn-bloodshot-install") && !b.has("service-bloodshot-status")
+        assert b.s.tree().warnings == []
+
+        b.press("btn-bloodshot-install")?
+        let inst_req = bs_asked_at(mut b, "/v1/tools/bloodshot/install")
+        assert inst_req.len() == 1 && !inst_req[0].contains("\"repair\":true")
+        assert b.s.get("btn-bloodshot-install")?.disabled
+
+        let installed_v1 = bloodshot_status_json(BloodshotStatus { state: "installed", source: "managed", installed_version: .Some("0.1.0"), available_version: .Some("0.1.0"), can_manage: true, ready: true })
+        answer_bloodshot_install(mut b.s.app, "{\"ok\":true,\"reason\":null,\"status\":$installed_v1}")
+        b.rest()
+        assert b.has("service-bloodshot-status") && b.has("btn-bloodshot-check") && !b.has("btn-bloodshot-install")
+        assert b.label("service-bloodshot-detail").contains("0.1.0")
+
+        // 2. Check for updates -> update_available (v0.1.0 -> v0.2.0) -> click Update Bloodshot.
+        b.press("btn-bloodshot-check")?
+        assert bs_asked_at(mut b, "/v1/tools/bloodshot/check").len() == 1
+        assert b.s.get("btn-bloodshot-check")?.disabled
+
+        let avail_v2 = bloodshot_status_json(BloodshotStatus { state: "update_available", source: "managed", installed_version: .Some("0.1.0"), available_version: .Some("0.2.0"), can_manage: true, ready: true })
+        answer_bloodshot_check(mut b.s.app, avail_v2)
+        b.rest()
+        assert b.has("btn-bloodshot-update") && b.has("service-bloodshot-status")
+        let detail_upd = b.label("service-bloodshot-detail")
+        assert detail_upd.contains("0.1.0") && detail_upd.contains("0.2.0")
+
+        b.press("btn-bloodshot-update")?
+        assert bs_asked_at(mut b, "/v1/tools/bloodshot/install").len() == 1
+        assert b.s.get("btn-bloodshot-update")?.disabled
+
+        // Tampered signature error shows retryable localized banner and keeps previous install intact.
+        answer_bloodshot_install(mut b.s.app, "{\"ok\":false,\"reason\":\"signature_invalid\",\"status\":$avail_v2}")
+        b.rest()
+        assert b.has("service-bloodshot-fault") && b.has("btn-bloodshot-update") && !b.s.get("btn-bloodshot-update")?.disabled
+        assert !b.s.tree().json().contains("signature_invalid")
+
+        // Retry succeeds -> v0.2.0 installed, error banner cleared.
+        b.press("btn-bloodshot-update")?
+        assert bs_asked_at(mut b, "/v1/tools/bloodshot/install").len() == 1
+        let installed_v2 = bloodshot_status_json(BloodshotStatus { state: "installed", source: "managed", installed_version: .Some("0.2.0"), available_version: .Some("0.2.0"), can_manage: true, ready: true })
+        answer_bloodshot_install(mut b.s.app, "{\"ok\":true,\"reason\":null,\"status\":$installed_v2}")
+        b.rest()
+        assert !b.has("service-bloodshot-fault") && b.has("btn-bloodshot-check") && b.label("service-bloodshot-detail").contains("0.2.0")
+
+        // 3. Externally installed on PATH still offers 1-click Zonda managed copy + update check.
+        answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "installed", source: "path", installed_version: .Some("0.1.1"), can_manage: true, ready: true }))
+        b.rest()
+        assert b.has("btn-bloodshot-install") && b.has("btn-bloodshot-check") && b.label("service-bloodshot-detail").contains("PATH")
+
+        // 4. Broken / missing prerequisite offers Repair Bloodshot sending repair:true.
+        answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "broken", source: "managed", installed_version: .Some("0.1.0"), can_manage: true, reason: .Some("missing_prerequisite") }))
+        b.rest()
+        assert b.has("btn-bloodshot-repair") && b.has("service-bloodshot-status")
+        b.press("btn-bloodshot-repair")?
+        let rep_req = bs_asked_at(mut b, "/v1/tools/bloodshot/install")
+        assert rep_req.len() == 1 && rep_req[0].contains("\"repair\":true")
+        answer_bloodshot_install(mut b.s.app, "{\"ok\":true,\"reason\":null,\"status\":$installed_v2}")
+        b.rest()
+        assert b.has("btn-bloodshot-check")
+
+        // 5. Unsupported platforms (Windows + other) show clear explanation and Recheck, never Install.
+        for note in ["windows_not_published", "unsupported_platform"] {
+            answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "unsupported", source: "none", can_manage: false, platform_note: .Some(note.clone()), reason: .Some(note.clone()) }))
+            b.rest()
+            assert !b.has("btn-bloodshot-install") && !b.has("btn-bloodshot-update") && b.has("btn-bloodshot-recheck")
+            assert !b.s.tree().json().contains(note)
+        }
+    }
+}
+
+test "Settings search finds Bloodshot and motion graphics keywords in en and es and scrolls to the card" {
+    let b = Bench.open(true, "en", 860.0, 560.0)?
+    b.key(",", CTRL)?
+    for words in ["bloodshot", "motion graphics", "graficos en movimiento", "tipografia cinetica"] {
+        b.key("f", CTRL)?
+        b.key("a", CTRL)?
+        b.write(words)?
+        assert b.found().contains("bloodshot")
+        assert b.found()[0] == "bloodshot"
+    }
+    b.key("Enter")?
+    assert b.at() == .Some(.Services) && !b.s.app.panels.settings.is_searching()
+}

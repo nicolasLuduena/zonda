@@ -1,0 +1,502 @@
+/// Hermetic offline CI tests for the client-side managed Bloodshot installer, updater,
+/// cryptographic verification, atomic upgrade/rollback, precedence, daemon routes, and MCP
+/// `list_plugins` availability reporting (#502).
+namespace zondad
+
+// ---- Synthetic TAR.GZ and Ed25519 signing helpers ----
+
+priv struct BsTestTarEntry {
+    name: str
+    typeflag: u8
+    mode: u32
+    linkname: str
+    data: Vec<u8>
+}
+
+priv fn bs_push_octal(mut block: [u8; 512], offset: u64, width: u64, value: u64) {
+    let digits = width - 1u64
+    let v = value
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        block[offset + i] = 48u8 + (v & 7u64).to_u8()
+        v = v >> 3u64
+    }
+    block[offset + digits] = 0u8
+}
+
+priv fn bs_copy_str(mut block: [u8; 512], offset: u64, max_len: u64, s: str) {
+    let n = std.num.min<u64>(s.len(), max_len)
+    for i in 0u64..n { block[offset + i] = s.byte(i) }
+}
+
+priv fn bs_tar_gz(entries: Vec<BsTestTarEntry>) -> Vec<u8> {
+    let tar = std.bytes.Bytes.new()
+    for entry in entries {
+        let block: [u8; 512] = [0u8; 512]
+        bs_copy_str(mut block, 0u64, 100u64, entry.name)
+        bs_push_octal(mut block, 100u64, 8u64, entry.mode.to_u64())
+        bs_push_octal(mut block, 108u64, 8u64, 0u64)
+        bs_push_octal(mut block, 116u64, 8u64, 0u64)
+        bs_push_octal(mut block, 124u64, 12u64, entry.data.len())
+        bs_push_octal(mut block, 136u64, 12u64, 1700000000u64)
+        for i in 148u64..156u64 { block[i] = 32u8 }
+        block[156u64] = entry.typeflag
+        bs_copy_str(mut block, 157u64, 100u64, entry.linkname)
+        bs_copy_str(mut block, 257u64, 6u64, "ustar")
+        block[263u64] = 48u8
+        block[264u64] = 48u8
+        let sum: u64 = 0u64
+        for i in 0u64..512u64 { sum += block[i].to_u64() }
+        bs_push_octal(mut block, 148u64, 7u64, sum)
+        block[155u64] = 32u8
+        tar.push_bytes(block)
+        if entry.data.len() > 0u64 {
+            tar.push_bytes(entry.data.view_of())
+            let rem = entry.data.len() % 512u64
+            if rem > 0u64 { for _ in 0u64..(512u64 - rem) { tar.push_byte(0u8) } }
+        }
+    }
+    for _ in 0u64..1024u64 { tar.push_byte(0u8) }
+    std.compress.gzip.compress(tar.view_of())
+}
+
+priv fn bs_ed25519_spki_b64(seed: [u8; 32]) -> str {
+    let pub_key = std.crypto.ed25519_public_slice(seed)
+    let der: Vec<u8> = [
+        0x30u8, 0x2au8, 0x30u8, 0x05u8, 0x06u8, 0x03u8,
+        0x2bu8, 0x65u8, 0x70u8, 0x03u8, 0x21u8, 0x00u8,
+    ]
+    for i in 0u64..32u64 { der.push(pub_key[i]) }
+    zonda.https_client.encode_base64_standard(der.view_of())
+}
+
+priv fn bs_sign_linux_sha256(seed: [u8; 32], archive_sha256: str) -> Vec<u8> {
+    let msg = "${BLOODSHOT_LINUX_SIG_PREFIX}${archive_sha256}\n"
+    let sig = std.crypto.ed25519_sign_slice(seed, std.bytes.of_str(msg))
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 { out.push(sig[i]) }
+    out
+}
+
+priv fn bs_make_script_archive(script: str) -> Vec<u8> {
+    bs_tar_gz([BsTestTarEntry {
+        name: "bloodshot",
+        typeflag: 48u8,
+        mode: 0o755u32,
+        linkname: "",
+        data: std.bytes.of_str(script),
+    }])
+}
+
+priv fn bs_manifest_json(
+    version: str,
+    linux_sha: str,
+    linux_size: u64,
+    sig_sha: str,
+    mac_sha: str,
+    mac_size: u64,
+    revoked_json: str = "[]",
+) -> str {
+    "{\"schema\":1,\"app\":\"bloodshot\",\"artifact\":\"cli\",\"channel\":\"stable\",\"release\":{\"version\":\"$version\",\"targets\":{\"linux-x64\":{\"url\":\"/release/bloodshot/files/$linux_sha/bloodshot-$version-linux-x64.tar.gz\",\"size\":$linux_size,\"sha256\":\"$linux_sha\"},\"linux-x64-sig\":{\"url\":\"/release/bloodshot/files/$sig_sha/bloodshot-$version-linux-x64.tar.gz.sig\",\"size\":64,\"sha256\":\"$sig_sha\"},\"macos-arm64\":{\"url\":\"/release/bloodshot/files/$mac_sha/bloodshot-$version-macos-arm64.tar.gz\",\"size\":$mac_size,\"sha256\":\"$mac_sha\"}},\"revoked_versions\":$revoked_json}}"
+}
+
+// ---- Loopback HTTPS release fixture server ----
+
+priv fn bs_https_server_script() -> str {
+    r#"import json, os, socket, ssl, subprocess, sys, threading
+root = sys.argv[1]
+def run(cmd):
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ca_key = os.path.join(root, 'ca.key')
+ca_crt = os.path.join(root, 'ca.crt')
+run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', ca_key])
+run(['openssl', 'req', '-x509', '-new', '-key', ca_key, '-sha256', '-days', '30',
+     '-subj', '/CN=BloodshotTestCA', '-addext', 'basicConstraints=critical,CA:TRUE',
+     '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', ca_crt])
+leaf_key = os.path.join(root, 'leaf.key')
+leaf_csr = os.path.join(root, 'leaf.csr')
+leaf_crt = os.path.join(root, 'leaf.crt')
+leaf_ext = os.path.join(root, 'leaf.ext')
+run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', leaf_key])
+run(['openssl', 'req', '-new', '-key', leaf_key, '-subj', '/CN=localhost', '-out', leaf_csr])
+with open(leaf_ext, 'w') as f:
+    f.write('basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
+run(['openssl', 'x509', '-req', '-in', leaf_csr, '-CA', ca_crt, '-CAkey', ca_key,
+     '-CAcreateserial', '-out', leaf_crt, '-days', '30', '-sha256', '-extfile', leaf_ext])
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', 0))
+srv.listen(32)
+port = srv.getsockname()[1]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(leaf_crt, leaf_key)
+
+files_dir = os.path.join(root, 'www')
+os.makedirs(files_dir, exist_ok=True)
+
+def send(conn, status, body):
+    head = f'HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode('latin-1')
+    conn.sendall(head + body)
+    try:
+        conn.unwrap()
+    except Exception:
+        pass
+
+def handle(raw):
+    try:
+        tls = ctx.wrap_socket(raw, server_side=True)
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            ch = tls.recv(4096)
+            if not ch:
+                return
+            buf += ch
+        line = buf.split(b'\r\n', 1)[0].decode('latin-1')
+        path = line.split(' ')[1].split('?', 1)[0]
+        rel = path.lstrip('/')
+        full = os.path.realpath(os.path.join(files_dir, rel))
+        if not full.startswith(os.path.realpath(files_dir) + os.sep) or not os.path.isfile(full):
+            send(tls, '404 Not Found', b'missing')
+            return
+        with open(full, 'rb') as f:
+            send(tls, '200 OK', f.read())
+    except Exception:
+        pass
+    finally:
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+with open(os.path.join(root, 'ready.json'), 'w') as f:
+    json.dump({'port': port, 'ca_crt': ca_crt}, f)
+
+while True:
+    try:
+        raw, _ = srv.accept()
+        threading.Thread(target=handle, args=(raw,), daemon=True).start()
+    except OSError:
+        break
+"#
+}
+
+priv fn bs_stage_www_file(root: str, rel_path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let full = std.path.join_in(flavor, std.path.join_in(flavor, root, "www"), rel_path)
+    if (try std.path.parent_in(flavor, full)) is .Ok(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(full, std.slice.to_vec(bytes))?
+}
+
+priv fn bs_wait_server(root: str) -> (u16, str) needs { std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.NotFound, std.json.Bad, std.sys.IoError } {
+    let ready = std.path.join_in(std.path.host_flavor(), root, "ready.json")
+    for _ in 0..200 {
+        let text = std.sys.Fs.read_text(ready) ?? ""
+        if text != "" {
+            let v = std.json.Value.parse(text)?
+            let port = there(v.get("port")?.as_i64())?.to_u16()
+            let ca_path = there(v.get("ca_crt")?.as_str())?
+            let ca_pem = std.sys.Fs.read_text(ca_path)?
+            return (port, ca_pem)
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn bs_json_obj_1(k1: str, v1: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(k1, v1)
+    w.end_object()
+    w.finish()
+}
+
+// ---- Unit tests: manifest validation & Ed25519 verification ----
+
+test "bloodshot manifest validation enforces schema, app, artifact, channel, URL pattern, bounds, and revocations" {
+    let good_sha = "81e318b5fcd81b150e132d4a982801979933cabb27cb2b17d537fe5045decb1f"
+    let sig_sha = "0b6954e9655ea62d75e183f1d8891774c4a4d35c4eb52d63e61039d33673c8a0"
+    let mac_sha = "e75da3d380bf8b440f13800d7ad7148d3d218822aa512d0309d42650c94c9486"
+    let valid = bs_manifest_json("0.1.1", good_sha, 1024u64, sig_sha, mac_sha, 2048u64)
+    let parsed = parse_bloodshot_manifest(std.bytes.of_str(valid))?
+    assert parsed.version == "0.1.1" && parsed.channel == "stable"
+    assert parsed.linux_x64 is .Some(t) && t.size == 1024u64 && t.sha256 == good_sha
+    assert parsed.linux_x64_sig is .Some(s) && s.size == 64u64
+    assert parsed.macos_arm64 is .Some(m) && m.size == 2048u64
+
+    // Revoked target version is rejected cleanly.
+    let revoked = bs_manifest_json("0.1.1", good_sha, 1024u64, sig_sha, mac_sha, 2048u64, "[\"0.1.0\",\"0.1.1\"]")
+    assert (try parse_bloodshot_manifest(std.bytes.of_str(revoked))) is .Err(.VersionRevoked { version: "0.1.1" })
+
+    // Invalid schema, app, artifact, channel, URL, size, sig size, sha256, and depth are rejected.
+    let bad_manifests: Vec<str> = [
+        valid.replace("\"schema\":1", "\"schema\":2"),
+        valid.replace("\"app\":\"bloodshot\"", "\"app\":\"other\""),
+        valid.replace("\"artifact\":\"cli\"", "\"artifact\":\"gui\""),
+        valid.replace("\"channel\":\"stable\"", "\"channel\":\"dev\""),
+        valid.replace("\"version\":\"0.1.1\"", "\"version\":\"../0.1.1\""),
+        valid.replace("/release/bloodshot/files/$good_sha/", "https://evil.example/"),
+        valid.replace("bloodshot-0.1.1-linux-x64.tar.gz", "../escape.tar.gz"),
+        valid.replace("\"size\":1024", "\"size\":0"),
+        valid.replace("\"size\":1024", "\"size\":536870913"),
+        valid.replace("\"size\":64", "\"size\":65"),
+        valid.replace(good_sha, "ZZZZ18b5fcd81b150e132d4a982801979933cabb27cb2b17d537fe5045decb1f"),
+        "${std.text.repeat("{\"a\":", 20)}1${std.text.repeat("}", 20)}",
+    ]
+    for bad in bad_manifests {
+        assert (try parse_bloodshot_manifest(std.bytes.of_str(bad))).is_err()
+    }
+}
+
+test "bloodshot pinned Anomaly SPKI key decodes and Ed25519 signature verification rejects tampering" {
+    let anomaly_key = decode_ed25519_spki_base64(BLOODSHOT_LINUX_SPKI_B64)?
+    assert anomaly_key.len == 32u64
+
+    let seed: [u8; 32] = [7u8; 32]
+    let other_seed: [u8; 32] = [9u8; 32]
+    let spki = bs_ed25519_spki_b64(seed)
+    let other_spki = bs_ed25519_spki_b64(other_seed)
+    let sha = "81e318b5fcd81b150e132d4a982801979933cabb27cb2b17d537fe5045decb1f"
+    let other_sha = "e75da3d380bf8b440f13800d7ad7148d3d218822aa512d0309d42650c94c9486"
+    let sig = bs_sign_linux_sha256(seed, sha)
+
+    assert verify_linux_bloodshot_signature(spki, sha, sig.view_of())
+    assert !verify_linux_bloodshot_signature(other_spki, sha, sig.view_of())
+    assert !verify_linux_bloodshot_signature(spki, other_sha, sig.view_of())
+    assert !verify_linux_bloodshot_signature(spki, sha, sig.view_of()[0..63])
+    let tampered = sig.clone()
+    tampered[0] = tampered[0] ^ 1u8
+    assert !verify_linux_bloodshot_signature(spki, sha, tampered.view_of())
+}
+
+// ---- End-to-end offline loopback HTTPS install, upgrade, rollback & adversarial tests ----
+
+test "managed bloodshot installs, upgrades atomically, rolls back tampered/revoked/symlink/broken updates, and checks macOS codesign" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_bs_install_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let flavor = std.path.host_flavor()
+        let cfg_dir = std.path.join_in(flavor, root, "config")
+        std.sys.Fs.create_dir_mode(cfg_dir, 0o700u32)?
+        let proj_dir = job_project(root, "proj")?
+
+        // Start local HTTPS fixture server.
+        let srv_py = std.path.join_in(flavor, root, "srv.py")
+        std.sys.write_text(srv_py, bs_https_server_script())?
+        let cmd = std.sys.command("python3")
+        cmd.args = [srv_py, root.clone()]
+        let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move server) }
+        let (port, ca_pem) = bs_wait_server(root)?
+
+        let seed: [u8; 32] = [42u8; 32]
+        let spki = bs_ed25519_spki_b64(seed)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let install_cfg = BloodshotInstallConfig {
+            base_url: "https://127.0.0.1:$port",
+            allow_loopback: true,
+            tls: zonda.https_client.TlsConfig.with_custom_ca_pem(ca_pem),
+            linux_spki_b64: spki.clone(),
+            platform: .LinuxX64,
+        }
+
+        // Publish signed v0.1.0 release.
+        let arc_v1 = bs_make_script_archive("#!/bin/sh\necho bloodshot 0.1.0\n")
+        let sha_v1 = zonda.acp.sha256_hex(arc_v1.view_of())
+        let sig_v1 = bs_sign_linux_sha256(seed, sha_v1)
+        let sig_sha_v1 = zonda.acp.sha256_hex(sig_v1.view_of())
+        bs_stage_www_file(root, "release/bloodshot/files/$sha_v1/bloodshot-0.1.0-linux-x64.tar.gz", arc_v1.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/files/$sig_sha_v1/bloodshot-0.1.0-linux-x64.tar.gz.sig", sig_v1.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/files/$sha_v1/bloodshot-0.1.0-macos-arm64.tar.gz", arc_v1.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.1.0", sha_v1, arc_v1.len(), sig_sha_v1, sha_v1, arc_v1.len())))?
+
+        // 1. Fresh install succeeds and sets 0700 managed dir + metadata.json.
+        let st1 = install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)?
+        assert st1.state == "installed" && st1.source == "managed" && st1.ready && st1.installed_version == .Some("0.1.0")
+        let bin_v1 = there(managed_bloodshot_binary(cfg_dir))?
+        assert bin_v1.contains("/tools/bloodshot/0.1.0/bloodshot")
+        let dir_st = std.sys.Fs.lstat(std.path.join_in(flavor, std.path.join_in(flavor, cfg_dir, "tools"), "bloodshot"))?
+        assert (dir_st.mode & 0o077u16) == 0u16
+
+        // Live tool wiring resolves managed binary automatically, while preferred_tool(.VideoGen) stays None!
+        assert program_of(cfg_dir, proj_dir)? == bin_v1
+        let tools_now = installed_media_tools(cfg_dir, proj_dir, policy)
+        assert closest_tool(tools_now, .VideoGen) is .None
+
+        // MCP list_plugins availability reports available=true + managed + version 0.1.0.
+        let avail_v1 = bloodshot_runtime_availability(cfg_dir, .Some(proj_dir.clone()), policy)
+        assert avail_v1.available && avail_v1.source == "managed" && avail_v1.installed_version == .Some("0.1.0")
+        let reg = zonda.plugins.PluginRegistry.builtin()?
+        let plugins_json = plugins_payload_for_kind(reg, .Some("media_tools"), .Some(avail_v1))?
+        assert plugins_json.contains("\"available\":true") && plugins_json.contains("\"installed_version\":\"0.1.0\"")
+
+        // 2. Publish v0.2.0 -> check reports update_available -> atomic upgrade succeeds & cleans up v0.1.0.
+        let arc_v2 = bs_make_script_archive("#!/bin/sh\necho bloodshot 0.2.0\n")
+        let sha_v2 = zonda.acp.sha256_hex(arc_v2.view_of())
+        let sig_v2 = bs_sign_linux_sha256(seed, sha_v2)
+        let sig_sha_v2 = zonda.acp.sha256_hex(sig_v2.view_of())
+        bs_stage_www_file(root, "release/bloodshot/files/$sha_v2/bloodshot-0.2.0-linux-x64.tar.gz", arc_v2.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/files/$sig_sha_v2/bloodshot-0.2.0-linux-x64.tar.gz.sig", sig_v2.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.2.0", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len())))?
+
+        let checked = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy)
+        assert checked.state == "update_available" && checked.installed_version == .Some("0.1.0") && checked.available_version == .Some("0.2.0")
+
+        let st2 = install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)?
+        assert st2.state == "installed" && st2.installed_version == .Some("0.2.0") && st2.ready
+        let bin_v2 = there(managed_bloodshot_binary(cfg_dir))?
+        assert bin_v2.contains("/tools/bloodshot/0.2.0/bloodshot")
+
+        // 3. Adversarial update attempts leave v0.2.0 completely intact!
+        // 3a. Tampered Ed25519 signature.
+        let bad_sig = sig_v2.clone()
+        bad_sig[0] = bad_sig[0] ^ 0xFFu8
+        let bad_sig_sha = zonda.acp.sha256_hex(bad_sig.view_of())
+        bs_stage_www_file(root, "release/bloodshot/files/$sha_v2/bloodshot-0.3.0-linux-x64.tar.gz", arc_v2.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/files/$bad_sig_sha/bloodshot-0.3.0-linux-x64.tar.gz.sig", bad_sig.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.0", sha_v2, arc_v2.len(), bad_sig_sha, sha_v2, arc_v2.len())))?
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.SignatureInvalid { .. })
+        assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
+
+        // 3b. Tampered archive checksum (corrupt bytes served under declared SHA).
+        let corrupt = arc_v2.clone()
+        corrupt[0] = corrupt[0] ^ 0x55u8
+        bs_stage_www_file(root, "release/bloodshot/files/$sha_v2/bloodshot-0.3.1-linux-x64.tar.gz", corrupt.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/files/$sig_sha_v2/bloodshot-0.3.1-linux-x64.tar.gz.sig", sig_v2.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.1", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len())))?
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.ChecksumMismatch { .. })
+        assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
+
+        // 3c. Revoked version.
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.2", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len(), "[\"0.3.2\"]")))?
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.VersionRevoked { .. })
+        assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
+
+        // 3d. Archive containing a symlink is rejected before promotion.
+        let sym_arc = bs_tar_gz([BsTestTarEntry { name: "bloodshot", typeflag: 50u8, mode: 0o777u32, linkname: "/bin/sh", data: [] }])
+        let sym_sha = zonda.acp.sha256_hex(sym_arc.view_of())
+        let sym_sig = bs_sign_linux_sha256(seed, sym_sha)
+        let sym_sig_sha = zonda.acp.sha256_hex(sym_sig.view_of())
+        bs_stage_www_file(root, "release/bloodshot/files/$sym_sha/bloodshot-0.3.3-linux-x64.tar.gz", sym_arc.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/files/$sym_sig_sha/bloodshot-0.3.3-linux-x64.tar.gz.sig", sym_sig.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.3", sym_sha, sym_arc.len(), sym_sig_sha, sym_sha, sym_arc.len())))?
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.ArchiveInvalid { .. })
+        assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
+
+        // 3e. Broken binary failing `--version` smoke test rolls back cleanly.
+        let broken_arc = bs_make_script_archive("#!/bin/sh\necho 'error while loading shared libraries: libfoo.so' >&2\nexit 127\n")
+        let broken_sha = zonda.acp.sha256_hex(broken_arc.view_of())
+        let broken_sig = bs_sign_linux_sha256(seed, broken_sha)
+        let broken_sig_sha = zonda.acp.sha256_hex(broken_sig.view_of())
+        bs_stage_www_file(root, "release/bloodshot/files/$broken_sha/bloodshot-0.3.4-linux-x64.tar.gz", broken_arc.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/files/$broken_sig_sha/bloodshot-0.3.4-linux-x64.tar.gz.sig", broken_sig.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.4", broken_sha, broken_arc.len(), broken_sig_sha, broken_sha, broken_arc.len())))?
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.MissingPrerequisite { .. })
+        assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
+
+        // 3f. Offline / unreachable check never disturbs existing working v0.2.0 install.
+        let offline_cfg = BloodshotInstallConfig { base_url: "https://127.0.0.1:1", ..install_cfg.clone() }
+        let offline_st = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), offline_cfg, policy)
+        assert offline_st.ready && offline_st.installed_version == .Some("0.2.0") && offline_st.reason == .Some("unreachable")
+        assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
+
+        // 4. macOS arm64 codesign verification path (accept + reject).
+        let cfg_mac = std.path.join_in(flavor, root, "config-mac")
+        std.sys.Fs.create_dir_mode(cfg_mac, 0o700u32)?
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.1.0", sha_v1, arc_v1.len(), sig_sha_v1, sha_v1, arc_v1.len())))?
+        let ok_codesign = std.path.join_in(flavor, root, "mock-codesign-ok")
+        write_exec_script(ok_codesign, "#!/bin/sh\necho \"$*\" | grep -q 'ly.anoma.bloodshot' && echo \"$*\" | grep -q '5NZ4Q7NXJ4'\n")?
+        let bad_codesign = std.path.join_in(flavor, root, "mock-codesign-bad")
+        write_exec_script(bad_codesign, "#!/bin/sh\nexit 1\n")?
+        let mac_bad_cfg = BloodshotInstallConfig { platform: .MacOsArm64, codesign_program: bad_codesign, ..install_cfg.clone() }
+        assert (try install_or_update_bloodshot(cfg_mac, .None, mac_bad_cfg, policy, false)) is .Err(.CodesignFailed { .. })
+        assert managed_bloodshot_binary(cfg_mac) is .None
+        let mac_ok_cfg = BloodshotInstallConfig { platform: .MacOsArm64, codesign_program: ok_codesign, ..install_cfg.clone() }
+        let mac_st = install_or_update_bloodshot(cfg_mac, .None, mac_ok_cfg, policy, false)?
+        assert mac_st.state == "installed" && mac_st.ready && mac_st.installed_version == .Some("0.1.0")
+
+        // 5. Unsupported platforms (Windows x64 & Linux arm64) report cleanly without touching disk.
+        let cfg_win = std.path.join_in(flavor, root, "config-win")
+        std.sys.Fs.create_dir_mode(cfg_win, 0o700u32)?
+        let win_st = bloodshot_local_status(cfg_win, .None, .WindowsX64, policy)
+        assert win_st.state == "unsupported" && !win_st.can_manage && win_st.platform_note == .Some("windows_not_published")
+        let win_cfg = BloodshotInstallConfig { platform: .WindowsX64, ..install_cfg.clone() }
+        assert (try install_or_update_bloodshot(cfg_win, .None, win_cfg, policy, false)) is .Err(.UnsupportedPlatform { note: "windows_not_published", .. })
+        let arm_st = bloodshot_local_status(cfg_win, .None, .Unsupported { os: "linux", arch: "aarch64" }, policy)
+        assert arm_st.state == "unsupported" && !arm_st.can_manage && arm_st.platform_note == .Some("unsupported_platform")
+    }
+}
+
+test "bloodshot deterministic precedence, symlink rejection, and daemon route security" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_bs_prec_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let flavor = std.path.host_flavor()
+        let cfg_dir = std.path.join_in(flavor, root, "cfg")
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, cfg_dir, "plugins"))?
+        let proj_dir = job_project(root, "proj")?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, proj_dir, "plugins"))?
+        let policy = zonda.tools.HttpEndpointPolicy.strict()
+
+        // Plant a symlink at `<cfg_sym>/tools` -> rejected!
+        let cfg_sym = std.path.join_in(flavor, root, "cfg-sym")
+        std.sys.Fs.make_dir_all(cfg_sym)?
+        let outside = std.path.join_in(flavor, root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let sym_ok = match try std.sys.Fs.symlink(outside, std.path.join_in(flavor, cfg_sym, "tools")) {
+            .Ok(_) => true,
+            .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+        }
+        if sym_ok {
+            assert (try ensure_managed_bloodshot_dir(cfg_sym)) is .Err(.SymlinkRejected { .. })
+        }
+
+        // Global override > managed, Project override > global override.
+        let own = zonda.data.builtin("bloodshot") ?? ""
+        let global_bin = std.path.join_in(flavor, root, "global-bs")
+        let project_bin = std.path.join_in(flavor, root, "project-bs")
+        put_text(std.path.join_in(flavor, std.path.join_in(flavor, cfg_dir, "plugins"), "bloodshot.json"), own.replace("\"binary\":\"bloodshot\"", "\"binary\":${std.json.encode(global_bin)}"))?
+        let r_global = resolve_bloodshot(cfg_dir, .Some(proj_dir.clone()), policy)
+        assert r_global.source == "global_override" && r_global.binary == .Some(global_bin)
+
+        put_text(std.path.join_in(flavor, std.path.join_in(flavor, proj_dir, "plugins"), "bloodshot.json"), own.replace("\"binary\":\"bloodshot\"", "\"binary\":${std.json.encode(project_bin)}"))?
+        let r_proj = resolve_bloodshot(cfg_dir, .Some(proj_dir.clone()), policy)
+        assert r_proj.source == "project_override" && r_proj.binary == .Some(project_bin)
+
+        // Routes exist, map to expected queues, enforce deny_unknown_fields and method checks,
+        // and Gate.check blocks foreign Origin & agent tokens on Bloodshot routes.
+        for (path, queue) in [
+            (BLOODSHOT_STATUS_PATH, JobQueue.ServiceReads),
+            (BLOODSHOT_CHECK_PATH, .ServiceReads),
+            (BLOODSHOT_INSTALL_PATH, .BloodshotInstall),
+        ] {
+            let .Some(i) = find_route(routes(), path) else { assert false; return }
+            assert queue_for_blood_request(routes()[i].group.name, path) == queue
+        }
+        let gate = Gate.new(4321u16, "a".repeat(64), "b".repeat(64))
+        let agent_tok = "c".repeat(64)
+        assert (try gate.check(std.bytes.of_str("POST /v1/tools/bloodshot/install HTTP/1.1\r\nHost: 127.0.0.1:4321\r\nAuthorization: Bearer $agent_tok\r\n\r\n"))) is .Err(Refusal { status: 401, .. })
+        assert (try gate.check(std.bytes.of_str("GET /v1/tools/bloodshot/status HTTP/1.1\r\nHost: 127.0.0.1:4321\r\nOrigin: https://evil.example\r\nAuthorization: Bearer ${"a".repeat(64)}\r\n\r\n"))) is .Err(Refusal { status: 403, .. })
+
+        let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(cfg_dir.clone()), config_dir: cfg_dir.clone() }
+        // Wrong method -> 405.
+        assert answer_bloodshot_read(asked(.Post, BLOODSHOT_STATUS_PATH), facts, policy).status == 405
+        assert answer_bloodshot_install(asked(.Get, BLOODSHOT_INSTALL_PATH), facts, policy).reply.status == 405
+        // Unknown JSON field -> 400 (deny_unknown_fields).
+        let bad_body = Request { method: .Post, path: BLOODSHOT_INSTALL_PATH, query: "", socket_key: "", body: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"unknown\":1}")) }
+        assert answer_bloodshot_install(bad_body, facts, policy).reply.status == 400
+        // Path traversal -> 400.
+        let trav_body = Request { method: .Post, path: BLOODSHOT_INSTALL_PATH, query: "", socket_key: "", body: std.bytes.Bytes.from_vec(std.bytes.of_str(bs_json_obj_1("config_dir", "../escape"))) }
+        assert answer_bloodshot_install(trav_body, facts, policy).reply.status == 400
+        // Valid status GET returns 200 JSON.
+        let ok_status = answer_bloodshot_read(asked(.Get, BLOODSHOT_STATUS_PATH), facts, policy)
+        assert ok_status.status == 200 && ok_status.body.contains("\"state\":")
+    }
+}

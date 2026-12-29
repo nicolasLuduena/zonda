@@ -1,0 +1,422 @@
+/// Local discovery, deterministic precedence, readiness probing, and MCP runtime availability
+/// reporting for Bloodshot (#502). Never touches the network or mutates external installations.
+namespace zondad
+
+pub const BLOODSHOT_TOOLS_DIR_NAME: str = "tools"
+pub const BLOODSHOT_DIR_NAME: str = "bloodshot"
+pub const BLOODSHOT_METADATA_FILE: str = "metadata.json"
+priv const BLOODSHOT_MAX_METADATA_BYTES: u64 = 16_384
+priv const BLOODSHOT_PROBE_TIMEOUT_NS: u64 = 10_000_000_000
+priv const BLOODSHOT_DIR_MODE: u32 = 0o700
+priv const BLOODSHOT_MAX_PROBE_OUTPUT_BYTES: u64 = 8_192
+
+/// Persisted metadata under `<config_dir>/tools/bloodshot/metadata.json`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BloodshotMetadata {
+    pub schema_version: u32 = 1
+    pub installed_version: Option<str> = .None
+    pub channel: str = "stable"
+    pub available_version: Option<str> = .None
+    pub last_checked_at: Option<str> = .None
+    pub bin_rel_path: Option<str> = .None
+}
+
+/// Wire status returned by `/v1/tools/bloodshot/{status,check,install}`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BloodshotStatus {
+    /// `not_installed`, `installed`, `update_available`, `broken`, or `unsupported`.
+    pub state: str
+    /// `none`, `managed`, `path`, `global_override`, or `project_override`.
+    pub source: str
+    pub installed_version: Option<str> = .None
+    pub available_version: Option<str> = .None
+    pub can_manage: bool = false
+    pub platform_note: Option<str> = .None
+    /// Structured reason code (mapped to Fluent copy in UI), e.g. `missing_prerequisite`,
+    /// `smoke_failed`, `unreachable`, `revoked`, `windows_not_published`.
+    pub reason: Option<str> = .None
+    pub ready: bool = false
+}
+
+/// Runtime availability summary attached to `zonda.tool.bloodshot` in `list_plugins`.
+@derive(Eq, Show)
+pub struct BloodshotAvailability {
+    pub available: bool = false
+    pub source: str = "none"
+    pub installed_version: Option<str> = .None
+    pub unavailable_reason: Option<str> = .None
+    pub install_hint: Option<str> = .None
+}
+
+/// Outcome of smoke-testing a resolved Bloodshot executable via direct argv (`bloodshot --version`).
+@derive(Eq, Show)
+pub struct BloodshotProbeResult {
+    pub ok: bool
+    pub version: Option<str> = .None
+    pub reason: Option<str> = .None
+}
+
+/// Resolved Bloodshot binary location and source precedence tier.
+@derive(Eq, Show)
+pub struct ResolvedBloodshot {
+    pub source: str
+    pub binary: Option<str> = .None
+}
+
+// ---- Path & managed directory helpers ----
+
+fn bs_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+fn bs_path_within(candidate: str, root: str) -> bool {
+    if candidate == root { return false }
+    if root.ends_with("/") || (std.os.target() is .Windows && root.ends_with("\\")) {
+        return candidate.starts_with(root)
+    }
+    candidate.starts_with("${root}/") || (std.os.target() is .Windows && candidate.starts_with("${root}\\"))
+}
+
+fn bs_io_err(path: str, e: std.sys.IoError) -> BloodshotError {
+    .Io { path: path.clone(), detail: e.kind.message() }
+}
+
+/// Ensures `<config_dir>/tools/bloodshot` exists as real `0700` directories (never symlinks)
+/// contained within `<config_dir>`. Returns the canonical path.
+pub fn ensure_managed_bloodshot_dir(config_dir: str) -> str needs { std.sys.Fs } fails { BloodshotError } {
+    try { zonda.doc.validate_no_traversal_str(config_dir)? } catch {
+        e => fail .InvalidRequest { detail: e.message() }
+    }
+    let root_dir = ensure_real_0700_dir(config_dir)?
+    let tools_dir = ensure_real_child_0700_dir(root_dir, BLOODSHOT_TOOLS_DIR_NAME)?
+    ensure_real_child_0700_dir(tools_dir, BLOODSHOT_DIR_NAME)?
+}
+
+priv fn ensure_real_0700_dir(path: str) -> str needs { std.sys.Fs } fails { BloodshotError } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink { fail .SymlinkRejected { path: path.clone() } }
+            if !(st.kind is .Dir) { fail .Io { path: path.clone(), detail: "path is not a directory" } }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail bs_io_err(path, e) }
+            let made = try std.sys.Fs.make_dir_all(path)
+            if made is .Err(me) { fail bs_io_err(path, me) }
+            if !(std.os.target() is .Windows) {
+                match (try std.sys.Fs.open(path, .Read)) {
+                    .Ok(fd) => {
+                        let chmod = try std.sys.set_file_mode(fd, BLOODSHOT_DIR_MODE)
+                        std.sys.Fs.close_quiet(move fd)
+                        if chmod is .Err(ce) { fail bs_io_err(path, ce) }
+                    }
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    match (try std.sys.Fs.resolve(path)) {
+        .Ok(canon) => canon,
+        .Err(e) => fail bs_io_err(path, e),
+    }
+}
+
+priv fn ensure_real_child_0700_dir(parent_canon: str, name: str) -> str needs { std.sys.Fs } fails { BloodshotError } {
+    let target = bs_join(parent_canon, name)
+    match (try std.sys.Fs.lstat(target)) {
+        .Ok(st) => {
+            if st.kind is .Symlink { fail .SymlinkRejected { path: target } }
+            if !(st.kind is .Dir) { fail .Io { path: target, detail: "path is not a directory" } }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail bs_io_err(target, e) }
+            let mk = try std.sys.Fs.create_dir_mode(target, BLOODSHOT_DIR_MODE)
+            if mk is .Err(me) && !(me.kind is .Exists) { fail bs_io_err(target, me) }
+        }
+    }
+    let st2 = match (try std.sys.Fs.lstat(target)) {
+        .Ok(st) => st,
+        .Err(e) => fail bs_io_err(target, e),
+    }
+    if st2.kind is .Symlink { fail .SymlinkRejected { path: target } }
+    if !(st2.kind is .Dir) { fail .Io { path: target, detail: "path is not a directory" } }
+    if !(std.os.target() is .Windows) {
+        match (try std.sys.Fs.open(target, .Read)) {
+            .Ok(fd) => {
+                let chmod = try std.sys.set_file_mode(fd, BLOODSHOT_DIR_MODE)
+                std.sys.Fs.close_quiet(move fd)
+                if chmod is .Err(ce) { fail bs_io_err(target, ce) }
+            }
+            .Err(_) => (),
+        }
+    }
+    let canon = match (try std.sys.Fs.resolve(target)) {
+        .Ok(c) => c,
+        .Err(e) => fail bs_io_err(target, e),
+    }
+    if canon != bs_join(parent_canon, name) {
+        fail .SymlinkRejected { path: target }
+    }
+    canon
+}
+
+fn existing_managed_bloodshot_dir(config_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if (try zonda.doc.validate_no_traversal_str(config_dir)) is .Err(_) { return .None }
+    let .Ok(root) = try std.sys.Fs.resolve(config_dir) else { return .None }
+    let tools_path = bs_join(root, BLOODSHOT_TOOLS_DIR_NAME)
+    let .Ok(st_t) = try std.sys.Fs.lstat(tools_path) else { return .None }
+    if !(st_t.kind is .Dir) { return .None }
+    let bs_path = bs_join(tools_path, BLOODSHOT_DIR_NAME)
+    let .Ok(st_b) = try std.sys.Fs.lstat(bs_path) else { return .None }
+    if !(st_b.kind is .Dir) { return .None }
+    let .Ok(canon) = try std.sys.Fs.resolve(bs_path) else { return .None }
+    if canon != bs_path { return .None }
+    .Some(canon)
+}
+
+/// Reads and strictly validates `<config_dir>/tools/bloodshot/metadata.json`.
+pub fn read_bloodshot_metadata(config_dir: str) -> Option<BloodshotMetadata> needs { std.sys.Fs } {
+    let dir = existing_managed_bloodshot_dir(config_dir) ?? return .None
+    let path = bs_join(dir, BLOODSHOT_METADATA_FILE)
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return .None }
+    if !(st.kind is .File) || st.len > BLOODSHOT_MAX_METADATA_BYTES { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    if (try check_json_bounds(bytes.view_of(), BLOODSHOT_MAX_METADATA_BYTES, 8u64)) is .Err(_) { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return .None }
+    let decoded: Option<BloodshotMetadata> = try std.json.decode<BloodshotMetadata>(text)
+    let .Some(meta) = decoded else { return .None }
+    if meta.schema_version != 1u32 { return .None }
+    if meta.installed_version is .Some(v) && !zonda.acp.is_safe_managed_version(v) { return .None }
+    if meta.available_version is .Some(v) && !zonda.acp.is_safe_managed_version(v) { return .None }
+    .Some(meta)
+}
+
+fn write_bloodshot_metadata_atomic(bs_dir: str, meta: BloodshotMetadata) needs { std.sys.Fs } fails { BloodshotError } {
+    let path = bs_join(bs_dir, BLOODSHOT_METADATA_FILE)
+    let encoded = std.json.encode(meta)
+    let res = try std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))
+    if res is .Err(e) { fail bs_io_err(path, e) }
+}
+
+fn is_contained_bloodshot_executable(release_dir: str, bin_path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(root_canon) = try std.sys.Fs.resolve(release_dir) else { return false }
+    let .Ok(lst) = try std.sys.Fs.lstat(bin_path) else { return false }
+    if !(lst.kind is .File) { return false }
+    let .Ok(bin_canon) = try std.sys.Fs.resolve(bin_path) else { return false }
+    if !bs_path_within(bin_canon, root_canon) { return false }
+    if !(std.os.target() is .Windows) && (lst.mode & 0o111u16) == 0u16 {
+        return false
+    }
+    true
+}
+
+/// Resolves the Zonda-managed Bloodshot binary path if installed and valid.
+pub fn managed_bloodshot_binary(config_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = existing_managed_bloodshot_dir(config_dir) ?? return .None
+    let meta = read_bloodshot_metadata(config_dir) ?? return .None
+    let .Some(ver) = meta.installed_version else { return .None }
+    if !zonda.acp.is_safe_managed_version(ver) { return .None }
+    let rel_dir = bs_join(dir, ver)
+    let .Ok(st) = try std.sys.Fs.lstat(rel_dir) else { return .None }
+    if !(st.kind is .Dir) { return .None }
+    let bin_name = meta.bin_rel_path ?? current_bloodshot_platform().binary_name()
+    if bin_name.contains("/") || bin_name.contains("\\") || bin_name.contains("..") { return .None }
+    let bin_path = bs_join(rel_dir, bin_name)
+    if is_contained_bloodshot_executable(rel_dir, bin_path) { .Some(bin_path) } else { .None }
+}
+
+/// Checks `<parent>/plugins/` for an explicit `zonda.tool.bloodshot` subprocess override.
+priv fn override_bloodshot_binary(parent: str, in_project: bool, policy: zonda.tools.HttpEndpointPolicy) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<str> = .None
+    for path in tool_manifest_paths(parent, in_project) {
+        let bytes = read_bounded_regular_file(path, zonda.tools.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES) ?? continue
+        let tool = zonda.tools.MediaToolManifest.from_json_bytes_with_policy(bytes, zonda.tools.PluginParseLimits.default(), policy) ?? continue
+        if tool.id != zonda.tools.BUILTIN_BLOODSHOT_TOOL_ID { continue }
+        if tool.effective_backend() is .Subprocess(cfg) {
+            found = .Some(cfg.binary.clone())
+        }
+    }
+    found
+}
+
+/// Resolves Bloodshot in strict deterministic precedence order:
+/// 1. Project `plugins/bloodshot.json` override
+/// 2. Global `<config_dir>/plugins/bloodshot.json` override
+/// 3. Zonda-managed install under `<config_dir>/tools/bloodshot/`
+/// 4. Existing `bloodshot` binary on `PATH` (read-only)
+pub fn resolve_bloodshot(
+    config_dir: str,
+    project_dir: Option<str>,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> ResolvedBloodshot needs { std.sys.Env, std.sys.Fs } {
+    if project_dir is .Some(pdir) {
+        if override_bloodshot_binary(pdir, true, policy) is .Some(bin) {
+            return ResolvedBloodshot { source: "project_override", binary: .Some(bin) }
+        }
+    }
+    if config_dir != "" {
+        if override_bloodshot_binary(config_dir, false, policy) is .Some(bin) {
+            return ResolvedBloodshot { source: "global_override", binary: .Some(bin) }
+        }
+        if managed_bloodshot_binary(config_dir) is .Some(bin) {
+            return ResolvedBloodshot { source: "managed", binary: .Some(bin) }
+        }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if (try zonda.run_tool.locate_tool_binary("bloodshot", path_env)) is .Ok(found) {
+        if zonda.run_tool.is_following_tool_file(found, !(std.os.target() is .Windows)) {
+            return ResolvedBloodshot { source: "path", binary: .Some(found) }
+        }
+    }
+    ResolvedBloodshot { source: "none", binary: .None }
+}
+
+/// Smoke-tests a candidate binary by running `[binary, "--version"]` directly (no shell).
+pub fn probe_bloodshot_binary(binary: str) -> BloodshotProbeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let resolved = match (try zonda.run_tool.locate_tool_binary(binary, path_env)) {
+        .Ok(p) => p,
+        .Err(_) => return BloodshotProbeResult { ok: false, reason: .Some("smoke_failed") },
+    }
+    let env = match (try zonda.run_tool.build_sanitized_env(.InheritSanitized(zonda.run_tool.snapshot_host_env()), Map.new())) {
+        .Ok(e) => e,
+        .Err(_) => [],
+    }
+    let cmd = std.sys.command(resolved)
+    cmd.args = ["--version"]
+    cmd.env = .Some(env)
+    cmd.timeout_ns = BLOODSHOT_PROBE_TIMEOUT_NS
+    let output = match (try std.sys.run_bytes(cmd, BLOODSHOT_MAX_PROBE_OUTPUT_BYTES)) {
+        .Ok(out) => out,
+        .Err(e) => {
+            let reason = if e.kind is .NotFound { "missing_prerequisite" } else { "smoke_failed" }
+            return BloodshotProbeResult { ok: false, reason: .Some(reason) }
+        }
+    }
+    let stdout_s = std.text.from_utf8_lossy(output.stdout.view_of())
+    let stderr_s = std.text.from_utf8_lossy(output.stderr.view_of())
+    if !(output.status is .Code { code: 0 }) {
+        let lower_err = std.text.ascii_lower_str(stderr_s)
+        let is_prereq = lower_err.contains("shared libraries")
+            || lower_err.contains("cannot open shared object")
+            || lower_err.contains("dyld")
+            || lower_err.contains("not found")
+            || lower_err.contains("missing")
+            || lower_err.contains("requires")
+        return BloodshotProbeResult {
+            ok: false,
+            reason: .Some(if is_prereq { "missing_prerequisite" } else { "smoke_failed" }),
+        }
+    }
+    let ver: Option<str> = match zonda.acp.parse_version_output(stdout_s) {
+        .Some(v) => .Some(v),
+        .None => zonda.acp.parse_version_output(stderr_s),
+    }
+    BloodshotProbeResult { ok: true, version: ver, reason: .None }
+}
+
+/// Computes local Bloodshot readiness status without touching the network.
+pub fn bloodshot_local_status(
+    config_dir: str,
+    project_dir: Option<str>,
+    platform: BloodshotPlatform,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> BloodshotStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved = resolve_bloodshot(config_dir, project_dir, policy)
+    let meta: Option<BloodshotMetadata> = if config_dir != "" { read_bloodshot_metadata(config_dir) } else { .None }
+    let available_version: Option<str> = match meta { .Some(m) => m.available_version.clone(), .None => .None }
+    let can_manage = platform.can_manage()
+    let platform_note = platform.note_code()
+
+    match resolved.binary {
+        .None => {
+            let broken_managed = meta is .Some(BloodshotMetadata { installed_version: .Some(_), .. })
+            if broken_managed && can_manage {
+                return BloodshotStatus {
+                    state: "broken",
+                    source: "managed",
+                    installed_version: match meta { .Some(m) => m.installed_version.clone(), .None => .None },
+                    available_version,
+                    can_manage,
+                    platform_note,
+                    reason: .Some("smoke_failed"),
+                    ready: false,
+                }
+            }
+            BloodshotStatus {
+                state: if can_manage { "not_installed" } else { "unsupported" },
+                source: "none",
+                installed_version: .None,
+                available_version,
+                can_manage,
+                platform_note: platform_note.clone(),
+                reason: if can_manage { .None } else { platform_note },
+                ready: false,
+            }
+        }
+        .Some(bin) => {
+            let probe = probe_bloodshot_binary(bin)
+            let installed_ver: Option<str> = match probe.version {
+                .Some(v) => .Some(v),
+                .None => match meta {
+                    .Some(m) if resolved.source == "managed" => m.installed_version.clone(),
+                    _ => .None,
+                },
+            }
+            if !probe.ok {
+                return BloodshotStatus {
+                    state: "broken",
+                    source: resolved.source,
+                    installed_version: installed_ver,
+                    available_version,
+                    can_manage,
+                    platform_note,
+                    reason: match probe.reason { .Some(r) => .Some(r), .None => .Some("smoke_failed") },
+                    ready: false,
+                }
+            }
+            let has_update = can_manage && is_bloodshot_update_available(installed_ver, available_version)
+            BloodshotStatus {
+                state: if has_update { "update_available" } else { "installed" },
+                source: resolved.source,
+                installed_version: installed_ver,
+                available_version,
+                can_manage,
+                platform_note,
+                reason: .None,
+                ready: true,
+            }
+        }
+    }
+}
+
+/// Computes runtime availability metadata for `zonda.tool.bloodshot` in MCP `list_plugins`.
+pub fn bloodshot_runtime_availability(
+    config_dir: str,
+    project_dir: Option<str>,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> BloodshotAvailability needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let status = bloodshot_local_status(config_dir, project_dir, current_bloodshot_platform(), policy)
+    let unavailable_reason: Option<str> = if status.ready {
+        .None
+    } else {
+        match status.reason { .Some(r) => .Some(r), .None => .Some(status.state.clone()) }
+    }
+    let install_hint: Option<str> = if status.ready {
+        .None
+    } else if status.can_manage {
+        .Some("Open Settings (Ctrl+,) -> Connected Services -> Install Bloodshot")
+    } else if status.platform_note == .Some("windows_not_published") {
+        .Some("Prebuilt Windows downloads for Bloodshot are not yet published; place a local bloodshot.exe on PATH or configure plugins/bloodshot.json, or ask the user for an alternative")
+    } else {
+        .Some("Install bloodshot locally on PATH or configure plugins/bloodshot.json, or ask the user for an alternative")
+    }
+    BloodshotAvailability {
+        available: status.ready,
+        source: status.source,
+        installed_version: status.installed_version,
+        unavailable_reason,
+        install_hint,
+    }
+}
