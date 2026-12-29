@@ -20,6 +20,7 @@ const HTTPS_ERR_SSRF_BLOCKED: i32 = 4
 const HTTPS_ERR_TLS: i32 = 5
 const HTTPS_ERR_TIMEOUT: i32 = 6
 const HTTPS_ERR_PAYLOAD_TOO_LARGE: i32 = 7
+const HTTPS_ERR_CONNECT: i32 = 9
 const HTTPS_ERR_HEADERS_TOO_LARGE: i32 = 12
 
 const HTTPS_METHOD_GET: u32 = 0u32
@@ -53,6 +54,7 @@ pub shareable extern service HttpsFfi {
         mut err_buf: [u8],
     ) -> i32 = "zonda_https_dns_poll"
     fn dns_destroy(handle: u64) = "zonda_https_dns_destroy"
+    fn now_ns() -> u64 = "zonda_https_now_ns"
 
     fn req_start(
         is_https: u32,
@@ -64,6 +66,7 @@ pub shareable extern service HttpsFfi {
         headers_blob: [u8],
         body: [u8],
         has_body: u32,
+        connect_timeout_ms: u64,
         timeout_ms: u64,
         max_response_bytes: u64,
         ca_pem: [u8],
@@ -243,13 +246,7 @@ pub fn resolve_validated_ip(
 ) -> str needs { HttpsFfi } fails { HttpsError } {
     let found = lookup_validated(host, port, policy, DNS_TIMEOUT_MS, || false)?
     let .Some(dial) = found else { fail .Transport { reason: "DNS resolution was cancelled" } }
-    dial.ip
-}
-
-/// The one address a request may dial, and what DNS left of the request's timeout.
-priv struct Dial {
-    ip: str
-    left_ms: u64
+    dial.ips[0].clone()
 }
 
 /// The lookup behind [[resolve_validated_ip]], or `None` when it was cancelled.
@@ -305,26 +302,8 @@ priv fn lookup_validated(
     }
 
     let raw_ips = slice_to_utf8_lossy(ips_buf.view_of(), ips_len)
-    let validated: Vec<str> = []
-    for line in raw_ips.split("\n") {
-        if line.is_empty() { continue }
-        let .Some(parsed_ip) = zonda.tools.parse_ip_addr(line) else {
-            fail .SsrfBlocked {
-                reason: "resolved endpoint IP address is blocked by SSRF policy",
-            }
-        }
-        if zonda.tools.is_forbidden_endpoint_ip(parsed_ip, policy) {
-            fail .SsrfBlocked {
-                reason: "resolved endpoint IP address is blocked by SSRF policy",
-            }
-        }
-        validated.push(line.clone())
-    }
-
-    if validated.is_empty() {
-        fail .Transport { reason: "DNS resolution returned zero addresses for `$host`" }
-    }
-    .Some(Dial { ip: validated[0].clone(), left_ms })
+    let ordered = validate_and_order_resolved_ips(raw_ips, host, policy)?
+    .Some(Dial { ips: ordered, left_ms })
 }
 
 /// Executes an outbound HTTP/HTTPS request with explicit `TlsConfig`, returning `Body(bytes)`
@@ -451,117 +430,7 @@ priv fn transfer(
         err => fail redact_https_error(move err, all_redactions),
     }
     let .Some(dial) = looked_up else { return .Cancelled }
-
-    if std.tasks.scope_cancelled() || stopped() {
-        return .Cancelled
-    }
-
-    let headers_blob = encode_headers_blob(req.method, req.headers, req.body.is_some())
-    let empty_body: Vec<u8> = []
-    let (has_body, body_bytes) = match req.body {
-        .Some(b) => (1u32, b.clone()),
-        .None => (0u32, empty_body),
-    }
-    let empty_ca: Vec<u8> = []
-    let ca_bytes: Vec<u8> = match req.tls.custom_ca_pem {
-        .Some(pem) => {
-            if zonda.doc.is_blank(pem) {
-                fail .TlsError { reason: "custom TLS CA bundle cannot be empty" }
-            }
-            std.bytes.of_str(pem)
-        },
-        .None => empty_ca,
-    }
-    let method_code: u32 = match req.method {
-        .Get => HTTPS_METHOD_GET,
-        .Post => HTTPS_METHOD_POST,
-        .Put => HTTPS_METHOD_PUT,
-    }
-
-    let host_bytes = std.bytes.of_str(parsed.host)
-    let pinned_bytes = std.bytes.of_str(dial.ip)
-    let pq_bytes = std.bytes.of_str(parsed.path_and_query)
-
-    let req_handle: u64 = 0
-    let err_buf = alloc_zero_bytes(ERR_BUF_CAP)
-    let start_rc = HttpsFfi.req_start(
-        if parsed.is_https { 1u32 } else { 0u32 },
-        host_bytes.view_of(),
-        parsed.port,
-        pinned_bytes.view_of(),
-        pq_bytes.view_of(),
-        method_code,
-        headers_blob.view_of(),
-        body_bytes.view_of(),
-        has_body,
-        dial.left_ms,
-        req.max_response_bytes,
-        ca_bytes.view_of(),
-        mut req_handle,
-        mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
-    )
-    if start_rc != HTTPS_OK {
-        let msg = c_err_string(err_buf.view_of())
-        fail map_c_error(start_rc, msg, req.timeout_ms, req.max_response_bytes, all_redactions)
-    }
-
-    defer HttpsFfi.req_destroy(req_handle)
-
-    let done: u32 = 0
-    while done == 0u32 {
-        if std.tasks.scope_cancelled() || stopped() {
-            return .Cancelled
-        }
-        let poll_rc = HttpsFfi.req_poll(
-            req_handle,
-            POLL_SLICE_MS,
-            mut done,
-            mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
-        )
-        if poll_rc != HTTPS_OK {
-            let msg = c_err_string(err_buf.view_of())
-            fail map_c_error(poll_rc, msg, req.timeout_ms, req.max_response_bytes, all_redactions)
-        }
-    }
-
-    let status = HttpsFfi.req_status(req_handle)
-    let body_len = HttpsFfi.req_body_len(req_handle)
-    let resp_body: Vec<u8> = if body_len > 0 {
-        let dst = alloc_zero_bytes(body_len)
-        let _ = HttpsFfi.req_copy_body(req_handle, mut dst.items.slice_mut(0, body_len))
-        dst
-    } else {
-        []
-    }
-
-    let hdr_count = HttpsFfi.req_header_count(req_handle)
-    let resp_headers: Vec<HttpHeader> = Vec.with_capacity(hdr_count)
-    let name_buf = alloc_zero_bytes(HEADER_NAME_BUF_CAP)
-    let val_buf = alloc_zero_bytes(HEADER_VAL_BUF_CAP)
-    for i in 0..hdr_count {
-        let nlen: u64 = 0
-        let vlen: u64 = 0
-        let hrc = HttpsFfi.req_copy_header(
-            req_handle,
-            i,
-            mut name_buf.items.slice_mut(0, HEADER_NAME_BUF_CAP),
-            mut val_buf.items.slice_mut(0, HEADER_VAL_BUF_CAP),
-            mut nlen,
-            mut vlen,
-        )
-        if hrc == HTTPS_OK {
-            resp_headers.push(HttpHeader {
-                name: slice_to_utf8_lossy(name_buf.view_of(), nlen),
-                value: slice_to_utf8_lossy(val_buf.view_of(), vlen),
-            })
-        }
-    }
-
-    .Response(HttpResponse {
-        status,
-        headers: resp_headers,
-        body: resp_body,
-    })
+    dial_validated_request(parsed, dial, req, all_redactions, stopped)?
 }
 
 // ---- Internal helpers ----

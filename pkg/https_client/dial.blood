@@ -1,0 +1,308 @@
+// Validated multi-IP candidate ordering, SSRF validation, and bounded wall-clock
+// dial fallback loop for `zonda.https_client`.
+namespace zonda.https_client
+
+const MAX_DIAL_CANDIDATES: u64 = 8
+const NON_FINAL_CONNECT_CAP_MS: u64 = 3_000
+const NON_FINAL_CONNECT_MIN_REM_MS: u64 = 2_000
+
+/// The validated, ordered addresses a request may dial, plus what DNS left of its timeout budget.
+struct Dial {
+    ips: Vec<str>
+    left_ms: u64
+}
+
+enum AttemptOutcome {
+    Done(HttpResponse)
+    Cancelled
+    Failed { rc: i32, msg: str }
+}
+
+/// Validates EVERY IP address returned by a single OS DNS lookup against `policy` BEFORE
+/// ordering or capping. Fails closed with `.SsrfBlocked` if any returned IP is malformed or
+/// forbidden, then interleaves address families (starting with the OS-preferred family of the
+/// first address, so an unreachable IPv6 falls back immediately to a validated IPv4) up to
+/// `MAX_DIAL_CANDIDATES`.
+fn validate_and_order_resolved_ips(
+    raw_ips: str,
+    host: str,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> Vec<str> fails { HttpsError } {
+    let v4s: Vec<str> = []
+    let v6s: Vec<str> = []
+    let first_is_v6: Option<bool> = .None
+    for line in raw_ips.split("\n") {
+        if line.is_empty() { continue }
+        let .Some(parsed_ip) = zonda.tools.parse_ip_addr(line) else {
+            fail .SsrfBlocked {
+                reason: "resolved endpoint IP address is blocked by SSRF policy",
+            }
+        }
+        if zonda.tools.is_forbidden_endpoint_ip(parsed_ip, policy) {
+            fail .SsrfBlocked {
+                reason: "resolved endpoint IP address is blocked by SSRF policy",
+            }
+        }
+        match parsed_ip {
+            .V4(_) => {
+                if first_is_v6 is .None { first_is_v6 = .Some(false) }
+                push_unique_ip(mut v4s, line)
+            },
+            .V6(_) => {
+                if first_is_v6 is .None { first_is_v6 = .Some(true) }
+                push_unique_ip(mut v6s, line)
+            },
+        }
+    }
+    let .Some(prefer_v6) = first_is_v6 else {
+        fail .Transport { reason: "DNS resolution returned zero addresses for `$host`" }
+    }
+    interleave_dial_candidates(v6s, v4s, prefer_v6, MAX_DIAL_CANDIDATES)
+}
+
+priv fn push_unique_ip(mut list: Vec<str>, ip: str) {
+    for existing in list {
+        if existing == ip { return () }
+    }
+    list.push(ip.clone())
+}
+
+/// Interleaves validated IPv6 and IPv4 candidates starting with the OS-preferred family so
+/// an unreachable IPv6 falls back immediately to IPv4 (and vice versa), bounded by `cap`.
+fn interleave_dial_candidates(
+    v6s: Vec<str>,
+    v4s: Vec<str>,
+    prefer_v6: bool,
+    cap: u64,
+) -> Vec<str> {
+    let primary = if prefer_v6 { v6s } else { v4s }
+    let secondary = if prefer_v6 { v4s } else { v6s }
+    let out: Vec<str> = []
+    let pi: u64 = 0
+    let si: u64 = 0
+    while out.len() < cap && (pi < primary.len() || si < secondary.len()) {
+        if pi < primary.len() && out.len() < cap {
+            out.push(primary[pi].clone())
+            pi += 1
+        }
+        if si < secondary.len() && out.len() < cap {
+            out.push(secondary[si].clone())
+            si += 1
+        }
+    }
+    out
+}
+
+/// Computes a fixed monotonic nanosecond deadline from `now_ns` and `left_ms`.
+fn deadline_after_left_ms(now_ns: u64, left_ms: u64) -> u64 {
+    now_ns.saturating_add(left_ms.saturating_mul(1_000_000u64))
+}
+
+/// Remaining wall-clock milliseconds before `deadline_ns` (`0` once expired, else `>= 1`).
+fn remaining_budget_ms(now_ns: u64, deadline_ns: u64) -> u64 {
+    if now_ns >= deadline_ns {
+        return 0u64
+    }
+    let rem_ns = deadline_ns - now_ns
+    let rounded = rem_ns.saturating_add(999_999u64) / 1_000_000u64
+    if rounded == 0u64 { 1u64 } else { rounded }
+}
+
+/// Per-attempt TCP connect timeout cap. For non-final candidates with sufficient remaining
+/// budget (`rem_ms >= 2000`), caps the TCP connect phase to `min(rem_ms / 2, 3000)` so a
+/// silently blackholed / SYN-dropped IPv6 route cannot starve the next validated IPv4 candidate.
+/// For the final candidate (or tight budgets), uses the full remaining budget `rem_ms`.
+fn attempt_connect_timeout_ms(rem_ms: u64, attempt_idx: u64, total_candidates: u64) -> u64 {
+    if attempt_idx + 1u64 >= total_candidates || rem_ms < NON_FINAL_CONNECT_MIN_REM_MS {
+        return rem_ms
+    }
+    let half = rem_ms / 2u64
+    if half < NON_FINAL_CONNECT_CAP_MS { half } else { NON_FINAL_CONNECT_CAP_MS }
+}
+
+/// Returns `true` ONLY when a pre-response TCP connect / unreachable error occurred
+/// and another validated candidate IP remains.
+fn should_fallback_after_attempt(rc: i32, attempt_idx: u64, total_candidates: u64) -> bool {
+    rc == HTTPS_ERR_CONNECT && attempt_idx + 1u64 < total_candidates
+}
+
+/// Executes a request across pre-validated, family-interleaved candidate IPs within a single
+/// monotonic wall-clock timeout budget. Falls back ONLY on `HTTPS_ERR_CONNECT` (pre-response TCP
+/// connect / network-unreachable errors) and never after receiving an HTTP response, TLS failure,
+/// SSRF/DNS error, timeout, or size-limit error.
+fn dial_validated_request(
+    parsed: zonda.tools.ParsedHttpEndpointUrl,
+    dial: Dial,
+    req: HttpRequest,
+    all_redactions: Vec<str>,
+    stopped: || -> bool,
+) -> HttpResponseOutcome needs { HttpsFfi } fails { HttpsError } {
+    if std.tasks.scope_cancelled() || stopped() {
+        return .Cancelled
+    }
+    if dial.ips.is_empty() {
+        fail .Transport { reason: "DNS resolution returned zero addresses for `${parsed.host}`" }
+    }
+
+    let headers_blob = encode_headers_blob(req.method, req.headers, req.body.is_some())
+    let empty_body: Vec<u8> = []
+    let (has_body, body_bytes) = match req.body {
+        .Some(b) => (1u32, b.clone()),
+        .None => (0u32, empty_body),
+    }
+    let empty_ca: Vec<u8> = []
+    let ca_bytes: Vec<u8> = match req.tls.custom_ca_pem {
+        .Some(pem) => {
+            if zonda.doc.is_blank(pem) {
+                fail .TlsError { reason: "custom TLS CA bundle cannot be empty" }
+            }
+            std.bytes.of_str(pem)
+        },
+        .None => empty_ca,
+    }
+    let method_code: u32 = match req.method {
+        .Get => HTTPS_METHOD_GET,
+        .Post => HTTPS_METHOD_POST,
+        .Put => HTTPS_METHOD_PUT,
+    }
+
+    let host_bytes = std.bytes.of_str(parsed.host)
+    let pq_bytes = std.bytes.of_str(parsed.path_and_query)
+    let deadline_ns = deadline_after_left_ms(HttpsFfi.now_ns(), dial.left_ms)
+    let total = dial.ips.len()
+
+    for idx in 0u64..total {
+        if std.tasks.scope_cancelled() || stopped() {
+            return .Cancelled
+        }
+        let rem_ms = remaining_budget_ms(HttpsFfi.now_ns(), deadline_ns)
+        if rem_ms == 0u64 {
+            fail .Timeout { timeout_ms: req.timeout_ms }
+        }
+        let connect_ms = attempt_connect_timeout_ms(rem_ms, idx, total)
+        let attempt = attempt_pinned_request(
+            parsed.is_https,
+            host_bytes.view_of(),
+            parsed.port,
+            dial.ips[idx],
+            pq_bytes.view_of(),
+            method_code,
+            headers_blob.view_of(),
+            body_bytes.view_of(),
+            has_body,
+            connect_ms,
+            rem_ms,
+            req.max_response_bytes,
+            ca_bytes.view_of(),
+            stopped,
+        )
+        match move attempt {
+            .Done(resp) => return .Response(resp),
+            .Cancelled => return .Cancelled,
+            .Failed { rc, msg } => {
+                if should_fallback_after_attempt(rc, idx, total) {
+                    continue
+                }
+                fail map_c_error(rc, msg, req.timeout_ms, req.max_response_bytes, all_redactions)
+            },
+        }
+    }
+    fail .Timeout { timeout_ms: req.timeout_ms }
+}
+
+fn attempt_pinned_request(
+    is_https: bool,
+    host_bytes: [u8],
+    port: u16,
+    pinned_ip: str,
+    pq_bytes: [u8],
+    method_code: u32,
+    headers_blob: [u8],
+    body_bytes: [u8],
+    has_body: u32,
+    connect_timeout_ms: u64,
+    timeout_ms: u64,
+    max_response_bytes: u64,
+    ca_bytes: [u8],
+    stopped: || -> bool,
+) -> AttemptOutcome needs { HttpsFfi } {
+    let pinned_bytes = std.bytes.of_str(pinned_ip)
+    let req_handle: u64 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_CAP)
+    let start_rc = HttpsFfi.req_start(
+        if is_https { 1u32 } else { 0u32 },
+        host_bytes,
+        port,
+        pinned_bytes.view_of(),
+        pq_bytes,
+        method_code,
+        headers_blob,
+        body_bytes,
+        has_body,
+        connect_timeout_ms,
+        timeout_ms,
+        max_response_bytes,
+        ca_bytes,
+        mut req_handle,
+        mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
+    )
+    if start_rc != HTTPS_OK {
+        return .Failed { rc: start_rc, msg: c_err_string(err_buf.view_of()) }
+    }
+    defer HttpsFfi.req_destroy(req_handle)
+
+    let done: u32 = 0
+    while done == 0u32 {
+        if std.tasks.scope_cancelled() || stopped() {
+            return .Cancelled
+        }
+        let poll_rc = HttpsFfi.req_poll(
+            req_handle,
+            POLL_SLICE_MS,
+            mut done,
+            mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
+        )
+        if poll_rc != HTTPS_OK {
+            return .Failed { rc: poll_rc, msg: c_err_string(err_buf.view_of()) }
+        }
+    }
+
+    let status = HttpsFfi.req_status(req_handle)
+    let body_len = HttpsFfi.req_body_len(req_handle)
+    let resp_body: Vec<u8> = if body_len > 0 {
+        let dst = alloc_zero_bytes(body_len)
+        let _ = HttpsFfi.req_copy_body(req_handle, mut dst.items.slice_mut(0, body_len))
+        dst
+    } else {
+        []
+    }
+
+    let hdr_count = HttpsFfi.req_header_count(req_handle)
+    let resp_headers: Vec<HttpHeader> = Vec.with_capacity(hdr_count)
+    let name_buf = alloc_zero_bytes(HEADER_NAME_BUF_CAP)
+    let val_buf = alloc_zero_bytes(HEADER_VAL_BUF_CAP)
+    for i in 0..hdr_count {
+        let nlen: u64 = 0
+        let vlen: u64 = 0
+        let hrc = HttpsFfi.req_copy_header(
+            req_handle,
+            i,
+            mut name_buf.items.slice_mut(0, HEADER_NAME_BUF_CAP),
+            mut val_buf.items.slice_mut(0, HEADER_VAL_BUF_CAP),
+            mut nlen,
+            mut vlen,
+        )
+        if hrc == HTTPS_OK {
+            resp_headers.push(HttpHeader {
+                name: slice_to_utf8_lossy(name_buf.view_of(), nlen),
+                value: slice_to_utf8_lossy(val_buf.view_of(), vlen),
+            })
+        }
+    }
+
+    .Done(HttpResponse {
+        status,
+        headers: resp_headers,
+        body: resp_body,
+    })
+}

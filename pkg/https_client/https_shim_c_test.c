@@ -120,7 +120,7 @@ static int run_http_get_host(const char *host, const char *pinned_ip, uint16_t p
         HTTPS_METHOD_GET,
         (const uint8_t *)hdrs, strlen(hdrs),
         NULL, 0, 0u,
-        3000u, max_bytes,
+        3000u, 3000u, max_bytes,
         NULL, 0,
         &req_h, err, sizeof(err)
     );
@@ -254,6 +254,241 @@ static int test_classify_curl_result(void) {
         CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
     }
 
+    // (g) Connect fallback classification: ONLY CURLE_COULDNT_CONNECT before any response started
+    //     maps to HTTPS_ERR_CONNECT. Post-response errors, DNS resolve errors, and TLS failures NEVER do.
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        CHECK(classify_curl_result(&ctx, CURLE_COULDNT_CONNECT, err, sizeof(err)) == HTTPS_ERR_CONNECT);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        ctx.response_started = true;
+        CHECK(classify_curl_result(&ctx, CURLE_COULDNT_CONNECT, err, sizeof(err)) == HTTPS_ERR_TRANSPORT);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        CHECK(classify_curl_result(&ctx, CURLE_COULDNT_RESOLVE_HOST, err, sizeof(err)) == HTTPS_ERR_TRANSPORT);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        CHECK(classify_curl_result(&ctx, CURLE_PEER_FAILED_VERIFICATION, err, sizeof(err)) == HTTPS_ERR_TLS);
+    }
+
+    // (h) Pre-connect timeout on a capped non-final attempt maps to HTTPS_ERR_CONNECT;
+    //     post-connect, final-attempt, wall-clock, post-response, and DNS-attempted timeouts map to HTTPS_ERR_TIMEOUT.
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        ctx.has_connect_cap = true;
+        ctx.connect_timed_out = true;
+        ctx.tcp_connected = false;
+        CHECK(classify_curl_result(&ctx, CURLE_ABORTED_BY_CALLBACK, err, sizeof(err)) == HTTPS_ERR_CONNECT);
+        CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_CONNECT);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        ctx.has_connect_cap = true;
+        ctx.tcp_connected = true;
+        CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        ctx.has_connect_cap = false;
+        ctx.tcp_connected = false;
+        CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        ctx.has_connect_cap = true;
+        ctx.connect_timed_out = true;
+        ctx.timed_out = true;
+        CHECK(classify_curl_result(&ctx, CURLE_ABORTED_BY_CALLBACK, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
+        CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        ctx.has_connect_cap = true;
+        ctx.response_started = true;
+        CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.is_https = true;
+        ctx.has_connect_cap = true;
+        ctx.dns_attempted = true;
+        CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
+    }
+    // (i) ctx_check_abort enforces connect_deadline_ns ONLY before TCP connects; once tcp_connected,
+    //     it clears has_connect_cap and lets TLS/transfer continue until deadline_ns.
+    {
+        uint64_t now = monotonic_now_ns();
+        HttpsReqCtx ctx = { 0 };
+        ctx.has_connect_cap = true;
+        ctx.connect_deadline_ns = now - 1000ULL;
+        ctx.deadline_ns = now + 60000000000ULL;
+        ctx.tcp_connected = false;
+        CHECK(ctx_check_abort(&ctx) == true);
+        CHECK(ctx.connect_timed_out == true);
+        CHECK(ctx.timed_out == false);
+    }
+    {
+        uint64_t now = monotonic_now_ns();
+        HttpsReqCtx ctx = { 0 };
+        ctx.has_connect_cap = true;
+        ctx.connect_deadline_ns = now - 1000ULL;
+        ctx.deadline_ns = now + 60000000000ULL;
+        ctx.tcp_connected = true;
+        CHECK(ctx_check_abort(&ctx) == false);
+        CHECK(ctx.has_connect_cap == false);
+        CHECK(ctx.connect_timed_out == false);
+        CHECK(ctx.timed_out == false);
+    }
+
+    return 0;
+}
+
+static int test_windows_native_ca_and_clock(uint16_t port) {
+    // 1. Windows system CA roots use CURLSSLOPT_NATIVE_CA ONLY when HTTPS && custom_ca_pem is absent.
+#ifdef CURLSSLOPT_NATIVE_CA
+    CHECK(tls_ssl_options_for_platform(true, 0, true) == (long)CURLSSLOPT_NATIVE_CA);
+#else
+    CHECK(tls_ssl_options_for_platform(true, 0, true) == 0L);
+#endif
+    CHECK(tls_ssl_options_for_platform(true, 64, true) == 0L);
+    CHECK(tls_ssl_options_for_platform(false, 0, true) == 0L);
+    CHECK(tls_ssl_options_for_platform(true, 0, false) == 0L);
+    CHECK(tls_ssl_options_for_platform(true, 64, false) == 0L);
+
+    // 2. Real req_start with custom CA PEM keeps ssl_options == 0L (strict isolation, no native CA).
+    uint64_t h_custom = 0;
+    uint8_t err[256] = { 0 };
+    const char *fake_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    CHECK(zonda_https_req_start(
+        1u, (const uint8_t *)"pinned.zonda.test", 17, port,
+        (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3,
+        HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0u,
+        2000u, 2000u, 1024u, (const uint8_t *)fake_pem, strlen(fake_pem),
+        &h_custom, err, sizeof(err)
+    ) == HTTPS_OK);
+    CHECK(((HttpsReqCtx *)(uintptr_t)h_custom)->ssl_options == 0L);
+    zonda_https_req_destroy(h_custom);
+
+    // 3. Real req_start without custom CA PEM matches platform policy.
+    uint64_t h_sys = 0;
+    CHECK(zonda_https_req_start(
+        1u, (const uint8_t *)"pinned.zonda.test", 17, port,
+        (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3,
+        HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0u,
+        2000u, 2000u, 1024u, NULL, 0,
+        &h_sys, err, sizeof(err)
+    ) == HTTPS_OK);
+#if defined(_WIN32) && defined(CURLSSLOPT_NATIVE_CA)
+    CHECK(((HttpsReqCtx *)(uintptr_t)h_sys)->ssl_options == (long)CURLSSLOPT_NATIVE_CA);
+#else
+    CHECK(((HttpsReqCtx *)(uintptr_t)h_sys)->ssl_options == 0L);
+#endif
+    zonda_https_req_destroy(h_sys);
+
+    // 4. Monotonic clock helper is non-zero and non-decreasing.
+    uint64_t t0 = zonda_https_now_ns();
+    uint64_t t1 = zonda_https_now_ns();
+    CHECK(t0 > 0 && t1 >= t0);
+    return 0;
+}
+
+static int test_connect_error_and_ipv6_pinning(uint16_t live_port) {
+    // Allocate a guaranteed-closed loopback port by binding and immediately closing.
+    int tmp_fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(tmp_fd >= 0);
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(tmp_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(tmp_fd, (struct sockaddr *)&addr, &alen) == 0);
+    uint16_t closed_port = ntohs(addr.sin_port);
+    close(tmp_fd);
+
+    // 1. Connecting to closed port returns HTTPS_ERR_CONNECT with response_started == false and no DNS.
+    uint64_t req_h = 0;
+    uint8_t err[512] = { 0 };
+    CHECK(zonda_https_req_start(
+        0u, (const uint8_t *)"pinned.zonda.test", 17, closed_port,
+        (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3,
+        HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0u,
+        1500u, 3000u, 1024u, NULL, 0, &req_h, err, sizeof(err)
+    ) == HTTPS_OK);
+    uint32_t done = 0;
+    int32_t poll_rc = HTTPS_OK;
+    for (int i = 0; i < 200 && !done; i++) {
+        poll_rc = zonda_https_req_poll(req_h, 25u, &done, err, sizeof(err));
+    }
+    HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)req_h;
+    CHECK(done == 1u);
+    CHECK(poll_rc == HTTPS_ERR_CONNECT);
+    CHECK(ctx->has_connect_cap == true);
+    CHECK(ctx->response_started == false);
+    CHECK(ctx->dns_attempted == false);
+    CHECK(ctx->socket_opened_pinned == true);
+    zonda_https_req_destroy(req_h);
+
+    // 1b. Post-connect timeout on a capped attempt (/slow) clears has_connect_cap once TCP connects
+    //     and returns HTTPS_ERR_TIMEOUT, never HTTPS_ERR_CONNECT.
+    uint64_t slow_cap_h = 0;
+    CHECK(zonda_https_req_start(
+        0u, (const uint8_t *)"pinned.zonda.test", 17, live_port,
+        (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/slow", 5,
+        HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0u,
+        100u, 180u, 1024u, NULL, 0, &slow_cap_h, err, sizeof(err)
+    ) == HTTPS_OK);
+    CHECK(((HttpsReqCtx *)(uintptr_t)slow_cap_h)->has_connect_cap == true);
+    done = 0;
+    poll_rc = HTTPS_OK;
+    for (int i = 0; i < 200 && !done; i++) {
+        poll_rc = zonda_https_req_poll(slow_cap_h, 25u, &done, err, sizeof(err));
+    }
+    CHECK(done == 1u);
+    CHECK(poll_rc == HTTPS_ERR_TIMEOUT);
+    CHECK(((HttpsReqCtx *)(uintptr_t)slow_cap_h)->tcp_connected == true);
+    CHECK(((HttpsReqCtx *)(uintptr_t)slow_cap_h)->has_connect_cap == false);
+    zonda_https_req_destroy(slow_cap_h);
+
+    // 2. IPv6 candidate pinning formats bracketed permanent CURLOPT_RESOLVE and sets pinned_af == AF_INET6.
+    uint64_t v6_h = 0;
+    CHECK(zonda_https_req_start(
+        0u, (const uint8_t *)"pinned.zonda.test", 17, live_port,
+        (const uint8_t *)"::1", 3, (const uint8_t *)"/ok", 3,
+        HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0u,
+        1500u, 3000u, 1024u, NULL, 0, &v6_h, err, sizeof(err)
+    ) == HTTPS_OK);
+    HttpsReqCtx *v6_ctx = (HttpsReqCtx *)(uintptr_t)v6_h;
+    CHECK(v6_ctx->pinned_af == AF_INET6);
+    CHECK(v6_ctx->resolve_list != NULL && v6_ctx->resolve_list->data != NULL);
+    CHECK(v6_ctx->resolve_list->data[0] != '+');
+    CHECK(strstr(v6_ctx->resolve_list->data, ":[::1]") != NULL);
+    // Dialing closed [::1]:live_port (server listens only on 127.0.0.1) fails with HTTPS_ERR_CONNECT,
+    // then falling back to 127.0.0.1:live_port succeeds cleanly.
+    done = 0;
+    poll_rc = HTTPS_OK;
+    for (int i = 0; i < 200 && !done; i++) {
+        poll_rc = zonda_https_req_poll(v6_h, 25u, &done, err, sizeof(err));
+    }
+    CHECK(done == 1u);
+    CHECK(poll_rc == HTTPS_ERR_CONNECT);
+    CHECK(v6_ctx->response_started == false);
+    CHECK(v6_ctx->dns_attempted == false);
+    zonda_https_req_destroy(v6_h);
+
+    CHECK(run_http_get_host("pinned.zonda.test", "127.0.0.1", live_port, "/ok", 1024u, HTTPS_OK) == 0);
     return 0;
 }
 
@@ -270,7 +505,7 @@ static int test_unpinned_dns_and_socket_mismatch_blocked(uint16_t port) {
         (const uint8_t *)pinned_ip, strlen(pinned_ip),
         (const uint8_t *)"/ok", 3,
         HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0u,
-        3000u, 1024u, NULL, 0,
+        3000u, 3000u, 1024u, NULL, 0,
         &req_h, err, sizeof(err)
     ) == HTTPS_OK);
 
@@ -372,13 +607,17 @@ static void *req_worker(void *arg) {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
-    // 1. Adversarial argument validation (including CURLOPT_RESOLVE leading '-'/'+' host prefixes).
+    // 1. Adversarial argument validation (leading '-'/'+' host prefixes, zero timeout, NULL+nonzero len).
     uint64_t h = 0;
     uint8_t err[256] = { 0 };
     CHECK(zonda_https_dns_start((const uint8_t *)"bad\nhost", 8, 443, 1000, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
-    CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"no-leading-slash", 16, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
-    CHECK(zonda_https_req_start(0, (const uint8_t *)"-pinned.zonda.test", 18, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
-    CHECK(zonda_https_req_start(0, (const uint8_t *)"+pinned.zonda.test", 18, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"no-leading-slash", 16, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"-pinned.zonda.test", 18, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"+pinned.zonda.test", 18, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(1, (const uint8_t *)"127.0.0.1", 9, 443, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1000, 1024, NULL, 32, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 16, NULL, 0, 0, 1000, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_POST, NULL, 0, NULL, 16, 1, 1000, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
     zonda_https_dns_destroy(0);
     zonda_https_req_destroy(0);
 
@@ -395,11 +634,13 @@ int main(void) {
     CHECK(run_http_get_host("pinned.zonda.test", "127.0.0.1", srv.port, "/ok", 1024u, HTTPS_OK) == 0);
     CHECK(run_http_get(srv.port, "/big", 512u, HTTPS_ERR_PAYLOAD_TOO_LARGE) == 0);
     CHECK(test_unpinned_dns_and_socket_mismatch_blocked(srv.port) == 0);
+    CHECK(test_windows_native_ca_and_clock(srv.port) == 0);
+    CHECK(test_connect_error_and_ipv6_pinning(srv.port) == 0);
 
     // Early teardown mid-request (mirrors `stopped` / `scope_cancelled()` cancellation).
     uint64_t slow_h = 0;
     const char *host = "127.0.0.1";
-    CHECK(zonda_https_req_start(0, (const uint8_t *)host, strlen(host), srv.port, (const uint8_t *)host, strlen(host), (const uint8_t *)"/slow", 5, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 3000u, 1024u, NULL, 0, &slow_h, err, sizeof(err)) == HTTPS_OK);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)host, strlen(host), srv.port, (const uint8_t *)host, strlen(host), (const uint8_t *)"/slow", 5, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 3000u, 3000u, 1024u, NULL, 0, &slow_h, err, sizeof(err)) == HTTPS_OK);
     uint32_t done = 0;
     (void)zonda_https_req_poll(slow_h, 20u, &done, err, sizeof(err));
     zonda_https_req_destroy(slow_h);
