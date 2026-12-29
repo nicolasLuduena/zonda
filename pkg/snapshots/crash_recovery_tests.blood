@@ -1,4 +1,4 @@
-// Crash-recovery tests for atomic `history.db` genesis and read-side hot-journal settlement.
+// Crash-recovery and concurrent-genesis tests for `zonda.snapshots`.
 namespace zonda.snapshots;
 
 test "list_snapshots recovers armed hot rollback journal left by crashed writer without losing snapshots" {
@@ -54,5 +54,75 @@ test "atomic genesis leaves no zero-byte history.db when .zonda is read-only" {
         assert res.is_err()
         assert !std.sys.Fs.exists(db_path)?
         assert list_snapshots(dir)?.is_empty()
+    }
+}
+
+priv fn run_same_pid_worker(dir: str, label: str) -> Result<str, SnapshotError> needs { std.sys.Clock, std.sys.Fs } {
+    let empty_docs: Map<str, str> = Map.new()
+    let empty_tr: Map<str, str> = Map.new()
+    let proj = make_basic_project_json("Concurrent Same PID", "2026-12-29T10:00:00Z", "Poster", 1)
+    let res = try create_snapshot(dir, proj, empty_docs, empty_tr, 0, label, .Named, "2026-12-29T10:01:00Z", ParseLimits.default())
+    match res {
+        .Ok(meta) => .Ok(meta.snapshot_id),
+        .Err(e) => .Err(move e),
+    }
+}
+
+test "same-PID multi-threaded concurrent first-snapshot creation never collides or leaks temp files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-samepid-")?
+        defer close_tmp(move tmp)
+        for round in 0..8u64 {
+            let dir = make_test_project_dir(tmp, "round-${round}")?
+            let d1 = dir.clone()
+            let d2 = dir.clone()
+            let d3 = dir.clone()
+            let d4 = dir.clone()
+            let ok_count = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move ok_count)
+            scope {
+                let t1 = fork {
+                    if run_same_pid_worker(d1, "Thread 1") is .Ok(_) {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                }
+                let t2 = fork {
+                    if run_same_pid_worker(d2, "Thread 2") is .Ok(_) {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                }
+                let t3 = fork {
+                    if run_same_pid_worker(d3, "Thread 3") is .Ok(_) {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                }
+                let t4 = fork {
+                    if run_same_pid_worker(d4, "Thread 4") is .Ok(_) {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                }
+                std.tasks.Task.join_ok(move t1)
+                std.tasks.Task.join_ok(move t2)
+                std.tasks.Task.join_ok(move t3)
+                std.tasks.Task.join_ok(move t4)
+            }
+            let succeeded = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ok_count, |a| -> u64 {
+                std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+            })
+            assert succeeded == 4u64
+            let listed = list_snapshots(dir)?
+            assert listed.len() == 4u64
+            for entry in std.sys.Fs.list("${dir}/.zonda")? {
+                assert !entry.name.starts_with(".history.db.init.")
+            }
+        }
     }
 }

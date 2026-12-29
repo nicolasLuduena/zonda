@@ -70,6 +70,7 @@ def run_damaged_files_suite(zondad_bin, mock_acp_bin, scratch):
         orig_hist = open(hist_path, "rb").read()
         for case, payload, hints in (
             ("truncated", orig_hist[:len(orig_hist) // 2], ("undo history", "malformed", "eof")),
+            ("zero_bytes", b"", ("undo history", "malformed", "eof")),
             ("invalid_utf8", b"{\xff\xfe", ("utf-8", "utf8", "undo history")),
             ("garbage", b"corrupt-history-bytes", ("undo history", "malformed")),
             ("future_schema", b'{"schema_version":99,"revision":0,"undo_stack":[],"redo_stack":[]}\n',
@@ -87,6 +88,29 @@ def run_damaged_files_suite(zondad_bin, mock_acp_bin, scratch):
         os.unlink(hist_path)
         recovered = c.ok("/v1/projects/snapshot", {"project_dir": p_hist})
         expect(recovered["revision"] == 0, "undo_history recovery: expected fresh revision 0")
+
+        # 2b. Truncated / damaged .zonda/commit.journal.json
+        p_jrn = os.path.join(base, "damaged_journal")
+        seed_rich_project(c, p_jrn, os.path.join(base, "ext_jrn"))
+        jrn_path = os.path.join(p_jrn, ".zonda", "commit.journal.json")
+        jrn_doc_before = open(os.path.join(p_jrn, "zonda.json"), "rb").read()
+        for case, payload in (
+            ("truncated", b'{"schema_version":1,"project_json":"{'),
+            ("zero_bytes", b""),
+            ("invalid_utf8", b'{\xff\xfe\xfd'),
+            ("garbage", b"corrupt-commit-journal"),
+        ):
+            open(jrn_path, "wb").write(payload)
+            st, txt = c.post_text("/v1/projects/open", {"path": p_jrn})
+            _assert_rejected_cleanly(f"commit.journal.json/{case}", st, txt, "commit.journal.json", "history")
+            expect(open(jrn_path, "rb").read() == payload,
+                   f"commit.journal.json/{case}: damaged journal was overwritten!")
+            expect(open(os.path.join(p_jrn, "zonda.json"), "rb").read() == jrn_doc_before,
+                   f"commit.journal.json/{case}: zonda.json was mutated!")
+            checks += 1
+        # Way forward: moving aside the damaged commit.journal.json lets the project reopen cleanly.
+        os.unlink(jrn_path)
+        c.ok("/v1/projects/open", {"path": p_jrn})
 
         # 3. Truncated / damaged .zonda/history.db
         p_db = os.path.join(base, "damaged_db")

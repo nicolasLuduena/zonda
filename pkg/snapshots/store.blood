@@ -503,7 +503,7 @@ priv fn remove_genesis_temp_quiet(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Atomically initializes a brand-new `history.db` in a sibling temp file and publishes it via
+/// Atomically initializes a brand-new `history.db` in a unique sibling temp file and publishes it via
 /// no-replace hard link (falling back to rename on filesystems without hard links), so a `SIGKILL`
 /// or `ENOSPC` during first-snapshot schema genesis never leaves a 0-byte or half-initialized `history.db`.
 priv fn publish_fresh_history_db_if_missing(
@@ -515,13 +515,22 @@ priv fn publish_fresh_history_db_if_missing(
         .Err(_) => return,
     }
     let dir = std.path.parent(db_path) ?? return
-    let (pid, _seed) = std.sys.Fs.temp_seed("history.db")
+    let flavor = std.path.host_flavor()
+    let (pid, seed) = std.sys.Fs.temp_seed("history.db")
     let tmp_path = ""
     for attempt: u64 in 0..64 {
-        let candidate = "${dir}/.history.db.init.${pid}.${attempt}"
-        if (try std.sys.Fs.lstat(candidate)) is .Err(e) && e.kind is .NotFound {
-            tmp_path = move candidate
-            break
+        let candidate = std.path.join_in(flavor, dir, ".history.db.init.${pid}.${seed}.${attempt}")
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, 384u32)
+        match opened {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                tmp_path = move candidate
+                break
+            },
+            .Err(e) => {
+                if e.kind is .Exists { continue }
+                fail SnapshotError.Doc(zonda.doc.io_error(candidate, e))
+            },
         }
     }
     if tmp_path.is_empty() { return }
@@ -566,7 +575,7 @@ priv fn publish_fresh_history_db_if_missing(
 }
 
 /// Opens or initializes `<canonical_project_dir>/.zonda/history.db`, retrying the ENTIRE
-/// `open_or_init` sequence (including `bsqlite`'s O_EXCL genesis publication in `COMMIT`) on
+/// `open_or_init` sequence (including atomic genesis publication and `COMMIT`) on
 /// `SQLITE_BUSY` while `wait` lasts (M1), and triggering rollback-journal recovery
 /// if a non-busy write/commit error leaves a journal behind (M2).
 priv fn open_or_init(
@@ -580,8 +589,10 @@ priv fn open_or_init(
                 reason: "unable to resolve history.db target path",
             }
         }
-        publish_fresh_history_db_if_missing(db_path)?
-        let res = try try_open_or_init_once(db_path)
+        let res = try {
+            publish_fresh_history_db_if_missing(db_path)?
+            try_open_or_init_once(db_path)?
+        }
         match move res {
             .Ok(db) => return (db_path, move db),
             .Err(e) => {

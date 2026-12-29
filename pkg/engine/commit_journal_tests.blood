@@ -1,4 +1,4 @@
-// Crash-recovery tests for `.zonda/commit.journal.json` in `ProjectStore`.
+// Crash-recovery and adversarial tests for `.zonda/commit.journal.json` in `ProjectStore`.
 namespace zonda.engine
 
 priv fn make_copy_doc_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
@@ -29,6 +29,26 @@ priv fn make_copy_doc_project() -> zonda.doc.Project fails { zonda.doc.DocError 
     project.deliverables.insert("deliv-1", move deliv)
     project.validate()?
     project
+}
+
+/// Fault-injecting `std.sys.Fs` layer that fails `open_mode_os(.CreateNew)` once `create_count`
+/// reaches `fail_at` (simulating persistent `ENOSPC` mid-commit and during rollback).
+priv layer EnospcAfterCreate(
+    counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    fail_at: u64,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew {
+            let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(counter, |a| -> u64 {
+                std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst) + 1u64
+            })
+            if n >= fail_at {
+                fail std.sys.io_of(std.os.ENOSPC, path.display_safe())
+            }
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
 }
 
 test "commit journal replays mid-commit crash to exact AFTER state across zonda.json, history and Copy Docs" {
@@ -127,20 +147,165 @@ test "commit journal replays Copy Doc deletion after crash before unlink" {
     }
 }
 
-test "corrupt commit journal fails cleanly without silently overwriting zonda.json" {
+test "mid-commit ENOSPC that also breaks Copy Doc rollback keeps commit.journal.json intact for recovery" {
     provide { std.sys.Host } {
-        let td = std.test.TempDir.with_prefix("zonda_journal_corrupt_")?
+        let td = std.test.TempDir.with_prefix("zonda_journal_enospc_rb_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let _ = zonda.doc.save_project_dir(dir, make_copy_doc_project()?)?
+
+        let store = ProjectStore.open(dir)?
+        let _ = store.commit(
+            zonda.proto.Transaction.single("Seed brief", zonda.proto.Command.CreateCopyDoc {
+                deliverable_id: "deliv-1",
+                copy_doc: zonda.doc.CopyDoc { id: "cd-1", title: "Brief", path: "docs/brief.md" },
+                content: "original brief\n",
+            })?,
+            "2026-12-29T10:01:00Z",
+        )?
+
+        let tx2 = zonda.proto.Transaction.new("Update brief and title", [
+            zonda.proto.Command.SetProjectTitle { title: "Updated Title" },
+            zonda.proto.Command.UpdateCopyDoc {
+                deliverable_id: "deliv-1",
+                copy_doc_id: "cd-1",
+                content: "updated brief\n",
+            },
+        ])?
+
+        // Create #1 = commit.journal.json, #2 = docs/brief.md (succeeds!), #3 = zonda.json (fails ENOSPC!),
+        // #4 = rollback of docs/brief.md (ALSO fails ENOSPC!). Journal MUST remain on disk to avoid split-brain.
+        let counter = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move counter)
+        let commit_res = provide { EnospcAfterCreate(counter, 3u64) } {
+            try store.commit(tx2, "2026-12-29T10:02:00Z")
+        }
+        assert commit_res is .Err(.Doc(.Io { .. }))
+        assert std.sys.Fs.exists("$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME")?
+
+        // Once disk space returns, reopening replays the intact journal cleanly to exact AFTER state.
+        let recovered = ProjectStore.open(dir)?
+        assert !std.sys.Fs.exists("$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME")?
+        assert recovered.project().title == "Updated Title"
+        assert recovered.copy_doc_content("docs/brief.md") == .Some("updated brief\n")
+        assert recovered.revision() == 2
+    }
+}
+
+test "corrupt, oversized, and over-entry-cap commit journals fail cleanly without mutating disk" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_journal_adv_")?
         defer std.test.TempDir.close_quiet(move td)
         let dir = std.sys.Fs.resolve(td.path())?
         let _ = zonda.doc.save_project_dir(dir, make_copy_doc_project()?)?
         let _ = ProjectStore.open(dir)?
         let doc_before = std.sys.Fs.read("$dir/zonda.json")?
-
         let jpath = "$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME"
+
+        // 1. Truncated/malformed journal rejected without overwriting zonda.json or journal.
         std.sys.Fs.write(jpath, std.bytes.of_str("{truncated"))?
-        let err = try ProjectStore.open(dir)
-        assert err is .Err(.CorruptHistory { .. })
+        assert (try ProjectStore.open(dir)) is .Err(.CorruptHistory { .. })
         assert std.sys.Fs.read("$dir/zonda.json")? == doc_before
         assert std.sys.Fs.read_text(jpath)? == "{truncated"
+
+        // 2. Tight ParseLimits rejects oversized journal before decoding or allocating excessively.
+        let oversized = " ".repeat(20_000)
+        std.sys.Fs.write(jpath, std.bytes.of_str(oversized))?
+        let tight = zonda.doc.ParseLimits { max_bytes: 4096, max_depth: 16 }
+        assert (try ProjectStore.open_with_limits(dir, tight)) is .Err(.Doc(.FileTooLarge { .. }))
+        assert std.sys.Fs.read("$dir/zonda.json")? == doc_before
+
+        // 3. Journal exceeding MAX_COPY_DOCS_PER_PROJECT entries rejected before touching docs/.
+        let too_many_writes: Vec<JournalCopyDocWrite> = []
+        for i in 0..(zonda.doc.MAX_COPY_DOCS_PER_PROJECT + 1) {
+            too_many_writes.push(JournalCopyDocWrite { path: "docs/d${i}.md", content: "x" })
+        }
+        let empty_hist = PersistedHistory.empty().to_json_pretty()?
+        let doc_text = std.sys.Fs.read_text("$dir/zonda.json")?
+        save_commit_journal(dir, CommitJournal {
+            schema_version: COMMIT_JOURNAL_SCHEMA_VERSION,
+            project_json: doc_text.clone(),
+            history_json: empty_hist.clone(),
+            copy_docs_to_write: move too_many_writes,
+            copy_docs_to_remove: [],
+            transcript_writes: [],
+        })?
+        assert (try ProjectStore.open(dir)) is .Err(.CorruptHistory { .. })
+        assert !std.sys.Fs.exists("$dir/docs")?
+    }
+}
+
+test "commit journal never materializes files in non-project dir and rejects invalid transcript before mutating docs" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_journal_guard_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        let valid_proj = make_copy_doc_project()?.to_json_pretty()?
+        let empty_hist = PersistedHistory.empty().to_json_pretty()?
+
+        // 1. Non-project directory containing ONLY .zonda/commit.journal.json (no zonda.json).
+        let non_proj = "$root/not_a_project"
+        std.sys.Fs.make_dir_all("$non_proj/.zonda")?
+        let hostile = CommitJournal {
+            schema_version: COMMIT_JOURNAL_SCHEMA_VERSION,
+            project_json: valid_proj.clone(),
+            history_json: empty_hist.clone(),
+            copy_docs_to_write: [JournalCopyDocWrite { path: "docs/planted.md", content: "nope" }],
+            copy_docs_to_remove: [],
+            transcript_writes: [],
+        }
+        std.sys.Fs.write("$non_proj/.zonda/$COMMIT_JOURNAL_FILE_NAME", std.bytes.of_str(std.json.encode(hostile)))?
+        assert (try ProjectStore.open(non_proj)) is .Err(.Doc(.MissingProjectFile { .. }))
+        assert !std.sys.Fs.exists("$non_proj/zonda.json")?
+        assert !std.sys.Fs.exists("$non_proj/docs")?
+
+        // 2. Valid project dir with valid copy_docs_to_write + invalid transcript filename in journal:
+        //    must fail during preflight BEFORE creating docs/ or writing any Copy Docs!
+        let proj_dir = "$root/bad_transcript_journal"
+        std.sys.Fs.create_dir_mode(proj_dir, 511u32)?
+        let _ = zonda.doc.save_project_dir(proj_dir, make_copy_doc_project()?)?
+        let _ = ProjectStore.open(proj_dir)?
+        save_commit_journal(proj_dir, CommitJournal {
+            schema_version: COMMIT_JOURNAL_SCHEMA_VERSION,
+            project_json: valid_proj,
+            history_json: empty_hist,
+            copy_docs_to_write: [JournalCopyDocWrite { path: "docs/should_not_exist.md", content: "hi" }],
+            copy_docs_to_remove: [],
+            transcript_writes: [JournalTranscriptWrite { file_name: "not_json.txt", json: "{}" }],
+        })?
+        assert (try ProjectStore.open(proj_dir)) is .Err(_)
+        assert !std.sys.Fs.exists("$proj_dir/docs")?
+    }
+}
+
+test "intra-.zonda symlink at commit.journal.json is rejected with PathTraversal without unlinking sibling" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_journal_sym_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let _ = zonda.doc.save_project_dir(dir, make_copy_doc_project()?)?
+        let _ = ProjectStore.open(dir)?
+
+        let sibling = "$dir/.zonda/keep_me.json"
+        let valid_proj = std.sys.Fs.read_text("$dir/zonda.json")?
+        let empty_hist = PersistedHistory.empty().to_json_pretty()?
+        let payload = std.json.encode(CommitJournal {
+            schema_version: COMMIT_JOURNAL_SCHEMA_VERSION,
+            project_json: valid_proj,
+            history_json: empty_hist,
+            copy_docs_to_write: [],
+            copy_docs_to_remove: [],
+            transcript_writes: [],
+        })
+        std.sys.Fs.write(sibling, std.bytes.of_str(payload))?
+        let jpath = "$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME"
+        std.sys.Fs.symlink(sibling, jpath)?
+
+        let res = try ProjectStore.open(dir)
+        assert res is .Err(.Doc(.PathTraversal { .. }))
+        assert std.sys.Fs.exists(sibling)?
+        assert std.sys.Fs.read_text(sibling)? == payload
     }
 }

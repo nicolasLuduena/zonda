@@ -318,8 +318,6 @@ def run_sigkill_suite(zondad_bin, mock_acp_bin, preload_so, scratch, seed=246):
         # Note: restore takes an automatic "Before restore" snapshot in history.db right before committing
         # the restore transaction, so `snapshot_ids` may already include the auto-checkpoint if killed
         # between keep_before_restore and commit while the document itself is still BEFORE.
-        for key in ("project", "revision", "can_undo", "can_redo", "copy_docs"):
-            pass
         nb = {k: before[k] for k in ("project", "revision", "can_undo", "can_redo", "copy_docs")}
         na = {k: after[k] for k in ("project", "revision", "can_undo", "can_redo", "copy_docs")}
         nr = {k: rec[k] for k in ("project", "revision", "can_undo", "can_redo", "copy_docs")}

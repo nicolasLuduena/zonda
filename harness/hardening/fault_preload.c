@@ -199,10 +199,18 @@ static bool is_mutating_open_flags(int flags) {
     return acc == O_WRONLY || acc == O_RDWR || (flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
 }
 
+static bool open_needs_mode(int flags) {
+    if ((flags & O_CREAT) != 0) return true;
+#ifdef O_TMPFILE
+    if ((flags & O_TMPFILE) == O_TMPFILE) return true;
+#endif
+    return false;
+}
+
 int open(const char *pathname, int flags, ...) {
     resolve_reals();
     mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) {
+    if (open_needs_mode(flags)) {
         va_list ap;
         va_start(ap, flags);
         mode = (mode_t)va_arg(ap, int);
@@ -223,7 +231,7 @@ int open(const char *pathname, int flags, ...) {
 int open64(const char *pathname, int flags, ...) {
     resolve_reals();
     mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) {
+    if (open_needs_mode(flags)) {
         va_list ap;
         va_start(ap, flags);
         mode = (mode_t)va_arg(ap, int);
@@ -244,7 +252,7 @@ int open64(const char *pathname, int flags, ...) {
 int openat(int dirfd, const char *pathname, int flags, ...) {
     resolve_reals();
     mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) {
+    if (open_needs_mode(flags)) {
         va_list ap;
         va_start(ap, flags);
         mode = (mode_t)va_arg(ap, int);

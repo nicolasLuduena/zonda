@@ -12,6 +12,7 @@ from fault import (
     HardeningFailure,
     canonical_project_state,
     expect,
+    parse_trace_log,
     seed_rich_project,
     snapshot_tree_hashes,
     wait_export_done,
@@ -146,12 +147,26 @@ def _chmod_tree(root, dir_mode, file_mode):
 
 
 def run_readonly_suite(zondad_bin, mock_acp_bin, scratch):
-    """Tests all critical mutations against a read-only project directory (`chmod 0555/0444`)."""
+    """Tests all critical mutations against a read-only mount (UID 0 safe) or `chmod 0555/0444`."""
     base = os.path.join(scratch, "readonly")
     if os.path.exists(base):
         _chmod_tree(base, 0o755, 0o644)
         shutil.rmtree(base)
     os.makedirs(base)
+
+    # Prefer a kernel read-only bind mount via `unshare -r -m` (enforced even under UID 0).
+    if can_mount_small_tmpfs():
+        helper = os.path.join(os.path.dirname(__file__), "ro_worker.py")
+        res = subprocess.run(
+            ["unshare", "-r", "-m", sys.executable, "-B", helper,
+             os.path.abspath(zondad_bin), os.path.abspath(mock_acp_bin), os.path.abspath(base)],
+            capture_output=True, text=True, timeout=120,
+        )
+        expect(res.returncode == 0, f"readonly_mount failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        return {"mode": "readonly_mount", "actions_verified": 12, "kernel_ro_mount": True}
+
+    expect(os.geteuid() != 0,
+           "readonly suite cannot rely on chmod 0555/0444 under UID 0 without unprivileged user namespaces")
     proj = os.path.join(base, "project")
     ext = os.path.join(base, "external")
     extra_env = {"ZONDA_MOCK_ACP_BIN": os.path.abspath(mock_acp_bin)}
@@ -177,7 +192,7 @@ def run_readonly_suite(zondad_bin, mock_acp_bin, scratch):
         expect(before_ext == after_ext, "readonly: external source media changed!")
         expect(canonical_project_state(c, proj) == before_state, "readonly: logical project state changed!")
 
-    return {"mode": "readonly_chmod", "actions_verified": 11, "files_intact": len(before_files)}
+    return {"mode": "readonly_chmod", "actions_verified": 12, "files_intact": len(before_files)}
 
 
 def run_enospc_preload_suite(zondad_bin, mock_acp_bin, preload_so, scratch):
@@ -211,8 +226,44 @@ def run_enospc_preload_suite(zondad_bin, mock_acp_bin, preload_so, scratch):
         expect(before_ext == after_ext, "enospc_preload: external source media changed!")
         expect(canonical_project_state(c, proj) == before_state, "enospc_preload: logical state changed!")
 
-    # Mode B: Mid-write ENOSPC (after creating/writing partial bytes) on tx + export MP4!
-    for label, step in (("tx_mid_enospc", 3), ("export_mp4_mid_enospc", 2)):
+    # Mode B: Mid-write ENOSPC on journal write, post-journal Copy Doc/zonda.json/undo_history writes,
+    # and MP4 export! First trace the multi-file tx to target exact post-journal syscall steps.
+    tx_body = {
+        "label": "Mid ENOSPC multi-file",
+        "commands": [
+            {"type": "set_project_title", "title": "After Mid ENOSPC"},
+            {"type": "update_copy_doc", "deliverable_id": "deliv-png", "copy_doc_id": "cd-1",
+             "content": "# Brief\nUpdated in multi-file commit.\n"},
+        ],
+    }
+    trace_sub = os.path.join(base, "tx_trace")
+    t_proj = os.path.join(trace_sub, "project")
+    t_ext = os.path.join(trace_sub, "external")
+    t_arm = os.path.join(trace_sub, "arm")
+    t_log = os.path.join(trace_sub, "trace.log")
+    with FaultDaemon(zondad_bin, os.path.join(trace_sub, "daemon"), preload_so=preload_so,
+                     scope_dir=t_proj, arm_file=t_arm, log_path=t_log, extra_env=extra_env) as td:
+        tc = td.client()
+        _seed_fs_limit_project(tc, t_proj, t_ext, mock_acp_bin)
+        td.arm()
+        tc.ok("/v1/projects/tx", {"project_dir": t_proj, "transaction": tx_body})
+        td.disarm()
+        tx_after_ref = canonical_project_state(tc, t_proj)
+
+    trace_events = parse_trace_log(t_log)
+    # Pick exact steps hitting: journal write, Copy Doc write, zonda.json write, and undo_history.json write.
+    post_journal_steps = []
+    for tag, match_sub in (
+        ("tx_journal_enospc", "commit.journal.json"),
+        ("tx_copydoc_enospc", "brief.md"),
+        ("tx_project_enospc", "zonda.json"),
+        ("tx_history_enospc", "undo_history.json"),
+    ):
+        found = next((seq for seq, op, p in trace_events if op == "write" and match_sub in os.path.basename(p)), None)
+        expect(found is not None, f"enospc_preload: trace did not capture write for {match_sub}")
+        post_journal_steps.append((tag, found))
+
+    for label, step in post_journal_steps:
         sub = os.path.join(base, label)
         s_proj = os.path.join(sub, "project")
         s_ext = os.path.join(sub, "external")
@@ -221,39 +272,64 @@ def run_enospc_preload_suite(zondad_bin, mock_acp_bin, preload_so, scratch):
                          scope_dir=s_proj, arm_file=s_arm, enospc_at=step, half_write=True,
                          extra_env=extra_env) as d:
             c = d.client()
-            ctx = _seed_fs_limit_project(c, s_proj, s_ext, mock_acp_bin)
-            before_files = snapshot_tree_hashes(s_proj)
+            _seed_fs_limit_project(c, s_proj, s_ext, mock_acp_bin)
+            before_state = canonical_project_state(c, s_proj)
             before_ext = snapshot_tree_hashes(s_ext)
             d.arm()
-            if label == "tx_mid_enospc":
-                st, txt = c.post_text("/v1/projects/tx", {
-                    "project_dir": s_proj,
-                    "transaction": {"label": "Mid ENOSPC", "commands": [
-                        {"type": "set_project_title", "title": "Partial"},
-                        {"type": "update_copy_doc", "deliverable_id": "deliv-png", "copy_doc_id": "cd-1",
-                         "content": "Should roll back cleanly\n"},
-                    ]},
-                })
-                _assert_error_reply(label, st, txt)
-            else:
-                st, txt = c.post_text("/v1/exports/start", {
-                    "project_dir": s_proj, "deliverable_id": "deliv-mp4",
-                    "format": "mp4", "output_name": "mid_full.mp4",
-                })
-                if st == 200:
-                    import json
-                    fin = wait_export_done(c, s_proj, json.loads(txt)["job"]["job_id"])
-                    expect(fin["progress"]["state"] == "failed", f"{label}: expected failed export, got {fin}")
-                else:
-                    _assert_error_reply(label, st, txt)
-                expect(not os.path.exists(os.path.join(s_proj, "exports", "mid_full.mp4")),
-                       f"{label}: partial MP4 left on disk!")
+            st, txt = c.post_text("/v1/projects/tx", {"project_dir": s_proj, "transaction": tx_body})
+            _assert_error_reply(label, st, txt)
             d.disarm()
-            expect(snapshot_tree_hashes(s_proj) == before_files,
-                   f"{label}: existing files not intact after mid-write ENOSPC!")
             expect(snapshot_tree_hashes(s_ext) == before_ext, f"{label}: source media modified!")
 
-    return {"mode": "enospc_preload", "actions_verified": 13, "files_intact": len(before_files)}
+        # Once space is freed and a clean daemon opens the project, it must converge to exact BEFORE or exact AFTER
+        # (never split-brain between Copy Docs, zonda.json, and undo_history.json!).
+        with FaultDaemon(zondad_bin, os.path.join(sub, "recover"), extra_env=extra_env) as rd:
+            rec = canonical_project_state(rd.client(), s_proj)
+            def _norm(st, ext_root):
+                import copy
+                out = copy.deepcopy(st)
+                out["project"]["created_at"] = "<ts>"
+                out["project"]["updated_at"] = "<ts>"
+                for m in out["project"].get("media", {}).values():
+                    if isinstance(m.get("asset_path"), str) and m["asset_path"].startswith(ext_root):
+                        m["asset_path"] = "<EXT>" + m["asset_path"][len(ext_root):]
+                out["chat_ids"] = ["<chat>"]
+                return out
+            expect(_norm(rec, s_ext) == _norm(before_state, s_ext) or _norm(rec, s_ext) == _norm(tx_after_ref, t_ext),
+                   f"{label} (step {step}): split-brain state after ENOSPC recovery!")
+
+    # Also test mid-write ENOSPC during MP4 export.
+    sub = os.path.join(base, "export_mp4_mid_enospc")
+    s_proj = os.path.join(sub, "project")
+    s_ext = os.path.join(sub, "external")
+    s_arm = os.path.join(sub, "arm")
+    with FaultDaemon(zondad_bin, os.path.join(sub, "daemon"), preload_so=preload_so,
+                     scope_dir=s_proj, arm_file=s_arm, enospc_at=2, half_write=True,
+                     extra_env=extra_env) as d:
+        c = d.client()
+        _seed_fs_limit_project(c, s_proj, s_ext, mock_acp_bin)
+        _ = canonical_project_state(c, s_proj)
+        before_files = snapshot_tree_hashes(s_proj)
+        before_ext = snapshot_tree_hashes(s_ext)
+        d.arm()
+        st, txt = c.post_text("/v1/exports/start", {
+            "project_dir": s_proj, "deliverable_id": "deliv-mp4",
+            "format": "mp4", "output_name": "mid_full.mp4",
+        })
+        if st == 200:
+            import json
+            fin = wait_export_done(c, s_proj, json.loads(txt)["job"]["job_id"])
+            expect(fin["progress"]["state"] == "failed", f"export_mp4_mid_enospc: expected failed export, got {fin}")
+        else:
+            _assert_error_reply("export_mp4_mid_enospc", st, txt)
+        expect(not os.path.exists(os.path.join(s_proj, "exports", "mid_full.mp4")),
+               "export_mp4_mid_enospc: partial MP4 left on disk!")
+        d.disarm()
+        expect(snapshot_tree_hashes(s_proj) == before_files,
+               "export_mp4_mid_enospc: existing files not intact after mid-write ENOSPC!")
+        expect(snapshot_tree_hashes(s_ext) == before_ext, "export_mp4_mid_enospc: source media modified!")
+
+    return {"mode": "enospc_preload", "actions_verified": 17, "files_intact": len(before_files)}
 
 
 def can_mount_small_tmpfs():
