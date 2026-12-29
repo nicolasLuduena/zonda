@@ -1,11 +1,14 @@
 """Reproducible SIGKILL crash-safety suite across all critical Zonda mutations."""
 
 import copy
+import http.client
 import os
 import random
 import shutil
 import signal
+import struct
 import time
+import zlib
 
 from fault import (
     FIXTURES_DIR,
@@ -68,19 +71,70 @@ def normalize_state_for_compare(state, *, ignore_timestamps=False):
     return out
 
 
+def _verify_png_chunks(path, data):
+    """Walks every PNG chunk validating length, CRC-32, IHDR first, and exact EOF after IEND."""
+    expect(data.startswith(b"\x89PNG\r\n\x1a\n"), f"corrupt PNG signature at {path}")
+    pos = 8
+    n = len(data)
+    seen_ihdr = False
+    seen_iend = False
+    while pos < n:
+        expect(pos + 12 <= n, f"truncated PNG chunk header at offset {pos} in {path}")
+        chunk_len = struct.unpack(">I", data[pos:pos + 4])[0]
+        chunk_type = data[pos + 4:pos + 8]
+        chunk_end = pos + 12 + chunk_len
+        expect(chunk_end <= n, f"truncated PNG chunk `{chunk_type}` at offset {pos} in {path}")
+        chunk_payload = data[pos + 8:pos + 8 + chunk_len]
+        expected_crc = struct.unpack(">I", data[pos + 8 + chunk_len:chunk_end])[0]
+        actual_crc = zlib.crc32(chunk_type + chunk_payload) & 0xFFFFFFFF
+        expect(actual_crc == expected_crc, f"PNG CRC mismatch in chunk `{chunk_type}` of {path}")
+        if pos == 8:
+            expect(chunk_type == b"IHDR", f"PNG does not begin with IHDR in {path}")
+            seen_ihdr = True
+        pos = chunk_end
+        if chunk_type == b"IEND":
+            seen_iend = True
+            expect(pos == n, f"trailing bytes ({n - pos}) after PNG IEND in {path}")
+            break
+    expect(seen_ihdr and seen_iend and pos == n, f"incomplete PNG structure at {path}")
+
+
+def _verify_mp4_boxes(path, data):
+    """Walks ISO BMFF top-level boxes through exact EOF, requiring `ftyp`, `moov`, and `mdat`."""
+    pos = 0
+    n = len(data)
+    boxes = []
+    while pos < n:
+        expect(pos + 8 <= n, f"truncated MP4 box header at offset {pos} in {path}")
+        size32, box_type = struct.unpack(">I4s", data[pos:pos + 8])
+        if size32 == 1:
+            expect(pos + 16 <= n, f"truncated 64-bit MP4 box header at offset {pos} in {path}")
+            box_size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+            expect(box_size >= 16, f"invalid 64-bit MP4 box size {box_size} in {path}")
+        elif size32 == 0:
+            box_size = n - pos
+        else:
+            expect(size32 >= 8, f"invalid MP4 box size {size32} at offset {pos} in {path}")
+            box_size = size32
+        expect(pos + box_size <= n, f"truncated MP4 box `{box_type}` at offset {pos} in {path}")
+        boxes.append(box_type)
+        pos += box_size
+    expect(pos == n and len(boxes) >= 3, f"incomplete MP4 box structure in {path}: {boxes}")
+    expect(boxes[0] == b"ftyp", f"MP4 does not start with ftyp in {path}: {boxes}")
+    expect(b"moov" in boxes and b"mdat" in boxes, f"MP4 missing moov/mdat in {path}: {boxes}")
+
+
 def verify_valid_export_file(path, fmt):
     """Confirms an exported file on disk is complete and structurally valid (never partial)."""
     data = open(path, "rb").read()
     expect(len(data) > 0, f"export target {path} is 0 bytes")
     if fmt == "png":
-        expect(data.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in data[-32:],
-               f"partial/corrupt PNG left at {path} ({len(data)} bytes)")
+        _verify_png_chunks(path, data)
     elif fmt == "pdf":
-        expect(data.startswith(b"%PDF-") and b"%%EOF" in data[-64:],
+        expect(data.startswith(b"%PDF-") and b"startxref" in data[-1024:] and b"%%EOF" in data[-64:],
                f"partial/corrupt PDF left at {path} ({len(data)} bytes)")
     elif fmt == "mp4":
-        expect(b"ftyp" in data[:64] and b"moov" in data,
-               f"partial/corrupt MP4 left at {path} ({len(data)} bytes)")
+        _verify_mp4_boxes(path, data)
 
 
 def run_sigkill_scenario(name, zondad_bin, preload_so, scratch, seed, setup_fn, action_fn, verify_fn,
@@ -133,17 +187,21 @@ def run_sigkill_scenario(name, zondad_bin, preload_so, scratch, seed, setup_fn, 
             k_ext_before = snapshot_tree_hashes(k_ext)
             k_before = canonical_project_state(c, k_proj)
             d.arm()
+            action_err = None
             try:
                 action_fn(c, k_proj, k_ext, ctx, wait_done=True)
-            except Exception:
-                pass
+            except (http.client.HTTPException, ConnectionError, TimeoutError, OSError) as exc:
+                action_err = exc
             # Wait briefly for SIGKILL if background worker (export/chat) was executing.
             deadline = time.monotonic() + 5.0
             while d.process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.02)
             rc = d.process.poll()
-            if rc == -signal.SIGKILL:
-                killed_count += 1
+            expect(
+                rc == -signal.SIGKILL,
+                f"{name} kill@{seq}({op}): expected SIGKILL, got rc={rc} (action_err={action_err})",
+            )
+            killed_count += 1
 
         # Verify source media immutability BEFORE even restarting zondad.
         k_ext_after = snapshot_tree_hashes(k_ext)

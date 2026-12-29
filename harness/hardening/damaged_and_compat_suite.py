@@ -329,7 +329,21 @@ def run_forward_compat_suite(zondad_bin, scratch):
             "transaction": {"label": "Temp title", "commands": [{"type": "set_project_title", "title": "Temp"}]},
         })
         c.ok("/v1/projects/undo", {"project_dir": proj})
+        snap_after_undo = c.ok("/v1/projects/snapshot", {"project_dir": proj})
+        for ns, expected_val in future_project_ext.items():
+            expect(snap_after_undo["project"]["ext"].get(ns) == expected_val,
+                   f"forward_compat: ext `{ns}` changed after undo")
+        expect(snap_after_undo["project"]["variables"]["brand.tagline"]["ext"] == future_var_ext,
+               "forward_compat: variable ext changed after undo")
+
         c.ok("/v1/projects/redo", {"project_dir": proj})
+        snap_after_redo = c.ok("/v1/projects/snapshot", {"project_dir": proj})
+        for ns, expected_val in future_project_ext.items():
+            expect(snap_after_redo["project"]["ext"].get(ns) == expected_val,
+                   f"forward_compat: ext `{ns}` changed after redo")
+        expect(snap_after_redo["project"]["variables"]["brand.tagline"]["ext"] == future_var_ext,
+               "forward_compat: variable ext changed after redo")
+
         c.ok("/v1/projects/snapshots/restore", {"project_dir": proj, "snapshot_id": s["snapshot_id"]})
         # 3. Export PNG (inline shader must be skipped safely without crashing or mutating zonda.json)
         job = c.ok("/v1/exports/start", {

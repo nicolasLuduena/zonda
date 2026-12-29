@@ -137,3 +137,74 @@ test "same-PID multi-threaded concurrent first-snapshot creation never collides 
         }
     }
 }
+
+/// Fault-injecting `std.sys.Fs` layer that returns `ENOTSUP` from `link_os`,
+/// simulating filesystems that do not support hard links.
+priv layer NoHardLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let _ = r#from
+        fail std.sys.io_of(std.os.ENOTSUP, to.display_safe())
+    }
+    ..
+}
+
+test "concurrent first-snapshot creation succeeds cleanly on no-hardlink filesystems without overwriting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-nolink-")?
+        defer close_tmp(move tmp)
+        for round in 0..4u64 {
+            let dir = make_test_project_dir(tmp, "nolink-${round}")?
+            let d1 = dir.clone()
+            let d2 = dir.clone()
+            let d3 = dir.clone()
+            let d4 = dir.clone()
+            let ok_count = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move ok_count)
+            provide { NoHardLinks } {
+                scope {
+                    let t1 = fork {
+                        if run_same_pid_worker(d1, "NoLink 1") is .Ok(_) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                                let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                            })
+                        }
+                    }
+                    let t2 = fork {
+                        if run_same_pid_worker(d2, "NoLink 2") is .Ok(_) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                                let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                            })
+                        }
+                    }
+                    let t3 = fork {
+                        if run_same_pid_worker(d3, "NoLink 3") is .Ok(_) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                                let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                            })
+                        }
+                    }
+                    let t4 = fork {
+                        if run_same_pid_worker(d4, "NoLink 4") is .Ok(_) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                                let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                            })
+                        }
+                    }
+                    std.tasks.Task.join_ok(move t1)
+                    std.tasks.Task.join_ok(move t2)
+                    std.tasks.Task.join_ok(move t3)
+                    std.tasks.Task.join_ok(move t4)
+                }
+            }
+            let succeeded = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ok_count, |a| -> u64 {
+                std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+            })
+            assert succeeded == 4u64
+            let listed = list_snapshots(dir)?
+            assert listed.len() == 4u64
+            for entry in std.sys.Fs.list("${dir}/.zonda")? {
+                assert !entry.name.starts_with(".history.db.init.")
+            }
+        }
+    }
+}

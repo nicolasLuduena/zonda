@@ -298,14 +298,41 @@ def run_enospc_preload_suite(zondad_bin, mock_acp_bin, preload_so, scratch):
             expect(_norm(rec, s_ext) == _norm(before_state, s_ext) or _norm(rec, s_ext) == _norm(tx_after_ref, t_ext),
                    f"{label} (step {step}): split-brain state after ENOSPC recovery!")
 
-    # Also test mid-write ENOSPC during MP4 export.
+    # Also test mid-write ENOSPC during MP4 export by tracing a successful MP4 export first
+    # and targeting an actual write syscall to the staged `.zonda-export-*.tmp.mp4` file.
+    mp4_trace_sub = os.path.join(base, "mp4_trace")
+    mt_proj = os.path.join(mp4_trace_sub, "project")
+    mt_ext = os.path.join(mp4_trace_sub, "external")
+    mt_arm = os.path.join(mp4_trace_sub, "arm")
+    mt_log = os.path.join(mp4_trace_sub, "trace.log")
+    with FaultDaemon(zondad_bin, os.path.join(mp4_trace_sub, "daemon"), preload_so=preload_so,
+                     scope_dir=mt_proj, arm_file=mt_arm, log_path=mt_log, extra_env=extra_env) as mtd:
+        mtc = mtd.client()
+        _seed_fs_limit_project(mtc, mt_proj, mt_ext, mock_acp_bin)
+        mtd.arm()
+        job = mtc.ok("/v1/exports/start", {
+            "project_dir": mt_proj, "deliverable_id": "deliv-mp4",
+            "format": "mp4", "output_name": "mid_full.mp4",
+        })["job"]
+        fin = wait_export_done(mtc, mt_proj, job["job_id"])
+        expect(fin["progress"]["state"] == "completed", f"mp4_trace export failed: {fin}")
+        mtd.disarm()
+
+    mp4_events = parse_trace_log(mt_log)
+    mp4_write_step = next(
+        (seq for seq, op, p in mp4_events if op in ("write", "pwrite") and ".tmp.mp4" in os.path.basename(p)),
+        None,
+    )
+    expect(mp4_write_step is not None, f"enospc_preload: trace did not capture staged MP4 write: {mp4_events}")
+
     sub = os.path.join(base, "export_mp4_mid_enospc")
     s_proj = os.path.join(sub, "project")
     s_ext = os.path.join(sub, "external")
     s_arm = os.path.join(sub, "arm")
+    s_log = os.path.join(sub, "fault.log")
     with FaultDaemon(zondad_bin, os.path.join(sub, "daemon"), preload_so=preload_so,
-                     scope_dir=s_proj, arm_file=s_arm, enospc_at=2, half_write=True,
-                     extra_env=extra_env) as d:
+                     scope_dir=s_proj, arm_file=s_arm, log_path=s_log, enospc_at=mp4_write_step,
+                     half_write=True, extra_env=extra_env) as d:
         c = d.client()
         _seed_fs_limit_project(c, s_proj, s_ext, mock_acp_bin)
         _ = canonical_project_state(c, s_proj)
@@ -325,6 +352,10 @@ def run_enospc_preload_suite(zondad_bin, mock_acp_bin, preload_so, scratch):
         expect(not os.path.exists(os.path.join(s_proj, "exports", "mid_full.mp4")),
                "export_mp4_mid_enospc: partial MP4 left on disk!")
         d.disarm()
+        fired_events = parse_trace_log(s_log)
+        expect(any(seq == mp4_write_step and op in ("write", "pwrite") and ".tmp.mp4" in os.path.basename(p)
+                   for seq, op, p in fired_events),
+               f"export_mp4_mid_enospc: ENOSPC did not reach staged MP4 write step {mp4_write_step}: {fired_events}")
         expect(snapshot_tree_hashes(s_proj) == before_files,
                "export_mp4_mid_enospc: existing files not intact after mid-write ENOSPC!")
         expect(snapshot_tree_hashes(s_ext) == before_ext, "export_mp4_mid_enospc: source media modified!")

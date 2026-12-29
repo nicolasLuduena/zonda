@@ -31,6 +31,17 @@ priv fn make_copy_doc_project() -> zonda.doc.Project fails { zonda.doc.DocError 
     project
 }
 
+/// Fault-injecting `std.sys.Fs` layer that fails `remove` on `commit.journal.json` with `EACCES`.
+priv layer FailJournalUnlink: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with(COMMIT_JOURNAL_FILE_NAME) {
+            fail std.sys.io_of(std.os.EACCES, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
 /// Fault-injecting `std.sys.Fs` layer that fails `open_mode_os(.CreateNew)` once `create_count`
 /// reaches `fail_at` (simulating persistent `ENOSPC` mid-commit and during rollback).
 priv layer EnospcAfterCreate(
@@ -216,6 +227,7 @@ test "corrupt, oversized, and over-entry-cap commit journals fail cleanly withou
         assert std.sys.Fs.read("$dir/zonda.json")? == doc_before
 
         // 3. Journal exceeding MAX_COPY_DOCS_PER_PROJECT entries rejected before touching docs/.
+        std.sys.Fs.remove(jpath)?
         let too_many_writes: Vec<JournalCopyDocWrite> = []
         for i in 0..(zonda.doc.MAX_COPY_DOCS_PER_PROJECT + 1) {
             too_many_writes.push(JournalCopyDocWrite { path: "docs/d${i}.md", content: "x" })
@@ -307,5 +319,93 @@ test "intra-.zonda symlink at commit.journal.json is rejected with PathTraversal
         assert res is .Err(.Doc(.PathTraversal { .. }))
         assert std.sys.Fs.exists(sibling)?
         assert std.sys.Fs.read_text(sibling)? == payload
+    }
+}
+
+test "commit refuses to overwrite an existing unrecovered commit.journal.json" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_journal_refuse_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let _ = zonda.doc.save_project_dir(dir, make_copy_doc_project()?)?
+
+        let store = ProjectStore.open(dir)?
+        let _ = store.commit(
+            zonda.proto.Transaction.single("Seed brief", zonda.proto.Command.CreateCopyDoc {
+                deliverable_id: "deliv-1",
+                copy_doc: zonda.doc.CopyDoc { id: "cd-1", title: "Brief", path: "docs/brief.md" },
+                content: "original\n",
+            })?,
+            "2026-12-29T10:01:00Z",
+        )?
+
+        // Trigger mid-commit ENOSPC that also fails rollback so commit.journal.json remains on disk.
+        let tx2 = zonda.proto.Transaction.new("Update brief and title", [
+            zonda.proto.Command.SetProjectTitle { title: "Recovered Title" },
+            zonda.proto.Command.UpdateCopyDoc {
+                deliverable_id: "deliv-1",
+                copy_doc_id: "cd-1",
+                content: "recovered\n",
+            },
+        ])?
+        let counter = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move counter)
+        assert (provide { EnospcAfterCreate(counter, 3u64) } {
+            try store.commit(tx2, "2026-12-29T10:02:00Z")
+        }) is .Err(.Doc(.Io { .. }))
+
+        let jpath = "$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME"
+        let journal_bytes = std.sys.Fs.read(jpath)?
+
+        // Even after disk space returns, committing again on the stale ProjectStore MUST fail
+        // rather than overwriting the unrecovered journal.
+        let tx3 = zonda.proto.Transaction.single("Overwrite attempt", zonda.proto.Command.SetProjectTitle {
+            title: "Should Not Clobber",
+        })?
+        let blocked = try store.commit(tx3, "2026-12-29T10:03:00Z")
+        assert blocked is .Err(.CorruptHistory { reason }) && reason.contains("pending commit journal")
+        assert std.sys.Fs.read(jpath)? == journal_bytes
+
+        // Reopening recovers the original journal cleanly.
+        let recovered = ProjectStore.open(dir)?
+        assert !std.sys.Fs.exists(jpath)?
+        assert recovered.project().title == "Recovered Title"
+        assert recovered.copy_doc_content("docs/brief.md") == .Some("recovered\n")
+    }
+}
+
+test "post-commit journal removal failure propagates error and blocks further commits until reopen" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_journal_rmfail_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let _ = zonda.doc.save_project_dir(dir, make_copy_doc_project()?)?
+
+        let store = ProjectStore.open(dir)?
+        let tx1 = zonda.proto.Transaction.single("Rename", zonda.proto.Command.SetProjectTitle {
+            title: "Committed Title",
+        })?
+        let res = provide { FailJournalUnlink } {
+            try store.commit(tx1, "2026-12-29T10:01:00Z")
+        }
+        assert res is .Err(.Doc(.Io { .. }))
+
+        // Live files and in-memory state reflect the completed commit, and the journal remains on disk.
+        let jpath = "$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME"
+        assert std.sys.Fs.exists(jpath)?
+        assert store.project().title == "Committed Title"
+        assert store.revision() == 1
+
+        // Further commits on this store are blocked until the lingering journal is recovered on reopen.
+        let tx2 = zonda.proto.Transaction.single("Second", zonda.proto.Command.SetProjectTitle {
+            title: "Blocked Title",
+        })?
+        assert (try store.commit(tx2, "2026-12-29T10:02:00Z")) is .Err(.CorruptHistory { .. })
+
+        // Reopening replays/clears the completed journal cleanly.
+        let recovered = ProjectStore.open(dir)?
+        assert !std.sys.Fs.exists(jpath)?
+        assert recovered.project().title == "Committed Title"
+        assert recovered.revision() == 1
     }
 }

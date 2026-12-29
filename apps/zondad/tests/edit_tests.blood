@@ -433,3 +433,44 @@ test "EditError.to_reply returns 413 for ProtoError.PayloadTooLarge and 413/404 
         assert reply.status == 413
     }
 }
+
+test "Desk.open never cache-hits when commit.journal.json exists even if cached seen had has_journal" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = zondad_test_temp_dir("zondad_edit_journal_cache_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "journal-cache")?
+        let d = desk_for(folder)?
+
+        // Prepare a valid pending commit journal on disk AND mark the cached session's `seen`
+        // with `has_journal = true` so `s.seen == before` would otherwise match.
+        let before_doc = std.sys.Fs.read_text(std.path.join(folder, "zonda.json"))?
+        let recovered_doc = before_doc.replace("\"title\": \"journal-cache\"", "\"title\": \"journal-recovered\"")
+        let empty_hist = "{\"schema_version\":1,\"revision\":1,\"undo_stack\":[],\"redo_stack\":[]}"
+        let journal = "{\"schema_version\":1,\"project_json\":${quoted(recovered_doc)},\"history_json\":${quoted(empty_hist)},\"copy_docs_to_write\":[],\"copy_docs_to_remove\":[],\"transcript_writes\":[]}"
+        let jpath = std.path.join(std.path.join(folder, ".zonda"), zonda.engine.COMMIT_JOURNAL_FILE_NAME)
+        std.sys.write_text(jpath, journal)?
+
+        let cached = std.mem.take(mut d.session)
+        let .Some(s) = move cached else { fail Failure { message: "expected cached session" } }
+        s.seen.has_journal = true
+        assert s.seen == project_hashes(folder)?
+        d.session = .Some(move s)
+
+        // Desk.open must still bypass the cache and run ProjectStore.open recovery.
+        d.open(folder)?
+        assert !std.sys.Fs.exists(jpath)?
+        let .Some(after) = d.session else { fail Failure { message: "session missing after open" } }
+        assert after.store.project().title == "journal-recovered"
+        assert after.store.revision() == 1
+        assert !after.seen.has_journal
+
+        // Same invariant for a damaged journal: never silently cache-hit past corruption.
+        std.sys.write_text(jpath, "{truncated")?
+        let cached2 = std.mem.take(mut d.session)
+        let .Some(s2) = move cached2 else { fail Failure { message: "expected session" } }
+        s2.seen.has_journal = true
+        assert s2.seen == project_hashes(folder)?
+        d.session = .Some(move s2)
+        assert (try d.open(folder)) is .Err(.Engine(.CorruptHistory { .. }))
+    }
+}
