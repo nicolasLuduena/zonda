@@ -2,12 +2,22 @@
 /// reconciliation without duplicates, clean rollback on failure, and inline retry scoping.
 namespace zonda_ui.panels.chat
 
-/// A failed send whose error banner offers an inline Retry action scoped to its project and thread.
+/// A failed send whose error banner offers an inline Retry action scoped to its project and thread,
+/// carrying its exact failed payload so Retry never mixes with or truncates a newer composer draft.
 @derive(Eq, Show)
 pub struct FailedSend {
     pub project_dir: str
     pub thread_id: Option<str>
     pub error: str
+    pub prompt: str = ""
+    pub skill: Option<PickedSkill> = .None
+    pub attachments: Vec<StagedChatAttachment> = []
+    pub restored_to_composer: bool = false
+}
+
+/// Whether this failed send carries a non-empty prompt, picked skill, or staged attachment payload.
+pub fn FailedSend.has_payload(f: FailedSend) -> bool {
+    f.skill is .Some(_) || !zonda.doc.is_blank(f.prompt) || !f.attachments.is_empty()
 }
 
 /// Whether `turn_id` on `thread_id` is currently an optimistic prompt still awaiting daemon ack.
@@ -21,6 +31,75 @@ pub fn State.is_turn_sending(s: State, thread_id: str, turn_id: str) -> bool {
         }
     }
     false
+}
+
+/// The message of the chat on screen whose chat is still being made or whose snapshot has not yet
+/// loaded (e.g. after an owned-thread 409 on start). In any other it is a turn at once.
+fn State.being_sent(s: State) -> Option<PendingChatPrompt> {
+    let shown = s.shown_chat()
+    for p in s.sending {
+        if !p.is_lost && !p.is_cancelled && s.is_here(p.project_dir) && p.thread_id == shown {
+            if p.tag.starts_with(TAG_PROMPT_START)
+                || (s.pane.active_thread_val is .None && p.optimistic_turn_id is .None)
+            {
+                return .Some(p.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Shows or reconciles a message that was sent as a running turn, in the thread on screen.
+fn show_sent(mut s: State, desk: zonda_ui.Desk, thread_id: str, turn_id: str, turn_index: u64, sent: PendingChatPrompt, is_ack: bool = false) {
+    let owner = if is_ack { "" } else { sent.tag.clone() }
+    s.pane.reconcile_optimistic_turn(thread_id, sent.optimistic_turn_id, turn_id, turn_index, sent.prompt, "", owner)
+    if is_ack {
+        let _ = s.pane.optimistic_turn_owners.remove(TurnSeqKey { thread_id: thread_id.clone(), turn_id: turn_id.clone() })
+    }
+    s.turn_just_sent = true
+    apply_follow_running_chat_turn(mut s, desk)
+    let records: Vec<zonda.chats.ChatAttachmentRecord> = [optimistic_attachment_record(a) for a in sent.staged]
+    let _ = s.pane.fill_optimistic_turn_attachments(turn_id, move records)
+}
+
+/// Puts a message that was not sent back where it was written: into the message box while its chat is on
+/// screen and empty, or stored cleanly on `FailedSend` if the user already started a new draft.
+fn come_back(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, move pending: PendingChatPrompt, reason: str) {
+    if pending.is_cancelled { return }
+    let has_no_chat = pending.tag.starts_with(TAG_PROMPT_START)
+    if !desk.is_open(pending.project_dir) {
+        if has_no_chat { s.waiting.lay_down(pending.project_dir, pending.written, pending.skill, pending.staged) }
+        else { s.unsent.push((move pending, reason.clone())) }
+        return
+    }
+    let is_free = has_no_chat && (pending.has_left || s.pane.active_thread_val is .None)
+    if pending.thread_id != s.shown_chat() && !is_free {
+        s.unsent.push((move pending, reason.clone()))
+        return
+    }
+    let is_stale = pending.is_lost || s.is_sending()
+    if reason != "" && !is_stale { request_chat_agent_check_for(mut s, pending.profile, desk, mut out, true) }
+    let rolled_back = if !is_stale && pending.thread_id is .Some(tid) {
+        s.pane.rollback_optimistic_turn(tid, pending.optimistic_turn_id, pending.prompt, pending.tag)
+    } else {
+        false
+    }
+    // While another message of this chat is on its way, or for a pre-disconnect lost send, never fail the live turn.
+    if !rolled_back && !is_stale {
+        s.pane.fail_running_turns(if reason == "" { .None } else { .Some(reason.clone()) }, true)
+    }
+    if !is_stale { request_refresh(mut s, desk, mut out) }
+    let composer_empty = !s.has_message()
+    let restored_to_composer = if composer_empty || reason == "" || is_stale {
+        s.take_back(pending.written, pending.skill)
+        s.pane.restore_pending_attachments(pending.staged.clone())
+        composer_empty
+    } else {
+        false
+    }
+    // A newer message of this chat may be on its way or answered, and Cancel was pressed for that one.
+    if !s.is_sending() && !pane_is_turn_running(s.pane) { s.pane.set_cancel_requested(false) }
+    if reason != "" && !is_stale { s.note_failed_send(pending, reason, restored_to_composer, desk) }
 }
 
 /// Mixes all active in-flight sends for the shown conversation into the chat body memo hash so
@@ -40,14 +119,19 @@ fn State.sending_memo_hash(s: State, seed: u64) -> u64 {
     h
 }
 
-/// Whether the inline error banner should offer a Retry action for a failed send on this thread.
-pub fn State.can_retry_failed_send(s: State, err: str, desk: zonda_ui.Desk) -> bool {
+/// Whether the inline error banner corresponds to a failed send on the open project and shown thread.
+pub fn State.matches_failed_send(s: State, err: str, desk: zonda_ui.Desk) -> bool {
     let .Some(failed) = s.failed_send else { return false }
     desk.is_open(failed.project_dir)
         && failed.thread_id == s.shown_chat()
         && failed.error == err
-        && s.has_message()
-        && !s.is_turn_running()
+}
+
+/// Whether the inline error banner should offer a Retry action for a failed send on this thread.
+pub fn State.can_retry_failed_send(s: State, err: str, desk: zonda_ui.Desk) -> bool {
+    let .Some(failed) = s.failed_send else { return false }
+    if !s.matches_failed_send(err, desk) || s.is_turn_running() { return false }
+    if failed.restored_to_composer { s.has_message() } else { failed.has_payload() }
 }
 
 /// Reconciles an optimistic turn (`old_turn_id`, if any) with the authoritative daemon `turn_id`,
@@ -61,6 +145,7 @@ fn ChatPaneState.reconcile_optimistic_turn(
     turn_index: u64,
     prompt: str,
     started_at: str,
+    owner_tag: str = "",
 ) {
     let .Some(active) = s.active_thread_val else { return }
     if active.id != thread_id { return }
@@ -89,6 +174,16 @@ fn ChatPaneState.reconcile_optimistic_turn(
         found
     } else {
         .None
+    }
+
+    if old_turn_id is .Some(old_id) && old_id != turn_id {
+        let _ = s.optimistic_turn_owners.remove(TurnSeqKey { thread_id: thread_id.clone(), turn_id: old_id.clone() })
+    }
+    let owner_key = TurnSeqKey { thread_id: thread_id.clone(), turn_id: turn_id.clone() }
+    if !owner_tag.is_empty() && started_at.is_empty() {
+        s.optimistic_turn_owners.insert(move owner_key, owner_tag.clone())
+    } else if !started_at.is_empty() {
+        let _ = s.optimistic_turn_owners.remove(owner_key)
     }
 
     if target_idx is .Some(ti) {
@@ -139,6 +234,7 @@ fn ChatPaneState.reconcile_optimistic_turn(
 /// Before applying a live WebSocket event whose `turn_id` is not yet in the active thread, rebind
 /// any matching unconfirmed optimistic turn in place so streaming never spawns a duplicate entry.
 fn State.reconcile_ws_event_turn(mut s: State, thread_id: str, incoming_turn_id: str) {
+    if incoming_turn_id.is_empty() { return }
     let .Some(active) = s.pane.active_thread_val else { return }
     if active.id != thread_id { return }
     if active.turns.any(|t| t.turn_id == incoming_turn_id) { return }
@@ -150,10 +246,16 @@ fn State.reconcile_ws_event_turn(mut s: State, thread_id: str, incoming_turn_id:
         let .Some(opt_id_ref) = p.optimistic_turn_id else { continue }
         let opt_id = opt_id_ref.clone()
         let prompt = p.prompt.clone()
-        let base_count = p.base_turn_count
-        let has_opt = active.turns.any(|t| t.turn_id == opt_id && t.started_at.is_empty() && t.status == .Running)
-        if !has_opt { continue }
-        s.pane.reconcile_optimistic_turn(thread_id, .Some(opt_id), incoming_turn_id, base_count + 1u64, prompt, "")
+        let owner = p.tag.clone()
+        let existing_index: Option<u64> = .None
+        for t in active.turns {
+            if t.turn_id == opt_id && t.started_at.is_empty() && t.status == .Running {
+                existing_index = .Some(t.turn_index)
+                break
+            }
+        }
+        let .Some(preserved_index) = existing_index else { continue }
+        s.pane.reconcile_optimistic_turn(thread_id, .Some(opt_id), incoming_turn_id, preserved_index, prompt, "", owner)
         s.sending[i].optimistic_turn_id = .Some(incoming_turn_id.clone())
         return
     }
@@ -161,7 +263,8 @@ fn State.reconcile_ws_event_turn(mut s: State, thread_id: str, incoming_turn_id:
 
 /// After an authoritative thread snapshot or refresh lands, re-attach any still-in-flight optimistic
 /// prompt for that thread if the snapshot was taken before the daemon recorded it — without ever
-/// duplicating a turn that the snapshot already includes (even for identical consecutive messages).
+/// duplicating a turn that the snapshot already includes (even for identical consecutive messages),
+/// falsely binding to old completed turns, or letting another window's completed turn hide our send.
 fn State.reattach_sending_optimistic(mut s: State, desk: zonda_ui.Desk) {
     let .Some(active) = s.pane.active_thread_val else { return }
     let tid = active.id.clone()
@@ -172,61 +275,143 @@ fn State.reattach_sending_optimistic(mut s: State, desk: zonda_ui.Desk) {
             continue
         }
         if !p.tag.starts_with(TAG_PROMPT) || p.tag.starts_with(TAG_PROMPT_START) { continue }
-        if p.optimistic_turn_id is .Some(opt_id) && turns.any(|t| t.turn_id == opt_id) {
+        if p.optimistic_turn_id is .Some(opt_id)
+            && turns.any(|t| t.turn_id == opt_id && (t.status == .Running || t.prompt == p.prompt))
+        {
             continue
         }
-        if turns.len() > p.base_turn_count {
-            let matched: Option<str> = .None
-            for ti in p.base_turn_count..turns.len() {
-                if turns[ti].prompt == p.prompt || turns[ti].status == .Running {
-                    matched = .Some(turns[ti].turn_id.clone())
-                    break
+        let matched: Option<str> = match p.base_turn_count {
+            .Some(base_count) => {
+                let found: Option<str> = .None
+                if turns.len() > base_count {
+                    for ti in base_count..turns.len() {
+                        if turns[ti].prompt == p.prompt || turns[ti].status == .Running {
+                            found = .Some(turns[ti].turn_id.clone())
+                            break
+                        }
+                    }
                 }
+                found
             }
-            if matched is .Some(auth_id) {
-                s.sending[i].optimistic_turn_id = .Some(auth_id)
-                continue
+            .None => {
+                let found: Option<str> = .None
+                let ti = turns.len()
+                while ti > 0u64 {
+                    ti -= 1u64
+                    if turns[ti].status == .Running && turns[ti].prompt == p.prompt {
+                        found = .Some(turns[ti].turn_id.clone())
+                        break
+                    }
+                }
+                found
             }
         }
+        if matched is .Some(auth_id) {
+            s.sending[i].optimistic_turn_id = .Some(auth_id)
+            continue
+        }
         let next_idx: u64 = if turns.is_empty() { 1u64 } else { turns[turns.len() - 1u64].turn_index + 1u64 }
-        let opt_id = if p.optimistic_turn_id is .Some(existing) { existing.clone() } else { "turn-${next_idx}" }
+        let opt_id = if p.optimistic_turn_id is .Some(existing) && !turns.any(|t| t.turn_id == existing) {
+            existing.clone()
+        } else {
+            let candidate = "turn-${next_idx}"
+            while turns.any(|t| t.turn_id == candidate) {
+                next_idx += 1u64
+                candidate = "turn-${next_idx}"
+            }
+            move candidate
+        }
+        let cur_count = if s.pane.active_thread_val is .Some(cur) && cur.id == tid { cur.turns.len() } else { turns.len() }
+        s.sending[i].base_turn_count = .Some(cur_count)
         s.sending[i].optimistic_turn_id = .Some(opt_id.clone())
-        show_sent(mut s, desk, tid, opt_id, next_idx, p)
+        let updated_p = s.sending[i].clone()
+        show_sent(mut s, desk, tid, opt_id, next_idx, updated_p)
     }
 }
 
-/// Retries the last failed send by clearing the error state and resubmitting the preserved draft.
+/// Retries the last failed send scoped to the active project and shown thread.
+/// No-ops if `s.failed_send` is absent, scoped to another project/thread, or a turn is running.
 fn State.retry_failed_send(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(failed) = s.failed_send else { return }
+    if !desk.is_open(failed.project_dir) || failed.thread_id != s.shown_chat() { return }
+    if s.is_turn_running() { return }
+    if is_offline(desk) {
+        s.reconnect(desk, mut out)
+        return
+    }
+    if failed.restored_to_composer {
+        if !s.has_message() { return }
+        s.failed_send = .None
+        s.pane.set_chat_error(.None)
+        if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
+        return
+    }
+    if !failed.has_payload() { return }
+    let payload = failed.clone()
     s.failed_send = .None
     s.pane.set_chat_error(.None)
-    if is_offline(desk) { s.reconnect(desk, mut out) } else if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
+    if must_wait(s, desk) {
+        s.hold(payload.prompt, payload.skill, payload.attachments, desk, mut out)
+    } else if desk.mirror is .Some(_) {
+        s.composer_ui.close_all()
+        s.close_list(mut out)
+        send_message(mut s, desk, mut out, payload.thread_id, payload.prompt, payload.skill, payload.attachments)
+    }
 }
 
-/// Records the failed-send banner state scoped to the active project and thread.
-fn State.note_failed_send(mut s: State, project_dir: str, reason: str, desk: zonda_ui.Desk) {
+/// Records the failed-send banner state and exact failed payload scoped to the active project and thread.
+fn State.note_failed_send(
+    mut s: State,
+    pending: PendingChatPrompt,
+    reason: str,
+    restored_to_composer: bool,
+    desk: zonda_ui.Desk,
+) {
     let err_msg = what_failed(desk, reason)
     s.pane.set_chat_error(.Some(err_msg.clone()))
-    s.failed_send = .Some(FailedSend { project_dir: project_dir.clone(), thread_id: s.shown_chat(), error: move err_msg })
+    s.failed_send = .Some(FailedSend {
+        project_dir: pending.project_dir.clone(),
+        thread_id: s.shown_chat(),
+        error: move err_msg,
+        prompt: pending.written.clone(),
+        skill: pending.skill.clone(),
+        attachments: pending.staged.clone(),
+        restored_to_composer,
+    })
 }
 
 /// Cleanly rolls back an unconfirmed local optimistic turn when its HTTP prompt request fails
-/// before the daemon accepted it. Leaves daemon-confirmed or already-streaming turns untouched.
-fn ChatPaneState.rollback_optimistic_turn(mut s: ChatPaneState, thread_id: str, opt_turn_id: Option<str>) -> bool {
+/// before the daemon accepted it. Leaves daemon-confirmed, already-streaming, or newer sends' turns untouched.
+fn ChatPaneState.rollback_optimistic_turn(
+    mut s: ChatPaneState,
+    thread_id: str,
+    opt_turn_id: Option<str>,
+    expected_prompt: str,
+    owner_tag: str = "",
+) -> bool {
     let .Some(target_id) = opt_turn_id else { return false }
     let .Some(active) = s.active_thread_val else { return false }
     if active.id != thread_id { return false }
+    let owner_key = TurnSeqKey { thread_id: thread_id.clone(), turn_id: target_id.clone() }
+    if !owner_tag.is_empty() {
+        if s.optimistic_turn_owners.lookup(owner_key) is .Some(recorded) && recorded != owner_tag {
+            return false
+        }
+    }
     let updated = active.clone()
     let idx = updated.turns.len()
     while idx > 0 {
         idx -= 1
         let turn = updated.turns[idx]
         if turn.turn_id == target_id
+            && turn.prompt == expected_prompt
             && turn.started_at.is_empty()
             && turn.status == .Running
             && turn.assistant_text.is_empty()
             && turn.steps.is_empty()
         {
             let _ = updated.turns.try_remove(idx)
+            let _ = s.optimistic_turn_owners.remove(owner_key)
             let count = updated.turns.len()
             s.active_thread_val = .Some(move updated)
             s.rebuild_step_keys()

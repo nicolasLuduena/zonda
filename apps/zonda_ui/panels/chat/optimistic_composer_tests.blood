@@ -301,6 +301,25 @@ test "icon-first composer controls carry localized labels and tooltips in en and
             assert mode_btn.label is .Some(lbl) && !lbl.is_empty()
             assert mode_btn.help is .Some(tip) && !tip.is_empty()
 
+            // Open AI menu to verify model and effort icon pickers carry localized labels & tooltips.
+            let active_prof = s.app.panels.chat.pane.selected_profile()
+            s.app.panels.chat.pane.apply_agent_status_config(active_prof, .Some(composer_full_config()), .Some(zonda.acp.PromptCapabilities {}))
+            s.scene.invalidate()
+            s.pass(0.05)
+            s.play("[{\"key\": \"btn-composer-ai\"}]")?
+            s.scene.invalidate()
+            s.pass(0.05)
+            assert s.tree().warnings == []
+            let model_btn = s.get("chat-model-picker-btn")?
+            assert model_btn.label == .Some(if locale == "es" { "Modelo: Sonnet 4" } else { "Model: Sonnet 4" })
+            assert model_btn.help == .Some(s.app.desk.say("chat-model-tooltip"))
+            let effort_btn = s.get("chat-effort-picker-btn")?
+            assert effort_btn.label == .Some(if locale == "es" { "Esfuerzo: Medium" } else { "Effort: Medium" })
+            assert effort_btn.help == .Some(s.app.desk.say("chat-effort-tooltip"))
+            s.app.panels.chat.composer_ui.close_all()
+            s.scene.invalidate()
+            s.pass(0.05)
+
             let hint = s.get("chat-composer-hint")?
             assert hint.text is .Some(txt) && txt.contains(hint_sub)
 
@@ -358,4 +377,340 @@ test "optimistic sending, failed-send Retry banner, and icon-first composer pass
     assert w.faint == []
     assert w.foreign == []
     assert w.read > 100
+}
+
+test "disconnected late failure never rolls back a post-reconnect optimistic turn or sets failed_send" {
+    let s = opt_stage("en")?
+    load_single_turn_thread(mut s, "chat-f1", "Initial turn")
+
+    // Send First -> optimistic turn-2.
+    s.app.panels.chat.set_draft("First")
+    let tag1 = send(mut s)?
+    assert s.app.panels.chat.pane.active_thread() is .Some(t1) && t1.turns.len() == 2u64
+
+    // Disconnect marks pending1 as is_lost = true; reconnect reloads thread with 1 turn.
+    let out = zonda_ui.Out.new()
+    s.app.desk.status = .Disconnected { reason: "gone" }
+    hear(mut s.app.panels.chat, .Disconnected, s.app.desk, mut out)
+    s.app.desk.status = .Connected { pid: 2u32, port: 3u16 }
+    hear(mut s.app.panels.chat, .Connected, s.app.desk, mut out)
+    load_single_turn_thread(mut s, "chat-f1", "Initial turn")
+
+    // Send Second -> creates a new optimistic turn-2 with the same deterministic id.
+    s.app.panels.chat.set_draft("Second")
+    let tag2 = send(mut s)?
+    assert tag2 != tag1
+    assert s.app.panels.chat.pane.active_thread() is .Some(t2)
+        && t2.turns.len() == 2u64
+        && t2.turns[1].turn_id == "turn-2"
+        && t2.turns[1].prompt == "Second"
+
+    // Late HTTP error for First must NOT delete Second's live optimistic turn or set failed_send/chat_error.
+    let _ = answered(mut s, tag1, .Err("the daemon is gone"))
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_after)
+        && t_after.turns.len() == 2u64
+        && t_after.turns[1].turn_id == "turn-2"
+        && t_after.turns[1].prompt == "Second"
+        && t_after.turns[1].status == .Running
+    assert s.app.panels.chat.is_sending()
+    assert s.app.panels.chat.failed_send is .None
+    assert pane_chat_error(s.app.panels.chat.pane) is .None
+
+    // Direct rollback guard rejects both mismatched prompt and mismatched owner tag.
+    assert !s.app.panels.chat.pane.rollback_optimistic_turn("chat-f1", .Some("turn-2"), "First", tag2)
+    assert !s.app.panels.chat.pane.rollback_optimistic_turn("chat-f1", .Some("turn-2"), "Second", tag1)
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_still) && t_still.turns.len() == 2u64
+}
+
+test "late failure while typing a new draft preserves new draft and 5 files untouched and Retry sends clean 10-file payload" {
+    let s = opt_stage("en")?
+    load_single_turn_thread(mut s, "chat-f2", "Earlier")
+
+    let old_skill = PickedSkill { id: "hook-writer", name: "Hook Writer" }
+    s.app.panels.chat.picked_skill = .Some(old_skill.clone())
+    s.app.panels.chat.set_draft("Old prompt")
+    let old_files: Vec<str> = ["/tmp/old-$i.png" for i in 0u64..10u64]
+    s.app.panels.chat.pane.stage_local_files(old_files.view_of())
+    assert pane_staged_attachments(s.app.panels.chat.pane).len == 10u64
+    let old_tag = send(mut s)?
+
+    // While Old prompt is in flight, user starts typing New prompt and stages 5 new files.
+    s.app.panels.chat.set_draft("New prompt")
+    let new_files: Vec<str> = ["/tmp/new-$i.png" for i in 0u64..5u64]
+    s.app.panels.chat.pane.stage_local_files(new_files.view_of())
+    assert pane_staged_attachments(s.app.panels.chat.pane).len == 5u64
+
+    // Late failure for Old prompt rolls back its optimistic turn without touching New prompt or its 5 files.
+    let _ = answered(mut s, old_tag, .Err("timeout"))
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_after) && t_after.turns.len() == 1u64
+    assert s.app.panels.chat.composer_input == "New prompt"
+    assert s.app.panels.chat.picked_skill is .None
+    let kept = pane_staged_attachments(s.app.panels.chat.pane)
+    assert kept.len == 5u64
+    for i in 0u64..5u64 {
+        assert staged_attachment_display_name(kept[i]) == "new-$i.png"
+    }
+    assert s.app.panels.chat.failed_send is .Some(fs)
+        && !fs.restored_to_composer
+        && fs.prompt == "Old prompt"
+        && fs.skill == .Some(old_skill.clone())
+        && fs.attachments.len() == 10u64
+    assert s.tree().find("chat-retry-send-btn") is .Some(_)
+    assert s.tree().find("chat-error-dismiss-btn") is .Some(_)
+
+    // Clicking Retry submits ONLY the stored failed payload (Old prompt + skill + 10 files) and keeps New prompt + 5 files intact!
+    s.app.errands.clear()
+    s.play("[{\"key\": \"chat-retry-send-btn\"}]")?
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.app.panels.chat.failed_send is .None
+    assert s.tree().find("chat-error-banner") is .None
+    assert s.app.panels.chat.composer_input == "New prompt"
+    assert pane_staged_attachments(s.app.panels.chat.pane).len == 5u64
+    let retry_body: Option<str> = for e in s.app.errands {
+        if e.ask is .Call { route: "/v1/chats/prompt", body: .Some(body), .. } {
+            break .Some(body.clone())
+        }
+    } else { .None }
+    assert retry_body is .Some(body)
+        && body.contains("Hook Writer: Old prompt")
+        && body.contains("old-9.png")
+        && !body.contains("New prompt")
+        && !body.contains("new-0.png")
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_retry)
+        && t_retry.turns.len() == 2u64
+        && t_retry.turns[1].prompt == "Hook Writer: Old prompt"
+        && t_retry.turns[1].attachments.len() == 10u64
+}
+
+test "reattach_sending_optimistic does not bind background send to old completed turn or hide behind another window's turn" {
+    // Case A: Background send with identical prompt to a historical completed turn.
+    let s = opt_stage("en")?
+    load_single_turn_thread(mut s, "chat-bg-a", "Make it warmer")
+    load_single_turn_thread(mut s, "chat-bg-b", "In B")
+    let summary_a = unit_empty_thread("chat-bg-a").summary()
+    let summary_b = unit_empty_thread("chat-bg-b").summary()
+    s.app.panels.chat.pane.set_threads([summary_a, summary_b])
+
+    let out = zonda_ui.Out.new()
+    send_message(mut s.app.panels.chat, s.app.desk, mut out, .Some("chat-bg-a"), "Make it warmer", .None, [])
+    assert s.app.panels.chat.sending.len() == 1u64
+    assert s.app.panels.chat.sending[0].base_turn_count is .None
+    assert s.app.panels.chat.sending[0].optimistic_turn_id is .None
+
+    // Switching back to chat-bg-a loads historical completed turn-1; reattach must append optimistic turn-2, not bind to turn-1.
+    load_single_turn_thread(mut s, "chat-bg-a", "Make it warmer")
+    assert s.app.panels.chat.pane.active_thread() is .Some(ta)
+        && ta.turns.len() == 2u64
+        && ta.turns[0].status == .Completed
+        && ta.turns[1].turn_id == "turn-2"
+        && ta.turns[1].status == .Running
+        && ta.turns[1].prompt == "Make it warmer"
+    assert s.app.panels.chat.sending[0].base_turn_count == .Some(1u64)
+
+    // Case B: Colliding "turn-2" completed by another window must not hide our live optimistic send.
+    let s2 = opt_stage("en")?
+    load_single_turn_thread(mut s2, "chat-win", "First")
+    s2.app.panels.chat.set_draft("My prompt")
+    let _ = send(mut s2)?
+    assert s2.app.panels.chat.sending[0].optimistic_turn_id == .Some("turn-2")
+
+    let other_win = unit_empty_thread("chat-win")
+    other_win.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-1", turn_index: 1u64, prompt: "First", assistant_text: "Done.",
+        status: .Completed, stop_reason: .Some(.EndTurn), started_at: "2026-12-28T10:00:00Z",
+    })
+    other_win.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-2", turn_index: 2u64, prompt: "Other window work", assistant_text: "Other done.",
+        status: .Completed, stop_reason: .Some(.EndTurn), started_at: "2026-12-28T10:01:00Z",
+    })
+    s2.app.panels.chat.refresh_pending = .Some("chat-win")
+    hear(mut s2.app.panels.chat, .Answer { tag: refresh_tag_for("chat-win"), result: .Ok(chat_body(COMPOSER_DIR, other_win, .Some(.ClaudeCode))) }, s2.app.desk, mut out)
+    assert s2.app.panels.chat.pane.active_thread() is .Some(tw)
+        && tw.turns.len() == 3u64
+        && tw.turns[1].turn_id == "turn-2"
+        && tw.turns[1].prompt == "Other window work"
+        && tw.turns[1].status == .Completed
+        && tw.turns[2].turn_id == "turn-3"
+        && tw.turns[2].prompt == "My prompt"
+        && tw.turns[2].status == .Running
+}
+
+test "invalid and no-op WS events do not mutate optimistic turn id or turn index" {
+    let s = opt_stage("en")?
+    let thread = unit_empty_thread("chat-ws")
+    thread.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-5", turn_index: 5u64, prompt: "Earlier", assistant_text: "Ok",
+        status: .Completed, stop_reason: .Some(.EndTurn), started_at: "2026-12-28T10:00:00Z",
+    })
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(COMPOSER_DIR, thread, .Some(.ClaudeCode))) }, s.app.desk, mut out)
+
+    s.app.panels.chat.set_draft("Follow up")
+    let _ = send(mut s)?
+    assert s.app.panels.chat.pane.active_thread() is .Some(t0)
+        && t0.turns.len() == 2u64
+        && t0.turns[1].turn_id == "turn-6"
+        && t0.turns[1].turn_index == 6u64
+
+    // sequence == 0, empty turn_id, and ConfigOptionsUpdated must all leave optimistic turn untouched.
+    hear(mut s.app.panels.chat, .Live { event: .AgentEvent {
+        project_dir: COMPOSER_DIR, thread_id: "chat-ws", turn_id: "turn-bad-seq", sequence: 0u64,
+        event_json: zonda.acp.AgentEvent.MessageChunk { text: "bad" }.encode_json(),
+    } }, s.app.desk, mut out)
+    hear(mut s.app.panels.chat, .Live { event: .AgentEvent {
+        project_dir: COMPOSER_DIR, thread_id: "chat-ws", turn_id: "", sequence: 1u64,
+        event_json: zonda.acp.AgentEvent.MessageChunk { text: "empty" }.encode_json(),
+    } }, s.app.desk, mut out)
+    hear(mut s.app.panels.chat, .Live { event: .AgentEvent {
+        project_dir: COMPOSER_DIR, thread_id: "chat-ws", turn_id: "turn-cfg", sequence: 1u64,
+        event_json: zonda.acp.AgentEvent.ConfigOptionsUpdated { config: zonda.acp.SessionConfigState {} }.encode_json(),
+    } }, s.app.desk, mut out)
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_same)
+        && t_same.turns.len() == 2u64
+        && t_same.turns[1].turn_id == "turn-6"
+        && t_same.turns[1].turn_index == 6u64
+    assert s.app.panels.chat.sending[0].optimistic_turn_id == .Some("turn-6")
+
+    // Valid WS event rebinds turn_id in place while preserving turn_index == 6 (not base_count + 1 == 2).
+    hear(mut s.app.panels.chat, .Live { event: .AgentEvent {
+        project_dir: COMPOSER_DIR, thread_id: "chat-ws", turn_id: "turn-srv-42", sequence: 1u64,
+        event_json: zonda.acp.AgentEvent.MessageChunk { text: "Real reply" }.encode_json(),
+    } }, s.app.desk, mut out)
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_rebound)
+        && t_rebound.turns.len() == 2u64
+        && t_rebound.turns[1].turn_id == "turn-srv-42"
+        && t_rebound.turns[1].turn_index == 6u64
+        && t_rebound.turns[1].assistant_text == "Real reply"
+}
+
+test "RetryFailedSend no-ops when failed_send is None or scoped to another thread or project" {
+    let s = opt_stage("en")?
+    load_single_turn_thread(mut s, "chat-r5", "Hello")
+    s.app.panels.chat.set_draft("Live unsent draft")
+
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    // Case 1: failed_send is .None.
+    on(mut s.app.panels.chat, .RetryFailedSend, s.app.desk, mut out, mut cmds)
+    assert out.take().is_empty()
+    assert s.app.panels.chat.composer_input == "Live unsent draft"
+    assert s.app.panels.chat.pane.active_thread() is .Some(t1) && t1.turns.len() == 1u64
+
+    // Case 2: failed_send is scoped to another thread.
+    s.app.panels.chat.failed_send = .Some(FailedSend {
+        project_dir: COMPOSER_DIR, thread_id: .Some("chat-other"), error: "err", prompt: "Other", restored_to_composer: true,
+    })
+    on(mut s.app.panels.chat, .RetryFailedSend, s.app.desk, mut out, mut cmds)
+    assert out.take().is_empty()
+    assert s.app.panels.chat.composer_input == "Live unsent draft"
+    assert s.app.panels.chat.failed_send is .Some(f) && f.thread_id == .Some("chat-other")
+
+    // Case 3: failed_send is scoped to another project.
+    s.app.panels.chat.failed_send = .Some(FailedSend {
+        project_dir: "/projects/Other", thread_id: .Some("chat-r5"), error: "err", prompt: "Other", restored_to_composer: true,
+    })
+    on(mut s.app.panels.chat, .RetryFailedSend, s.app.desk, mut out, mut cmds)
+    assert out.take().is_empty()
+    assert s.app.panels.chat.composer_input == "Live unsent draft"
+}
+
+test "clearing restored draft keeps Dismiss button visible and NewThread clears chat_error_val" {
+    let s = opt_stage("en")?
+    load_single_turn_thread(mut s, "chat-f6", "Hello")
+    s.app.panels.chat.set_draft("Will fail")
+    let tag = send(mut s)?
+    let _ = answered(mut s, tag, .Err("boom"))
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-retry-send-btn") is .Some(_)
+    assert s.tree().find("chat-error-dismiss-btn") is .Some(_)
+
+    // User clears the draft: Retry hides, but Dismiss remains clickable.
+    s.app.panels.chat.set_draft("")
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-error-banner") is .Some(_)
+    assert s.tree().find("chat-retry-send-btn") is .None
+    assert s.tree().find("chat-error-dismiss-btn") is .Some(_)
+    s.play("[{\"key\": \"chat-error-dismiss-btn\"}]")?
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-error-banner") is .None
+    assert s.app.panels.chat.failed_send is .None
+
+    // NewThread on an empty thread clears both failed_send and chat_error_val.
+    let s2 = opt_stage("en")?
+    let out = zonda_ui.Out.new()
+    hear(mut s2.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(COMPOSER_DIR, unit_empty_thread("chat-empty"), .Some(.ClaudeCode))) }, s2.app.desk, mut out)
+    s2.app.panels.chat.set_draft("Will fail on empty")
+    let tag2 = send(mut s2)?
+    let _ = answered(mut s2, tag2, .Err("boom"))
+    assert s2.app.panels.chat.failed_send is .Some(_) && pane_chat_error(s2.app.panels.chat.pane) is .Some(_)
+
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s2.app.panels.chat, .NewThread, s2.app.desk, mut out, mut cmds)
+    assert s2.app.panels.chat.failed_send is .None
+    assert pane_chat_error(s2.app.panels.chat.pane) is .None
+}
+
+test "owned-thread 409 on TAG_PROMPT_START preserves chat-sending optimistic bubble" {
+    let s = opt_stage("en")?
+    s.app.panels.chat.pane.set_preferred_thread_id(.Some("chat-owned-409"))
+    s.app.panels.chat.own_chats.push("chat-owned-409")
+    s.app.panels.chat.set_draft("Owned thread prompt")
+    let start_tag = send(mut s)?
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-sending") is .Some(_)
+
+    // Server replies 409 already exists for our own thread -> falls straight into /v1/chats/prompt while active_thread is still None.
+    let routes = answered(mut s, start_tag, .Err("409 already exists"))
+    assert s.app.panels.chat.pane.active_thread() is .None
+    assert routes == ["/v1/chats/prompt"]
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-sending") is .Some(_)
+    assert s.tree().find("chat-thread-empty") is .None
+}
+
+test "attachment-only optimistic send and EventsMissed resync reconcile without duplicates" {
+    let s = opt_stage("en")?
+    load_single_turn_thread(mut s, "chat-att", "Prior turn")
+
+    // Attachment-only send (empty text, 1 staged file).
+    s.app.panels.chat.pane.stage_local_files(["/tmp/shot.png"])
+    s.scene.invalidate()
+    s.pass(0.05)
+    let tag = send(mut s)?
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().warnings == []
+    assert s.app.panels.chat.pane.active_thread() is .Some(t1)
+        && t1.turns.len() == 2u64
+        && t1.turns[1].prompt == ""
+        && t1.turns[1].attachments.len() == 1u64
+    assert s.get("chat-turn-attachments-1")?.text == .Some("shot.png")
+    assert s.get("chat-turn-status-running-1")?.label == .Some("Sending…")
+
+    // EventsMissed while optimistic send is in flight triggers refresh; stale refresh reattaches cleanly.
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .EventsMissed, s.app.desk, mut out)
+    assert s.app.panels.chat.refresh_pending == .Some("chat-att")
+    let stale = unit_empty_thread("chat-att")
+    stale.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-1", turn_index: 1u64, prompt: "Prior turn", assistant_text: "Done.",
+        status: .Completed, stop_reason: .Some(.EndTurn), started_at: "2026-12-28T10:00:00Z",
+    })
+    hear(mut s.app.panels.chat, .Answer { tag: refresh_tag_for("chat-att"), result: .Ok(chat_body(COMPOSER_DIR, stale, .Some(.ClaudeCode))) }, s.app.desk, mut out)
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_resync)
+        && t_resync.turns.len() == 2u64
+        && t_resync.turns[1].attachments.len() == 1u64
+
+    // Authoritative HTTP ack reconciles in place with zero duplicates.
+    let ack = "{\"project_dir\":${zonda_ui.json_text(COMPOSER_DIR)},\"thread_id\":\"chat-att\",\"turn_id\":\"turn-2\",\"turn_index\":2}"
+    let _ = answered(mut s, tag, .Ok(ack))
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_ack) && t_ack.turns.len() == 2u64
 }
