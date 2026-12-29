@@ -21,6 +21,8 @@ priv const DLG_OPEN_MULTI: u32 = 4u32
 
 priv const DLG_MAX_INPUT_BYTES: u64 = 1048576u64
 priv const DLG_MAX_RESULT_BYTES: u64 = 16777216u64
+priv const CLIP_MAX_TYPES_BYTES: u64 = 16384u64
+priv const CLIP_MAX_MIME_BYTES: u64 = 25u64 * 1024u64 * 1024u64
 
 /// Low-level C ABI backed by `linux/dialog_linux.c`, `mac/dialog_mac.m`, and `win/dialog_win.c`.
 pub extern service LinuxDesktop {
@@ -56,6 +58,8 @@ pub extern service LinuxDesktop {
         has_identifier: u32,
         identifier: [u8],
     ) -> i32 = "blood_ui_notify"
+    fn clipboard_types(host: u64, mut out: [u8]) -> u64 = "blood_ui_clipboard_types"
+    fn clipboard_read_mime(host: u64, mime: [u8], mut out: [u8]) -> u64 = "blood_ui_clipboard_read_mime"
 }
 
 /// Failure returned by a Linux desktop portal operation.
@@ -284,4 +288,41 @@ pub fn Window.notify(_sh: ui.Window, note: ui.Notification) needs { ui.LinuxDesk
         opt_str_view(note.identifier),
     )
     if rc != DLG_OK { fail desktop_status_error(rc) }
+}
+
+/// Lists MIME types currently offered by the system clipboard, or an empty list when headless or empty.
+pub fn Window.clipboard_types(sh: ui.Window) -> Vec<str> needs { ui.LinuxDesktop } {
+    let out: Vec<str> = []
+    if !sh.is_open() { return out }
+    let host = sh.core.host_handle()
+    let empty: Vec<u8> = []
+    let n = ui.LinuxDesktop.clipboard_types(host, mut empty.slice_mut(0u64, 0u64))
+    if n == 0u64 || n > CLIP_MAX_TYPES_BYTES { return out }
+    let raw = std.bytes.Bytes.zeroed(n)
+    let dst: [u8] = raw.slice_mut(0u64, n)
+    let got = ui.LinuxDesktop.clipboard_types(host, mut dst)
+    if got == 0u64 || got > n { return out }
+    let text_res = try std.bytes.to_str(raw.view_of()[0..got])
+    let .Ok(text) = move text_res else { return out }
+    for line in text.split("\n") {
+        let trimmed = "${line.trim()}"
+        if !trimmed.is_empty() { out.push(move trimmed) }
+    }
+    out
+}
+
+/// Reads raw bytes for `mime` from the system clipboard (bounded to 25 MiB), or `.None` when unavailable.
+pub fn Window.clipboard_read_mime(sh: ui.Window, mime: str) -> Option<Vec<u8>> needs { ui.LinuxDesktop } {
+    if !sh.is_open() || mime.is_empty() || mime.len() >= 128u64 { return .None }
+    let host = sh.core.host_handle()
+    let empty: Vec<u8> = []
+    let n = ui.LinuxDesktop.clipboard_read_mime(host, mime, mut empty.slice_mut(0u64, 0u64))
+    if n == 0u64 || n > CLIP_MAX_MIME_BYTES { return .None }
+    let raw = std.bytes.Bytes.zeroed(n)
+    let dst: [u8] = raw.slice_mut(0u64, n)
+    let got = ui.LinuxDesktop.clipboard_read_mime(host, mime, mut dst)
+    if got == 0u64 || got > n { return .None }
+    let v = raw.into_vec()
+    if got < v.len() { v.truncate(got) }
+    .Some(move v)
 }

@@ -450,6 +450,10 @@ int32_t  blood_ui_notify(
     uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
     uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len
 );
+uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap);
+uint64_t blood_ui_clipboard_read_mime(
+    uint64_t host, const uint8_t *mime, uint64_t mime_len, uint8_t *out, uint64_t cap
+);
 
 // -----------------------------------------------------------------------------
 // C23 UI Automation provider (uia_win.c)

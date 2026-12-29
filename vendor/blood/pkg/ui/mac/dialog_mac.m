@@ -7,6 +7,7 @@
 #error "pkg/ui/mac requires -fobjc-arc"
 #endif
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "ui_abi.h"
 #include <errno.h>
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define DLG_OK               0
 #define DLG_CANCELLED        1
@@ -806,4 +808,199 @@ int32_t blood_ui_notify(
     (void)has_identifier; (void)identifier; (void)identifier_len;
     errno = ENOSYS;
     return DLG_ERR_UNSUPPORTED;
+}
+
+static const uint64_t MAC_CLIP_MIME_MAX       = 25uLL * 1024uLL * 1024uLL;
+static const uint64_t MAC_CLIP_PEND_TTL_NS    = 1000000000uLL;
+static const uint32_t MAC_CLIP_MAX_DIM        = 16384u;
+static const uint64_t MAC_CLIP_MAX_PIXELS     = 67108864uLL; // 64M px / 256 MiB RGBA8
+
+typedef struct MacClipPend {
+    uint64_t  host;
+    NSInteger change_count;
+    char      mime[128];
+    uint8_t  *bytes;
+    size_t    len;
+    uint64_t  ts_ns;
+} MacClipPend;
+
+static pthread_mutex_t g_mac_clip_mu = PTHREAD_MUTEX_INITIALIZER;
+static MacClipPend     g_mac_clip_pend = { 0 };
+
+static uint64_t mac_clip_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+static void mac_clip_clear_pend_locked(void) {
+    free(g_mac_clip_pend.bytes);
+    memset(&g_mac_clip_pend, 0, sizeof(g_mac_clip_pend));
+}
+
+static uint64_t mac_clip_copy(const void *src, uint64_t len, uint8_t *out, uint64_t cap) {
+    if (!src || len == 0uLL || len > MAC_CLIP_MIME_MAX) return 0uLL;
+    if (!out || cap == 0uLL) return len;
+    if (len > cap) return 0uLL;
+    memcpy(out, src, (size_t)len);
+    if (len < cap) out[len] = 0u;
+    return len;
+}
+
+static NSData *mac_clip_tiff_to_png_bounded(NSData *tiff) {
+    if (!tiff || [tiff length] == 0u || (uint64_t)[tiff length] > MAC_CLIP_MIME_MAX) return nil;
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)tiff, NULL);
+    if (!src) return nil;
+    NSData *png = nil;
+    if (CGImageSourceGetCount(src) > 0) {
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        if (props) {
+            CFNumberRef wn = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+            CFNumberRef hn = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+            int64_t w = 0, h = 0;
+            bool ok_dims = wn && hn
+                && CFNumberGetValue(wn, kCFNumberSInt64Type, &w)
+                && CFNumberGetValue(hn, kCFNumberSInt64Type, &h)
+                && w > 0 && h > 0
+                && (uint64_t)w <= (uint64_t)MAC_CLIP_MAX_DIM
+                && (uint64_t)h <= (uint64_t)MAC_CLIP_MAX_DIM
+                && ((uint64_t)w * (uint64_t)h) <= MAC_CLIP_MAX_PIXELS;
+            CFRelease(props);
+            if (ok_dims) {
+                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                if (rep && [rep pixelsWide] > 0 && [rep pixelsHigh] > 0
+                    && (uint64_t)[rep pixelsWide] <= (uint64_t)MAC_CLIP_MAX_DIM
+                    && (uint64_t)[rep pixelsHigh] <= (uint64_t)MAC_CLIP_MAX_DIM
+                    && ((uint64_t)[rep pixelsWide] * (uint64_t)[rep pixelsHigh]) <= MAC_CLIP_MAX_PIXELS) {
+                    NSData *cand = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    if (cand && [cand length] > 0u && (uint64_t)[cand length] <= MAC_CLIP_MIME_MAX) {
+                        png = cand;
+                    }
+                }
+            }
+        }
+    }
+    CFRelease(src);
+    return png;
+}
+
+static bool mac_clip_has_window(uint64_t host) {
+    if (host == 0uLL || !ui_mac_shell_alive(host)) return false;
+    @autoreleasepool {
+        return blood_mac_nswindow(host) != NULL;
+    }
+}
+
+uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap) {
+    if (!mac_clip_has_window(host)) return 0uLL;
+    __block NSData *joined = nil;
+    mac_run_on_main(^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSMutableArray<NSString *> *types = [NSMutableArray array];
+            if ([pb canReadObjectForClasses:@[[NSURL class]]
+                    options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }]) {
+                [types addObject:@"text/uri-list"];
+            }
+            if ([pb availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]] != nil) [types addObject:@"image/png"];
+            if ([pb availableTypeFromArray:@[@"public.jpeg"]] != nil) [types addObject:@"image/jpeg"];
+            if ([pb availableTypeFromArray:@[@"org.webmproject.webp"]] != nil) [types addObject:@"image/webp"];
+            if ([pb availableTypeFromArray:@[@"com.compuserve.gif"]] != nil) [types addObject:@"image/gif"];
+            if ([pb availableTypeFromArray:@[NSPasteboardTypeRTF]] != nil) [types addObject:@"text/rtf"];
+            if ([pb availableTypeFromArray:@[NSPasteboardTypeString]] != nil) [types addObject:@"text/plain;charset=utf-8"];
+            if ([types count] > 0) {
+                joined = [[types componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+            }
+        }
+    });
+    if (!joined) return 0uLL;
+    return mac_clip_copy([joined bytes], (uint64_t)[joined length], out, cap);
+}
+
+uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64_t mime_len, uint8_t *out, uint64_t cap) {
+    if (!mac_clip_has_window(host) || !mime || mime_len == 0uLL || mime_len >= 128uLL) return 0uLL;
+    char mime_str[128];
+    memcpy(mime_str, mime, (size_t)mime_len);
+    mime_str[mime_len] = '\0';
+
+    __block NSInteger cur_change = 0;
+    mac_run_on_main(^{
+        @autoreleasepool {
+            cur_change = [[NSPasteboard generalPasteboard] changeCount];
+        }
+    });
+
+    pthread_mutex_lock(&g_mac_clip_mu);
+    if (out && cap > 0uLL && g_mac_clip_pend.bytes && g_mac_clip_pend.len > 0u
+        && g_mac_clip_pend.host == host
+        && g_mac_clip_pend.change_count == cur_change
+        && strcmp(g_mac_clip_pend.mime, mime_str) == 0) {
+        bool fresh = (mac_clip_now_ns() - g_mac_clip_pend.ts_ns) <= MAC_CLIP_PEND_TTL_NS;
+        uint64_t ret = fresh ? mac_clip_copy(g_mac_clip_pend.bytes, (uint64_t)g_mac_clip_pend.len, out, cap) : 0uLL;
+        mac_clip_clear_pend_locked();
+        pthread_mutex_unlock(&g_mac_clip_mu);
+        if (fresh) return ret;
+    } else if (g_mac_clip_pend.bytes) {
+        mac_clip_clear_pend_locked();
+        pthread_mutex_unlock(&g_mac_clip_mu);
+    } else {
+        pthread_mutex_unlock(&g_mac_clip_mu);
+    }
+
+    const char *mime_cstr = mime_str;
+    __block NSData *payload = nil;
+    mac_run_on_main(^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            cur_change = [pb changeCount];
+            if (strcmp(mime_cstr, "text/uri-list") == 0) {
+                NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+                    options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+                if (urls && [urls count] > 0) {
+                    NSUInteger limit = [urls count] > 64u ? 64u : [urls count];
+                    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:limit];
+                    for (NSUInteger i = 0; i < limit; i++) {
+                        NSString *abs = [urls[i] absoluteString];
+                        if (abs) [lines addObject:abs];
+                    }
+                    payload = [[lines componentsJoinedByString:@"\r\n"] dataUsingEncoding:NSUTF8StringEncoding];
+                }
+            } else if (strcmp(mime_cstr, "image/png") == 0 || strcmp(mime_cstr, "public.png") == 0) {
+                payload = [pb dataForType:NSPasteboardTypePNG];
+                if (!payload) {
+                    payload = mac_clip_tiff_to_png_bounded([pb dataForType:NSPasteboardTypeTIFF]);
+                }
+            } else if (strcmp(mime_cstr, "image/jpeg") == 0 || strcmp(mime_cstr, "public.jpeg") == 0) {
+                payload = [pb dataForType:@"public.jpeg"];
+            } else if (strcmp(mime_cstr, "image/webp") == 0 || strcmp(mime_cstr, "org.webmproject.webp") == 0) {
+                payload = [pb dataForType:@"org.webmproject.webp"];
+            } else if (strcmp(mime_cstr, "image/gif") == 0 || strcmp(mime_cstr, "com.compuserve.gif") == 0) {
+                payload = [pb dataForType:@"com.compuserve.gif"];
+            } else if (strcmp(mime_cstr, "text/rtf") == 0 || strcmp(mime_cstr, "application/rtf") == 0) {
+                payload = [pb dataForType:NSPasteboardTypeRTF];
+            } else if (strcmp(mime_cstr, "text/plain;charset=utf-8") == 0 || strcmp(mime_cstr, "text/plain") == 0) {
+                NSString *s = [pb stringForType:NSPasteboardTypeString];
+                if (s) payload = [s dataUsingEncoding:NSUTF8StringEncoding];
+            }
+        }
+    });
+    if (!payload || [payload length] == 0u || (uint64_t)[payload length] > MAC_CLIP_MIME_MAX) return 0uLL;
+    uint64_t plen = (uint64_t)[payload length];
+    if (!out || cap == 0uLL) {
+        uint8_t *copy = (uint8_t *)malloc((size_t)plen);
+        if (copy) {
+            memcpy(copy, [payload bytes], (size_t)plen);
+            pthread_mutex_lock(&g_mac_clip_mu);
+            mac_clip_clear_pend_locked();
+            g_mac_clip_pend.host = host;
+            g_mac_clip_pend.change_count = cur_change;
+            memcpy(g_mac_clip_pend.mime, mime_str, (size_t)mime_len + 1u);
+            g_mac_clip_pend.bytes = copy;
+            g_mac_clip_pend.len = (size_t)plen;
+            g_mac_clip_pend.ts_ns = mac_clip_now_ns();
+            pthread_mutex_unlock(&g_mac_clip_mu);
+        }
+        return plen;
+    }
+    return mac_clip_copy([payload bytes], plen, out, cap);
 }

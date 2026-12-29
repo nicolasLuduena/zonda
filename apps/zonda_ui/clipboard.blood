@@ -1,0 +1,130 @@
+/// Native rich clipboard reading and off-thread chat I/O pumping on `zonda_ui.Shell` (#170).
+namespace zonda_ui
+
+priv fn offers_text_mime(offered_types: [str]) -> bool {
+    for raw in offered_types {
+        let t = "${raw.trim()}"
+        if std.text.eq_ignore_ascii_case(t, "text/plain")
+            || std.text.eq_ignore_ascii_case(t, "UTF8_STRING")
+            || std.text.eq_ignore_ascii_case(t, "STRING")
+            || (t.len() > 11u64 && std.text.eq_ignore_ascii_case("${t[..11]}", "text/plain;"))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes at most `MAX_URI_LIST_BYTES` of a clipboard `text/uri-list` payload cleanly on a UTF-8
+/// and line boundary so multi-megabyte URI lists never stall the UI thread.
+priv fn decode_bounded_uri_list(raw: Vec<u8>) -> Option<str> {
+    let limit = zonda_ui.panels.chat.MAX_URI_LIST_BYTES
+    let bytes = raw.view_of()
+    let slice_len = if bytes.len > limit {
+        let cut = zonda.acp.utf8_valid_up_to(bytes[..limit])
+        // Back up to last newline so a truncated URI line is never half-parsed.
+        let nl = cut
+        while nl > 0u64 && bytes[nl - 1u64] != 10u8 { nl -= 1u64 }
+        if nl > 0u64 { nl } else { cut }
+    } else {
+        bytes.len
+    }
+    if slice_len == 0u64 { return .None }
+    let capped: Vec<u8> = Vec.with_capacity(slice_len)
+    capped.push_bytes(bytes[..slice_len])
+    match (try std.text.from_utf8(capped)) {
+        .Ok(s) if !s.is_empty() => .Some(move s),
+        _ => .None,
+    }
+}
+
+/// Wall-clock budget across multi-MIME clipboard image reads so a stalling clipboard owner
+/// cannot multiply a 2 s per-transfer timeout into a multi-second UI freeze.
+priv const CLIPBOARD_IMAGE_BUDGET_NS: u64 = 2_000_000_000u64
+
+/// Reads offered MIME types, text, file URIs, or image bytes from the native clipboard.
+/// Applies the rich-text guard before requesting binary image payloads so Office/RTF copies
+/// never trigger slow bitmap transfers, and avoids unnecessary text reads when no text MIME
+/// is offered.
+priv fn read_rich_clipboard(sh: ui.Window) -> ClipboardData needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock } {
+    let offered_types = sh.clipboard_types()
+    let text = if offered_types.is_empty() || offers_text_mime(offered_types.view_of()) {
+        sh.clipboard_read() ?? ""
+    } else {
+        ""
+    }
+    if zonda_ui.panels.chat.is_rich_text_paste(text, offered_types.view_of()) {
+        return ClipboardData {
+            offered_types: move offered_types,
+            text: move text,
+            rtf: .Some("offered"),
+        }
+    }
+    if zonda_ui.panels.chat.pick_file_list_mime(offered_types.view_of()) is .Some(mime) {
+        if sh.clipboard_read_mime(mime) is .Some(raw) {
+            if decode_bounded_uri_list(raw) is .Some(uri_list) {
+                return ClipboardData {
+                    offered_types: move offered_types,
+                    text: move text,
+                    uri_list: .Some(move uri_list),
+                    uri_list_mime: move mime,
+                }
+            }
+        }
+    }
+    let image_mimes = zonda_ui.panels.chat.pick_image_mimes_ordered(offered_types.view_of())
+    if !image_mimes.is_empty() {
+        let started = std.sys.Clock.now()
+        for i in 0u64..image_mimes.len() {
+            if i > 0u64 && std.sys.Clock.now().saturating_sub(started) >= CLIPBOARD_IMAGE_BUDGET_NS {
+                break
+            }
+            let mime = image_mimes[i]
+            if sh.clipboard_read_mime(mime) is .Some(bytes) && !bytes.is_empty() {
+                return ClipboardData {
+                    offered_types: move offered_types,
+                    text: move text,
+                    image_mime: .Some(mime.clone()),
+                    image_bytes: .Some(move bytes),
+                }
+            }
+        }
+        return ClipboardData {
+            offered_types: move offered_types,
+            text: move text,
+            image_mime: .Some(image_mimes[0].clone()),
+            image_bytes: .None,
+            image_read_failed: true,
+        }
+    }
+    ClipboardData { offered_types: move offered_types, text: move text }
+}
+
+/// Handles `Ask.ReadClipboard { rich: true }` by reading offered types/files/images/text from `sh` and
+/// delivering `.ClipboardRich` to `from` when any payload is present.
+fn Shell.read_clipboard_rich(mut s: Shell, from: PanelId, tag: str, sh: ui.Window) -> bool
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock }
+{
+    let data = read_rich_clipboard(sh)
+    if data.text.is_empty()
+        && data.uri_list.is_none()
+        && data.image_bytes.is_none()
+        && !data.image_read_failed
+        && data.offered_types.is_empty()
+    {
+        return false
+    }
+    s.tell(.Some(from), .ClipboardRich { tag: tag.clone(), data: move data })
+    s.settle()
+    true
+}
+
+/// Pumps off-thread chat clipboard staging, file validation, and attachment thumbnail decoding.
+pub fn Shell.pump_chat_io(
+    mut s: Shell,
+    jobs: std.sync.Channel<zonda_ui.panels.chat.IoJob>,
+    answers: std.sync.Channel<zonda_ui.panels.chat.IoAnswer>,
+    mut sh: ui.Window,
+) -> bool needs { ui.WindowHost } {
+    s.panels.chat.pump_chat_io(jobs, answers, mut sh, s.desk)
+}
