@@ -2251,3 +2251,7 @@ service-bloodshot-why-checksum = El paquete descargado de Bloodshot no coincidi�
 service-bloodshot-why-revoked = Esta versión de Bloodshot fue revocada y no se instaló.
 service-bloodshot-why-archive = El archivo descargado de Bloodshot no era válido o seguro y fue descartado.
 service-bloodshot-why-other = No se pudo instalar ni actualizar Bloodshot. Tu configuración anterior quedó intacta. Vuelve a intentarlo.
+chat-composer-hint = Enter para enviar · Shift+Enter nueva línea
+chat-retry-send = Reintentar
+chat-retry-send-tooltip = Volver a intentar enviar este mensaje
+chat-error-dismiss = Cerrar error
