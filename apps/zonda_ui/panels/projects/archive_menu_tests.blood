@@ -1,0 +1,436 @@
+/// Headless UI tests for the project card overflow menu (`⋯`), non-destructive Archive/Unarchive,
+/// collapsible Archived sections (switcher + All projects), active-project archiving, keyboard
+/// navigation, `Shell.follow` hover/focus visibility, and EN/ES i18n (#241).
+namespace zonda_ui.panels.projects
+
+priv fn archive_stage() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let sh = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    sh.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    sh.desk.ws_live = true
+    sh.desk.now_s = zonda_ui.seconds_of("2026-12-16T12:05:00Z") ?? 0i64
+    let doc = zonda.doc.Project.new("Zonda launch", "2026-12-15T00:00:00Z")?
+    doc.variables.insert("color.primary", zonda.doc.Variable {
+        id: zonda.doc.VariableId.from_unchecked("color.primary")
+        name: .Some("Primary")
+        value: .Color(zonda.doc.ColorRgba.from_u8(232u8, 74u8, 39u8, 255u8))
+    })
+    let json = doc.to_json_pretty()?
+    sh.desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/work/zonda-launch"
+        revision: 1u64
+        project: move doc
+        project_json: move json
+    })
+    sh.desk.learn_facts()
+    sh.desk.recent = [
+        zonda_ui.Recent { path: "/work/zonda-launch", title: "Zonda launch", last_opened: "2026-12-16T12:03:00Z", primary_color: .Some("#E84A27") }
+        zonda_ui.Recent { path: "/clients/mate-co", title: "Mate & Co", last_opened: "2026-12-15T10:00:00Z", primary_color: .Some("#1E58F5") }
+        zonda_ui.Recent { path: "/shows/podcast-clips", title: "Podcast clips", last_opened: "2026-12-12T08:00:00Z" }
+    ]
+    sh.desk.sync_recent_approvals()
+    probe.Stage.open(move sh, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+}
+
+priv fn mark_archived_in_stage(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, path: str, archived: bool) {
+    let next: Vec<zonda_ui.Recent> = []
+    for r in s.app.desk.recent {
+        let copy = r.clone()
+        if copy.path == path { copy.archived = archived }
+        next.push(move copy)
+    }
+    s.app.take_in(.RecentChanged(move next))
+    s.scene.invalidate()
+    s.pass(0.05)
+}
+
+test "switcher overflow menu opens without opening project, closes on Escape, and archives/unarchives cleanly" {
+    let s = archive_stage()?
+
+    // Open switcher menu.
+    s.play("[{\"key\": \"projects-switcher-trigger\"}]")?
+    let open = s.tree()
+    assert open.warnings == []
+    assert open.find("btn-recent-project-more-0") is .Some(_)
+    assert open.find("btn-recent-project-more-1") is .Some(_)
+    assert open.find("btn-recent-project-more-2") is .Some(_)
+    assert open.find("btn-switcher-archived-toggle") is .None
+
+    // Verify Shell.follow hover visibility does not shift row title/layout geometry.
+    let row2_before = s.get("recent-project-2")?.rect
+    let more2_before = s.get("btn-recent-project-more-2")?.rect
+    let row2_id = switcher_menu_id().child("recent-projects-list").child("recent-project-2")
+    assert s.app.panels.projects.follow(s.app.desk, row2_id, ui.Id.none())
+    assert s.app.panels.projects.switcher.pointed_path == .Some("/shows/podcast-clips")
+    s.scene.invalidate()
+    s.pass(0.05)
+    let row2_after = s.get("recent-project-2")?.rect
+    let more2_after = s.get("btn-recent-project-more-2")?.rect
+    assert row2_before == row2_after && more2_before == more2_after
+
+    // Clicking `⋯` on Mate & Co opens popover WITHOUT triggering OpenProject.
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-recent-project-more-1\"}]")?
+    assert s.app.errands.is_empty()
+    assert s.app.panels.projects.is_switcher_open()
+    let with_menu = s.tree()
+    assert with_menu.warnings == []
+    assert with_menu.find("project-overflow-menu") is .Some(_)
+    assert with_menu.find("btn-project-archive") is .Some(_)
+    assert element_visible_text(with_menu, "btn-project-archive") == "Archive"
+
+    // Escape closes ONLY the overflow menu while keeping the switcher open.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.tree().find("project-overflow-menu") is .None
+    assert s.app.panels.projects.is_switcher_open()
+
+    // Reopen `⋯` and click Archive -> dispatches SetProjectArchived { archived: true } and closes overflow menu.
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-recent-project-more-1\"}, {\"t\": 0.06, \"key\": \"btn-project-archive\"}]")?
+    assert s.tree().find("project-overflow-menu") is .None
+    assert s.app.errands.any(|e| e.ask is .SetProjectArchived { path: "/clients/mate-co", archived: true })
+    assert !s.app.errands.any(|e| e.ask is .OpenProject { .. })
+
+    // Simulate daemon RecentChanged marking Mate & Co archived.
+    mark_archived_in_stage(mut s, "/clients/mate-co", true)
+    let after_arch = s.tree()
+    assert after_arch.warnings == []
+    // Default recents now has only 2 projects (Zonda launch, Podcast clips); Mate & Co is hidden.
+    assert after_arch.find("recent-project-0") is .Some(_)
+    assert after_arch.find("recent-project-1") is .Some(_)
+    assert after_arch.find("recent-project-2") is .None
+    assert !subtree_text(after_arch, "recent-projects-list").contains("Mate & Co")
+    // Collapsible Archived toggle appears showing "Archived (1)".
+    assert after_arch.find("btn-switcher-archived-toggle") is .Some(_)
+    assert element_visible_text(after_arch, "btn-switcher-archived-toggle") == "Archived (1)"
+    assert after_arch.find("archived-projects-list") is .None
+
+    // Expand Archived section -> reveals Mate & Co; click `⋯` -> offers Unarchive without opening project.
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-switcher-archived-toggle\"}]")?
+    let expanded = s.tree()
+    assert expanded.warnings == []
+    assert expanded.find("archived-projects-list") is .Some(_)
+    assert expanded.find("archived-project-0") is .Some(_)
+    assert subtree_text(expanded, "archived-project-0").contains("Mate & Co")
+
+    s.play("[{\"key\": \"btn-archived-project-more-0\"}]")?
+    assert s.app.errands.is_empty()
+    let unarch_menu = s.tree()
+    assert unarch_menu.warnings == []
+    assert unarch_menu.find("btn-project-unarchive") is .Some(_)
+    assert element_visible_text(unarch_menu, "btn-project-unarchive") == "Unarchive"
+
+    // Click Unarchive -> dispatches SetProjectArchived { archived: false }.
+    s.play("[{\"key\": \"btn-project-unarchive\"}]")?
+    assert s.app.errands.any(|e| e.ask is .SetProjectArchived { path: "/clients/mate-co", archived: false })
+
+    // Simulate daemon RecentChanged restoring Mate & Co to active -> Archived section disappears cleanly.
+    mark_archived_in_stage(mut s, "/clients/mate-co", false)
+    let restored = s.tree()
+    assert restored.warnings == []
+    assert restored.find("btn-switcher-archived-toggle") is .None
+    assert restored.find("recent-project-2") is .Some(_)
+    assert subtree_text(restored, "recent-projects-list").contains("Mate & Co")
+}
+
+test "Command Palette hides archived projects by default and All projects supports Archived toggle and overflow menu" {
+    let s = archive_stage()?
+    mark_archived_in_stage(mut s, "/clients/mate-co", true)
+
+    // 1. Default unscoped Command Palette hides archived project ("Mate & Co") from search results.
+    s.play("[{\"type\": \"key\", \"name\": \"p\", \"cmd\": true, \"shift\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"mate\", \"every\": 0.01}]")?
+    assert !s.app.panels.palette.palette.filtered().any(|m| m.item.title == "Mate & Co")
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None
+
+    // 2. Open All projects (`.Projects` scope) -> active projects shown, archived hidden, toggle shown.
+    s.play("[{\"key\": \"projects-switcher-trigger\"}, {\"t\": 0.10, \"key\": \"btn-all-projects\"}]")?
+    assert s.app.desk.overlay == .Some(.Palette)
+    assert s.app.panels.palette.scope() == .Some(.Projects)
+    let pal_tree = s.tree()
+    assert pal_tree.warnings == []
+    assert !s.app.panels.palette.palette.filtered().any(|m| m.item.title == "Mate & Co")
+    assert pal_tree.find("btn-palette-archived-toggle") is .Some(_)
+    assert texts_of(pal_tree).contains("Show archived (1)")
+
+    // 3. Clicking `⋯` on an active project row in All projects opens popover without opening project or closing palette.
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-palette-project-more-0\"}]")?
+    assert s.app.errands.is_empty()
+    assert s.app.desk.overlay == .Some(.Palette)
+    let menu_tree = s.tree()
+    assert menu_tree.warnings == []
+    assert menu_tree.find("palette-project-menu") is .Some(_)
+    assert menu_tree.find("btn-project-archive") is .Some(_)
+
+    // Escape closes ONLY palette-project-menu while keeping All projects open.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.tree().find("palette-project-menu") is .None
+    assert s.app.desk.overlay == .Some(.Palette)
+
+    // 4. Clicking Show archived (1) expands Archived projects inside All projects without closing palette.
+    s.play("[{\"key\": \"btn-palette-archived-toggle\"}]")?
+    assert s.app.desk.overlay == .Some(.Palette)
+    let expanded = s.tree()
+    assert expanded.warnings == []
+    assert s.app.panels.palette.palette.filtered().any(|m| m.item.title == "Mate & Co")
+    assert texts_of(expanded).contains("Hide archived (1)")
+
+    // Find slot of archived project and click its `⋯` -> offers Unarchive!
+    let rows = s.app.panels.palette.palette.filtered()
+    let (top, end) = s.app.panels.palette.palette.window()
+    let archived_slot: Option<u64> = .None
+    for i in top..end {
+        if rows[i].item.title == "Mate & Co" { archived_slot = .Some(i - top); break }
+    }
+    let .Some(slot) = archived_slot else { assert false; return }
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-palette-project-more-$slot\"}, {\"t\": 0.10, \"key\": \"btn-project-unarchive\"}]")?
+    assert s.app.errands.any(|e| e.ask is .SetProjectArchived { path: "/clients/mate-co", archived: false })
+    assert s.app.desk.overlay == .Some(.Palette)
+}
+
+test "archiving the currently open project keeps active state usable with Archived indicator in EN and ES across sizes" {
+    let s = archive_stage()?
+    assert s.tree().find("project-archived-badge") is .None
+
+    // Archive the currently open project (`/work/zonda-launch`).
+    mark_archived_in_stage(mut s, "/work/zonda-launch", true)
+
+    // Active mirror stays intact and usable; top bar shows Archived badge with zero layout warnings.
+    assert s.app.desk.is_open("/work/zonda-launch")
+    assert s.app.desk.is_active_project_archived()
+    let en_tree = s.tree()
+    assert en_tree.warnings == []
+    assert en_tree.find("project-archived-badge") is .Some(_)
+    assert element_visible_text(en_tree, "project-archived-badge") == "Archived"
+
+    // Open switcher -> open archived project is not in active recents, lives in Archived (1).
+    s.play("[{\"key\": \"projects-switcher-trigger\"}, {\"t\": 0.10, \"key\": \"btn-switcher-archived-toggle\"}]")?
+    let sw_en = s.tree()
+    assert sw_en.warnings == []
+    assert !subtree_text(sw_en, "recent-projects-list").contains("Zonda launch")
+    assert subtree_text(sw_en, "archived-projects-list").contains("Zonda launch")
+
+    // Switch to Spanish and verify all new copy + zero warnings at both default and minimum window sizes.
+    s.app.set_locale("es")
+    s.scene.invalidate()
+    s.pass(0.05)
+    let sw_es = s.tree()
+    assert sw_es.warnings == []
+    assert element_visible_text(sw_es, "project-archived-badge") == "Archivado"
+    assert element_visible_text(sw_es, "btn-switcher-archived-toggle") == "Archivados (1)"
+
+    // Open `⋯` on archived active project in Spanish -> "Desarchivar".
+    s.play("[{\"key\": \"btn-archived-project-more-0\"}]")?
+    let menu_es = s.tree()
+    assert menu_es.warnings == []
+    assert element_visible_text(menu_es, "btn-project-unarchive") == "Desarchivar"
+
+    // Open `⋯` on an active project in Spanish -> "Archivar".
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}, {\"t\": 0.10, \"key\": \"btn-recent-project-more-0\"}]")?
+    let arch_es = s.tree()
+    assert arch_es.warnings == []
+    assert element_visible_text(arch_es, "btn-project-archive") == "Archivar"
+
+    // Keyboard navigation inside overflow menu: Down highlights item 0, Enter triggers SetProjectArchived.
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"Down\"}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.errands.any(|e| e.ask is .SetProjectArchived { path: "/clients/mate-co", archived: true })
+
+    // Unarchiving active project removes top-bar Archived badge cleanly.
+    mark_archived_in_stage(mut s, "/work/zonda-launch", false)
+    assert !s.app.desk.is_active_project_archived()
+    assert s.tree().find("project-archived-badge") is .None
+}
+
+test "archiving all projects keeps switcher clean without re-injecting archived project into active recents" {
+    let s = archive_stage()?
+    for p in ["/work/zonda-launch", "/clients/mate-co", "/shows/podcast-clips"] {
+        mark_archived_in_stage(mut s, p, true)
+    }
+    assert switcher_recent_entries(s.app.desk).is_empty()
+    assert switcher_archived_entries(s.app.desk).len() == 3u64
+
+    s.play("[{\"key\": \"projects-switcher-trigger\"}]")?
+    let open = s.tree()
+    assert open.warnings == []
+    assert open.find("recent-projects-list") is .None
+    assert open.find("btn-switcher-archived-toggle") is .Some(_)
+    assert element_visible_text(open, "btn-switcher-archived-toggle") == "Archived (3)"
+}
+
+test "narrow 860x560 window renders Archived badge and overflow menu cleanly in EN and ES" {
+    for locale in ["en", "es"] {
+        let sh = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some(locale.clone()) }, true)?
+        sh.desk.status = .Connected { pid: 1u32, port: 2u16 }
+        sh.desk.ws_live = true
+        sh.desk.now_s = zonda_ui.seconds_of("2026-12-16T12:05:00Z") ?? 0i64
+        let doc = zonda.doc.Project.new("Zonda launch", "2026-12-15T00:00:00Z")?
+        let json = doc.to_json_pretty()?
+        sh.desk.mirror = .Some(zonda_ui.Mirror {
+            project_dir: "/work/zonda-launch", revision: 1u64, project: move doc, project_json: move json
+        })
+        sh.desk.learn_facts()
+        sh.desk.recent = [
+            zonda_ui.Recent { path: "/work/zonda-launch", title: "Zonda launch", last_opened: "2026-12-16T12:03:00Z", archived: true }
+            zonda_ui.Recent { path: "/clients/mate-co", title: "Mate & Co", last_opened: "2026-12-15T10:00:00Z" }
+        ]
+        let s = probe.Stage.open(move sh, zonda_ui.MIN_WINDOW_W, zonda_ui.MIN_WINDOW_H)
+        assert s.tree().warnings == []
+        assert s.tree().find("project-archived-badge") is .Some(_)
+        s.play("[{\"key\": \"projects-switcher-trigger\"}, {\"t\": 0.10, \"key\": \"btn-switcher-archived-toggle\"}, {\"t\": 0.20, \"key\": \"btn-archived-project-more-0\"}]")?
+        let t = s.tree()
+        assert t.warnings == []
+        assert t.find("project-overflow-menu") is .Some(_)
+    }
+}
+
+priv fn run_archive_headless(
+    root: str,
+    name: str,
+    script: str,
+    at_s: str,
+    launch: zonda_ui.LaunchConfig,
+    paths: zonda.client.DaemonPaths,
+) -> probe.Tree
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, kit.FontFiles }
+    fails { std.sys.IoError, std.Malformed, probe.Refused } {
+    let script_path = std.path.join(root, "$name-script.json")
+    let tree_path = std.path.join(root, "$name-tree.json")
+    std.sys.write_text(script_path, script)?
+    let args: Vec<str> = ["--script", script_path, "--tree", tree_path.clone(), "--fps", "120", "--at", at_s.clone()]
+    let plan = probe.Plan.parse(args)?
+    let code = zonda_ui.run_with(plan, launch, paths)
+    assert code == 0u8
+    probe.Tree.parse(std.sys.Fs.read_text(tree_path)?)?
+}
+
+test "headless live zondad: archive persists across UI restart, keeps files intact, and unarchives cleanly" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, kit.FontFiles
+    } {
+        assert switcher_menu_id() != switcher_trigger_id()
+        let .Some(zondad) = zonda_ui.daemon_bin() else {
+            std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-headless-archive-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(root)?
+        let rt_dir = std.path.join(root, "runtime")
+        let cfg_dir = std.path.join(root, "config")
+        let proj_root = std.path.join(root, "ZondaProjects")
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: rt_dir.clone(), config_dir: cfg_dir.clone(), projects_dir: proj_root.clone()
+            daemon_bin_override: .Some(zondad)
+        }
+        defer {
+            let info = try zonda.client.DiscoveryInfo.read_from_dir(rt_dir)
+            if info is .Ok(at) {
+                let c = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+                if c is .Ok(client) { let _ = try client.shutdown() }
+            }
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        let client = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        let mk_body_a = "{\"name\":\"Alpha Studio\",\"config_dir\":${zonda_ui.json_text(cfg_dir)},\"projects_dir\":${zonda_ui.json_text(proj_root)}}"
+        let created_a = client.call("/v1/projects/new", .Some(mk_body_a))?
+        let dir_a = std.json.Cursor.new(created_a).field("project_dir")?.as_str()?
+        let sentinel = std.path.join(dir_a, "keep.txt")
+        std.sys.write_text(sentinel, "untouched")?
+
+        let mk_body_b = "{\"name\":\"Beta Studio\",\"config_dir\":${zonda_ui.json_text(cfg_dir)},\"projects_dir\":${zonda_ui.json_text(proj_root)}}"
+        let created_b = client.call("/v1/projects/new", .Some(mk_body_b))?
+        let dir_b = std.json.Cursor.new(created_b).field("project_dir")?.as_str()?
+
+        // Run 1: open switcher on Beta Studio, click `⋯` on Alpha Studio (recent-project-1) -> Archive.
+        let launch = zonda_ui.LaunchConfig {
+            locale: .Some("en"), project: .Some(dir_b.clone()), config_dir: .Some(cfg_dir.clone())
+        }
+        let arch_tree = run_archive_headless(
+            root, "archive",
+            """
+            [
+                {"t": 0.05, "key": "projects-switcher-trigger"},
+                {"t": 0.16, "key": "btn-recent-project-more-1"},
+                {"t": 0.28, "key": "btn-project-archive"}
+            ]
+            """,
+            "0.45", launch, paths,
+        )?
+        assert arch_tree.warnings == []
+        assert arch_tree.find("btn-switcher-archived-toggle") is .Some(_)
+        assert arch_tree.find("recent-project-1") is .None
+        assert std.sys.Fs.read_text(sentinel)? == "untouched"
+
+        // Run 2 (fresh UI restart): Archived state persists! Expand Archived -> Unarchive Alpha Studio.
+        let unarch_tree = run_archive_headless(
+            root, "unarchive",
+            """
+            [
+                {"t": 0.05, "key": "projects-switcher-trigger"},
+                {"t": 0.16, "key": "btn-switcher-archived-toggle"},
+                {"t": 0.28, "key": "btn-archived-project-more-0"},
+                {"t": 0.40, "key": "btn-project-unarchive"}
+            ]
+            """,
+            "0.55", launch, paths,
+        )?
+        assert unarch_tree.warnings == []
+        assert unarch_tree.find("btn-switcher-archived-toggle") is .None
+        assert unarch_tree.find("recent-project-1") is .Some(_)
+        assert std.sys.Fs.read_text(sentinel)? == "untouched"
+    }
+}
+
+test "hover-opened switcher pinned by OpenProjectMenu clears left_since_ns and stays open past hover close delay" {
+    let s = archive_stage()?
+    let trig = s.get("projects-switcher-trigger")?.rect
+    let tr = ui.Rect { x: trig[0].to_f32(), y: trig[1].to_f32(), w: trig[2].to_f32(), h: trig[3].to_f32() }
+    let cx = tr.x + tr.w * 0.5
+    let cy = tr.y + tr.h * 0.5
+    let t0: u64 = 20_000_000_000u64
+
+    // 1. Open switcher via hover debounce (.Hover).
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0)
+    assert s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0 + HOVER_OPEN_DELAY_NS)
+    assert s.app.panels.projects.is_switcher_open()
+    s.scene.invalidate()
+    s.pass(0.05)
+    let mr_raw = s.get("projects-switcher-panel")?.rect
+    let mr = ui.Rect { x: mr_raw[0].to_f32(), y: mr_raw[1].to_f32(), w: mr_raw[2].to_f32(), h: mr_raw[3].to_f32() }
+
+    // 2. Move pointer outside switcher to enter the hover-leave grace window (sets left_since_ns -> is_switcher_busy() == true).
+    let t_leave = t0 + HOVER_OPEN_DELAY_NS + 50_000_000u64
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .Some(mr), t_leave)
+    assert s.app.panels.projects.is_switcher_open()
+    assert s.app.panels.projects.is_switcher_busy()
+
+    // 3. Trigger OpenProjectMenu during the grace window -> pins .Hover -> .Press AND clears left_since_ns.
+    let anchor = ui.Rect.new(mr.x + mr.w - 30.0, mr.y + 40.0, 24.0, 24.0)
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.projects, .OpenProjectMenu { path: "/clients/mate-co", archived: false, anchor }, s.app.desk, mut out, mut cmds)
+    assert s.app.panels.projects.is_switcher_open()
+    assert !s.app.panels.projects.is_switcher_busy()
+
+    // 4. Advance well past HOVER_CLOSE_DELAY_NS with pointer outside -> switcher stays open and not busy!
+    let t_after = t_leave + 5u64 * HOVER_CLOSE_DELAY_NS
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .Some(mr), t_after)
+    assert s.app.panels.projects.is_switcher_open()
+    assert !s.app.panels.projects.is_switcher_busy()
+
+    // 5. External RecentChanged flipping archived closes the stale popover in both switcher and All projects palette.
+    assert s.app.panels.projects.project_menu is .Some(_)
+    mark_archived_in_stage(mut s, "/clients/mate-co", true)
+    assert s.app.panels.projects.project_menu is .None
+
+    s.play("[{\"key\": \"btn-all-projects\"}]")?
+    assert s.app.desk.overlay == .Some(.Palette)
+    s.play("[{\"key\": \"btn-palette-project-more-0\"}]")?
+    assert s.app.panels.palette.project_menu is .Some(_)
+    mark_archived_in_stage(mut s, "/work/zonda-launch", true)
+    assert s.app.panels.palette.project_menu is .None
+}

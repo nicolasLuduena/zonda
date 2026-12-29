@@ -25,6 +25,17 @@ pub fn input_id() -> ui.Id {
         .child("command-palette-input")
 }
 
+/// Stable `ui.Id` of the command bar's results container, used by `State.follow`.
+pub fn results_container_id() -> ui.Id {
+    ui.key("window")
+        .child("palette")
+        .child("command-palette-backdrop")
+        .child("place")
+        .child("command-palette-dialog")
+        .child("command-palette-list")
+        .child("command-palette-results")
+}
+
 /// `bar_x` and `bar_w` are where the closed bar is in the window.
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, bar_x: f32, bar_w: f32) {
     let t = desk.theme
@@ -35,8 +46,10 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, bar_x: f32, bar_
     let over = v.style(ui.Style { overlay: true, blocks_input: true })
     v.stack("command-palette-backdrop", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
         probe.name(mut v, "command-palette-backdrop")
-        v.key(.Down, ui.Mods {}, Msg.MoveDown)
-        v.key(.Up, ui.Mods {}, Msg.MoveUp)
+        if s.project_menu is .None {
+            v.key(.Down, ui.Mods {}, Msg.MoveDown)
+            v.key(.Up, ui.Mods {}, Msg.MoveUp)
+        }
         // Enter runs the chosen row only from the field. Elsewhere it does what the control that has the
         // keyboard says.
 
@@ -62,6 +75,9 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, bar_x: f32, bar_
                 results_list(mut v, s, desk, w)
                 footer_row(mut v, s, desk, w)
             }
+        }
+        if s.project_menu is .Some(open) {
+            view_palette_project_menu(mut v, open, desk)
         }
     }
 }
@@ -133,7 +149,7 @@ priv fn rows_column(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, w: f32) 
         let (top, end) = s.palette.window()
         for i in top..end {
             if s.palette.has_head(i, top) { group_head(mut v, i - top, rows[i].item.category, w, t) }
-            result_row(mut v, i - top, rows[i].item, i == s.palette.selected_index(), desk, w)
+            result_row(mut v, s, i - top, rows[i].item, i == s.palette.selected_index(), desk, w)
         }
     }
 }
@@ -145,7 +161,7 @@ priv fn group_head(mut v: ui.View<Msg>, slot: u64, name: str, w: f32, t: kit.The
     }
 }
 
-priv fn result_row(mut v: ui.View<Msg>, slot: u64, item: PaletteItem, chosen: bool, desk: zonda_ui.Desk, w: f32) {
+priv fn result_row(mut v: ui.View<Msg>, s: State, slot: u64, item: PaletteItem, chosen: bool, desk: zonda_ui.Desk, w: f32) {
     let t = desk.theme
     // Pointing at a row chooses it, so it has no other look under the pointer.
     let look = v.style(ui.Style { hover_bg: .Some(if chosen { t.accent_soft } else { ui.Color.clear() }), ..kit.row_style(t, chosen) })
@@ -159,10 +175,13 @@ priv fn result_row(mut v: ui.View<Msg>, slot: u64, item: PaletteItem, chosen: bo
 
         // What stands at the end keeps its width; then the bubble (if any), the title, and the subtitle.
         let needs_approval = item.project_meta is .Some(pm) && pm.pending_approvals > 0u64
+        let is_archived = item.project_meta is .Some(pm) && pm.archived
         let end = if !item.enabled {
             desk.say("palette-disabled-badge")
         } else if needs_approval {
             desk.say("switcher-needs-approval")
+        } else if is_archived {
+            desk.say("switcher-project-archived-badge")
         } else if item.project_meta is .Some(pm) && pm.last_opened != "" {
             zonda_ui.compact_when(pm.last_opened, desk)
         } else if item.shortcut is .Some(keys) {
@@ -172,8 +191,9 @@ priv fn result_row(mut v: ui.View<Msg>, slot: u64, item: PaletteItem, chosen: bo
         }
         let end_font = if needs_approval { kit.font_small_medium() } else { kit.font_small() }
         let end_w = if end == "" { 0.0 } else { std.f32.ceil(v.measure_text(end, end_font)) + kit.SPACE_SM }
+        let more_w = if item.project_meta is .Some(_) { kit.CONTROL_SM + kit.SPACE_XS } else { 0.0 }
         let bubble_w = if item.project_meta is .Some(_) { zonda_ui.panels.projects.BUBBLE_LIST_SIZE + kit.SPACE_SM } else { 0.0 }
-        let room = std.num.max(row_room(w) - end_w - bubble_w, 40.0)
+        let room = std.num.max(row_room(w) - end_w - more_w - bubble_w, 40.0)
         let title_w = std.num.min(std.f32.ceil(v.measure_text(item.title, kit.font_ui())), room)
         let rest = room - title_w - kit.SPACE_SM
         v.row("palette-item-labels-$slot", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
@@ -181,10 +201,38 @@ priv fn result_row(mut v: ui.View<Msg>, slot: u64, item: PaletteItem, chosen: bo
             if item.project_meta is .Some(pm) {
                 zonda_ui.panels.projects.project_bubble(mut v, "palette-project-bubble-$slot", item.title, pm.path, pm.primary_color, zonda_ui.panels.projects.BUBBLE_LIST_SIZE, t)
             }
-            zonda_ui.line(mut v, "title", item.title, kit.font_ui(), if item.enabled { t.text_primary } else { t.text_muted }, title_w)
+            let title_ink = if !item.enabled { t.text_muted } else if is_archived { t.text_secondary } else { t.text_primary }
+            zonda_ui.line(mut v, "title", item.title, kit.font_ui(), title_ink, title_w)
             if item.subtitle is .Some(more) && rest >= 48.0 { zonda_ui.line(mut v, "subtitle", more, kit.font_small(), t.text_muted, rest) }
         }
-        if end != "" {
+        if item.project_meta is .Some(pm) {
+            let is_menu_target = s.project_menu is .Some(m) && m.path == pm.path
+            let show_more = chosen
+                || pm.is_active
+                || is_menu_target
+                || s.pointed_more == .Some(item.id.clone())
+                || s.focused_more == .Some(item.id.clone())
+            let pm_path = pm.path.clone()
+            let pm_title = item.title.clone()
+            let pm_archived = pm.archived
+            let fallback_anchor = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+            v.row("trail", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+                if end != "" {
+                    let end_color = if needs_approval { t.status_warn } else { t.text_muted }
+                    let small = v.style(ui.Style { font: end_font, color: .Some(end_color) })
+                    zonda_ui.unbroken(mut v, "end", end, end_font, small)
+                }
+                let tip = desk.say("switcher-project-more-tooltip")
+                let more_label = desk.say_about("switcher-project-more", "name", pm_title)
+                let spec = kit.IconButtonSpec { size: .Sm, in_row: true, is_seen: show_more, tooltip: tip }
+                let open_fallback = Msg.OpenProjectMenu {
+                    path: pm_path.clone(), archived: pm_archived, anchor: fallback_anchor
+                }
+                kit.icon_button_anchored(mut v, "btn-palette-project-more-$slot", .Dots, more_label, spec, t, open_fallback) { at =>
+                    Msg.OpenProjectMenu { path: pm_path.clone(), archived: pm_archived, anchor: at }
+                }
+            }
+        } else if end != "" {
             let end_color = if needs_approval { t.status_warn } else { t.text_muted }
             let small = v.style(ui.Style { font: end_font, color: .Some(end_color) })
             zonda_ui.unbroken(mut v, "end", end, end_font, small)
@@ -195,7 +243,51 @@ priv fn result_row(mut v: ui.View<Msg>, slot: u64, item: PaletteItem, chosen: bo
         match ev.kind {
             .Wheel { dy, precise, .. } => .Send(Msg.Wheel { dy, precise })
             .Move | .Focus if !chosen => .Send(Msg.Point(item.id.clone()))
+            .Down { button: .Right, .. } => {
+                if item.project_meta is .Some(pm) {
+                    .Send(Msg.OpenProjectMenu {
+                        path: pm.path.clone(), archived: pm.archived,
+                        anchor: ui.Rect.new(ev.rect.x + ev.x, ev.rect.y + ev.y, 1.0, 1.0)
+                    })
+                } else {
+                    .Pass
+                }
+            }
             _ => .Pass
+        }
+    }
+}
+
+priv const PALETTE_PROJECT_MENU_W: f32 = 168.0
+
+priv fn view_palette_project_menu(mut v: ui.View<Msg>, open: zonda_ui.panels.projects.ProjectOverflowMenu, desk: zonda_ui.Desk) {
+    let item = if open.archived {
+        kit.MenuItem.Action {
+            key: "btn-project-unarchive"
+            label: desk.say("switcher-project-unarchive")
+            disabled: !desk.is_connected()
+        }
+    } else {
+        kit.MenuItem.Action {
+            key: "btn-project-archive"
+            label: desk.say("switcher-project-archive")
+            disabled: !desk.is_connected()
+        }
+    }
+    let spec = kit.PopoverSpec {
+        width: PALETTE_PROJECT_MENU_W
+        anchor: .Some(open.anchor)
+        side: .Bottom
+        align: .End
+        dismiss_on_escape: false
+    }
+    kit.menu(mut v, "palette-project-menu", true, [item], open.on, spec, desk.theme, Msg.CloseProjectMenu, |i| Msg.PickProjectMenu(.Some(i)))
+    v.stack("palette-project-menu-keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Down, ui.Mods {}, Msg.StepProjectMenu { down: true })
+        v.key(.Up, ui.Mods {}, Msg.StepProjectMenu { down: false })
+        if open.on is .Some(_) {
+            v.key(.Enter, ui.Mods {}, Msg.PickProjectMenu(.None))
+            v.key(.Space, ui.Mods {}, Msg.PickProjectMenu(.None))
         }
     }
 }

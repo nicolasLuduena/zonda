@@ -35,6 +35,17 @@ switcher-new-project-menu = Nuevo proyecto…
 switcher-open-folder-menu = Abrir carpeta…
 switcher-needs-approval = Necesita aprobación
 switcher-menu-label = Menú de proyectos
+switcher-project-more = Opciones del proyecto { $name }
+switcher-project-more-tooltip = Opciones del proyecto
+switcher-project-archive = Archivar
+switcher-project-unarchive = Desarchivar
+switcher-project-archived-badge = Archivado
+switcher-archived-toggle = Archivados ({ $count })
+switcher-archived-toggle-tooltip = Mostrar u ocultar proyectos archivados
+switcher-archived-heading = Archivados
+switcher-archive-failed = No se pudo actualizar el estado de archivo del proyecto: { $reason }
+palette-archived-toggle-show = Mostrar archivados ({ $count })
+palette-archived-toggle-hide = Ocultar archivados ({ $count })
 
 # Escenario de espacio de trabajo (shell U1)
 stage-project-path-label = RUTA DEL ESPACIO

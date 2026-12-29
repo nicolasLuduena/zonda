@@ -9,6 +9,26 @@ pub struct ListedProjectItem {
     pub last_opened: str,
     pub pending_approvals: u64 = 0,
     pub primary_color: Option<str> = .None,
+    pub archived: bool = false,
+}
+
+/// Request body for `POST /v1/projects/archive`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ArchiveProjectRequest {
+    pub path: str,
+    pub archived: bool,
+    pub config_dir: Option<str> = .None,
+}
+
+/// Response returned by `POST /v1/projects/archive`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ArchiveProjectResponse {
+    pub path: str,
+    pub title: str,
+    pub last_opened: str,
+    pub archived: bool,
 }
 
 /// Response returned by `GET /v1/projects`.
@@ -87,6 +107,7 @@ pub fn answer_projects_list(
             last_opened: entry.last_opened.clone(),
             pending_approvals: resolve_entry_attention(facts, entry.path, canonical),
             primary_color,
+            archived: entry.archived,
         })
     }
     let response = ListedProjectsResponse {
@@ -94,4 +115,96 @@ pub fn answer_projects_list(
         projects: move items,
     }
     Reply { status: 200, body: std.json.encode(response) }
+}
+
+priv fn decode_archive_project_request(body: [u8]) -> ArchiveProjectRequest fails { EditError } {
+    let limits = zonda.doc.ParseLimits.default()
+    if body.len() > limits.max_bytes {
+        fail EditError.Doc(.FileTooLarge { actual: body.len(), max: limits.max_bytes })
+    }
+    try { zonda.doc.validate_json_depth(body, limits.max_depth)? } catch { e => fail EditError.Doc(e) }
+    let text = try { std.text.from_utf8_slice(body)? } catch {
+        std.Malformed { at } => fail EditError.Registry(.InvalidUtf8 { detail: "invalid utf-8 sequence at byte ${at}" }),
+    }
+    let r = zonda.doc.JsonReader.new(text)
+    try {
+        validate_strict_json_value(mut r)?
+        r.expect_eof()?
+    } catch { e => fail EditError.Registry(.MalformedJson { detail: e.message() }) }
+    try { std.json.decode<ArchiveProjectRequest>(text)? } catch {
+        e => fail EditError.Registry(.MalformedJson { detail: std.text.show(e) }),
+    }
+}
+
+/// Non-destructively archives or unarchives a registered project in `<config_dir>/projects.json`.
+/// Never touches or deletes any project files on disk. Allows archiving/unarchiving already-registered
+/// projects whose folder was deleted, moved, or unmounted on disk while still rejecting traversal,
+/// symlinks (including dangling symlinks), and unregistered paths.
+pub fn archive_project_in_registry(
+    body: [u8],
+    facts: Facts,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> (Reply, Option<Change>) needs { std.sys.Fs } fails { EditError } {
+    let req = decode_archive_project_request(body)?
+    if zonda.doc.is_blank(req.path) || zonda.doc.contains_nul(req.path) {
+        fail invalid_lifecycle("path must be a non-empty valid path")
+    }
+    try { zonda.doc.validate_no_traversal_str(req.path)? } catch { e => fail EditError.Doc(e) }
+    let normalized = tidy(req.path)
+    let (target, on_disk) = match (try std.sys.Fs.stat(normalized)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail EditError.Doc(.PathTraversal { path: normalized })
+            }
+            (validate_existing_project_dir_no_symlinks(req.path)?, true)
+        },
+        .Err(err) if err.kind is .NotFound => (normalized.clone(), false),
+        .Err(err) => fail io_edit_error(normalized, err.kind),
+    }
+    let config = try { resolve_effective_config_dir(facts.config_dir, req.config_dir)? } catch {
+        e => fail EditError.Registry(e),
+    }
+    let updated = std.sync.Shared.with_mutex<u8, Result<RegistryEntry, EditError>>(
+        lock,
+        |mut _guard: u8| -> Result<RegistryEntry, EditError> {
+            try {
+                let reg = try { ProjectRegistry.load(config)? } catch { e => fail EditError.Registry(e) }
+                let found = registry_set_archived(mut reg, target, req.archived)
+                if found is .None && on_disk {
+                    // Fallback: check safe stored entries whose path canonicalizes to `target`.
+                    for i in 0u64..reg.projects.len() {
+                        let stored = reg.projects[i].path
+                        if zonda.doc.is_blank(stored) || zonda.doc.contains_nul(stored) { continue }
+                        if (try zonda.doc.validate_no_traversal_str(stored)).is_err() { continue }
+                        if (try zonda.doc.canonicalize_existing(stored)) == .Ok(target.clone()) {
+                            reg.projects[i].archived = req.archived
+                            if found is .None { found = .Some(reg.projects[i].clone()) }
+                        }
+                    }
+                }
+                let .Some(entry) = found else {
+                    fail EditError.Refused {
+                        status: 404,
+                        message: "project `${target}` is not registered in ProjectRegistry",
+                    }
+                }
+                let _ = try { registry_save(reg, config)? } catch { e => fail EditError.Registry(e) }
+                entry
+            }
+        },
+    )
+    let entry = match updated {
+        .Ok(e) => e,
+        .Err(e) => fail e,
+    }
+    let resp = ArchiveProjectResponse {
+        path: entry.path,
+        title: entry.title,
+        last_opened: entry.last_opened,
+        archived: entry.archived,
+    }
+    (
+        Reply { status: 200, body: std.json.encode(resp) },
+        .Some(Change.project_events(target, [PROJECTS_LIST_UPDATED])),
+    )
 }
