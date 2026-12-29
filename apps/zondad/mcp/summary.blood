@@ -307,7 +307,8 @@ fn project_summary(project: zonda.doc.Project) -> str {
             .Static { pages } => {
                 let layers: u64 = 0
                 for page in pages { layers += page.layers.len() }
-                "${about},\"kind\":\"static\",\"page_count\":${pages.len()},\"layer_count\":${layers}}"
+                let comp_field = static_compositing_summary_field(pages)
+                "${about},\"kind\":\"static\",\"page_count\":${pages.len()},\"layer_count\":${layers}${comp_field}}"
             }
             .Timed { timeline } => {
                 let clips: u64 = 0
@@ -318,7 +319,9 @@ fn project_summary(project: zonda.doc.Project) -> str {
                 }
                 let marked = zonda.doc.beats_of(project, id).len()
                 let beats = if marked > 0 { ",\"beat_count\":$marked" } else { "" }
-                "${about},\"kind\":\"timed\",\"width\":${timeline.width},\"height\":${timeline.height},\"duration\":${timeline.duration.as_i64()},\"track_count\":${timeline.tracks.len()},\"clip_count\":${clips},\"audio_track_count\":${project.audio_tracks_for(id).len()},\"timed_shape_count\":${(project.timed_shapes.lookup(id) ?? []).len()},\"timed_text_count\":${project.timed_texts_for(id).len()}${guide}${beats}}"
+                let order = track_order_summary_field(timeline)
+                let comp_field = timed_compositing_summary_field(timeline, project.timed_shapes_for(id), project.timed_texts_for(id))
+                "${about},\"kind\":\"timed\",\"width\":${timeline.width},\"height\":${timeline.height},\"duration\":${timeline.duration.as_i64()},\"track_count\":${timeline.tracks.len()},\"clip_count\":${clips},\"audio_track_count\":${project.audio_tracks_for(id).len()},\"timed_shape_count\":${(project.timed_shapes.lookup(id) ?? []).len()},\"timed_text_count\":${project.timed_texts_for(id).len()}${guide}${beats}${order}${comp_field}}"
             }
         })
     }
@@ -356,3 +359,64 @@ fn project_summary(project: zonda.doc.Project) -> str {
 fn listed<V>(all: Map<str, V>) -> Vec<str> { first_of(zonda.doc.sorted_keys(all), MAX_LISTED) }
 
 fn counted(name: str, count: u64, items: Vec<str>) -> str { "\"${name}\":{\"count\":${count},\"items\":[${std.text.join(items, ",")}]}" }
+
+/// Back-to-front track z-order (`0` = backmost) for a timed composition, bounded by `MAX_LISTED`.
+priv fn track_order_summary_field(timeline: zonda.doc.Timeline) -> str {
+    if timeline.tracks.is_empty() { return "" }
+    let items: Vec<str> = []
+    for i in 0..timeline.tracks.len() {
+        if items.len() >= MAX_LISTED { break }
+        let t = timeline.tracks[i]
+        items.push("{\"id\":${quoted(t.id)},\"name\":${quoted(t.name)},\"kind\":${quoted(t.kind.as_str())},\"visible\":${t.visible},\"z_order\":${i}}")
+    }
+    ",\"track_order\":[${std.text.join(items, ",")}]"
+}
+
+priv fn matte_summary_part(matte: Option<zonda.doc.TrackMatte>) -> str {
+    let .Some(m) = matte else { return "" }
+    ",\"track_matte\":{\"mode\":${quoted(m.mode.as_str())},\"source_id\":${quoted(m.source_id)}}"
+}
+
+priv fn static_compositing_summary_field(pages: Vec<zonda.doc.Page>) -> str {
+    let items: Vec<str> = []
+    for page in pages {
+        for layer in page.layers {
+            if layer.blend_mode == .Normal && layer.track_matte is .None { continue }
+            if items.len() >= MAX_LISTED { break }
+            let bm = if layer.blend_mode != .Normal { ",\"blend_mode\":${quoted(layer.blend_mode.as_str())}" } else { "" }
+            items.push("{\"page_id\":${quoted(page.id)},\"layer_id\":${quoted(layer.id)}${bm}${matte_summary_part(layer.track_matte)}}")
+        }
+    }
+    if items.is_empty() { "" } else { ",\"compositing\":[${std.text.join(items, ",")}]" }
+}
+
+priv fn timed_compositing_summary_field(
+    timeline: zonda.doc.Timeline,
+    shapes: Vec<zonda.doc.TimedShapeLayer>,
+    texts: Vec<zonda.doc.TimedTextLayer>,
+) -> str {
+    let items: Vec<str> = []
+    for track in timeline.tracks {
+        for clip in track.clips {
+            if clip.blend_mode == .Normal && clip.track_matte is .None { continue }
+            if items.len() >= MAX_LISTED { break }
+            let bm = if clip.blend_mode != .Normal { ",\"blend_mode\":${quoted(clip.blend_mode.as_str())}" } else { "" }
+            items.push("{\"kind\":\"clip\",\"track_id\":${quoted(track.id)},\"id\":${quoted(clip.id)}${bm}${matte_summary_part(clip.track_matte)}}")
+        }
+    }
+    for shape in shapes {
+        if shape.blend_mode == .Normal && shape.track_matte is .None && shape.z_order is .None { continue }
+        if items.len() >= MAX_LISTED { break }
+        let bm = if shape.blend_mode != .Normal { ",\"blend_mode\":${quoted(shape.blend_mode.as_str())}" } else { "" }
+        let zo = if shape.z_order is .Some(z) { ",\"z_order\":${z}" } else { "" }
+        items.push("{\"kind\":\"timed_shape\",\"id\":${quoted(shape.id)}${bm}${matte_summary_part(shape.track_matte)}${zo}}")
+    }
+    for text in texts {
+        if text.blend_mode == .Normal && text.track_matte is .None && text.z_order is .None { continue }
+        if items.len() >= MAX_LISTED { break }
+        let bm = if text.blend_mode != .Normal { ",\"blend_mode\":${quoted(text.blend_mode.as_str())}" } else { "" }
+        let zo = if text.z_order is .Some(z) { ",\"z_order\":${z}" } else { "" }
+        items.push("{\"kind\":\"timed_text\",\"id\":${quoted(text.id)}${bm}${matte_summary_part(text.track_matte)}${zo}}")
+    }
+    if items.is_empty() { "" } else { ",\"compositing\":[${std.text.join(items, ",")}]" }
+}
