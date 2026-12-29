@@ -204,6 +204,26 @@ pub fn CommandBus.commit(
         let before = items_before(candidate, cmd)
         let (fwd, inv) = apply_command(mut candidate, mut candidate_copy_docs, mut candidate_transcript_docs, cmd)?
         let cut = cut_ranges(fwd)
+        let text_slot_actions: Vec<(str, str, bool)> = []
+        match fwd {
+            .TimedTextUpdated { composition_id, text_id, old_text, new_text } => {
+                if old_text.text != new_text.text || new_text.text_variable is .Some(_) {
+                    text_slot_actions.push((composition_id.clone(), text_id.clone(), false))
+                }
+            },
+            .TimedTextRemoved { composition_id, text_layer, .. } => {
+                text_slot_actions.push((composition_id.clone(), text_layer.id.clone(), true))
+            },
+            .TimelineRippleApplied { composition_id, timed_text_transitions, .. }
+            | .TranscriptCutApplied { composition_id, timed_text_transitions, .. } => {
+                for tr in timed_text_transitions {
+                    if tr is .Removed { text_layer, .. } {
+                        text_slot_actions.push((composition_id.clone(), text_layer.id.clone(), true))
+                    }
+                }
+            },
+            _ => {},
+        }
         forward_ops.push(move fwd)
         rev_inverses.push(move inv)
         if before is .Some(there) {
@@ -212,6 +232,9 @@ pub fn CommandBus.commit(
                 forward_ops.push(moves.clone())
                 rev_inverses.push(moves_back.clone())
             }
+        }
+        if !text_slot_actions.is_empty() {
+            follow_template_slots_on_text_edits(mut candidate, text_slot_actions.view_of(), mut forward_ops, mut rev_inverses)?
         }
         if cmd is .RemoveAudioTrack { composition_id, track_id } {
             clear_sound_guide_for_track(mut candidate, composition_id, track_id, mut forward_ops, mut rev_inverses)?
@@ -446,4 +469,34 @@ pub fn CommandBus.redo(mut bus: CommandBus) -> zonda.proto.DocumentDiff fails { 
     bus.transcript_docs = move candidate_transcript_docs
     bus.revision = next_revision
     diff
+}
+
+/// Batches all `ext["zonda.template_slots"]` updates from one command (e.g. a `RippleDelete` or
+/// `TranscriptCut` removing many text layers) into at most ONE `SetProjectExt` op so `MAX_OPS_PER_COMMAND`
+/// is never breached.
+priv fn follow_template_slots_on_text_edits(
+    mut candidate: zonda.doc.Project,
+    actions: [(str, str, bool)],
+    mut forward_ops: Vec<zonda.proto.DiffOp>,
+    mut rev_inverses: Vec<zonda.proto.DiffOp>,
+) fails { EngineError } {
+    if actions.len == 0 || !candidate.ext.contains(zonda.doc.TEMPLATE_SLOTS_EXT_NAMESPACE) { return }
+    let .Ok(.Some(ext)) = (try zonda.doc.read_template_slots_ext(candidate)) else { return }
+    let changed = false
+    for (composition_id, text_id, removed) in actions {
+        let one = if removed {
+            ext.remove_text_slot(composition_id, text_id)
+        } else {
+            ext.mark_text_edited(composition_id, text_id)
+        }
+        if one { changed = true }
+    }
+    if !changed { return }
+    let next_val = try { ext.to_ext_value()? } catch { e => fail .Doc(e) }
+    let (fwd, inv) = apply_pages_command(mut candidate, .SetProjectExt {
+        r#namespace: zonda.doc.TEMPLATE_SLOTS_EXT_NAMESPACE.clone(),
+        value: move next_val,
+    })?
+    forward_ops.push(move fwd)
+    rev_inverses.push(move inv)
 }

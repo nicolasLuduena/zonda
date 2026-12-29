@@ -400,3 +400,273 @@ test "live UI-to-daemon template flow: press template, apply 10 4K clips non-blo
         assert export_started.contains("\"job_id\"")
     }
 }
+
+test "Add your clips shows template text fields, updates live canvas immediately while typing, and shrinks or warns on long text" {
+    let s = media_window("a-poster")?
+    feed_library_index(mut s, sample_templates_reply_json())?
+
+    // Open template -> dispatches /v1/library/template/inspect and opens sheet.
+    let open_out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.media, .OpenTemplate("beat-cut-reel"), s.app.desk, mut open_out, mut cmds)
+    let inspect_tag = ""
+    for (_, ask) in open_out.take() {
+        if ask is .Call { tag, route, .. } && route == "/v1/library/template/inspect" {
+            inspect_tag = tag.clone()
+        }
+    }
+    assert !inspect_tag.is_empty()
+
+    // Hydrate with a template carrying two text places (headline + subtitle) with en & es labels.
+    let sec = zonda.time.TICKS_PER_SECOND
+    let one = zonda.time.Rational.new(1, 1)?
+    let tr = zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+    let media: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media.insert("ph-1", zonda.doc.SmartMedia {
+        id: "ph-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/ph-1.png",
+        sha256: LIB_UI_SHA_A, size_bytes: 1024, width: 1080, height: 1920,
+    })
+    let l1: Map<str, str> = Map.new()
+    l1.insert("en", "Headline")
+    l1.insert("es", "Titular")
+    let l2: Map<str, str> = Map.new()
+    l2.insert("en", "Subtitle")
+    l2.insert("es", "Subtítulo")
+    let tpl = zonda.doc.TemplateDocument {
+        schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots", "text_slots", "motion"],
+        name: "Beat Cut Reel",
+        composition: zonda.doc.Composition {
+            id: "tpl-c", name: "Beat Cut Reel",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1080, height: 1920,
+                    background: zonda.doc.ColorRgba.from_u8(15, 20, 30, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: zonda.time.Ticks.new(sec * 2),
+                    tracks: [zonda.doc.Track {
+                        id: "v1", name: "Video", kind: .Video, visible: true,
+                        clips: [zonda.doc.Clip {
+                            id: "c1", name: "Place 1", media_id: "ph-1",
+                            timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(sec * 2),
+                            source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr,
+                        }],
+                    }],
+                },
+            },
+        },
+        media,
+        timed_texts: [
+            zonda.doc.TimedTextLayer {
+                id: "txt-1", name: "Headline", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(sec * 2),
+                visible: true, opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 540.0f32, y: 400.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                text: "Example Title", language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans", font_size: 72.0f32, font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .Some(900.0f32),
+                },
+            },
+            zonda.doc.TimedTextLayer {
+                id: "txt-2", name: "Subtitle", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(sec * 2),
+                visible: true, opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 540.0f32, y: 600.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                text: "Keep or change", language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans", font_size: 40.0f32, font_weight: 400u16,
+                    color: zonda.doc.ColorRgba.from_u8(220, 220, 220, 255), alignment: .Center, max_width: .Some(800.0f32),
+                },
+            },
+        ],
+        slots: [
+            zonda.doc.TemplateSlot { id: "s1", name: "Clip 1", kind: .Media, track_id: "v1", clip_ids: ["c1"] },
+            zonda.doc.TemplateSlot { id: "ts-head", name: "Headline", kind: .Text, text_id: "txt-1", labels: l1, example_text: "Example Title", max_length: 14u32, still_example: true },
+            zonda.doc.TemplateSlot { id: "ts-sub", name: "Subtitle", kind: .Text, text_id: "txt-2", labels: l2, example_text: "Keep or change", max_length: 20u32, still_example: true },
+        ],
+    }
+    let inspect_json = "{\"item_id\":\"beat-cut-reel\",\"template\":${tpl.to_json_str()?}}"
+    let insp_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Answer { tag: inspect_tag, result: .Ok(inspect_json) }, s.app.desk, mut insp_out)
+    s.scene.invalidate()
+    s.pass(0.016)
+
+    // Both text fields and live canvas preview appear immediately, keeping slot-canvas-viewport intact!
+    assert s.tree().find("slot-canvas-viewport") is .Some(_)
+    assert s.tree().find("media-template-texts") is .Some(_)
+    assert s.tree().find("media-template-text-input-ts-head") is .Some(_)
+    assert s.tree().find("media-template-text-input-ts-sub") is .Some(_)
+    assert s.tree().find("canvas-template-preview") is .Some(_)
+    assert s.tree().find("canvas-template-text-ts-head") is .Some(n0) && n0.label == .Some("Example Title")
+    assert s.tree().find("canvas-template-text-ts-sub") is .Some(n1) && n1.label == .Some("Keep or change")
+
+    // 1. Typing immediately updates the live canvas text on the very next frame!
+    let type_out = zonda_ui.Out.new()
+    on(mut s.app.panels.media, .TemplateTextChanged { slot_id: "ts-head", value: "Summer Drop" }, s.app.desk, mut type_out, mut cmds)
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("canvas-template-text-ts-head") is .Some(n2) && n2.label == .Some("Summer Drop")
+    assert s.tree().find("media-template-text-fit-ts-head") is .None
+
+    // 2. Typing text slightly over max_length (14) shows shrink-to-fit indicator without truncating!
+    on(mut s.app.panels.media, .TemplateTextChanged { slot_id: "ts-head", value: "Summer Drop 2026" }, s.app.desk, mut type_out, mut cmds)
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("canvas-template-text-ts-head") is .Some(n3) && n3.label == .Some("Summer Drop 2026")
+    assert s.tree().find("media-template-text-fit-ts-head") is .Some(_)
+
+    // 3. Typing very long text shows explicit overflow warning and STILL keeps full text on canvas!
+    let very_long = "This is an extraordinarily long headline that definitely exceeds the maximum fitting length"
+    on(mut s.app.panels.media, .TemplateTextChanged { slot_id: "ts-head", value: very_long.clone() }, s.app.desk, mut type_out, mut cmds)
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("canvas-template-text-ts-head") is .Some(n4) && n4.label == .Some(very_long.clone())
+    assert s.tree().find("media-template-text-fit-ts-head") is .Some(_)
+
+    // 4. Picking clips sends ONLY the edited `ts-head` in `text_overrides` (skipped `ts-sub` omitted!).
+    let apply_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_TEMPLATE_PICK, paths: ["/tmp/clip1.mp4"] }, s.app.desk, mut apply_out)
+    let saw_body = ""
+    for (_, ask) in apply_out.take() {
+        if ask is .Call { route, body: .Some(b), .. } && route == "/v1/library/template/apply" {
+            saw_body = b.clone()
+        }
+    }
+    assert saw_body.contains("\"text_overrides\"") && saw_body.contains("\"ts-head\"") && !saw_body.contains("\"ts-sub\"")
+}
+
+test "switching templates cancels in-flight apply cleanly, and preview handles colliding IDs, negative scales, and sequential titles" {
+    let s = media_window("a-poster")?
+    let two_templates_json = "{\"configured\":true,\"schema_version\":1,\"offline\":false,\"error_code\":null,\"error\":null,\"items\":[{\"id\":\"tpl-a\",\"kind\":\"template\",\"title\":\"Template A\",\"keywords\":{},\"file\":{\"sha256\":\"${LIB_UI_SHA_A}\",\"size_bytes\":1024,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${LIB_UI_SHA_B}\",\"size_bytes\":512,\"width\":270,\"height\":480},\"duration\":2822400000,\"requires\":[\"media_slots\",\"text_slots\"],\"slot_count\":1,\"author\":\"Zonda\",\"source_page\":\"https://example.org/t/a\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"},{\"id\":\"tpl-b\",\"kind\":\"template\",\"title\":\"Template B\",\"keywords\":{},\"file\":{\"sha256\":\"${LIB_UI_SHA_C}\",\"size_bytes\":1024,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${LIB_UI_SHA_D}\",\"size_bytes\":512,\"width\":270,\"height\":480},\"duration\":2822400000,\"requires\":[\"media_slots\",\"text_slots\"],\"slot_count\":1,\"author\":\"Zonda\",\"source_page\":\"https://example.org/t/b\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}],\"cached_thumbs\":{}}"
+    feed_library_index(mut s, two_templates_json)?
+
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    // 1. Open Template A, mark typing active, and start an in-flight apply.
+    let out_a = zonda_ui.Out.new()
+    on(mut s.app.panels.media, .OpenTemplate("tpl-a"), s.app.desk, mut out_a, mut cmds)
+    on(mut s.app.panels.media, .TemplateTextTyping(true), s.app.desk, mut out_a, mut cmds)
+    let apply_out = zonda_ui.Out.new()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_TEMPLATE_PICK, paths: ["/tmp/clip.mp4"] }, s.app.desk, mut apply_out)
+    let apply_tag = match s.app.panels.media.library.template_prompt {
+        .Some(p) => p.applying_tag.clone() ?? "",
+        .None => "",
+    }
+    assert apply_tag != "" && s.app.panels.media.requests_in_flight == 1
+
+    // 2. Switching to Template B while A is applying MUST cancel A's apply, clean in_flight, and reset typing/busy!
+    let out_b = zonda_ui.Out.new()
+    on(mut s.app.panels.media, .OpenTemplate("tpl-b"), s.app.desk, mut out_b, mut cmds)
+    let asks_b = out_b.take()
+    assert asks_b.any(|p| p.1 is .CancelCall { tag } && tag == apply_tag)
+    assert s.app.panels.media.requests_in_flight == 0
+    assert !s.app.panels.media.in_flight.contains(apply_tag)
+    assert !s.app.panels.media.model.busy
+    assert asks_b.any(|p| p.1 is .Typing(false))
+    assert s.app.panels.media.library.template_prompt is .Some(pb) && pb.item.id == "tpl-b" && !pb.typing_text
+
+    // 3. Hydrate Template B with:
+    //    - colliding case-differing IDs ("Title" vs "title") + locked text "title"
+    //    - negative/huge transform scales on shape & text
+    //    - sequential timed texts: [0, 2s) and [2s, 4s) so they must NOT stack at once!
+    let sec = zonda.time.TICKS_PER_SECOND
+    let one = zonda.time.Rational.new(1, 1)?
+    let tr = zonda.doc.Transform2D { x: 540.0f32, y: 960.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+    let media: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media.insert("ph-1", zonda.doc.SmartMedia {
+        id: "ph-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/ph.png",
+        sha256: LIB_UI_SHA_A, size_bytes: 128, width: 1080, height: 1920,
+    })
+    let lbl: Map<str, str> = Map.new()
+    lbl.insert("en", "Title")
+    lbl.insert("es", "Título")
+    let tpl_b = zonda.doc.TemplateDocument {
+        schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots", "text_slots"],
+        name: "Template B",
+        composition: zonda.doc.Composition {
+            id: "cb", name: "Template B",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1080, height: 1920,
+                    background: zonda.doc.ColorRgba.from_u8(10, 12, 18, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: zonda.time.Ticks.new(sec * 4),
+                    tracks: [zonda.doc.Track {
+                        id: "v1", name: "Video", kind: .Video, visible: true,
+                        clips: [zonda.doc.Clip {
+                            id: "c1", name: "Clip", media_id: "ph-1",
+                            timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(sec * 4),
+                            source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr,
+                        }],
+                    }],
+                },
+            },
+        },
+        media,
+        timed_shapes: [
+            zonda.doc.TimedShapeLayer {
+                id: "BadScale", name: "Bar", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(sec * 2),
+                visible: true, opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 540.0f32, y: 400.0f32, scale_x: -2.0f32, scale_y: 50000.0f32, rotation_deg: 0.0f32 },
+                shape: zonda.doc.ShapeLayer {
+                    geometry: .Rect { width: 400.0f32, height: 100.0f32, corner_radius: 12.0f32 },
+                    fill: .Solid(zonda.doc.ColorRgba.from_u8(200, 60, 80, 255)),
+                },
+            },
+        ],
+        timed_texts: [
+            zonda.doc.TimedTextLayer {
+                id: "t1", name: "Intro", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(sec * 2),
+                visible: true, opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 540.0f32, y: 400.0f32, scale_x: -1.5f32, scale_y: -1.5f32, rotation_deg: 0.0f32 },
+                text: "Scene One", language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Mono", font_size: 48.0f32, font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .Some(800.0f32),
+                },
+            },
+            zonda.doc.TimedTextLayer {
+                id: "title-a", name: "Locked", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(sec * 2),
+                visible: true, opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 540.0f32, y: 700.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                text: "Watermark", language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans", font_size: 24.0f32, font_weight: 400u16,
+                    color: zonda.doc.ColorRgba.from_u8(200, 200, 200, 255), alignment: .Center, max_width: .Some(600.0f32),
+                },
+            },
+            zonda.doc.TimedTextLayer {
+                id: "t2", name: "Outro", timeline_in: zonda.time.Ticks.new(sec * 2), duration: zonda.time.Ticks.new(sec * 2),
+                visible: true, opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 540.0f32, y: 500.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                text: "Scene Two", language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans", font_size: 48.0f32, font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .Some(800.0f32),
+                },
+            },
+        ],
+        slots: [
+            zonda.doc.TemplateSlot { id: "s1", name: "Clip 1", kind: .Media, track_id: "v1", clip_ids: ["c1"] },
+            zonda.doc.TemplateSlot { id: "title:a", name: "Title 1", kind: .Text, text_id: "t1", labels: lbl.clone(), example_text: "Scene One", max_length: 20u32, still_example: true },
+            zonda.doc.TemplateSlot { id: "title-a", name: "Title 2", kind: .Text, text_id: "t2", labels: lbl, example_text: "Scene Two", max_length: 20u32, still_example: true },
+        ],
+    }
+    hydrate_template_prompt(mut s.app.panels.media, "tpl-b", tpl_b)
+    s.scene.invalidate()
+    s.pass(0.016)
+
+    // Both text inputs have distinct deduplicated keys (`title-a` and `title-a-2`), zero panic/NaN!
+    assert s.tree().find("media-template-text-input-title-a") is .Some(_)
+    assert s.tree().find("media-template-text-input-title-a-2") is .Some(_)
+    // At initial preview tick (midpoint of Scene One = 1s), Scene One + Watermark show (deduped), Scene Two is NOT stacked on top!
+    assert s.tree().find("canvas-template-text-title-a") is .Some(sc1) && sc1.label == .Some("Scene One")
+    assert s.tree().find("canvas-template-text-title-a-2") is .Some(wm) && wm.label == .Some("Watermark")
+
+    // Editing the second sequential text slot focuses preview_tick to 3s -> Scene Two shows, Scene One does NOT stack!
+    let edit_out = zonda_ui.Out.new()
+    on(mut s.app.panels.media, .TemplateTextChanged { slot_id: "title-a", value: "Updated Outro" }, s.app.desk, mut edit_out, mut cmds)
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("canvas-template-text-title-a") is .Some(sc2) && sc2.label == .Some("Updated Outro")
+    assert s.tree().find("canvas-template-text-title-a-2") is .None
+}
