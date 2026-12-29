@@ -410,6 +410,39 @@ sys.exit(0)
             self.assertEqual(rep["ui_smoke"]["daemon_status"], "Connected")
             self.assertGreaterEqual(rep["ui_smoke"]["element_count"], 3)
 
+    def test_verify_clean_shutdown_detects_reparented_process_group_orphan(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX process-group orphan detection test")
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir()
+            fake_cli = root / "zonda"
+            write_executable(fake_cli, "#!/bin/sh\nexit 0\n")
+
+            # Spawn a process in its own session that forks a lingering sleeper in the same
+            # process group and exits immediately (simulating a reparented orphan).
+            daemon_proc = subprocess.Popen(
+                [sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])"],
+                start_new_session=True,
+                text=True,
+            )
+            try:
+                with self.assertRaisesRegex(vib.VerifyError, "process group"):
+                    vib.verify_clean_shutdown(
+                        {"zonda": fake_cli},
+                        [],
+                        rt,
+                        daemon_proc,
+                        dict(os.environ),
+                    )
+            finally:
+                vib.terminate_process_tree(daemon_proc)
+            # After emergency teardown, the process group must be completely empty.
+            vib.check_process_group_empty(daemon_proc.pid)
+
 
 if __name__ == "__main__":
     unittest.main()

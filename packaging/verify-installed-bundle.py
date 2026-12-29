@@ -31,6 +31,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -270,10 +271,10 @@ def read_log_tail(path: Path | None, max_chars: int = 800) -> str:
 
 
 def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Best-effort termination of `proc` and (on Windows) its entire process tree."""
-    if proc.poll() is not None:
-        return
+    """Best-effort termination of `proc` and its entire process group / process tree."""
     if is_windows():
+        if proc.poll() is not None:
+            return
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/F", "/T"],
@@ -286,12 +287,47 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
             return
         except Exception:
             pass
-    try:
-        proc.terminate()
-        proc.wait(timeout=5.0)
-    except Exception:
         try:
             proc.kill()
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        return
+
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+    # Always SIGKILL the dedicated process group on emergency teardown so reparented orphans cannot leak.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if proc.poll() is None:
+        try:
             proc.wait(timeout=5.0)
         except Exception:
             pass
@@ -311,38 +347,17 @@ def remove_tree_with_retries(path: Path, attempts: int = 8, delay_sec: float = 0
     shutil.rmtree(path, ignore_errors=True)
 
 
-def find_child_pids(parent_pid: int) -> list[int] | None:
-    """Return surviving direct child PIDs of `parent_pid` where supported, else None."""
-    system = platform.system()
-    if system == "Linux" and Path("/proc").is_dir():
-        children: list[int] = []
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-                rparen = stat_text.rfind(")")
-                if rparen < 0:
-                    continue
-                fields = stat_text[rparen + 2 :].split()
-                if len(fields) >= 2 and int(fields[1]) == parent_pid:
-                    children.append(int(entry.name))
-            except (OSError, ValueError):
-                continue
-        return children
-    if system == "Darwin" and Path("/usr/bin/pgrep").is_file():
-        res = subprocess.run(
-            ["/usr/bin/pgrep", "-P", str(parent_pid)],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-        if res.returncode == 0:
-            return [int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()]
-        if res.returncode == 1:
-            return []
-    return None
+def check_process_group_empty(pgid: int) -> None:
+    """Assert on POSIX that no processes (direct or reparented) remain in process group `pgid`."""
+    if is_windows():
+        return
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return
+    except PermissionError as exc:
+        raise VerifyError(f"zondad process group (pgid={pgid}) still has lingering orphan process(es)") from exc
+    raise VerifyError(f"zondad process group (pgid={pgid}) still has lingering orphan process(es)")
 
 
 def wait_for_discovery(
@@ -838,11 +853,9 @@ def verify_clean_shutdown(
     if disc_path.exists():
         raise VerifyError(f"zondad left stale discovery file behind after clean shutdown: {disc_path}")
     pid_to_check = daemon_proc.pid if daemon_pid is None else daemon_pid
-    children = find_child_pids(pid_to_check)
-    if children:
-        raise VerifyError(f"zondad (pid={pid_to_check}) left lingering child process(es): {children}")
-    child_note = "zero lingering children" if children is not None else "daemon exited cleanly"
-    log(f"PASS clean zondad shutdown (exit=0, daemon.json removed, {child_note})")
+    check_process_group_empty(pid_to_check)
+    pg_note = "process group empty" if not is_windows() else "daemon exited cleanly"
+    log(f"PASS clean zondad shutdown (exit=0, daemon.json removed, {pg_note})")
 
 
 def run_verification(args: argparse.Namespace) -> dict:
@@ -906,6 +919,7 @@ def run_verification(args: argparse.Namespace) -> dict:
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=not is_windows(),
         )
         discovery = wait_for_discovery(
             runtime_dir,
