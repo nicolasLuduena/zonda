@@ -20,6 +20,7 @@ pub const LIBRARY_ADD_PATH: str = "/v1/library/add"
 pub const LIBRARY_TEMPLATE_INSPECT_PATH: str = "/v1/library/template/inspect"
 pub const LIBRARY_TEMPLATE_APPLY_PATH: str = "/v1/library/template/apply"
 pub const LIBRARY_TEMPLATE_SAVE_PATH: str = "/v1/library/template/save"
+pub const LIBRARY_TEMPLATE_REPLACE_CLIP_PATH: str = "/v1/library/template/replace-clip"
 
 pub fn library() -> Group {
     Group {
@@ -32,6 +33,7 @@ pub fn library() -> Group {
             LIBRARY_TEMPLATE_INSPECT_PATH,
             LIBRARY_TEMPLATE_APPLY_PATH,
             LIBRARY_TEMPLATE_SAVE_PATH,
+            LIBRARY_TEMPLATE_REPLACE_CLIP_PATH,
         ],
     }
 }
@@ -132,6 +134,8 @@ pub struct LibraryAddPlacement {
     pub track_name_video: Option<str> = .None,
     pub track_name_overlay: Option<str> = .None,
     pub track_name_audio: Option<str> = .None,
+    pub replace_track_id: Option<str> = .None,
+    pub replace_clip_id: Option<str> = .None,
     pub tx_label: Option<str> = .None,
 }
 
@@ -200,6 +204,7 @@ pub fn load_library_index_snapshot(
     policy: zonda.tools.HttpEndpointPolicy,
     stopped: || -> bool,
     base_override: Option<str> = .None,
+    probe_offline: bool = false,
 ) -> Result<LibraryIndexSnapshot, LibraryError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     let base_opt: Option<str> = match base_override {
         .Some(b) => .Some(b.clone()),
@@ -230,7 +235,15 @@ pub fn load_library_index_snapshot(
     let offline = false
     let error: Option<LibraryError> = .None
 
-    if stale {
+    let need_fetch = stale
+    if !need_fetch && probe_offline {
+        // Warm cache on first screen: probe only if cloud-only templates exist so offline never shows dead cards.
+        let preview_merged = final_index.with_shipped(starter.index)
+        let local_tpls = starter.local_template_ids(preview_merged)
+        need_fetch = preview_merged.items.any(|it| it.kind is .Template && zonda.doc.template_features_supported(it.required_features.view_of()) && !local_tpls.contains(it.id))
+    }
+
+    if need_fetch {
         let fetched = fetch_library_index(base_url, policy, stopped)
         match move fetched {
             .Ok(fresh) => {
@@ -268,7 +281,7 @@ pub fn answer_library_reads(
     stopped: || -> bool,
 ) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     match (request.path, request.method) {
-        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy, stopped),
+        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy, stopped, .None, request.query.contains("probe_offline=1")),
         (path, .Post) if path == LIBRARY_THUMBNAIL_PATH => handle_library_thumbnail(request.body.view_of(), facts, policy, stopped),
         (path, .Post) if path == LIBRARY_PREVIEW_PATH => handle_library_preview(request.body.view_of(), facts, policy, stopped),
         (path, .Post) if path == LIBRARY_TEMPLATE_INSPECT_PATH => handle_library_template_inspect(request.body.view_of(), facts, policy, stopped),
@@ -285,8 +298,9 @@ pub fn handle_library_index(
     policy: zonda.tools.HttpEndpointPolicy,
     stopped: || -> bool,
     base_override: Option<str> = .None,
+    probe_offline: bool = false,
 ) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
-    let snap = match load_library_index_snapshot(facts, policy, stopped, base_override) {
+    let snap = match load_library_index_snapshot(facts, policy, stopped, base_override, probe_offline) {
         .Ok(s) => s,
         .Err(err) => return err.to_reply(),
     }
@@ -294,7 +308,8 @@ pub fn handle_library_index(
     if snap.cache_dir is .Some(cache_dir) {
         collect_cached_thumb_paths(cache_dir, snap.index, mut thumbs)
     }
-    let body = encode_library_index_reply(snap.configured, snap.index, snap.offline, snap.error, thumbs)
+    let local_tpls = snap.starter.local_template_ids(snap.index)
+    let body = encode_library_index_reply(snap.configured, snap.index, snap.offline, snap.error, thumbs, local_tpls.view_of(), snap.cache_dir is .Some(_))
     Reply { status: 200, body }
 }
 
@@ -413,7 +428,7 @@ pub fn find_library_item(idx: zonda.doc.LibraryIndex, item_id: str) -> Option<zo
 
 // ---- Strict Request / Response JSON Codecs ----
 
-priv fn decode_library_json_body(body: [u8]) -> Result<str, LibraryError> {
+fn decode_library_json_body(body: [u8]) -> Result<str, LibraryError> {
     if body.len > MAX_BODY {
         return .Err(.Oversized)
     }
@@ -643,6 +658,8 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
     let track_name_video: Option<str> = .None
     let track_name_overlay: Option<str> = .None
     let track_name_audio: Option<str> = .None
+    let replace_track_id: Option<str> = .None
+    let replace_clip_id: Option<str> = .None
     let tx_label: Option<str> = .None
     let seen: Set<str> = Set.new()
     let first = true
@@ -662,6 +679,8 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
             "track_name_video" => track_name_video = zonda.doc.read_opt_str(mut r)?,
             "track_name_overlay" => track_name_overlay = zonda.doc.read_opt_str(mut r)?,
             "track_name_audio" => track_name_audio = zonda.doc.read_opt_str(mut r)?,
+            "replace_track_id" => replace_track_id = zonda.doc.read_opt_str(mut r)?,
+            "replace_clip_id" => replace_clip_id = zonda.doc.read_opt_str(mut r)?,
             "tx_label" => tx_label = zonda.doc.read_opt_str(mut r)?,
             _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
         }
@@ -670,6 +689,11 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
     zonda.doc.validate_identifier(cid, "placement.composition_id")?
     if page_id is .Some(pid) { zonda.doc.validate_identifier(pid, "placement.page_id")? }
     if lane_track_id is .Some(tid) { zonda.doc.validate_identifier(tid, "placement.lane_track_id")? }
+    if (replace_track_id is .Some(_)) != (replace_clip_id is .Some(_)) {
+        fail zonda.doc.DocError.InvalidField { field: "placement", reason: "replace_track_id and replace_clip_id must be provided together" }
+    }
+    if replace_track_id is .Some(rtid) { zonda.doc.validate_identifier(rtid, "placement.replace_track_id")? }
+    if replace_clip_id is .Some(rcid) { zonda.doc.validate_identifier(rcid, "placement.replace_clip_id")? }
     LibraryAddPlacement {
         composition_id: move cid,
         page_id,
@@ -683,6 +707,8 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
         track_name_video,
         track_name_overlay,
         track_name_audio,
+        replace_track_id,
+        replace_clip_id,
         tx_label,
     }
 }
@@ -702,10 +728,13 @@ priv fn encode_library_index_reply(
     offline: bool,
     error: Option<LibraryError>,
     cached_thumbs: Map<str, str>,
+    local_template_ids: [str] = [],
+    remote_configured: bool = true,
 ) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("configured", configured)
+    w.field_bool("remote_configured", remote_configured)
     w.field_u64("schema_version", idx.schema_version.to_u64())
     w.field_bool("offline", offline)
     if error is .Some(e) {
@@ -731,6 +760,12 @@ priv fn encode_library_index_reply(
         }
     }
     w.end_object()
+    w.key("local_template_ids")
+    w.begin_array()
+    for tid in local_template_ids {
+        w.str(tid)
+    }
+    w.end_array()
     w.end_object()
     w.finish()
 }
@@ -756,6 +791,10 @@ fn Front.dispatch_library(mut f: Front, i: u64, move request: Request) needs { s
     if request.path == LIBRARY_TEMPLATE_APPLY_PATH { f.apply_library_template(i, move request); return }
     if request.path == LIBRARY_TEMPLATE_INSPECT_PATH { f.inspect_library_template(i, move request); return }
     if request.path == LIBRARY_TEMPLATE_SAVE_PATH { f.save_library_template(i, move request); return }
+    if request.path == LIBRARY_TEMPLATE_REPLACE_CLIP_PATH {
+        if request.method is .Post { f.edit(i, move request) } else { f.answer(i, Reply.error(405, "method not allowed")) }
+        return
+    }
     if request.path == LIBRARY_PREVIEW_PATH { f.preview_library(i, move request); return }
     f.service_reads.push(Job.Answer { who: f.name(i), group: "library", request: move request, facts: f.facts() })
 }

@@ -2,10 +2,20 @@
 /// seen during a drag asks `seat_of`, as `placing` does, so it lies where the file will.
 namespace zonda_ui.panels.media
 
+/// Target template media place when dropping a photo or video onto a template clip on the timeline.
+@derive(Eq, Show)
+pub struct ReplaceSlotTarget {
+    pub track_id: str
+    pub clip_id: str
+    pub slot_start: zonda.time.Ticks
+    pub slot_duration: zonda.time.Ticks
+}
+
 /// Where a file goes. Without a place of its own a picture goes in the middle, and in a reel all goes to the playhead.
 /// `lane` is for a photo that is let go on a video lane: it goes on that track, at `time`.
+/// `replace` is for dropping a photo or video onto a template media place clip to swap it in one undoable step.
 @derive(Eq, Show)
-pub struct Spot { at: Option<(f32, f32)> = .None, time: Option<zonda.time.Ticks> = .None, lane: Option<VideoLane> = .None }
+pub struct Spot { at: Option<(f32, f32)> = .None, time: Option<zonda.time.Ticks> = .None, lane: Option<VideoLane> = .None, replace: Option<ReplaceSlotTarget> = .None }
 
 @derive(Eq, Show)
 pub enum VideoLane {
@@ -106,9 +116,32 @@ pub fn reason_against(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: K
 
 priv fn open_page(desk: zonda_ui.Desk, pages: [zonda.doc.Page]) -> u64 { pages.find_index(|p| desk.page_id == .Some(p.id.clone())) ?? 0 }
 
-/// One undoable step that adds `media` to the output that is open, or gives the picked text this font.
+/// One undoable step that adds `media` to the output that is open, replaces a dropped template
+/// place clip, or gives the picked text this font.
 pub fn placing(desk: zonda_ui.Desk, media: zonda.doc.SmartMedia, known: Known, spot: Spot) -> zonda.proto.Transaction fails { CantPlace } {
     if reason_against(desk, media, known) is .Some(why) { fail why }
+    if spot.replace is .Some(target) && media.kind is .Image | .Video {
+        let .Some(m) = desk.mirror else { fail .NoOutput }
+        let .Some(comp_id) = desk.active_composition_id() else { fail .NoOutput }
+        let name = plain_name(media)
+        let plan = try {
+            zonda.proto.plan_replace_template_slot_clip(
+                m.project,
+                zonda.proto.TemplateReplaceClipInput {
+                    composition_id: comp_id,
+                    track_id: target.track_id.clone(),
+                    clip_id: target.clip_id.clone(),
+                    picked: zonda.proto.TemplatePickedMedia {
+                        media: media.clone(),
+                        display_name: name.clone(),
+                        already_in_project: true,
+                    },
+                    tx_label: desk.say_about("timeline-clip-replace-tx", "name", name),
+                },
+            )?
+        } catch { err => fail CantPlace.Refused { reason: err.message() } }
+        return plan.transaction
+    }
     let commands = additions(desk, media, known, spot)?
     try { zonda.proto.Transaction.new(desk.say_about("media-tx-add", "name", plain_name(media)), move commands)? } catch { err => fail CantPlace.Refused { reason: err.message() } }
 }
@@ -221,4 +254,114 @@ pub fn landing(clips: [zonda.doc.Clip], at: zonda.time.Ticks, near: i64) -> zond
 fn video_track(timeline: zonda.doc.Timeline, id: str) -> Option<zonda.doc.Track> {
     for t in timeline.tracks { if t.id == id && t.kind is .Video { return .Some(t.clone()) } }
     .None
+}
+
+/// Visual classification of a dragged file for drop-target resolution.
+@derive(Copy, Eq, Show)
+enum SpotMediaKind {
+    Image
+    Video
+    Other
+}
+
+/// Where letting go of a file at this point of the window puts it: on the canvas, on a template
+/// media place clip to swap it, or at a moment of the reel. A photo over a video lane goes on
+/// that track, before or behind the clip that is there (unless dropped directly on a template place).
+fn spot_at(desk: zonda_ui.Desk, id: str, x: f32, y: f32) -> Option<Spot> {
+    let kind: SpotMediaKind = if desk.mirror is .Some(m) && m.project.media.get_view(id) is .Some(media) {
+        match media.kind { .Image => .Image, .Video => .Video, _ => .Other }
+    } else { .Other }
+    spot_at_kind(desk, kind, x, y)
+}
+
+fn spot_at_kind(desk: zonda_ui.Desk, kind: SpotMediaKind, x: f32, y: f32) -> Option<Spot> {
+    let is_image = kind == .Image
+    let is_visual = kind is .Image | .Video
+    if desk.over_canvas != .Some(.Mask) && desk.places.canvas is .Some(r) && r.contains(x, y) && desk.places.lies is .Some(lies) {
+        let .Some(at) = lies.slot_local_to_canvas([x - r.x, y - r.y]) else { return .None }
+        if at[0] < 0.0 || at[1] < 0.0 || at[0] > lies.canvas_width.to_f32() || at[1] > lies.canvas_height.to_f32() { return .None }
+        return .Some(Spot { at: .Some((at[0].round(), at[1].round())) })
+    }
+    if desk.places.timeline is .Some(pane) && pane.contains(x, y) && desk.places.ruler is .Some(ruler) && ruler.w > 0.0 && desk.places.part is .Some(part) {
+        let .Some(m) = desk.mirror else { return .None }
+        let .Some(comp_id) = desk.active_composition_id() else { return .None }
+        let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+        let .Timed { timeline } = comp.body else { return .None }
+        let raw = part.moment(std.f32.clamp((x - ruler.x) / ruler.w, 0.0, 1.0))
+        let on_frame = timeline.frame_rate.frame_to_ticks(timeline.frame_rate.ticks_to_frame_floor(raw) ?? 0) ?? raw
+        if is_visual && video_lane(desk, comp_id, x, y) is .Some((_, seen)) {
+            if seen is .Track(track_id) && video_track(timeline, track_id) is .Some(track) {
+                if template_slot_target_at(m.project, comp_id, track, raw) is .Some(target) {
+                    return .Some(Spot {
+                        time: .Some(target.slot_start),
+                        lane: .Some(.Track(track.id.clone())),
+                        replace: .Some(target),
+                    })
+                }
+            }
+            if is_image {
+                let track: Option<zonda.doc.Track> = if seen is .Track(track_id) { video_track(timeline, track_id) } else { .None }
+                let clips: Vec<zonda.doc.Clip> = if track is .Some(t) { t.clips.clone() } else { [] }
+                let on: VideoLane = if track is .Some(t) { .Track(t.id.clone()) } else { .Empty }
+                let near = (part.span.to_f64() / ruler.w.to_f64() * zonda_ui.panels.timeline.CLIP_SNAP_PT.to_f64()).to_i64()
+                return .Some(Spot { time: .Some(landing(clips, on_frame, near)), lane: .Some(on) })
+            }
+        }
+        return .Some(Spot { time: .Some(on_frame) })
+    }
+    .None
+}
+
+/// If `at` lands inside a template media place clip on `track`, returns the target clip and its
+/// full contiguous slot span so dropping swaps just that place cleanly.
+priv fn template_slot_target_at(
+    project: zonda.doc.Project,
+    comp_id: str,
+    track: zonda.doc.Track,
+    at: zonda.time.Ticks,
+) -> Option<ReplaceSlotTarget> {
+    let .Ok(.Some(slots_ext)) = (try zonda.doc.read_template_slots_ext(project)) else { return .None }
+    let hit_clip: Option<zonda.doc.Clip> = .None
+    for c in track.clips {
+        let start = c.timeline_in.value
+        let end = start.saturating_add(c.duration.value)
+        if at.value >= start && at.value < end {
+            hit_clip = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(hit) = hit_clip else { return .None }
+    let .Some(slot) = slots_ext.media_slot_for_clip(comp_id, track.id, hit.id) else { return .None }
+    let live: Vec<zonda.doc.Clip> = [c.clone() for c in track.clips if slot.clip_ids.contains(c.id)]
+    live.sort_by(|a, b| a.timeline_in.value.cmp(b.timeline_in.value))
+    let contiguous = for i in 1u64..live.len() {
+        let prev_end = live[i - 1u64].timeline_in.value.saturating_add(live[i - 1u64].duration.value)
+        if live[i].timeline_in.value != prev_end { break false }
+    } else { true }
+    let (slot_start, slot_dur) = if contiguous && !live.is_empty() {
+        let first = live[0].timeline_in
+        let last = live[live.len() - 1u64]
+        let end_v = last.timeline_in.value.saturating_add(last.duration.value)
+        (first, zonda.time.Ticks.new(std.num.max(end_v - first.value, 1i64)))
+    } else {
+        (hit.timeline_in, hit.duration)
+    }
+    .Some(ReplaceSlotTarget {
+        track_id: track.id.clone(),
+        clip_id: hit.id.clone(),
+        slot_start,
+        slot_duration: slot_dur,
+    })
+}
+
+/// The video lane at this point of the window, and where it is.
+fn video_lane(desk: zonda_ui.Desk, comp_id: str, x: f32, y: f32) -> Option<(ui.Rect, VideoLane)> {
+    let .Some(room) = desk.places.lanes else { return .None }
+    let .Some(first) = desk.places.first_lane else { return .None }
+    if !room.contains(x, y) { return .None }
+    let .Some(m) = desk.shown() else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
+    let .Timed { timeline } = comp.body else { return .None }
+    let .Some((at, track)) = zonda_ui.panels.timeline.video_lane_at(timeline, first, y) else { return .None }
+    if track is .Some(id) { .Some((at, .Track(id.clone()))) } else { .Some((at, .Empty)) }
 }
