@@ -114,12 +114,12 @@ static uint64_t monotonic_now_ns(void) {
     return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;
 #else
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 #endif
 }
+
+uint64_t zonda_https_now_ns(void) { return monotonic_now_ns(); }
 
 static CURLcode g_curl_init_rc = CURLE_OK;
 static unsigned int g_curl_version_num = 0;
@@ -575,10 +575,12 @@ typedef struct {
     bool ssrf_socket_mismatch;
     bool dns_attempted;
     bool socket_opened_pinned;
+    bool response_started;
     bool allow_ipv6_literal_parse;
     bool ipv6_literal_parsed;
     bool oom;
 
+    long ssl_options;
     long http_status;
     char curl_err[CURL_ERROR_SIZE];
 } HttpsReqCtx;
@@ -688,23 +690,10 @@ static curl_socket_t zonda_pinned_opensocket(
     return sock;
 }
 
-static int zonda_xferinfo_cb(
-    void *clientp,
-    curl_off_t dltotal,
-    curl_off_t dlnow,
-    curl_off_t ultotal,
-    curl_off_t ulnow
-) {
-    (void)dltotal;
-    (void)dlnow;
-    (void)ultotal;
-    (void)ulnow;
+static int zonda_xferinfo_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
     HttpsReqCtx *ctx = (HttpsReqCtx *)clientp;
-    if (!ctx) return 1;
-    if (ctx_check_abort(ctx)) {
-        return 1;
-    }
-    return 0;
+    return (!ctx || ctx_check_abort(ctx)) ? 1 : 0;
 }
 
 static size_t zonda_read_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -727,6 +716,7 @@ static size_t zonda_write_cb(char *ptr, size_t size, size_t nmemb, void *userdat
     if (!ctx) return 0;
     if (ctx_check_abort(ctx)) return 0;
     if (size == 0 || nmemb == 0) return 0;
+    ctx->response_started = true;
     if (nmemb > SIZE_MAX / size) {
         ctx->body_overflow = true;
         return 0;
@@ -767,6 +757,7 @@ static size_t zonda_header_cb(char *buffer, size_t size, size_t nitems, void *us
     if (!ctx) return 0;
     if (ctx_check_abort(ctx)) return 0;
     if (size == 0 || nitems == 0) return 0;
+    ctx->response_started = true;
     if (nitems > SIZE_MAX / size) {
         ctx->header_overflow = true;
         return 0;
@@ -850,18 +841,10 @@ static size_t zonda_header_cb(char *buffer, size_t size, size_t nitems, void *us
 
 static void destroy_ctx(HttpsReqCtx *ctx) {
     if (!ctx) return;
-    if (ctx->multi && ctx->easy) {
-        curl_multi_remove_handle(ctx->multi, ctx->easy);
-    }
-    if (ctx->easy) {
-        curl_easy_cleanup(ctx->easy);
-    }
-    if (ctx->multi) {
-        curl_multi_cleanup(ctx->multi);
-    }
-    if (ctx->resolve_list) {
-        curl_slist_free_all(ctx->resolve_list);
-    }
+    if (ctx->multi && ctx->easy) curl_multi_remove_handle(ctx->multi, ctx->easy);
+    if (ctx->easy) curl_easy_cleanup(ctx->easy);
+    if (ctx->multi) curl_multi_cleanup(ctx->multi);
+    if (ctx->resolve_list) curl_slist_free_all(ctx->resolve_list);
     if (ctx->header_list) {
         for (struct curl_slist *n = ctx->header_list; n != NULL; n = n->next) {
             if (n->data) https_secure_zero(n->data, strlen(n->data));
@@ -869,15 +852,22 @@ static void destroy_ctx(HttpsReqCtx *ctx) {
         curl_slist_free_all(ctx->header_list);
     }
     if (ctx->req_body) {
-        if (ctx->req_body_len > 0) {
-            https_secure_zero(ctx->req_body, ctx->req_body_len);
-        }
+        if (ctx->req_body_len > 0) https_secure_zero(ctx->req_body, ctx->req_body_len);
         free(ctx->req_body);
     }
     free(ctx->resp_body);
     clear_captured_headers(ctx);
     free(ctx->headers);
     free(ctx);
+}
+
+static long tls_ssl_options_for_platform(bool is_https, size_t ca_pem_len, bool is_windows) {
+    if (!is_https || ca_pem_len > 0 || !is_windows) return 0L;
+#ifdef CURLSSLOPT_NATIVE_CA
+    return (long)CURLSSLOPT_NATIVE_CA;
+#else
+    return 0L;
+#endif
 }
 
 static bool is_tls_curl_code(CURLcode code) {
@@ -942,7 +932,7 @@ static int32_t classify_curl_result(HttpsReqCtx *ctx, CURLcode code, uint8_t *er
         set_err(err_ptr, err_cap, msg);
         return HTTPS_ERR_TLS;
     }
-    if (code == CURLE_COULDNT_CONNECT || code == CURLE_COULDNT_RESOLVE_HOST) {
+    if (code == CURLE_COULDNT_CONNECT && !ctx->response_started) {
         char msg[512];
         snprintf(msg, sizeof(msg), "%s connect failed: %s", ctx->is_https ? "HTTPS" : "HTTP", detail);
         set_err(err_ptr, err_cap, msg);
@@ -1194,13 +1184,25 @@ int32_t zonda_https_req_start(
         SETOPT(CURLOPT_SSL_ENABLE_ALPN, 0L);
         if (ca_pem_len > 0 && ca_pem_ptr) {
             // Isolate trust strictly to the caller-provided PEM CA bundle (no system CA fallback).
+            ctx->ssl_options = 0L;
+            SETOPT(CURLOPT_SSL_OPTIONS, 0L);
             SETOPT(CURLOPT_CAINFO, NULL);
             SETOPT(CURLOPT_CAPATH, NULL);
-            struct curl_blob blob;
-            blob.data = (void *)ca_pem_ptr;
-            blob.len = ca_pem_len;
-            blob.flags = CURL_BLOB_COPY;
+            struct curl_blob blob = { .data = (void *)ca_pem_ptr, .len = ca_pem_len, .flags = CURL_BLOB_COPY };
             SETOPT(CURLOPT_CAINFO_BLOB, &blob);
+        } else {
+            // On Windows, `curl-8.24.0_4-win64-mingw`'s `libcurl-x64.dll` (LibreSSL + Win32 CryptoAPI)
+            // ships without `curl-ca-bundle.crt`; enable `CURLSSLOPT_NATIVE_CA` for Windows root stores.
+#if defined(_WIN32)
+            ctx->ssl_options = tls_ssl_options_for_platform(true, 0, true);
+#else
+            ctx->ssl_options = tls_ssl_options_for_platform(true, 0, false);
+#endif
+            if (ctx->ssl_options != 0L) {
+                SETOPT(CURLOPT_CAINFO, NULL);
+                SETOPT(CURLOPT_CAPATH, NULL);
+                SETOPT(CURLOPT_SSL_OPTIONS, ctx->ssl_options);
+            }
         }
     }
 
@@ -1369,31 +1371,24 @@ int32_t zonda_https_req_poll(
 
 uint16_t zonda_https_req_status(uint64_t handle) {
     if (handle == 0) return 0;
-    HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)handle;
-    if (ctx->http_status < 0 || ctx->http_status > 65535) return 0;
-    return (uint16_t)ctx->http_status;
+    long st = ((HttpsReqCtx *)(uintptr_t)handle)->http_status;
+    return (st < 0 || st > 65535) ? 0 : (uint16_t)st;
 }
 
 uint64_t zonda_https_req_body_len(uint64_t handle) {
-    if (handle == 0) return 0;
-    HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)handle;
-    return (uint64_t)ctx->resp_body_len;
+    return handle == 0 ? 0 : (uint64_t)((HttpsReqCtx *)(uintptr_t)handle)->resp_body_len;
 }
 
 uint64_t zonda_https_req_copy_body(uint64_t handle, uint8_t *dst_ptr, size_t dst_cap) {
     if (handle == 0 || !dst_ptr || dst_cap == 0) return 0;
     HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)handle;
     size_t n = ctx->resp_body_len < dst_cap ? ctx->resp_body_len : dst_cap;
-    if (n > 0) {
-        memcpy(dst_ptr, ctx->resp_body, n);
-    }
+    if (n > 0) memcpy(dst_ptr, ctx->resp_body, n);
     return (uint64_t)n;
 }
 
 uint64_t zonda_https_req_header_count(uint64_t handle) {
-    if (handle == 0) return 0;
-    HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)handle;
-    return (uint64_t)ctx->header_count;
+    return handle == 0 ? 0 : (uint64_t)((HttpsReqCtx *)(uintptr_t)handle)->header_count;
 }
 
 int32_t zonda_https_req_copy_header(
