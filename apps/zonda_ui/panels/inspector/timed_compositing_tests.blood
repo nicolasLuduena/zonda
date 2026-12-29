@@ -1,0 +1,125 @@
+/// Inspector controls for blend mode, track matte, and z-order on `TimedShapeLayer` and `TimedTextLayer` (#234).
+namespace zonda_ui.panels.inspector
+
+priv fn timed_comp_stage(pick_shape: bool, locked: bool = false, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let s = make_stage(locale, false, true)?
+    let .Some(m) = s.app.desk.mirror else { return s }
+    let next = m.clone()
+    next.revision += 1
+    let dur = zonda.time.Ticks.from_seconds(4)?
+    next.project.compositions.insert(FILM.clone(), zonda.doc.Composition {
+        id: FILM.clone(), name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+            width: 640, height: 360, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: dur
+            tracks: [
+                zonda.doc.Track { id: "track-bg", name: "Background", kind: .Video, visible: true, clips: [] },
+                zonda.doc.Track { id: "track-fg", name: "Foreground", kind: .Video, visible: true, clips: [] },
+            ]
+        } }
+    })
+    next.project.timed_shapes.insert(FILM.clone(), [zonda.doc.TimedShapeLayer {
+        id: "flare", name: "Sun Flare", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_seconds(2)?, visible: true, locked, opacity: 1.0
+        transform: zonda.doc.Transform2D { x: 320.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+        shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 120.0, height: 80.0, corner_radius: 0.0 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(255, 160, 80, 255)), stroke: .None }
+    }])
+    next.project.timed_texts.insert(FILM.clone(), [zonda.doc.TimedTextLayer {
+        id: PICKED.clone(), name: "Title", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_seconds(2)?, visible: true, locked, opacity: 1.0
+        transform: zonda.doc.Transform2D { x: 320.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+        text: "Behind Mountains", language: "en", style: make_text_style(40.0, .Some(300.0))
+    }])
+    next.project_json = next.project.to_json_pretty()?
+    s.app.desk.mirror = .Some(move next)
+    s.app.desk.layout.selection.selected_layer_id = .None
+    s.app.panels.timeline.selected_clip = .Some(zonda_ui.panels.timeline.SelectedTimelineClip {
+        track_id: if pick_shape { zonda_ui.panels.timeline.SHAPE_TRACK_ID } else { zonda_ui.panels.timeline.TEXT_TRACK_ID },
+        clip_id: if pick_shape { "flare" } else { PICKED.clone() },
+        is_audio: false,
+    })
+    let tall: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move s.app, zonda_ui.WINDOW_W, 2000.0)
+    tall.app.settle()
+    tall.app.errands.clear()
+    tall.scene.invalidate()
+    tall.pass(0.1)
+    tall
+}
+
+test "inspector edits blend_mode, track_matte, and z_order on a TimedShapeLayer" {
+    let s = timed_comp_stage(true)?
+    assert s.tree().warnings == []
+    assert has(mut s, "edit-blend") && has(mut s, "edit-z-order") && has(mut s, "edit-looks")
+    press(mut s, "edit-blend")?
+    press(mut s, "edit-blend-add")?
+    assert take_single_edit_tx(mut s)?.commands == [.UpdateTimedShape { composition_id: FILM.clone(), shape_id: "flare", blend_mode: .Some(.Add) }]
+
+    press(mut s, "edit-z-order")?
+    assert has(mut s, "edit-z-order-choices")
+    press(mut s, "edit-z-order-slot-1")?
+    assert !has(mut s, "edit-z-order-choices")
+    assert take_single_edit_tx(mut s)?.commands == [.UpdateTimedShape { composition_id: FILM.clone(), shape_id: "flare", z_order: .Some(.Set { z_order: 1 }) }]
+
+    press(mut s, "edit-looks")?
+    assert !has(mut s, "edit-lut-group") && !has(mut s, "edit-matte-heading") && has(mut s, "edit-matte-group")
+    press(mut s, "edit-matte-source")?
+    press(mut s, "edit-matte-source-id-track-fg")?
+    assert take_single_edit_tx(mut s)?.commands == [.UpdateTimedShape {
+        composition_id: FILM.clone(), shape_id: "flare"
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .Alpha, source_id: "track-fg" } })
+    }]
+}
+
+test "inspector edits blend_mode, track_matte, and z_order on a TimedTextLayer and respects locked state" {
+    let s = timed_comp_stage(false)?
+    assert s.tree().warnings == []
+    press(mut s, "edit-blend")?
+    press(mut s, "edit-blend-screen")?
+    assert take_single_edit_tx(mut s)?.commands == [.UpdateTimedText { composition_id: FILM.clone(), text_id: PICKED.clone(), blend_mode: .Some(.Screen) }]
+
+    press(mut s, "edit-z-order")?
+    press(mut s, "edit-z-order-slot-1")?
+    assert take_single_edit_tx(mut s)?.commands == [.UpdateTimedText { composition_id: FILM.clone(), text_id: PICKED.clone(), z_order: .Some(.Set { z_order: 1 }) }]
+
+    press(mut s, "edit-looks")?
+    assert !has(mut s, "edit-lut-group") && has(mut s, "edit-matte-group")
+    press(mut s, "edit-matte-source")?
+    press(mut s, "edit-matte-source-id-track-fg")?
+    assert take_single_edit_tx(mut s)?.commands == [.UpdateTimedText {
+        composition_id: FILM.clone(), text_id: PICKED.clone()
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .Alpha, source_id: "track-fg" } })
+    }]
+
+    // Locked timed shape / text cannot edit blend mode or z-order.
+    let locked = timed_comp_stage(true, true, "es")?
+    assert locked.tree().warnings == []
+    press(mut locked, "edit-blend")?
+    assert !has(mut locked, "edit-blends") && locked.app.errands.is_empty()
+
+    // Empty-matte copy on TimedTextLayer with no other tracks/shapes uses timed copy ("Add another track..."), not static-page copy.
+    let solo = make_stage("en", false, true)?
+    if solo.app.desk.mirror is .Some(m) {
+        let next = m.clone()
+        next.revision += 1
+        let dur = zonda.time.Ticks.from_seconds(4)?
+        next.project.compositions.insert(FILM.clone(), zonda.doc.Composition {
+            id: FILM.clone(), name: "Film", body: .Timed { timeline: zonda.doc.Timeline {
+                width: 640, height: 360, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: dur, tracks: []
+            } }
+        })
+        next.project.timed_texts.insert(FILM.clone(), [zonda.doc.TimedTextLayer {
+            id: PICKED.clone(), name: "Solo Title", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.from_seconds(2)?, visible: true, opacity: 1.0
+            transform: zonda.doc.Transform2D { x: 320.0, y: 180.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+            text: "Solo", language: "en", style: make_text_style(40.0, .Some(300.0))
+        }])
+        next.project_json = next.project.to_json_pretty()?
+        solo.app.desk.mirror = .Some(move next)
+    }
+    solo.app.desk.layout.selection.selected_layer_id = .None
+    solo.app.panels.timeline.selected_clip = .Some(zonda_ui.panels.timeline.SelectedTimelineClip {
+        track_id: zonda_ui.panels.timeline.TEXT_TRACK_ID, clip_id: PICKED.clone(), is_audio: false
+    })
+    let solo_tall: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move solo.app, zonda_ui.WINDOW_W, 2000.0)
+    solo_tall.app.settle()
+    solo_tall.scene.invalidate()
+    solo_tall.pass(0.1)
+    press(mut solo_tall, "edit-looks")?
+    let no_src = solo_tall.tree().find("edit-matte-no-source")
+    assert no_src is .Some(el) && el.text == .Some(solo_tall.app.desk.say("edit-matte-no-track"))
+}

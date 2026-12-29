@@ -1,0 +1,193 @@
+/// `/v1/tools/bloodshot/{status,check,install}` daemon routes (#502).
+/// All routes pass through pre-routing `Gate.check` (loopback Host, no Origin, 0600 bearer token).
+/// Install/update mutations run on a dedicated serialized worker and trigger `PluginsChanged`.
+namespace zondad
+
+pub const BLOODSHOT_STATUS_PATH: str = "/v1/tools/bloodshot/status"
+pub const BLOODSHOT_CHECK_PATH: str = "/v1/tools/bloodshot/check"
+pub const BLOODSHOT_INSTALL_PATH: str = "/v1/tools/bloodshot/install"
+
+priv const MAX_BLOODSHOT_REQ_BYTES: u64 = 8_192
+
+pub fn bloodshot() -> Group {
+    Group {
+        name: "bloodshot",
+        paths: [BLOODSHOT_STATUS_PATH, BLOODSHOT_CHECK_PATH, BLOODSHOT_INSTALL_PATH],
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+struct BloodshotCheckRequest {
+    config_dir: Option<str> = .None
+    project_dir: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+struct BloodshotInstallRequest {
+    config_dir: Option<str> = .None
+    project_dir: Option<str> = .None
+    repair: bool = false
+}
+
+/// Answer + whether managed tools changed on disk (invalidates plugin cache & emits `PluginsChanged`).
+pub struct BloodshotRouteAnswer {
+    pub reply: Reply
+    pub changed_tools: bool = false
+}
+
+priv fn decode_bloodshot_check_request(body: [u8]) -> BloodshotCheckRequest fails { BloodshotError } {
+    if body.len == 0u64 { return BloodshotCheckRequest {} }
+    check_json_bounds(body, MAX_BLOODSHOT_REQ_BYTES, 8u64)?
+    let text = try { std.text.from_utf8_slice(body)? } catch {
+        _ => fail .InvalidRequest { detail: "invalid UTF-8 in Bloodshot request body" }
+    }
+    if zonda.doc.is_blank(text) { return BloodshotCheckRequest {} }
+    try { std.json.decode<BloodshotCheckRequest>(text)? } catch {
+        _ => fail .InvalidRequest { detail: "invalid or unknown field in Bloodshot check request" }
+    }
+}
+
+priv fn decode_bloodshot_install_request(body: [u8]) -> BloodshotInstallRequest fails { BloodshotError } {
+    if body.len == 0u64 { return BloodshotInstallRequest {} }
+    check_json_bounds(body, MAX_BLOODSHOT_REQ_BYTES, 8u64)?
+    let text = try { std.text.from_utf8_slice(body)? } catch {
+        _ => fail .InvalidRequest { detail: "invalid UTF-8 in Bloodshot request body" }
+    }
+    if zonda.doc.is_blank(text) { return BloodshotInstallRequest {} }
+    try { std.json.decode<BloodshotInstallRequest>(text)? } catch {
+        _ => fail .InvalidRequest { detail: "invalid or unknown field in Bloodshot install request" }
+    }
+}
+
+priv fn parse_bloodshot_query(query: str) -> (Option<str>, Option<str>) fails { BloodshotError } {
+    if query == "" { return (.None, .None) }
+    let fields = try { query_fields(query, ["config_dir", "project_dir"])? } catch {
+        Failure { message } => fail .InvalidRequest { detail: message }
+    }
+    (fields.get_cloned("config_dir"), fields.get_cloned("project_dir"))
+}
+
+priv fn resolve_bloodshot_route_dirs(
+    facts: Facts,
+    asked_config: Option<str>,
+    asked_project: Option<str>,
+) -> (str, Option<str>) needs { std.sys.Fs } fails { BloodshotError } {
+    let config_dir = try {
+        zonda.secrets.resolve_secrets_config_dir(facts.default_config_dir, asked_config)?
+    } catch {
+        e => fail .InvalidRequest { detail: e.message() }
+    }
+    let project_dir: Option<str> = match asked_project {
+        .Some(raw) if !zonda.doc.is_blank(raw) => {
+            let norm = try { normalize_optional_project_dir(.Some(raw.clone()))? } catch {
+                e => fail .InvalidRequest { detail: tool_error(e) }
+            }
+            norm
+        }
+        _ => .None,
+    }
+    (config_dir, project_dir)
+}
+
+/// Answers read-only `GET /v1/tools/bloodshot/status` and `POST /v1/tools/bloodshot/check`.
+pub fn answer_bloodshot_read(
+    request: Request,
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
+    match (request.path, request.method) {
+        ("/v1/tools/bloodshot/status", .Get) => {
+            let res: Result<BloodshotStatus, BloodshotError> = try {
+                let (asked_cfg, asked_proj) = parse_bloodshot_query(request.query)?
+                let (cfg_dir, proj_dir) = resolve_bloodshot_route_dirs(facts, asked_cfg, asked_proj)?
+                bloodshot_local_status(cfg_dir, proj_dir, current_bloodshot_platform(), policy)
+            }
+            match move res {
+                .Ok(status) => Reply { status: 200u16, body: std.json.encode(status) },
+                .Err(e) => Reply.error(e.http_status(), e.message()),
+            }
+        }
+        ("/v1/tools/bloodshot/check", .Post) => {
+            let res: Result<BloodshotStatus, BloodshotError> = try {
+                let req = decode_bloodshot_check_request(request.body.view_of())?
+                let (cfg_dir, proj_dir) = resolve_bloodshot_route_dirs(facts, req.config_dir, req.project_dir)?
+                let cfg = bloodshot_install_config_from_env()?
+                check_bloodshot_updates(cfg_dir, proj_dir, cfg, policy, stopped)
+            }
+            match move res {
+                .Ok(status) => Reply { status: 200u16, body: std.json.encode(status) },
+                .Err(e) => Reply.error(e.http_status(), e.message()),
+            }
+        }
+        _ => Reply.error(405u16, "method not allowed"),
+    }
+}
+
+/// Structured response for `POST /v1/tools/bloodshot/install` (mirrors `ConnectServiceResponse`).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BloodshotInstallResponse {
+    pub ok: bool
+    pub reason: Option<str> = .None
+    pub status: BloodshotStatus
+}
+
+/// Answers serialized `POST /v1/tools/bloodshot/install`.
+pub fn answer_bloodshot_install(
+    request: Request,
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+) -> BloodshotRouteAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
+    if request.path != BLOODSHOT_INSTALL_PATH || !(request.method is .Post) {
+        return BloodshotRouteAnswer { reply: Reply.error(405u16, "method not allowed") }
+    }
+    let parsed: Result<(str, Option<str>, bool, BloodshotInstallConfig), BloodshotError> = try {
+        let req = decode_bloodshot_install_request(request.body.view_of())?
+        let (cfg_dir, proj_dir) = resolve_bloodshot_route_dirs(facts, req.config_dir, req.project_dir)?
+        let cfg = bloodshot_install_config_from_env()?
+        (cfg_dir, proj_dir, req.repair, cfg)
+    }
+    let (cfg_dir, proj_dir, repair, cfg) = match move parsed {
+        .Ok(v) => v,
+        .Err(e) => return BloodshotRouteAnswer { reply: Reply.error(e.http_status(), e.message()), changed_tools: false },
+    }
+    answer_bloodshot_install_with_config(cfg_dir, proj_dir, repair, cfg, policy, stopped)
+}
+
+/// Testable helper executing `POST /v1/tools/bloodshot/install` against an explicit `BloodshotInstallConfig`.
+pub fn answer_bloodshot_install_with_config(
+    cfg_dir: str,
+    proj_dir: Option<str>,
+    repair: bool,
+    config: BloodshotInstallConfig,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+) -> BloodshotRouteAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
+    match (try install_or_update_bloodshot(cfg_dir, proj_dir, config, policy, repair, stopped)) {
+        .Ok(status) => BloodshotRouteAnswer {
+            reply: Reply {
+                status: 200u16,
+                body: std.json.encode(BloodshotInstallResponse { ok: true, reason: .None, status }),
+            },
+            changed_tools: true,
+        },
+        .Err(e) => {
+            let current = bloodshot_local_status(cfg_dir, proj_dir, config.platform, policy)
+            BloodshotRouteAnswer {
+                reply: Reply {
+                    status: 200u16,
+                    body: std.json.encode(BloodshotInstallResponse {
+                        ok: false,
+                        reason: .Some(e.code()),
+                        status: current,
+                    }),
+                },
+                changed_tools: false,
+            }
+        }
+    }
+}

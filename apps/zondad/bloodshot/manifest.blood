@@ -1,0 +1,389 @@
+/// Release manifest validation, platform targeting, semver comparison, and cryptographic
+/// authenticity checks for Zonda-managed Bloodshot CLI installs and updates (#502).
+namespace zondad
+
+/// Production release host for Anomaly's official Bloodshot CLI releases.
+pub const BLOODSHOT_RELEASE_HOST: str = "anoma.ly"
+pub const BLOODSHOT_MANIFEST_PATH: str = "/release/bloodshot/cli/stable.json"
+pub const BLOODSHOT_CHANNEL: str = "stable"
+
+/// Upper bounds enforced before decoding or downloading untrusted release metadata or archives.
+pub const BLOODSHOT_MAX_MANIFEST_BYTES: u64 = 1_048_576
+pub const BLOODSHOT_MAX_MANIFEST_DEPTH: u64 = 16
+pub const BLOODSHOT_MAX_REVOKED_VERSIONS: u64 = 1_024
+pub const BLOODSHOT_MAX_ARCHIVE_BYTES: u64 = 536_870_912
+pub const BLOODSHOT_SIG_BYTES: u64 = 64
+
+/// Anomaly's pinned Bloodshot Ed25519 Linux release public key (SPKI DER, base64).
+pub const BLOODSHOT_LINUX_SPKI_B64: str = "MCowBQYDK2VwAyEADoTMBoPWXhP5a4iUct2A9AMmT5CtHwMiD+sE/iui2Wg="
+
+/// Domain-separated message prefix signed by Anomaly's Linux Ed25519 release key.
+pub const BLOODSHOT_LINUX_SIG_PREFIX: str = "anomaly.bloodshot.linux-artifact.v1\n"
+
+/// Designated code-signing requirement enforced on macOS arm64 Bloodshot binaries.
+pub const BLOODSHOT_MACOS_CODESIGN_REQ: str = "anchor apple generic and identifier \"ly.anoma.bloodshot\" and certificate leaf[subject.OU] = \"5NZ4Q7NXJ4\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+
+/// Fixed 12-byte RFC 8410 Ed25519 SubjectPublicKeyInfo DER header.
+priv const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30u8, 0x2au8, 0x30u8, 0x05u8, 0x06u8, 0x03u8,
+    0x2bu8, 0x65u8, 0x70u8, 0x03u8, 0x21u8, 0x00u8,
+]
+
+/// Host platform classification for managed Bloodshot downloads.
+@derive(Eq, Show)
+pub enum BloodshotPlatform {
+    LinuxX64
+    MacOsArm64
+    WindowsX64
+    Unsupported { os: str, arch: str }
+}
+
+pub fn BloodshotPlatform.can_manage(p: BloodshotPlatform) -> bool {
+    p is .LinuxX64 | .MacOsArm64
+}
+
+pub fn BloodshotPlatform.note_code(p: BloodshotPlatform) -> Option<str> {
+    match p {
+        .WindowsX64 => .Some("windows_not_published"),
+        .Unsupported { .. } => .Some("unsupported_platform"),
+        _ => .None,
+    }
+}
+
+pub fn BloodshotPlatform.binary_name(p: BloodshotPlatform) -> str {
+    if p is .WindowsX64 { "bloodshot.exe" } else { "bloodshot" }
+}
+
+pub fn bloodshot_platform_for(os: str, arch: str) -> BloodshotPlatform {
+    if os == "linux" && arch == "x86_64" { return .LinuxX64 }
+    if os == "macos" && arch == "aarch64" { return .MacOsArm64 }
+    if os == "windows" && arch == "x86_64" { return .WindowsX64 }
+    .Unsupported { os: os.clone(), arch: arch.clone() }
+}
+
+pub fn current_bloodshot_platform() -> BloodshotPlatform {
+    let os = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+    let arch = match std.os.host_cpu() {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+    }
+    bloodshot_platform_for(os, arch)
+}
+
+/// One validated downloadable asset entry from `release.targets`.
+@derive(Eq, Show)
+pub struct BloodshotTargetAsset {
+    pub url: str
+    pub size: u64
+    pub sha256: str
+}
+
+/// Validated release metadata extracted from Anomaly's Bloodshot CLI manifest.
+@derive(Eq, Show)
+pub struct BloodshotManifest {
+    pub version: str
+    pub channel: str
+    pub linux_x64: Option<BloodshotTargetAsset> = .None
+    pub linux_x64_sig: Option<BloodshotTargetAsset> = .None
+    pub macos_arm64: Option<BloodshotTargetAsset> = .None
+    pub revoked_versions: Vec<str> = []
+}
+
+/// Structured errors from Bloodshot discovery, manifest verification, or installation.
+@derive(Eq, Show)
+pub enum BloodshotError {
+    UnsupportedPlatform { note: str, detail: str }
+    InvalidRequest { detail: str }
+    Network { detail: str }
+    ManifestInvalid { detail: str }
+    VersionRevoked { version: str }
+    ChecksumMismatch { detail: str }
+    SignatureInvalid { detail: str }
+    ArchiveInvalid { detail: str }
+    CodesignFailed { detail: str }
+    SmokeFailed { detail: str }
+    MissingPrerequisite { detail: str }
+    SymlinkRejected { path: str }
+    Io { path: str, detail: str }
+}
+
+/// Stable machine-readable reason code mapped by Settings UI to Fluent copy.
+pub fn BloodshotError.code(e: BloodshotError) -> str {
+    match e {
+        .UnsupportedPlatform { note, .. } => note.clone(),
+        .InvalidRequest { .. } => "invalid_request",
+        .Network { .. } => "unreachable",
+        .ManifestInvalid { .. } => "manifest_invalid",
+        .VersionRevoked { .. } => "revoked",
+        .ChecksumMismatch { .. } => "checksum_mismatch",
+        .SignatureInvalid { .. } | .CodesignFailed { .. } => "signature_invalid",
+        .ArchiveInvalid { .. } => "archive_invalid",
+        .SmokeFailed { .. } => "smoke_failed",
+        .MissingPrerequisite { .. } => "missing_prerequisite",
+        .SymlinkRejected { .. } => "symlink_rejected",
+        .Io { .. } => "io_error",
+    }
+}
+
+pub fn BloodshotError.http_status(e: BloodshotError) -> u16 {
+    match e {
+        .InvalidRequest { .. } => 400u16,
+        .UnsupportedPlatform { .. } => 400u16,
+        .Network { .. } => 502u16,
+        _ => 422u16,
+    }
+}
+
+pub fn BloodshotError.message(e: BloodshotError) -> str {
+    match e {
+        .UnsupportedPlatform { detail, .. } => detail.clone(),
+        .InvalidRequest { detail } => detail.clone(),
+        .Network { detail } => detail.clone(),
+        .ManifestInvalid { detail } => detail.clone(),
+        .VersionRevoked { version } => "Bloodshot release `$version` is revoked",
+        .ChecksumMismatch { detail } => detail.clone(),
+        .SignatureInvalid { detail } => detail.clone(),
+        .ArchiveInvalid { detail } => detail.clone(),
+        .CodesignFailed { detail } => detail.clone(),
+        .SmokeFailed { detail } => detail.clone(),
+        .MissingPrerequisite { detail } => detail.clone(),
+        .SymlinkRejected { path } => "refusing symbolic link at `$path`",
+        .Io { path, detail } => "I/O error at `$path`: $detail",
+    }
+}
+
+/// Checks JSON byte length and nesting depth via canonical `zonda.doc.validate_json_depth`.
+pub fn check_json_bounds(bytes: [u8], max_bytes: u64, max_depth: u64) fails { BloodshotError } {
+    if bytes.len > max_bytes {
+        fail .ManifestInvalid { detail: "JSON payload exceeds maximum size ($max_bytes bytes)" }
+    }
+    try { zonda.doc.validate_json_depth(bytes, max_depth)? } catch {
+        e => fail .ManifestInvalid { detail: e.message() }
+    }
+}
+
+/// Validates `^/release/bloodshot/files/[0-9a-f]{64}/[A-Za-z0-9._-]+$` and rejects `..`.
+pub fn is_valid_bloodshot_asset_url_path(path: str) -> bool {
+    let prefix = "/release/bloodshot/files/"
+    if !path.starts_with(prefix) { return false }
+    let rest_start = prefix.len()
+    // Need 64 hex chars + '/' + at least 1 filename char.
+    if path.len() < rest_start + 66u64 { return false }
+    let hex_part = "${path[rest_start..rest_start + 64u64]}"
+    if !zonda.doc.is_valid_lower_sha256(hex_part) { return false }
+    if path.byte(rest_start + 64u64) != '/' { return false }
+    let file = "${path[rest_start + 65u64..]}"
+    if file.is_empty() || file.len() > 255u64 || file == "." || file == ".." || file.contains("..") {
+        return false
+    }
+    for i in 0u64..file.len() {
+        let b = file.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_target_asset(
+    targets: std.json.Value,
+    key: str,
+    require_exact_size: Option<u64>,
+) -> Option<BloodshotTargetAsset> fails { BloodshotError } {
+    let .Some(obj) = targets.get_view(key) else { return .None }
+    if !obj.is_object() {
+        fail .ManifestInvalid { detail: "target `$key` must be a JSON object" }
+    }
+    let .Some(url_v) = obj.get_view("url") else {
+        fail .ManifestInvalid { detail: "target `$key` missing `url`" }
+    }
+    let .Some(url) = url_v.as_str() else {
+        fail .ManifestInvalid { detail: "target `$key` `url` must be a string" }
+    }
+    if !is_valid_bloodshot_asset_url_path(url) {
+        fail .ManifestInvalid { detail: "target `$key` has an unexpected `url` path" }
+    }
+    let .Some(size_v) = obj.get_view("size") else {
+        fail .ManifestInvalid { detail: "target `$key` missing `size`" }
+    }
+    let .Some(size_i) = size_v.as_i64() else {
+        fail .ManifestInvalid { detail: "target `$key` `size` must be an integer" }
+    }
+    if size_i <= 0i64 {
+        fail .ManifestInvalid { detail: "target `$key` `size` must be positive" }
+    }
+    let size = size_i.to_u64()
+    if size > BLOODSHOT_MAX_ARCHIVE_BYTES {
+        fail .ManifestInvalid { detail: "target `$key` `size` exceeds 512 MiB limit" }
+    }
+    if require_exact_size is .Some(exact) && size != exact {
+        fail .ManifestInvalid { detail: "target `$key` `size` must be exactly $exact bytes" }
+    }
+    let .Some(sha_v) = obj.get_view("sha256") else {
+        fail .ManifestInvalid { detail: "target `$key` missing `sha256`" }
+    }
+    let .Some(sha256) = sha_v.as_str() else {
+        fail .ManifestInvalid { detail: "target `$key` `sha256` must be a string" }
+    }
+    if !zonda.doc.is_valid_lower_sha256(sha256) {
+        fail .ManifestInvalid { detail: "target `$key` `sha256` must be 64 lowercase hex digits" }
+    }
+    .Some(BloodshotTargetAsset { url, size, sha256 })
+}
+
+/// Strictly parses and validates Anomaly's Bloodshot CLI release manifest.
+pub fn parse_bloodshot_manifest(bytes: [u8]) -> BloodshotManifest fails { BloodshotError } {
+    check_json_bounds(bytes, BLOODSHOT_MAX_MANIFEST_BYTES, BLOODSHOT_MAX_MANIFEST_DEPTH)?
+    let text = try { std.text.from_utf8_slice(bytes)? } catch {
+        _ => fail .ManifestInvalid { detail: "manifest is not valid UTF-8" }
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        _ => fail .ManifestInvalid { detail: "manifest is not valid JSON" }
+    }
+    if !root.is_object() {
+        fail .ManifestInvalid { detail: "manifest root must be a JSON object" }
+    }
+    let schema = match root.get_view("schema") {
+        .Some(v) => v.as_i64() ?? -1i64,
+        .None => -1i64,
+    }
+    if schema != 1i64 {
+        fail .ManifestInvalid { detail: "manifest `schema` must be 1" }
+    }
+    let app = match root.get_view("app") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if app != "bloodshot" {
+        fail .ManifestInvalid { detail: "manifest `app` must be `bloodshot`" }
+    }
+    let artifact = match root.get_view("artifact") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if artifact != "cli" {
+        fail .ManifestInvalid { detail: "manifest `artifact` must be `cli`" }
+    }
+    let channel = match root.get_view("channel") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if channel != BLOODSHOT_CHANNEL {
+        fail .ManifestInvalid { detail: "manifest `channel` must be `stable`" }
+    }
+    let .Some(release) = root.get_view("release") else {
+        fail .ManifestInvalid { detail: "manifest missing `release` object" }
+    }
+    if !release.is_object() {
+        fail .ManifestInvalid { detail: "manifest `release` must be a JSON object" }
+    }
+    let version = match release.get_view("version") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if !zonda.acp.is_safe_managed_version(version) {
+        fail .ManifestInvalid { detail: "manifest `release.version` is missing or invalid" }
+    }
+    let revoked: Vec<str> = []
+    if release.get_view("revoked_versions") is .Some(rv) {
+        if !rv.is_array() {
+            fail .ManifestInvalid { detail: "manifest `release.revoked_versions` must be an array" }
+        }
+        if rv.len() > BLOODSHOT_MAX_REVOKED_VERSIONS {
+            fail .ManifestInvalid { detail: "manifest `release.revoked_versions` exceeds maximum length" }
+        }
+        for i in 0u64..rv.len() {
+            let .Some(item) = rv.at_view(i) else { continue }
+            let .Some(s) = item.as_str() else {
+                fail .ManifestInvalid { detail: "manifest `release.revoked_versions` entries must be strings" }
+            }
+            revoked.push(s.clone())
+        }
+    }
+    for rv_ver in revoked {
+        if rv_ver == version {
+            fail .VersionRevoked { version: version.clone() }
+        }
+    }
+    let .Some(targets) = release.get_view("targets") else {
+        fail .ManifestInvalid { detail: "manifest `release` missing `targets`" }
+    }
+    if !targets.is_object() {
+        fail .ManifestInvalid { detail: "manifest `release.targets` must be a JSON object" }
+    }
+    let linux_x64 = parse_target_asset(targets, "linux-x64", .None)?
+    let linux_x64_sig = parse_target_asset(targets, "linux-x64-sig", .Some(BLOODSHOT_SIG_BYTES))?
+    let macos_arm64 = parse_target_asset(targets, "macos-arm64", .None)?
+
+    BloodshotManifest {
+        version,
+        channel,
+        linux_x64,
+        linux_x64_sig,
+        macos_arm64,
+        revoked_versions: move revoked,
+    }
+}
+
+/// Decodes a Base64-encoded RFC 8410 Ed25519 SPKI public key into its raw 32-byte key.
+pub fn decode_ed25519_spki_base64(spki_b64: str) -> [u8; 32] fails { BloodshotError } {
+    let der = try { zonda.https_client.decode_base64_bounded(spki_b64, 64u64)? } catch {
+        _ => fail .SignatureInvalid { detail: "invalid Base64 Ed25519 SPKI public key" }
+    }
+    if der.len() != 44u64 {
+        fail .SignatureInvalid { detail: "unexpected Ed25519 SPKI DER length" }
+    }
+    for i in 0u64..12u64 {
+        if der[i] != ED25519_SPKI_PREFIX[i] {
+            fail .SignatureInvalid { detail: "unexpected Ed25519 SPKI algorithm header" }
+        }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        key[i] = der[12u64 + i]
+    }
+    key
+}
+
+/// Verifies a 64-byte Linux Bloodshot Ed25519 signature over
+/// `"anomaly.bloodshot.linux-artifact.v1\n<archive_sha256>\n"` against `spki_b64`.
+pub fn verify_linux_bloodshot_signature(
+    spki_b64: str,
+    archive_sha256: str,
+    sig_bytes: [u8],
+) -> bool {
+    if sig_bytes.len != BLOODSHOT_SIG_BYTES { return false }
+    if !zonda.doc.is_valid_lower_sha256(archive_sha256) { return false }
+    let key = match (try decode_ed25519_spki_base64(spki_b64)) {
+        .Ok(k) => k,
+        .Err(_) => return false,
+    }
+    let msg = "${BLOODSHOT_LINUX_SIG_PREFIX}${archive_sha256}\n"
+    std.crypto.ed25519_verify_bytes(key, std.bytes.of_str(msg), sig_bytes) is .Valid
+}
+
+/// Constant-time verification of exact byte length and lowercase SHA-256 digest.
+pub fn verify_bloodshot_bytes(data: [u8], expected_size: u64, expected_sha256: str) fails { BloodshotError } {
+    if data.len != expected_size {
+        fail .ChecksumMismatch {
+            detail: "downloaded file size (${data.len} bytes) does not match manifest ($expected_size bytes)",
+        }
+    }
+    if !zonda.acp.verify_sha256(data, expected_sha256) {
+        fail .ChecksumMismatch {
+            detail: "downloaded file SHA-256 digest does not match manifest",
+        }
+    }
+}
+
+// ---- Semver comparison (delegates to canonical `zonda.acp.compare_versions`) ----
+
+/// Returns -1 if `a < b`, 0 if `a == b`, 1 if `a > b`.
+pub fn compare_bloodshot_versions(a: str, b: str) -> i64 {
+    zonda.acp.compare_versions(a, b)
+}
+
+/// Returns true when `available` is strictly newer than `installed`.
+pub fn is_bloodshot_update_available(installed: Option<str>, available: Option<str>) -> bool {
+    match (installed, available) {
+        (.Some(cur), .Some(avail)) => compare_bloodshot_versions(avail, cur) > 0i64,
+        _ => false,
+    }
+}

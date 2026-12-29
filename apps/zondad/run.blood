@@ -41,6 +41,8 @@ fn run(
     defer { std.sync.Channel.release(move service_jobs) }
     let service_reads = std.sync.Channel.new<Job>(0)
     defer { std.sync.Channel.release(move service_reads) }
+    let bloodshot_install_jobs = std.sync.Channel.new<Job>(0)
+    defer { std.sync.Channel.release(move bloodshot_install_jobs) }
     let options = std.sync.Shared.new_mutex<OptionsCache>(OptionsCache.new())
     defer { std.sync.Shared.release_mutex<OptionsCache>(move options) }
     let agent_cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
@@ -114,7 +116,7 @@ fn run(
                 }
             })
         }
-        for n in 0..5u64 + SERVICE_READERS + EDIT_WORKERS {
+        for n in 0..6u64 + SERVICE_READERS + EDIT_WORKERS {
             workers.push_linear(fork {
                 let op = options.share()
                 defer { std.sync.Shared.release_mutex<OptionsCache>(move op) }
@@ -122,15 +124,16 @@ fn run(
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
                 let lk = secrets_lock.share()
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
-                if n < 5u64 {
+                if n < 6u64 {
                     match n {
                         0 => work_secrets(secret_jobs, done, waker),
                         1 => follow_media(live_media, done, waker),
                         2 => work_services(service_jobs, done, lk, pc, op, waker),
                         3 => follow_plugins(live_plugins, done, waker, pc, config_dir),
+                        4 => work_bloodshot(bloodshot_install_jobs, done, pc, agent_cells, waker),
                         _ => work_exports(export_jobs, done, waker, export_cancel, pc, config_dir),
                     }
-                } else if n < 5u64 + SERVICE_READERS {
+                } else if n < 6u64 + SERVICE_READERS {
                     read_services(service_reads, done, op, agent_cells, waker)
                 } else {
                     let rl = registry_lock.share()
@@ -147,7 +150,7 @@ fn run(
         for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, code_mode_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done, chats)
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, agent_update_jobs, agent_sign_in_jobs, service_jobs, service_reads, bloodshot_install_jobs, agent_cells, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, code_mode_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, live_media, live_plugins, done, chats)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -171,6 +174,7 @@ fn run(
         std.sync.Channel.close(agent_sign_in_jobs)
         std.sync.Channel.close(service_jobs)
         std.sync.Channel.close(service_reads)
+        std.sync.Channel.close(bloodshot_install_jobs)
         std.sync.Channel.close(secret_jobs)
         std.sync.Channel.close(media_queue)
         for w in move workers { std.tasks.Task.join_ok(move w) }
@@ -274,6 +278,28 @@ fn work_services(
     }
 }
 
+/// Serialized worker for Bloodshot managed install/update mutations. Invalidates plugin cache
+/// and broadcasts `PluginsChanged` on success so `zonda.tool.bloodshot` works immediately.
+fn work_bloodshot(
+    jobs: std.sync.Channel<Job>,
+    done: std.sync.Channel<Done>,
+    plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    cells: Vec<std.sync.Atomic<u64>>,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
+    loop {
+        let job = jobs.recv() ?? return
+        let .Answer { who, request, facts, .. } = move job else { continue }
+        let answered = answer_bloodshot_install(request, facts, endpoint_policy(), || -> bool { agent_cell(cells, STOP_CELL) != 0 })
+        if answered.changed_tools {
+            forget_all_plugins(plugin_cache)
+            let _ = done.send(Done.Tools_changed)
+        }
+        let _ = done.send(Done.Answered { who, reply: answered.reply })
+        waker.wake()
+    }
+}
+
 /// Asks services what there is to choose, fetches samples of their voices, and files of the Library. It changes nothing, so it runs beside
 /// everything that does.
 fn read_services(
@@ -282,7 +308,7 @@ fn read_services(
     options: view std.sync.Shared<std.sync.Mutex<OptionsCache>>,
     cells: Vec<std.sync.Atomic<u64>>,
     waker: std.sys.Waker,
-) needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+) needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
     loop {
         let job = jobs.recv() ?? return
         match move job {
@@ -330,6 +356,8 @@ fn read_services(
             .Answer { who, group, request, facts } => {
                 let reply = if group == "library" {
                     answer_library_reads(request, facts, endpoint_policy(), || -> bool { agent_cell(cells, STOP_CELL) != 0 })
+                } else if group == "bloodshot" {
+                    answer_bloodshot_read(request, facts, endpoint_policy(), || -> bool { agent_cell(cells, STOP_CELL) != 0 })
                 } else {
                     answer_service_reads(request, facts, zonda.tools.bundled_service_recipes(), endpoint_policy(), options)
                 }
@@ -375,6 +403,7 @@ fn Front.turn(
     agent_sign_in_jobs: std.sync.Channel<Job>,
     service_jobs: std.sync.Channel<Job>,
     service_reads: std.sync.Channel<Job>,
+    bloodshot_install_jobs: std.sync.Channel<Job>,
     agent_cells: Vec<std.sync.Atomic<u64>>,
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
     edit_jobs: std.sync.Channel<EditJob>,
@@ -429,6 +458,7 @@ fn Front.turn(
         drain_to(mut f.agent_sign_in_jobs, agent_sign_in_jobs)
         drain_to(mut f.service_jobs, service_jobs)
         drain_to(mut f.service_reads, service_reads)
+        drain_to(mut f.bloodshot_install_jobs, bloodshot_install_jobs)
         drain_to(mut f.secret_jobs, secret_jobs)
         drain_to(mut f.media.queue, media_queue)
         cancel_media_jobs(cancels, std.mem.take(mut f.media.stops))
