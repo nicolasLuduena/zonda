@@ -115,19 +115,34 @@ fn work_media_jobs(
     commit_lock: std.sync.Channel<()>,
     cancels: Vec<std.sync.Atomic<u64>>,
     own: OwnDoor,
+    guard: str,
     waker: std.sys.Waker,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+) needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
     loop {
         let spec = jobs.recv() ?? return
-        let (outcome, voice_outcome) = run_media_job_full(spec, own, commit_lock,
-            || job_is_cancelled(cancels, spec.slot, spec.number),
-            |value: f32| {
-                if done.len() < MAX_WAITING_REPORTS {
-                    let _ = done.send(Done.Job_progress { number: spec.number, value })
-                    waker.wake()
-                }
-            },
-        )
+        spec.guard = guard.clone()
+        let (outcome, voice_outcome) = if std.os.target() is .Windows {
+            run_media_job_guarded(spec, own, commit_lock,
+                || job_is_cancelled(cancels, spec.slot, spec.number),
+                |value: f32| {
+                    if done.len() < MAX_WAITING_REPORTS {
+                        let _ = done.send(Done.Job_progress { number: spec.number, value })
+                        waker.wake()
+                    }
+                },
+                |pid: u32| attach_agent_pid(pid),
+            )
+        } else {
+            run_media_job_full(spec, own, commit_lock,
+                || job_is_cancelled(cancels, spec.slot, spec.number),
+                |value: f32| {
+                    if done.len() < MAX_WAITING_REPORTS {
+                        let _ = done.send(Done.Job_progress { number: spec.number, value })
+                        waker.wake()
+                    }
+                },
+            )
+        }
         let _ = done.send(Done.Job_ended { number: spec.number, caller: spec.caller, outcome, voice_outcome })
         waker.wake()
     }
@@ -150,6 +165,10 @@ fn voice_cancelled_outcome() -> VoiceOutcome {
 
 /// Runs one job from start to end, also returning the synchronous HTTP reply for `audio_synth`.
 pub fn run_media_job_full(spec: MediaJobSpec, own: OwnDoor, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+    run_media_job_guarded(spec, own, commit_lock, stopped, report, |_pid: u32| ())
+}
+
+priv fn run_media_job_guarded(spec: MediaJobSpec, own: OwnDoor, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> (), on_spawn: |u32| -> ()) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
     let is_voice = spec.voice is .Some(_)
     if stopped() {
         return (.Cancelled, if is_voice { .Some(voice_cancelled_outcome()) } else { .None })
@@ -176,7 +195,7 @@ pub fn run_media_job_full(spec: MediaJobSpec, own: OwnDoor, commit_lock: std.syn
         // Each kind of tool leaves its artifact at `files.artifact`; the rest is the same for all.
         let ran = match spec.tool.effective_backend() {
             .Subprocess(cfg) => try {
-                execute_local_job(spec, cfg, store, mut secrets, mut files, stopped, report)?
+                execute_local_job(spec, cfg, store, mut secrets, mut files, stopped, report, on_spawn)?
             } catch { je => fail map_job_error_for_voice(je, is_voice) },
             .HttpAsync(cfg) => try {
                 execute_https_job(spec, cfg, store, mut secrets, mut files, mut words, stopped, report)?
@@ -292,7 +311,7 @@ fn job_artifact_limit(tool: zonda.tools.MediaToolManifest) -> u64 {
 
 /// Runs the job's program and leaves its artifact at `files.artifact`. Answers `false` when the
 /// job was cancelled. The secrets the program gets are added to `secrets`.
-fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfig, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, mut files: JobFiles, stopped: || -> bool, report: |f32| -> ()) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {
+fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfig, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, mut files: JobFiles, stopped: || -> bool, report: |f32| -> (), on_spawn: |u32| -> ()) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {
     let extension = cfg.output_extension ?? match spec.tool.kind { .AudioSynth => "wav", .MatteSegment => "png", _ => "bin" }
     files.artifact = allocate_job_file(spec.project_dir, extension)?
     let writes_file = template_names(cfg.args_template, "{output_path}") || template_names(cfg.args_template, "{output_prefix}")
@@ -342,9 +361,14 @@ fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfi
     let max = job_artifact_limit(spec.tool)
     let program = JobProgram {
         tool_id: spec.tool.id.clone(), binary, args, env, timeout_ms: cfg.timeout_ms, max_output_bytes: max,
-        keep_stdout: !writes_file, secrets: secrets.clone(),
+        keep_stdout: !writes_file, secrets: secrets.clone(), guard: spec.guard.clone(),
     }
-    let .Some(printed) = run_job_program(program, stopped, report)? else { return false }
+    let ran = if std.os.target() is .Windows {
+        run_job_program_with_spawn(program, stopped, report, on_spawn)?
+    } else {
+        run_job_program(program, stopped, report)?
+    }
+    let .Some(printed) = ran else { return false }
     if writes_file {
         if verify_bounded_artifact_file(files.artifact, spec.tool.id, max)? == 0 { fail invalid_job("media tool produced an empty output artifact") }
     } else {

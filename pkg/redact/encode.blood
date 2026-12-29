@@ -1,0 +1,147 @@
+/// Encoding-aware secret expansion (JSON-escaped, RFC 3986 URL-encoded, and Base64 / Base64URL)
+/// so stored credentials cannot escape redaction by being percent-encoded or base64-encoded.
+namespace zonda.redact
+
+const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+const B64_STD: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/',
+]
+const B64_URL: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '_',
+]
+
+priv fn is_rfc3986_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn percent_encode_with(s: str, hex: [u8; 16], space_as_plus: bool) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    for b in bytes {
+        if is_rfc3986_unreserved(b) {
+            out.push_byte(b)
+        } else if space_as_plus && b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Returns distinct RFC 3986 percent-encoded (uppercase & lowercase hex) and form-urlencoded
+/// (`+` for spaces) variants of `s` when `s` contains characters that URL encoding transforms.
+pub fn url_encoded_variants(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.len() < MIN_SCRUBBED_SECRET_BYTES { return out }
+    let upper = percent_encode_with(s, HEX_UPPER, false)
+    if !upper.is_empty() && upper != s {
+        out.push(upper.clone())
+        let lower = percent_encode_with(s, HEX_LOWER, false)
+        if !lower.is_empty() && lower != s && lower != upper {
+            out.push(lower)
+        }
+        if s.contains(" ") {
+            let plus_upper = percent_encode_with(s, HEX_UPPER, true)
+            if !plus_upper.is_empty() && plus_upper != s && !out.contains(plus_upper) {
+                out.push(plus_upper)
+            }
+            let plus_lower = percent_encode_with(s, HEX_LOWER, true)
+            if !plus_lower.is_empty() && plus_lower != s && !out.contains(plus_lower) {
+                out.push(plus_lower)
+            }
+        }
+    }
+    out
+}
+
+priv fn base64_encode_with(bytes: [u8], alphabet: [u8; 64], pad: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(((bytes.len + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < bytes.len {
+        let b0 = bytes[i].to_u32()
+        let has1 = i + 1 < bytes.len
+        let has2 = i + 2 < bytes.len
+        let b1 = if has1 { bytes[i + 1].to_u32() } else { 0u32 }
+        let b2 = if has2 { bytes[i + 2].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(alphabet[((triple >> 18u32) & 0x3Fu32).to_u64()])
+        out.push_byte(alphabet[((triple >> 12u32) & 0x3Fu32).to_u64()])
+        if has1 {
+            out.push_byte(alphabet[((triple >> 6u32) & 0x3Fu32).to_u64()])
+        } else if pad {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(alphabet[(triple & 0x3Fu32).to_u64()])
+        } else if pad {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Returns standard Base64 and URL-safe Base64 (padded and unpadded) variants of `s`
+/// when `s.len() >= MIN_SCRUBBED_SECRET_BYTES`.
+pub fn base64_encoded_variants(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.len() < MIN_SCRUBBED_SECRET_BYTES { return out }
+    let raw = std.bytes.of_str(s)
+    for padded in [true, false] {
+        let std_b64 = base64_encode_with(raw.view_of(), B64_STD, padded)
+        if !std_b64.is_empty() && std_b64 != s && !out.contains(std_b64) {
+            out.push(std_b64)
+        }
+        let url_b64 = base64_encode_with(raw.view_of(), B64_URL, padded)
+        if !url_b64.is_empty() && url_b64 != s && !out.contains(url_b64) {
+            out.push(url_b64)
+        }
+    }
+    out
+}
+
+/// Expands `secrets` with every distinct JSON-escaped, RFC 3986 URL-encoded, and Base64 / Base64URL
+/// variant (for secrets of at least `MIN_SCRUBBED_SECRET_BYTES`), normalized longest-first and
+/// deduplicated.
+pub fn expand_secrets_with_encodings(secrets: Vec<str>) -> Vec<str> {
+    if secrets.is_empty() { return [] }
+    let expanded: Vec<str> = []
+    for s in secrets {
+        if s.is_empty() { continue }
+        expanded.push(s.clone())
+        if json_escaped_variant(s) is .Some(esc) && !esc.is_empty() {
+            expanded.push(esc)
+        }
+        if s.len() >= MIN_SCRUBBED_SECRET_BYTES {
+            for u in url_encoded_variants(s) {
+                expanded.push(u.clone())
+            }
+            for b in base64_encoded_variants(s) {
+                expanded.push(b.clone())
+            }
+        }
+    }
+    normalize_secret_list(expanded)
+}

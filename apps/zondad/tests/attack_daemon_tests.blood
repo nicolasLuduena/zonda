@@ -1,0 +1,604 @@
+/// Release-hardening attack tests for `zondad` and MCP:
+/// - Loopback-only bind enforcement (`127.0.0.1` / `[::1]`)
+/// - `0600` token/lock files, `0700` runtime dir, FIFO & symlink `--runtime-dir` rejection
+/// - Constant-time token checks, `Host`/`Origin`/token/frame-size attacks across all live routes
+/// - 300 idle + 20 busy clients without FD exhaustion or leaks
+/// - `SIGKILL` and `SIGTERM` mid-ACP-turn and mid-media-tool leaving zero orphan child processes
+namespace zondad
+
+priv fn attack_mock_media_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    cm_find_bin("ZONDA_MOCK_MEDIA_TOOL_BIN", "out/zonda-mock-media-tool")
+}
+
+priv fn attack_connect_localhost(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+}
+
+priv fn attack_raw_http(port: u16, raw_req: str, timeout_ms: u64 = 5_000) -> (u16, str) needs { std.sys.Clock, std.sys.Net } fails { Failure, std.sys.IoError } {
+    let sock = attack_connect_localhost(port)?
+    defer { std.sys.Net.close(move sock) ?? () }
+    std.sys.Net.set_nonblocking(sock, true)?
+    let out = std.bytes.Bytes.new()
+    out.push_str(raw_req)
+    let sent: u64 = 0
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while sent < out.len() {
+        if std.sys.Clock.now() >= deadline { fail Failure { message: "timed out writing raw HTTP request" } }
+        match (try std.sys.Net.send_from(sock, out, sent)) {
+            .Ok(n) if n > 0u64 => sent += n,
+            .Ok(_) => break,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => std.sys.Clock.sleep(std.time.millis(2)),
+            .Err(_) => break,
+        }
+    }
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline {
+        match (try std.sys.Net.recv_upto(sock, mut rx, 16_384)) {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if rx.len() > 0u64 && std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n") < rx.len() {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    if (try std.sys.Net.recv_upto(sock, mut rx, 16_384)) is .Ok(0u64) { break }
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+            .Err(_) => break,
+        }
+    }
+    let text = std.text.from_utf8_lossy(rx.view_of())
+    let first_end = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n")
+    let line = if first_end < rx.len() { std.text.from_utf8_lossy(rx.view_range(0, first_end)) } else { text.clone() }
+    let parts = line.split(" ")
+    let status: u16 = if parts.len() >= 2u64 { std.num.parse_u16(parts[1]) ?? 0u16 } else { 0u16 }
+    (status, text)
+}
+
+priv fn attack_open_ws(port: u16, token: str) -> std.os.Fd needs { std.sys.Clock, std.sys.Net } fails { Failure, std.sys.IoError } {
+    let sock = attack_connect_localhost(port)?
+    let raw = std.os.into_raw(move sock)
+    let ok = false
+    defer {
+        if !ok {
+            let owned = std.os.from_raw(raw)
+            std.sys.Net.close(move owned) ?? ()
+        }
+    }
+    let s = std.os.from_raw(raw)
+    let setup = try std.sys.Net.set_nonblocking(s, true)
+    let _ = std.os.into_raw(move s)
+    setup?
+    let req = "GET /v1/ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(req)
+    let sent: u64 = 0
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while sent < bytes.len() && std.sys.Clock.now() < deadline {
+        let s_w = std.os.from_raw(raw)
+        let res_w = try std.sys.Net.send_from(s_w, bytes, sent)
+        let _ = std.os.into_raw(move s_w)
+        match res_w {
+            .Ok(n) if n > 0u64 => sent += n,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => std.sys.Clock.sleep(std.time.millis(2)),
+            _ => fail Failure { message: "failed to write WS upgrade" },
+        }
+    }
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline {
+        let s_r = std.os.from_raw(raw)
+        let _ = try std.sys.Net.recv_upto(s_r, mut rx, 4096)
+        let _ = std.os.into_raw(move s_r)
+        let sep = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n")
+        if sep < rx.len() {
+            let head = std.text.from_utf8_lossy(rx.view_range(0, sep))
+            if !head.starts_with("HTTP/1.1 101 ") {
+                fail Failure { message: "WS upgrade rejected: ${head}" }
+            }
+            ok = true
+            return std.os.from_raw(raw)
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail Failure { message: "timed out waiting for WS 101 upgrade" }
+}
+
+priv fn wait_ws_closed(move ws: std.os.Fd, timeout_ms: u64) -> (bool, std.bytes.Bytes) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let raw = std.os.into_raw(move ws)
+    defer {
+        let owned = std.os.from_raw(raw)
+        std.sys.Net.close(move owned) ?? ()
+    }
+    let rx = std.bytes.Bytes.new()
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else { return (false, move rx) }
+    let tok = std.sys.Token { raw: 1u64 }
+    let _ = try std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable))
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let closed = false
+    while std.sys.Clock.now() < deadline {
+        let s = std.os.from_raw(raw)
+        let got = try std.sys.Net.recv_upto(s, mut rx, 4096)
+        let _ = std.os.into_raw(move s)
+        match got {
+            .Ok(0u64) => { closed = true; break },
+            .Ok(_) => continue,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now = std.sys.Clock.now()
+                if now >= deadline { break }
+                let rem = deadline - now
+                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+            },
+            .Err(_) => { closed = true; break },
+        }
+    }
+    let _ = try std.sys.Poll.deregister(mut poller, raw)
+    let _ = try std.sys.Poll.close(mut poller)
+    (closed, move rx)
+}
+
+priv fn wait_fds_settled(pid: u32, limit: u64, timeout_ms: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Poll } {
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let ok = false
+    while std.sys.Clock.now() < deadline {
+        if count_proc_fds(pid) is .Some(after) && after <= limit {
+            ok = true
+            break
+        }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    ok
+}
+
+priv fn close_raw_fds(fds: Vec<i32>) needs { std.sys.Net } {
+    for raw in fds {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close(move fd) ?? ()
+    }
+}
+
+priv fn count_proc_fds(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    match (try std.sys.Fs.list("/proc/${pid}/fd")) {
+        .Ok(entries) => .Some(entries.len()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wait_pid_file(path: str, timeout_ms: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+            if parsed is .Some(pid) && pid > 0u64 {
+                return .Some(pid)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    .None
+}
+
+priv fn atk_pid_is_alive(pid: u64) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid, 0)).is_ok()
+}
+
+priv fn wait_pid_gone(pid: u64, timeout_ms: u64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if !atk_pid_is_alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    !atk_pid_is_alive(pid)
+}
+
+test "attack: zondad refuses non-loopback binds, FIFO/symlink runtime dirs, and enforces 0600 token permissions" {
+    provide { std.sys.Host } {
+        // 1. Unit-level loopback parser verification across V4/V6 non-loopback addresses.
+        assert (try loopback("127.0.0.1:0")).is_ok()
+        assert (try loopback("[::1]:0")).is_ok()
+        for bad_addr in [
+            "0.0.0.0:0", "192.168.1.1:0", "10.0.0.1:0", "172.16.0.1:0",
+            "169.254.169.254:0", "[::]:0", "[fe80::1]:0", "[fc00::1]:0",
+            "[::ffff:127.0.0.1]:0", "localhost:0", "not-an-addr",
+        ] {
+            assert (try loopback(bad_addr)) is .Err(_)
+        }
+
+        let zondad = cm_daemon_bin()
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
+        let td = std.test.TempDir.with_prefix("zondad_atk_bind_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        // 2. Live binary refuses every non-loopback `--bind` address and writes no discovery file.
+        for bad_bind in ["0.0.0.0:0", "192.168.1.1:0", "10.0.0.1:0", "[::]:0", "[fe80::1]:0", "[::ffff:127.0.0.1]:0"] {
+            let run_dir = "${root}/bad-run"
+            let cmd = std.sys.command(zondad)
+            cmd.args = ["--bind", bad_bind.clone(), "--runtime-dir", run_dir.clone(), "--config-dir", "${root}/cfg"]
+            cmd.env = .Some(["HOME=${root}"])
+            let out = std.sys.Process.run_status(cmd)?
+            assert !(out.status is std.sys.Exit.Code { code: 0 })
+            assert out.stderr.contains("non-loopback") || out.stderr.contains("invalid")
+            assert !(std.sys.Fs.exists("${run_dir}/daemon.json") ?? true)
+        }
+
+        // 3. Hostile FIFO and symlink `--runtime-dir` are refused promptly without blocking.
+        if !(std.os.target() is .Windows) {
+            let fifo_run = "${root}/run-fifo"
+            let mk = std.sys.command("mkfifo")
+            mk.args = [fifo_run.clone()]
+            let _ = std.sys.Process.run(mk)?
+
+            let began = std.sys.Clock.now()
+            let cmd_fifo = std.sys.command(zondad)
+            cmd_fifo.args = ["--runtime-dir", fifo_run.clone(), "--config-dir", "${root}/cfg"]
+            cmd_fifo.env = .Some(["HOME=${root}"])
+            let out_fifo = std.sys.Process.run_status(cmd_fifo)?
+            assert !(out_fifo.status is std.sys.Exit.Code { code: 0 })
+            assert std.sys.Clock.now() - began < 5_000_000_000u64
+
+            let real_target = "${root}/real-target"
+            std.sys.Fs.create_dir_mode(real_target, 0o700u32)?
+            let sym_run = "${root}/run-symlink"
+            std.sys.Fs.symlink(real_target, sym_run)?
+            let cmd_sym = std.sys.command(zondad)
+            cmd_sym.args = ["--runtime-dir", sym_run.clone(), "--config-dir", "${root}/cfg"]
+            cmd_sym.env = .Some(["HOME=${root}"])
+            let out_sym = std.sys.Process.run_status(cmd_sym)?
+            assert !(out_sym.status is std.sys.Exit.Code { code: 0 })
+        }
+
+        // 4. Live daemon creates 0700 runtime dir, 0600 daemon.json, 0600 daemon.lock, 256-bit hex token.
+        let good_run = "${root}/good-run"
+        let dcmd = std.sys.command(zondad)
+        dcmd.args = ["--runtime-dir", good_run.clone(), "--config-dir", "${root}/cfg", "--projects-dir", "${root}/projects"]
+        dcmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(dcmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${good_run}/daemon.json")?
+        assert is_token(door.token)
+        if !(std.os.target() is .Windows) {
+            assert (std.sys.Fs.stat(good_run)?.mode & 0o777u16) == 0o700u16
+            assert (std.sys.Fs.stat("${good_run}/daemon.json")?.mode & 0o777u16) == 0o600u16
+            assert (std.sys.Fs.stat("${good_run}/daemon.lock")?.mode & 0o777u16) == 0o600u16
+        }
+    }
+}
+
+test "attack: live zondad rejects foreign Origin, wrong Host, bad tokens, and oversized HTTP/WS frames across all routes" {
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
+        let td = std.test.TempDir.with_prefix("zondad_atk_routes_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let run_dir = "${root}/run"
+        let cfg_dir = "${root}/cfg"
+        std.sys.Fs.make_dir_all("${root}/projects")?
+
+        let dcmd = std.sys.command(zondad)
+        dcmd.args = ["--runtime-dir", run_dir.clone(), "--config-dir", cfg_dir.clone(), "--projects-dir", "${root}/projects"]
+        dcmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(dcmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${run_dir}/daemon.json")?
+
+        // Flip last hex digit of real token for 1-bit-diff constant-time attack.
+        let last_ch = if door.token.ends_with("0") { "1" } else { "0" }
+        let flipped_token = "${door.token[0..63]}${last_ch}"
+        let fake_agent_token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        let routes: Vec<(str, str)> = [
+            ("GET", "/v1/health"),
+            ("GET", "/v1/projects"),
+            ("POST", "/v1/projects/archive"),
+            ("POST", "/v1/projects/scratch/new"),
+            ("POST", "/v1/projects/scratch/status"),
+            ("POST", "/v1/projects/scratch/keep"),
+            ("POST", "/v1/projects/scratch/discard"),
+            ("POST", "/v1/chats/list"),
+            ("POST", "/v1/chats/archive"),
+            ("POST", "/v1/chats/search"),
+            ("GET", "/v1/library/index"),
+            ("POST", "/v1/library/add"),
+            ("POST", "/v1/library/template/inspect"),
+            ("POST", "/v1/mcp"),
+            ("GET", "/v1/ws"),
+            ("GET", "/v1/secrets"),
+        ]
+
+        for (method, path) in routes {
+            // 1. Foreign Origin with valid Host & valid token -> 403.
+            let (st_orig, _) = attack_raw_http(
+                door.port,
+                "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1:${door.port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer ${door.token}\r\nContent-Length: 0\r\n\r\n",
+            )?
+            assert st_orig == 403u16
+
+            // 2. Wrong Host (DNS rebinding) with valid token -> 403.
+            let (st_host, _) = attack_raw_http(
+                door.port,
+                "${method} ${path} HTTP/1.1\r\nHost: attacker.evil:${door.port}\r\nAuthorization: Bearer ${door.token}\r\nContent-Length: 0\r\n\r\n",
+            )?
+            assert st_host == 403u16
+
+            // 3. Missing Authorization -> 401.
+            let (st_noauth, _) = attack_raw_http(
+                door.port,
+                "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1:${door.port}\r\nContent-Length: 0\r\n\r\n",
+            )?
+            assert st_noauth == 401u16
+
+            // 4. 1-char-flipped token -> 401 (on MCP unknown agent token also returns 401).
+            let (st_flip, _) = attack_raw_http(
+                door.port,
+                "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1:${door.port}\r\nAuthorization: Bearer ${flipped_token}\r\nContent-Length: 0\r\n\r\n",
+            )?
+            assert st_flip == 401u16
+
+            // 5. Foreign agent-shaped 64-hex token -> 401 on every route (including /v1/mcp without seat).
+            let (st_agent, _) = attack_raw_http(
+                door.port,
+                "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1:${door.port}\r\nAuthorization: Bearer ${fake_agent_token}\r\nContent-Length: 0\r\n\r\n",
+            )?
+            assert st_agent == 401u16
+        }
+
+        // 6. Oversized HTTP body (> 1 MiB) -> 413 refused directly from head.
+        let (st_big_body, body_big) = attack_raw_http(
+            door.port,
+            "POST /v1/projects/tx HTTP/1.1\r\nHost: 127.0.0.1:${door.port}\r\nAuthorization: Bearer ${door.token}\r\nContent-Length: 1048577\r\n\r\n",
+        )?
+        assert st_big_body == 413u16
+        assert body_big.contains("exceeds maximum allowed size")
+
+        // 7. Oversized HTTP request head (> 64 KiB) -> refused (431 or 400).
+        let huge_hdr = "X-Pad: ${"A".repeat(70_000)}\r\n"
+        let (st_big_head, _) = attack_raw_http(
+            door.port,
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${door.port}\r\nAuthorization: Bearer ${door.token}\r\n${huge_hdr}\r\n",
+        )?
+        assert st_big_head == 431u16 || st_big_head == 400u16
+
+        // 8. Oversized WebSocket frame (> MAX_HEARD = 64 KiB) -> server closes with protocol error (1002).
+        {
+            let ws = attack_open_ws(door.port, door.token)?
+            // Send masked WS TEXT frame header declaring 70_000-byte payload (> 65_536).
+            let hdr = std.bytes.Bytes.new()
+            hdr.push_byte(0x81u8) // FIN + TEXT
+            hdr.push_byte(0xFFu8) // MASK + len=127 (64-bit length)
+            hdr.push_u64_be(70_000u64)
+            hdr.push_bytes([0x11u8, 0x22, 0x33, 0x44])
+            let _ = try std.sys.Net.send_from(ws, hdr, 0u64)
+            let (closed, rx) = wait_ws_closed(move ws, 2_000u64)
+            assert closed
+            // Verify close frame with code 1002 (0x03, 0xEA) was emitted before EOF.
+            let has_close_1002 = std.bytes.find(rx.view_of(), 0, rx.len(), [0x88u8, 0x02, 0x03, 0xEA]) < rx.len()
+            assert has_close_1002
+        }
+
+        // 9. Unmasked WebSocket frame from client -> server closes with protocol error (1002).
+        {
+            let ws2 = attack_open_ws(door.port, door.token)?
+            let unmasked = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"hi", .None)
+            let _ = try std.sys.Net.send_from(ws2, unmasked, 0u64)
+            let (closed2, _) = wait_ws_closed(move ws2, 2_000u64)
+            assert closed2
+        }
+
+        // 10. Daemon stays completely healthy after all attacks.
+        let (st_ok, body_ok) = scratch_door_get(door, "/v1/health")?
+        assert st_ok == 200u16 && body_ok.contains("\"status\":\"ok\"")
+    }
+}
+
+test "attack: 300 idle and 20 busy clients do not exhaust or leak file descriptors on live zondad" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let zondad = cm_daemon_bin()
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
+        let td = std.test.TempDir.with_prefix("zondad_atk_300idle_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let run_dir = "${root}/run"
+        let cfg_dir = "${root}/cfg"
+        std.sys.Fs.make_dir_all("${root}/projects")?
+
+        let dcmd = std.sys.command(zondad)
+        dcmd.args = ["--runtime-dir", run_dir.clone(), "--config-dir", cfg_dir.clone(), "--projects-dir", "${root}/projects"]
+        dcmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(dcmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${run_dir}/daemon.json")?
+        let daemon_pid = daemon.pid()
+
+        // Warm up with one health request and record baseline FD count.
+        let (st0, _) = scratch_door_get(door, "/v1/health")?
+        assert st0 == 200u16
+        let fds_baseline = count_proc_fds(daemon_pid)
+
+        // Open 300 idle client connections: 50 upgraded WebSocket listeners + 250 idle TCP clients.
+        let idle_fds: Vec<i32> = Vec.with_capacity(300u64)
+        defer { close_raw_fds(idle_fds) }
+        for _ in 0u64..50u64 {
+            let ws = attack_open_ws(door.port, door.token)?
+            idle_fds.push(std.os.into_raw(move ws))
+        }
+        for _ in 0u64..250u64 {
+            let sock = attack_connect_localhost(door.port)?
+            let _ = try std.sys.Net.set_nonblocking(sock, true)
+            idle_fds.push(std.os.into_raw(move sock))
+        }
+        assert idle_fds.len() == 300u64
+
+        // While all 300 idle clients remain open, run 20 concurrent busy authenticated requests.
+        let busy_ok = scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for idx in 0u64..20u64 {
+                tasks.push_linear(fork {
+                    let d = door.clone()
+                    let path = match idx % 5u64 {
+                        0u64 => "/v1/health",
+                        1u64 => "/v1/projects",
+                        2u64 => "/v1/commands",
+                        3u64 => "/v1/secrets",
+                        _ => "/v1/library/index",
+                    }
+                    let ok = true
+                    for _ in 0u64..3u64 {
+                        match (try scratch_door_get(d, path)) {
+                            .Ok((st, _)) if st == 200u16 => (),
+                            _ => { ok = false; break },
+                        }
+                    }
+                    ok
+                })
+            }
+            let all_ok = true
+            for t in move tasks {
+                if !std.tasks.Task.join_ok(move t) { all_ok = false }
+            }
+            all_ok
+        }
+        assert busy_ok
+
+        // Verify FD count stayed bounded while all 300 idle + 20 busy clients ran.
+        if fds_baseline is .Some(base) && count_proc_fds(daemon_pid) is .Some(during) {
+            assert during <= base + 340u64
+        }
+
+        // Drop all 300 idle connections and confirm zero FD leak.
+        let to_close = std.mem.take(mut idle_fds)
+        for raw in to_close {
+            let fd = std.os.from_raw(raw)
+            std.sys.Net.close(move fd) ?? ()
+        }
+        if fds_baseline is .Some(base) {
+            assert wait_fds_settled(daemon_pid, base + 4u64, 2_000u64)
+        }
+
+        // Daemon remains responsive after draining 300 idle + 20 busy clients.
+        let (st_end, body_end) = scratch_door_get(door, "/v1/health")?
+        assert st_end == 200u16 && body_end.contains("\"status\":\"ok\"")
+    }
+}
+
+priv fn write_pid_sleeping_agent(path: str, pid_file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = "#!/bin/sh\n"
+    script.push("printf '%s\\n' \"$$$$\" > '${pid_file}'\n")
+    script.push(r###"while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-hang"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*) sleep 60 ;;
+  esac
+done
+"###)
+    write_exec_script(path, script)?
+}
+
+priv fn write_pid_sleeping_media_tool(bin_dir: str, pid_file: str, env_dump: str, mock_bin: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(bin_dir)?
+    // Wrapper installed as `bloodshot` on PATH records its PID, dumps its visible environment keys,
+    // and execs the real mock media tool (preserving the same PID so PR_SET_PDEATHSIG applies
+    // directly to zonda-mock-media-tool).
+    let script = "#!/bin/sh\n"
+    script.push("printf '%s\\n' \"$$$$\" > '${pid_file}'\n")
+    script.push("env > '${env_dump}'\n")
+    script.push("exec '${mock_bin}' --generate-mp4-video-only --sleep-ms 30000 --progress --out \"$$3\"\n")
+    write_exec_script("${bin_dir}/bloodshot", script)?
+}
+
+test "attack: SIGKILL and SIGTERM of zondad mid-ACP-turn and mid-media-tool leave zero orphan processes and leak zero host secret env" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        let mock_media = attack_mock_media_bin()
+        if zondad == "" || mock_media == "" {
+            std.sys.Stdio.eprintln("skipped, need zondad and zonda-mock-media-tool")
+            return
+        }
+        let td = std.test.TempDir.with_prefix("zondad_atk_kill_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        let signals: Vec<(str, i32)> = [("sigkill", std.sys.SIGKILL), ("sigterm", std.os.SIGTERM)]
+        for (tag, sig) in signals {
+            let sub = "${root}/${tag}"
+            let run_dir = "${sub}/run"
+            let cfg_dir = "${sub}/cfg"
+            let proj_root = "${sub}/projects"
+            std.sys.Fs.make_dir_all(proj_root)?
+            let proj = init_project_in(proj_root, "kill-proj-${tag}", NOW)?.folder
+
+            let agent_pid_file = "${sub}/agent.pid"
+            let agent_bin = "${sub}/hang-agent.sh"
+            write_pid_sleeping_agent(agent_bin, agent_pid_file)?
+
+            let tool_pid_file = "${sub}/tool.pid"
+            let tool_env_file = "${sub}/tool.env"
+            let tool_bin_dir = "${sub}/bin"
+            write_pid_sleeping_media_tool(tool_bin_dir, tool_pid_file, tool_env_file, mock_media)?
+
+            let dcmd = std.sys.command(zondad)
+            dcmd.args = ["--runtime-dir", run_dir.clone(), "--config-dir", cfg_dir.clone(), "--projects-dir", proj_root.clone()]
+            dcmd.env = .Some([
+                "HOME=${sub}",
+                "PATH=${tool_bin_dir}:/usr/bin:/bin",
+                "OPENAI_API_KEY=sk-host-env-secret-must-never-leak-9999",
+                "AWS_SECRET_ACCESS_KEY=aws-secret-must-never-leak-8888",
+            ])
+            let daemon = std.sys.spawn_io(dcmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+            defer { std.sys.IoChild.abort(move daemon) }
+            let daemon_pid = daemon.pid()
+            let door = film_door("${run_dir}/daemon.json")?
+
+            // 1. Start a live ACP turn that hangs inside `session/prompt`.
+            let (st_cs, _) = door_post_text(door, "/v1/chats/start", "{\"project_dir\":${quoted(proj)},\"thread_id\":\"chat-kill\",\"profile\":\"mock\",\"program\":${quoted(agent_bin)}}")?
+            assert st_cs == 200u16
+            let (st_pr, _) = door_post_text(door, "/v1/chats/prompt", "{\"project_dir\":${quoted(proj)},\"thread_id\":\"chat-kill\",\"prompt\":\"hang now\"}")?
+            assert st_pr == 200u16
+
+            // 2. Simultaneously start a long-running media tool job (`zonda-mock-media-tool --sleep-ms 30000`).
+            let (st_job, _) = door_post_text(door, MEDIA_START_PATH, "{\"project_dir\":${quoted(proj)},\"tool_id\":\"${BLOODSHOT}\",\"params\":{\"film\":\"sleeper\"}}")?
+            assert st_job == 200u16
+
+            // Wait until BOTH the ACP agent child and the media tool child are running.
+            let .Some(agent_pid) = wait_pid_file(agent_pid_file, 10_000u64) else {
+                fail Failure { message: "ACP agent did not record PID (${tag})" }
+            }
+            let .Some(tool_pid) = wait_pid_file(tool_pid_file, 10_000u64) else {
+                fail Failure { message: "media tool did not record PID (${tag})" }
+            }
+            assert atk_pid_is_alive(agent_pid)
+            assert atk_pid_is_alive(tool_pid)
+
+            // Verify host secret environment variables were stripped before reaching the media tool!
+            let env_dump = std.sys.Fs.read_text(tool_env_file) ?? ""
+            assert !env_dump.contains("OPENAI_API_KEY")
+            assert !env_dump.contains("sk-host-env-secret")
+            assert !env_dump.contains("AWS_SECRET_ACCESS_KEY")
+            assert !env_dump.contains("aws-secret-must-never-leak")
+
+            // 3. Deliver SIGKILL or SIGTERM directly to `zondad` PID (NOT process group!).
+            std.sys.Process.kill(daemon_pid.to_u64(), sig)?
+            let _ = try daemon.wait_within(5_000_000_000u64)
+
+            // 4. Both the ACP child and the media-tool child MUST be dead (zero orphans!).
+            let agent_dead = wait_pid_gone(agent_pid, 3_000u64)
+            let tool_dead = wait_pid_gone(tool_pid, 3_000u64)
+            if !agent_dead { let _ = try std.sys.Process.kill(agent_pid, std.sys.SIGKILL) }
+            if !tool_dead { let _ = try std.sys.Process.kill(tool_pid, std.sys.SIGKILL) }
+            assert agent_dead
+            assert tool_dead
+        }
+    }
+}

@@ -17,6 +17,8 @@ pub struct JobProgram {
     pub keep_stdout: bool,
     /// What must not appear in an error.
     pub secrets: Vec<str>,
+    /// Daemon binary path used to bind the child to the daemon's lifetime (`guard.blood`), or `""`.
+    pub guard: str = "",
 }
 
 /// Runs `p` to its end and answers what it printed, or `None` when `stopped` said so first.
@@ -25,15 +27,35 @@ pub struct JobProgram {
 /// that calls `setsid` leaves the group and lives on, which is why
 /// [[check_imported]] looks at the copy too.
 pub fn run_job_program(p: JobProgram, stopped: || -> bool, report: |f32| -> ()) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Process } fails { JobError } {
+    run_job_program_with_spawn(p, stopped, report, |_pid: u32| ())?
+}
+
+/// Runs `p` like [[run_job_program]], invoking `on_spawn` with the child PID immediately after
+/// spawn (for OS job-object attachment on Windows) and wrapping through `p.guard` on Linux/macOS
+/// so even `SIGKILL` of the daemon leaves zero orphan media-tool processes.
+priv fn run_job_program_with_spawn(
+    p: JobProgram,
+    stopped: || -> bool,
+    report: |f32| -> (),
+    on_spawn: |u32| -> (),
+) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Process } fails { JobError } {
     let timeout_ns = p.timeout_ms * 1_000_000
     let until = std.sys.Clock.now().saturating_add(timeout_ns)
-    let cmd = std.sys.command(p.binary)
-    cmd.args = p.args.clone()
+    let use_guard = !(std.os.target() is .Windows) && p.guard != ""
+    let cmd = std.sys.command(if use_guard { p.guard } else { p.binary })
+    if use_guard {
+        let wrapped: Vec<str> = [AGENT_ARG, "${std.sys.Process.pid()}", p.binary.clone()]
+        for a in p.args { wrapped.push(a.clone()) }
+        cmd.args = move wrapped
+    } else {
+        cmd.args = p.args.clone()
+    }
     cmd.env = .Some(p.env.clone())
     cmd.timeout_ns = timeout_ns
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
     } catch { e => fail job_io_error(p.binary, e) }
+    on_spawn(child.pid())
     let watched = try watch_job_program(p, mut child, until, stopped, report)
     std.sys.IoChild.abort(move child)
     watched?
@@ -147,7 +169,7 @@ pub fn JobStderr.finish(mut s: JobStderr, report: |f32| -> ()) -> str {
 const MIN_SECRET_LINE_BYTES: u64 = 8
 
 /// Everything to look for so that `secrets` don't show: each one as it is, without the blanks
-/// around it, as programs often print it, and line by line, as when a limit cut one of its lines.
+/// around it, line by line, and in JSON-escaped, URL-encoded, and Base64 forms.
 pub fn secret_forms(secrets: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for secret in secrets {
@@ -156,7 +178,7 @@ pub fn secret_forms(secrets: Vec<str>) -> Vec<str> {
         out.push("${secret.trim()}")
         for line in secret.trim().split("\n") { if line.trim().len() >= MIN_SECRET_LINE_BYTES { out.push("${line.trim()}") } }
     }
-    zonda.redact.normalize_secret_list(out)
+    zonda.redact.expand_secrets_with_encodings(out)
 }
 
 /// The number in a `ZONDA_PROGRESS:0.5` line.

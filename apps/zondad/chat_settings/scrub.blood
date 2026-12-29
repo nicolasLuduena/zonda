@@ -257,10 +257,11 @@ pub struct ChatStreamRedactor {
 }
 
 pub fn ChatStreamRedactor.new(secrets: Vec<str>) -> ChatStreamRedactor {
+    let expanded = zonda.redact.expand_secrets_with_encodings(secrets)
     ChatStreamRedactor {
-        secrets: zonda.redact.normalize_secret_list(secrets),
-        message_scrubber: zonda.redact.StreamScrubber.new(secrets),
-        thought_scrubber: zonda.redact.StreamScrubber.new(secrets),
+        secrets: expanded.clone(),
+        message_scrubber: zonda.redact.StreamScrubber.new(expanded),
+        thought_scrubber: zonda.redact.StreamScrubber.new(expanded),
         pending_tools: Map.new(),
     }
 }
@@ -394,11 +395,12 @@ pub fn ChatStreamRedactor.flush_pending(mut r: ChatStreamRedactor) -> Vec<zonda.
 /// any buffered partial-secret tails).
 pub fn ChatStreamRedactor.add_secrets(mut r: ChatStreamRedactor, extra: Vec<str>) {
     if extra.is_empty() { return }
-    let merged = zonda.redact.merge_secret_lists(r.secrets, extra)
+    let expanded = zonda.redact.expand_secrets_with_encodings(extra)
+    let merged = zonda.redact.merge_secret_lists(r.secrets, expanded)
     if merged == r.secrets { return }
     r.secrets = merged
-    r.message_scrubber.add_secrets(extra)
-    r.thought_scrubber.add_secrets(extra)
+    r.message_scrubber.add_secrets(expanded)
+    r.thought_scrubber.add_secrets(expanded)
 }
 
 priv fn encode_ws_agent_event(
@@ -608,10 +610,11 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
         copy.push_bytes(body)
         return std.bytes.Bytes.into_vec(move copy)
     }
+    let expanded = zonda.redact.expand_secrets_with_encodings(secrets)
     let text_res = try std.text.from_utf8_slice(body)
-    let .Ok(text) = text_res else { return zonda.redact.scrub_raw_bytes_fail_closed(body, secrets) }
+    let .Ok(text) = text_res else { return zonda.redact.scrub_raw_bytes_fail_closed(body, expanded) }
     let parsed_res = try std.json.Value.parse(text)
-    let .Ok(val) = parsed_res else { return zonda.redact.scrub_raw_bytes_fail_closed(body, secrets) }
+    let .Ok(val) = parsed_res else { return zonda.redact.scrub_raw_bytes_fail_closed(body, expanded) }
 
     match val {
         .Object { keys, values } => {
@@ -622,10 +625,10 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                     let k = keys[i]
                     let v = values[i]
                     let next_v = match k {
-                        "thread" => scrub_chat_thread_value(v, secrets),
+                        "thread" => scrub_chat_thread_value(v, expanded),
                         "error" => match v.as_str() {
-                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
-                            .None => zonda.redact.scrub_json_value(v, secrets),
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, expanded) },
+                            .None => zonda.redact.scrub_json_value(v, expanded),
                         },
                         _ => v.clone(),
                     }
@@ -643,7 +646,7 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                             .List { items } => {
                                 let next_list: buf<std.json.Value> = std.buf.new()
                                 for j in 0..items.len() {
-                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "title", secrets))
+                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "title", expanded))
                                 }
                                 std.json.Value.List { items: move next_list }
                             },
@@ -653,19 +656,19 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                             .List { items } => {
                                 let next_list: buf<std.json.Value> = std.buf.new()
                                 for j in 0..items.len() {
-                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "reason", secrets))
+                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "reason", expanded))
                                 }
                                 std.json.Value.List { items: move next_list }
                             },
                             _ => v.clone(),
                         },
                         "query" => match v.as_str() {
-                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, expanded) },
                             .None => v.clone(),
                         },
                         "error" => match v.as_str() {
-                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
-                            .None => zonda.redact.scrub_json_value(v, secrets),
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, expanded) },
+                            .None => zonda.redact.scrub_json_value(v, expanded),
                         },
                         _ => v.clone(),
                     }
@@ -675,7 +678,7 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
             } else if (path == zonda.chats.CHAT_RENAME_PATH || path == zonda.chats.CHAT_ARCHIVE_PATH) && val.get_view("thread") is .Some(_) {
                 let obj = std.json.object()
                 let count = if keys.len() < values.len() { keys.len() } else { values.len() }
-                for i in 0..count { obj.push(keys[i], if keys[i] == "thread" { scrub_single_str_field_value(values[i], "title", secrets) } else { values[i].clone() }) }
+                for i in 0..count { obj.push(keys[i], if keys[i] == "thread" { scrub_single_str_field_value(values[i], "title", expanded) } else { values[i].clone() }) }
                 std.bytes.of_str(obj.finish().encode())
             } else if path == "/v1/chats/config" {
                 let obj = std.json.object()
@@ -686,24 +689,24 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                     let next_v = match k {
                         "session_config" => match (try zonda.acp.SessionConfigState.from_json_value(v)) {
                             .Ok(sc) => {
-                                scrub_session_config_secrets(mut sc, secrets)
+                                scrub_session_config_secrets(mut sc, expanded)
                                 match (try std.json.Value.parse(sc.encode_json())) {
                                     .Ok(parsed) => parsed,
-                                    .Err(_) => zonda.redact.scrub_json_value(v, secrets),
+                                    .Err(_) => zonda.redact.scrub_json_value(v, expanded),
                                 }
                             },
-                            .Err(_) => zonda.redact.scrub_json_value(v, secrets),
+                            .Err(_) => zonda.redact.scrub_json_value(v, expanded),
                         },
-                        _ => zonda.redact.scrub_json_value(v, secrets),
+                        _ => zonda.redact.scrub_json_value(v, expanded),
                     }
-                    obj.push(zonda.redact.scrub_string(k, secrets), next_v)
+                    obj.push(zonda.redact.scrub_string(k, expanded), next_v)
                 }
                 std.bytes.of_str(obj.finish().encode())
             } else {
-                std.bytes.of_str(zonda.redact.scrub_json_value(val, secrets).encode())
+                std.bytes.of_str(zonda.redact.scrub_json_value(val, expanded).encode())
             }
         },
-        _ => zonda.redact.scrub_raw_bytes_fail_closed(body, secrets),
+        _ => zonda.redact.scrub_raw_bytes_fail_closed(body, expanded),
     }
 }
 
