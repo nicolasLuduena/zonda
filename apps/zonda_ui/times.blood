@@ -12,6 +12,9 @@ const DAY_S: i64 = 86_400
 const YEAR_S: i64 = 31_557_600
 /// No zone changes its clocks and back within this time.
 const STRIDE_S: i64 = 14 * DAY_S
+/// Signed second bounds that multiply by `1_000_000_000` without `i64` overflow.
+const MIN_WALL_S: i64 = -9_223_372_036
+const MAX_WALL_S: i64 = 9_223_372_036
 
 /// Seconds that the clocks here are ahead of UTC at this time. A system that can't say counts as UTC.
 priv fn ahead_here(at_s: i64) -> i64 needs { std.sys.Clock } {
@@ -55,14 +58,20 @@ pub fn Zone.ahead(z: Zone, at_s: i64) -> i64 {
 }
 
 /// This time on the clocks here.
-priv fn on_the_wall(at_s: i64, desk: Desk) -> std.time.DateTime { std.time.at_offset(std.time.Timestamp { ns: at_s * 1_000_000_000 }, desk.zone.ahead(at_s)) }
+priv fn on_the_wall(at_s: i64, desk: Desk) -> std.time.DateTime {
+    let clamped = std.num.clamp<i64>(at_s, MIN_WALL_S, MAX_WALL_S)
+    std.time.at_offset(std.time.Timestamp { ns: clamped * 1_000_000_000 }, desk.zone.ahead(clamped))
+}
 
 priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 /// Seconds since 1970 of `2026-12-15T14:30:45Z` or `…-03:00`.
 pub fn seconds_of(rfc3339: str) -> Option<i64> {
     let t = try std.time.parse_rfc3339(rfc3339.trim())
-    if t is .Ok(at) { .Some(std.i64.div_floor(at.ns, 1_000_000_000)) } else { .None }
+    let .Ok(at) = t else { return .None }
+    let s = std.i64.div_floor(at.ns, 1_000_000_000)
+    if s < MIN_WALL_S || s > MAX_WALL_S { return .None }
+    .Some(s)
 }
 
 /// `at_s` seconds since 1970: just now, some minutes ago, today or yesterday at a time, or the date.
@@ -139,6 +148,26 @@ pub fn compact_when(rfc3339: str, desk: Desk) -> str {
     args.text("month", desk.say("time-month-short-${then.month.to_i64()}"))
     args.text("day", "${then.day.to_i64()}")
     desk.say_with("time-day-date-short", args)
+}
+
+/// Concise local-timezone timestamp for a hovered chat message:
+/// same-day clock time (`14:32`), yesterday + clock time, or localized date + time for older days.
+pub fn message_time_words(at_s: i64, desk: Desk) -> str {
+    let then = on_the_wall(at_s, desk)
+    if desk.now_s > 0 {
+        let today = std.time.days_from_civil(on_the_wall(desk.now_s, desk).date)
+        let days = today - std.time.days_from_civil(then.date)
+        if days == 0 { return clock_words(then) }
+        if days == 1 { return desk.say_about("time-yesterday", "time", clock_words(then)) }
+    }
+    date_words(at_s, desk)
+}
+
+/// Parses an RFC 3339 timestamp once and returns `(concise, exact)` in `desk`'s local timezone.
+/// Returns `.None` when `rfc3339` is blank, malformed, or outside safe nanosecond bounds.
+pub fn message_time(rfc3339: str, desk: Desk) -> Option<(str, str)> {
+    let .Some(at_s) = seconds_of(rfc3339) else { return .None }
+    .Some((message_time_words(at_s, desk), exact_time(at_s, desk)))
 }
 
 priv fn clock_words(t: std.time.DateTime) -> str { "${two(t.time.hour.to_i64())}:${two(t.time.minute.to_i64())}" }

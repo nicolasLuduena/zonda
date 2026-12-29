@@ -2300,4 +2300,6 @@ chat-archive-failed = No se pudo actualizar el archivo del chat: { $reason }
 chat-turn-continue = Continuar
 chat-turn-continue-tooltip = Pedir a la IA que continúe esta respuesta
 chat-continue-prompt = Continúa
+chat-message-sent-at = Enviado { $time }
+chat-message-replied-at = Respondido { $time }
 time-days-short = { $count } d
