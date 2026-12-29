@@ -58,6 +58,9 @@
 #endif
 
 #include <curl/curl.h>
+#if defined(_WIN32) && !defined(CURLSSLOPT_NATIVE_CA)
+#error "CURLSSLOPT_NATIVE_CA is required on Windows"
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -576,6 +579,8 @@ typedef struct {
     bool dns_attempted;
     bool socket_opened_pinned;
     bool response_started;
+    bool has_connect_cap;
+    bool tcp_connected;
     bool allow_ipv6_literal_parse;
     bool ipv6_literal_parsed;
     bool oom;
@@ -908,6 +913,14 @@ static int32_t classify_curl_result(HttpsReqCtx *ctx, CURLcode code, uint8_t *er
         set_err(err_ptr, err_cap, "out of memory while reading HTTP response");
         return HTTPS_ERR_OOM;
     }
+    if (code == CURLE_OPERATION_TIMEDOUT && !ctx->timed_out && !ctx->response_started &&
+        !ctx->dns_attempted && ctx->has_connect_cap && !ctx->tcp_connected) {
+        const char *detail = ctx->curl_err[0] != '\0' ? ctx->curl_err : curl_easy_strerror(code);
+        char msg[512];
+        snprintf(msg, sizeof(msg), "%s connect timed out: %s", ctx->is_https ? "HTTPS" : "HTTP", detail);
+        set_err(err_ptr, err_cap, msg);
+        return HTTPS_ERR_CONNECT;
+    }
     if (ctx->timed_out || code == CURLE_OPERATION_TIMEDOUT) {
         set_err(err_ptr, err_cap, "HTTP request timed out");
         return HTTPS_ERR_TIMEOUT;
@@ -945,51 +958,32 @@ static int32_t classify_curl_result(HttpsReqCtx *ctx, CURLcode code, uint8_t *er
 }
 
 int32_t zonda_https_req_start(
-    uint32_t is_https,
-    const uint8_t *host_ptr,
-    size_t host_len,
-    uint16_t port,
-    const uint8_t *pinned_ip_ptr,
-    size_t pinned_ip_len,
-    const uint8_t *path_query_ptr,
-    size_t path_query_len,
-    uint32_t method,
-    const uint8_t *headers_blob_ptr,
-    size_t headers_blob_len,
-    const uint8_t *body_ptr,
-    size_t body_len,
-    uint32_t has_body,
-    uint64_t timeout_ms,
-    uint64_t max_response_bytes,
-    const uint8_t *ca_pem_ptr,
-    size_t ca_pem_len,
-    uint64_t *out_handle,
-    uint8_t *err_ptr,
-    size_t err_cap
+    uint32_t is_https, const uint8_t *host_ptr, size_t host_len, uint16_t port,
+    const uint8_t *pinned_ip_ptr, size_t pinned_ip_len,
+    const uint8_t *path_query_ptr, size_t path_query_len, uint32_t method,
+    const uint8_t *headers_blob_ptr, size_t headers_blob_len,
+    const uint8_t *body_ptr, size_t body_len, uint32_t has_body,
+    uint64_t connect_timeout_ms, uint64_t timeout_ms, uint64_t max_response_bytes,
+    const uint8_t *ca_pem_ptr, size_t ca_pem_len,
+    uint64_t *out_handle, uint8_t *err_ptr, size_t err_cap
 ) {
     if (out_handle) *out_handle = 0;
-    if (!ensure_curl_init()) {
-        set_err(err_ptr, err_cap, "failed to initialize libcurl");
-        return HTTPS_ERR_TRANSPORT;
-    }
+    if (!ensure_curl_init()) { set_err(err_ptr, err_cap, "failed to initialize libcurl"); return HTTPS_ERR_TRANSPORT; }
     if (!out_handle || !host_ptr || host_len == 0 || host_len > 255 || port == 0 ||
         !pinned_ip_ptr || pinned_ip_len == 0 || pinned_ip_len >= INET6_ADDRSTRLEN ||
-        !path_query_ptr || path_query_len == 0 || timeout_ms == 0) {
+        !path_query_ptr || path_query_len == 0 || connect_timeout_ms == 0 || timeout_ms == 0) {
         set_err(err_ptr, err_cap, "invalid arguments to HTTPS request");
         return HTTPS_ERR_INVALID_ARG;
     }
-    if (method > HTTPS_METHOD_PUT) {
-        set_err(err_ptr, err_cap, "unsupported HTTP method");
+    if ((ca_pem_len > 0 && !ca_pem_ptr) ||
+        (headers_blob_len > 0 && !headers_blob_ptr) ||
+        (has_body != 0 && body_len > 0 && !body_ptr)) {
+        set_err(err_ptr, err_cap, "non-zero buffer length with NULL pointer");
         return HTTPS_ERR_INVALID_ARG;
     }
-    if (host_ptr[0] == '-' || host_ptr[0] == '+') {
-        set_err(err_ptr, err_cap, "HTTP host cannot start with '-' or '+'");
-        return HTTPS_ERR_INVALID_ARG;
-    }
-    if (path_query_ptr[0] != '/') {
-        set_err(err_ptr, err_cap, "HTTP path_and_query must start with '/'");
-        return HTTPS_ERR_INVALID_ARG;
-    }
+    if (method > HTTPS_METHOD_PUT) { set_err(err_ptr, err_cap, "unsupported HTTP method"); return HTTPS_ERR_INVALID_ARG; }
+    if (host_ptr[0] == '-' || host_ptr[0] == '+') { set_err(err_ptr, err_cap, "HTTP host cannot start with '-' or '+'"); return HTTPS_ERR_INVALID_ARG; }
+    if (path_query_ptr[0] != '/') { set_err(err_ptr, err_cap, "HTTP path_and_query must start with '/'"); return HTTPS_ERR_INVALID_ARG; }
 
     char *host = dup_cstr_checked(host_ptr, host_len);
     char *pinned_ip = dup_cstr_checked(pinned_ip_ptr, pinned_ip_len);
@@ -1191,8 +1185,9 @@ int32_t zonda_https_req_start(
             struct curl_blob blob = { .data = (void *)ca_pem_ptr, .len = ca_pem_len, .flags = CURL_BLOB_COPY };
             SETOPT(CURLOPT_CAINFO_BLOB, &blob);
         } else {
-            // On Windows, `curl-8.24.0_4-win64-mingw`'s `libcurl-x64.dll` (LibreSSL + Win32 CryptoAPI)
-            // ships without `curl-ca-bundle.crt`; enable `CURLSSLOPT_NATIVE_CA` for Windows root stores.
+            // On Windows, `packaging/windows/stage-bundle.py` intentionally stages `libcurl*.dll`
+            // (LibreSSL + Win32 CryptoAPI) without a `.crt` bundle so Windows uses its native
+            // certificate store via `CURLSSLOPT_NATIVE_CA`.
 #if defined(_WIN32)
             ctx->ssl_options = tls_ssl_options_for_platform(true, 0, true);
 #else
@@ -1206,9 +1201,12 @@ int32_t zonda_https_req_start(
         }
     }
 
-    // Timeouts (monotonic deadline enforced in addition to libcurl timers).
+    // Timeouts (per-attempt connect cap + overall monotonic deadline).
+    uint64_t eff_connect_ms = connect_timeout_ms > timeout_ms ? timeout_ms : connect_timeout_ms;
+    ctx->has_connect_cap = (eff_connect_ms < timeout_ms);
+    long curl_connect_ms = eff_connect_ms > (uint64_t)LONG_MAX ? LONG_MAX : (long)eff_connect_ms;
     long curl_timeout_ms = timeout_ms > (uint64_t)LONG_MAX ? LONG_MAX : (long)timeout_ms;
-    SETOPT(CURLOPT_CONNECTTIMEOUT_MS, curl_timeout_ms);
+    SETOPT(CURLOPT_CONNECTTIMEOUT_MS, curl_connect_ms);
     SETOPT(CURLOPT_TIMEOUT_MS, curl_timeout_ms);
 
     // Progress / cancellation / write / header callbacks.
@@ -1365,6 +1363,12 @@ int32_t zonda_https_req_poll(
         if (curl_easy_getinfo(ctx->easy, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK) {
             ctx->http_status = code;
         }
+    } else if (result == CURLE_OPERATION_TIMEDOUT) {
+        (void)ctx_check_abort(ctx);
+        curl_off_t conn_us = 0, pre_us = 0;
+        bool ok_conn = (curl_easy_getinfo(ctx->easy, CURLINFO_CONNECT_TIME_T, &conn_us) == CURLE_OK);
+        bool ok_pre = (curl_easy_getinfo(ctx->easy, CURLINFO_PRETRANSFER_TIME_T, &pre_us) == CURLE_OK);
+        ctx->tcp_connected = !ok_conn || conn_us > 0 || (ok_pre && pre_us > 0) || ctx->req_body_pos > 0;
     }
     return classify_curl_result(ctx, result, err_ptr, err_cap);
 }

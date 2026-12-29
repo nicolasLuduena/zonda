@@ -5,8 +5,10 @@ namespace zonda.https_client
 priv struct FallbackHarness {
     ca_pem: str
     closed_ip: str
-    bad_ip: str
+    bad_ip_tls: str
+    bad_ip_http: str
     port_fallback: u16
+    port_lh_fallback: u16
     port_tls_nofb: u16
     port_http_nofb: u16
     tls_hits_path: str
@@ -17,6 +19,8 @@ priv struct FallbackHarness {
 priv fn python_fallback_tls_server_script() -> str {
     r#"import errno, json, os, shutil, socket, ssl, subprocess, sys, threading, time
 d = sys.argv[1]
+lh_closed = sys.argv[2] if len(sys.argv) > 2 else ''
+lh_bind = sys.argv[3] if len(sys.argv) > 3 else ''
 ossl = next((p for p in ('/opt/homebrew/opt/openssl@3/bin/openssl', '/usr/local/opt/openssl@3/bin/openssl') if os.path.isfile(p)), None) or shutil.which('openssl') or (r'C:\Program Files\Git\usr\bin\openssl.exe' if os.path.isfile(r'C:\Program Files\Git\usr\bin\openssl.exe') else 'openssl')
 def run(cmd):
     subprocess.run([ossl] + cmd[1:], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -96,8 +100,8 @@ def serve(srv, tls_ctx, status_code, hits_file):
                 with open(hits_file, 'a') as hf:
                     hf.write(path + '\n')
             if path == '/slow':
-                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n')
-                for _ in range(40):
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\n')
+                for _ in range(60):
                     time.sleep(0.05)
                     conn.sendall(b'z')
             elif status_code != 200:
@@ -129,27 +133,26 @@ def serve(srv, tls_ctx, status_code, hits_file):
             threading.Thread(target=handle, args=(raw,), daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
 # 1. Port where 127.0.0.1 serves valid TLS and ::1 is guaranteed closed.
-s_fb = None
-p_fb = 0
-for _ in range(16):
-    cand = bind_sock('127.0.0.1', 0)
-    port = cand.getsockname()[1]
-    try:
-        probe = bind_sock('::1', port)
-        probe.close()
-        s_fb = cand
-        p_fb = port
-        break
-    except OSError as exc:
-        if exc.errno == errno.EADDRINUSE:
-            cand.close()
-            continue
-        # IPv6 unavailable on host: still usable since dialing ::1 fails with connect error.
-        s_fb = cand
-        p_fb = port
-        break
-assert s_fb is not None
+def bind_with_closed_peer(bind_ip, closed_peer):
+    for _ in range(16):
+        cand = bind_sock(bind_ip, 0)
+        port = cand.getsockname()[1]
+        try:
+            probe = bind_sock(closed_peer, port)
+            probe.close()
+            return cand, port
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                cand.close()
+                continue
+            return cand, port
+    raise RuntimeError('could not bind fallback port')
+s_fb, p_fb = bind_with_closed_peer('127.0.0.1', '::1')
 serve(s_fb, ctx_ok, 200, None)
+p_lh_fb = 0
+if lh_closed and lh_bind:
+    s_lh_fb, p_lh_fb = bind_with_closed_peer(lh_bind, lh_closed)
+    serve(s_lh_fb, ctx_ok, 200, None)
 # 2. Dual-bound ports for TLS-failure and HTTP-503 non-fallback proofs.
 def bind_pair():
     for peer_ip in ('::1', '127.0.0.2'):
@@ -166,23 +169,24 @@ tls_hits = os.path.join(d, 'tls_hits.log')
 http_hits = os.path.join(d, 'http_hits.log')
 open(tls_hits, 'w').close()
 open(http_hits, 'w').close()
-bad_ip, p_tls, s_tls_bad, s_tls_good = bind_pair()
+bad_ip_tls, p_tls, s_tls_bad, s_tls_good = bind_pair()
 serve(s_tls_bad, ctx_bad, 200, None)
 serve(s_tls_good, ctx_ok, 200, tls_hits)
-bad_ip2, p_http, s_http_err, s_http_good = bind_pair()
+bad_ip_http, p_http, s_http_err, s_http_good = bind_pair()
 serve(s_http_err, ctx_ok, 503, None)
 serve(s_http_good, ctx_ok, 200, http_hits)
 info = {
     'ca_crt': ca_crt,
     'closed_ip': '::1',
-    'bad_ip': bad_ip,
+    'bad_ip_tls': bad_ip_tls,
+    'bad_ip_http': bad_ip_http,
     'p_fb': str(p_fb),
+    'p_lh_fb': str(p_lh_fb),
     'p_tls': str(p_tls),
     'p_http': str(p_http),
     'tls_hits': tls_hits,
     'http_hits': http_hits,
 }
-assert bad_ip == bad_ip2
 sys.stdout.write(json.dumps(info) + '\n')
 sys.stdout.flush()
 sys.stdin.read()
@@ -199,8 +203,10 @@ priv fn parse_fallback_harness(line: str, tmp_dir: str) -> FallbackHarness needs
     FallbackHarness {
         ca_pem,
         closed_ip: require_json_str(info, "closed_ip")?,
-        bad_ip: require_json_str(info, "bad_ip")?,
+        bad_ip_tls: require_json_str(info, "bad_ip_tls")?,
+        bad_ip_http: require_json_str(info, "bad_ip_http")?,
         port_fallback: parse_u16_or_zero(require_json_str(info, "p_fb")?),
+        port_lh_fallback: parse_u16_or_zero(require_json_str(info, "p_lh_fb")?),
         port_tls_nofb: parse_u16_or_zero(require_json_str(info, "p_tls")?),
         port_http_nofb: parse_u16_or_zero(require_json_str(info, "p_http")?),
         tls_hits_path: require_json_str(info, "tls_hits")?,
@@ -209,14 +215,14 @@ priv fn parse_fallback_harness(line: str, tmp_dir: str) -> FallbackHarness needs
     }
 }
 
-priv fn start_fallback_tls_server() -> (std.sys.IoChild, FallbackHarness) needs {
+priv fn start_fallback_tls_server(lh_closed: str, lh_bind: str) -> (std.sys.IoChild, FallbackHarness) needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
 } fails { std.sys.IoError, HttpsError } {
     let tmp_dir = make_temp_dir("fallback_tls")?
     let script_path = std.path.join(tmp_dir, "server.py")
     std.sys.Fs.write(script_path, std.bytes.of_str(python_fallback_tls_server_script()))?
     let cmd = std.sys.command(if std.path.host_flavor() is .Windows { "python" } else { "python3" })
-    cmd.args = [script_path, tmp_dir.clone()]
+    cmd.args = [script_path, tmp_dir.clone(), lh_closed.clone(), lh_bind.clone()]
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
     })?
@@ -313,17 +319,30 @@ test "validate_and_order_resolved_ips alternates address families caps candidate
     assert remaining_budget_ms(1001u64, 1000u64) == 0u64
     assert remaining_budget_ms(1000u64, 1001u64) == 1u64
     assert remaining_budget_ms(0u64, 2_500_000u64) == 3u64
+
+    // 6. Per-attempt connect timeout cap prevents blackholed IPv6 from starving IPv4.
+    assert attempt_connect_timeout_ms(10_000u64, 0u64, 2u64) == 3_000u64
+    assert attempt_connect_timeout_ms(4_000u64, 0u64, 2u64) == 2_000u64
+    assert attempt_connect_timeout_ms(2_000u64, 0u64, 2u64) == 1_000u64
+    assert attempt_connect_timeout_ms(1_500u64, 0u64, 2u64) == 1_500u64
+    assert attempt_connect_timeout_ms(10_000u64, 1u64, 2u64) == 10_000u64
+    assert attempt_connect_timeout_ms(10_000u64, 0u64, 1u64) == 10_000u64
 }
 
 test "multi-IP fallback succeeds over real TLS while TLS failures HTTP errors and expired budgets never fall back" {
     provide { HttpsFfi, std.sys.Host, std.tasks.PoolTasks } {
-        let (child, h) = start_fallback_tls_server()?
+        let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let lh_lookup = lookup_validated("localhost", 443u16, loopback, 5000, || false)?
+        let (lh_closed, lh_bind) = match lh_lookup {
+            .Some(d) => if d.ips.len() >= 2u64 { (d.ips[0].clone(), d.ips[1].clone()) } else { ("", "") },
+            .None => ("", ""),
+        }
+        let (child, h) = start_fallback_tls_server(lh_closed, lh_bind)?
         defer {
             child.abort()
             cleanup_dir_quiet(h.tmp_dir)
         }
 
-        let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
         let custom_tls = TlsConfig.with_custom_ca_pem(h.ca_pem)
 
         // 1. Multi-IP fallback (::1 refused -> 127.0.0.1 succeeds) over real TLS with SNI/SAN verification.
@@ -400,7 +419,8 @@ test "multi-IP fallback succeeds over real TLS while TLS failures HTTP errors an
             .Cancelled => assert false,
         }
 
-        // 1c. System CA store (no custom_ca_pem) still rejects the local test CA after falling back to IPv4.
+        // 1c. System CA store (no custom_ca_pem) rejects the local test CA as a peer certificate
+        //     verification failure (NOT a missing/unreadable CA bundle file error).
         let req_sys = HttpRequest {
             url: "https://pinned.zonda.test:${h.port_fallback}/ok",
             method: .Get,
@@ -422,15 +442,23 @@ test "multi-IP fallback succeeds over real TLS while TLS failures HTTP errors an
             [],
             || false,
         )
-        assert r_sys is .Err(.TlsError { .. })
+        match r_sys {
+            .Err(.TlsError { reason }) => {
+                let low = std.text.ascii_lower_str(reason)
+                assert !low.contains("problem with the ssl ca cert")
+                assert !low.contains("error setting certificate")
+                assert !low.contains("cafile")
+                assert !low.contains("badfile")
+            },
+            _ => assert false,
+        }
 
         // 1d. Full end-to-end public API (`send_bounded_http_request_until`) on `localhost`:
-        //     when OS DNS returns `[::1, 127.0.0.1]`, dialing closed `[::1]:port_fallback` automatically
-        //     falls back to `127.0.0.1:port_fallback` over real TLS.
-        let lh_lookup = lookup_validated("localhost", h.port_fallback, loopback, 5000, || false)?
-        if lh_lookup is .Some(lh_dial) && lh_dial.ips.len() >= 2u64 && lh_dial.ips[0] == "::1" {
+        //     runs unconditionally whenever OS DNS returns 2+ families (whichever family is first
+        //     stays closed; the TLS server listens on the second family).
+        if h.port_lh_fallback > 0u16 {
             let r_e2e = send_bounded_http_request_until(HttpRequest {
-                url: "https://localhost:${h.port_fallback}/ok",
+                url: "https://localhost:${h.port_lh_fallback}/ok",
                 method: .Get,
                 timeout_ms: 10_000,
                 max_response_bytes: 4096,
@@ -441,7 +469,7 @@ test "multi-IP fallback succeeds over real TLS while TLS failures HTTP errors an
         }
 
         // 2. TLS verification failure on IP[0] MUST NOT fall back to healthy IP[1] (0 hits on IP[1]).
-        let tls_cands: Vec<str> = [h.bad_ip.clone(), "127.0.0.1"]
+        let tls_cands: Vec<str> = [h.bad_ip_tls.clone(), "127.0.0.1"]
         let r_tls_nofb = try dial_validated_request(
             zonda.tools.ParsedHttpEndpointUrl {
                 is_https: true,
@@ -466,7 +494,7 @@ test "multi-IP fallback succeeds over real TLS while TLS failures HTTP errors an
         assert std.sys.Fs.read_text(h.tls_hits_path)?.is_empty()
 
         // 3. HTTP 503 error response on IP[0] MUST NOT fall back to healthy 200 OK IP[1] (0 hits on IP[1]).
-        let http_cands: Vec<str> = [h.bad_ip.clone(), "127.0.0.1"]
+        let http_cands: Vec<str> = [h.bad_ip_http.clone(), "127.0.0.1"]
         let r_http_nofb = dial_validated_request(
             zonda.tools.ParsedHttpEndpointUrl {
                 is_https: true,
@@ -475,7 +503,7 @@ test "multi-IP fallback succeeds over real TLS while TLS failures HTTP errors an
                 host_header: "pinned.zonda.test:${h.port_http_nofb}",
                 path_and_query: "/ok",
             },
-            Dial { ips: http_cands, left_ms: 10_000 },
+            Dial { ips: http_cands.clone(), left_ms: 10_000 },
             HttpRequest {
                 url: "https://pinned.zonda.test:${h.port_http_nofb}/ok",
                 method: .Get,
@@ -491,6 +519,31 @@ test "multi-IP fallback succeeds over real TLS while TLS failures HTTP errors an
             .Response(resp) => assert resp.status == 503u16,
             .Cancelled => assert false,
         }
+        assert std.sys.Fs.read_text(h.http_hits_path)?.is_empty()
+
+        // 3b. Post-connect slow-response timeout on IP[0] with connect cap active (left_ms=2000 ->
+        //     connect_ms=1000) MUST return Timeout and NEVER fall back to IP[1] (0 hits on IP[1]).
+        let r_slow_nofb = try dial_validated_request(
+            zonda.tools.ParsedHttpEndpointUrl {
+                is_https: true,
+                host: "pinned.zonda.test",
+                port: h.port_http_nofb,
+                host_header: "pinned.zonda.test:${h.port_http_nofb}",
+                path_and_query: "/slow",
+            },
+            Dial { ips: http_cands, left_ms: 2_000 },
+            HttpRequest {
+                url: "https://pinned.zonda.test:${h.port_http_nofb}/slow",
+                method: .Get,
+                timeout_ms: 2_000,
+                max_response_bytes: 4096,
+                policy: loopback,
+                tls: custom_tls.clone(),
+            },
+            [],
+            || false,
+        )
+        assert r_slow_nofb is .Err(.Timeout { timeout_ms: 2_000 })
         assert std.sys.Fs.read_text(h.http_hits_path)?.is_empty()
 
         // 4. Overall wall-clock timeout budget is bounded across fallback attempts (never multiplies).

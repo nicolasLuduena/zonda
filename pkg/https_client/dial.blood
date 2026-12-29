@@ -3,6 +3,8 @@
 namespace zonda.https_client
 
 const MAX_DIAL_CANDIDATES: u64 = 8
+const NON_FINAL_CONNECT_CAP_MS: u64 = 3_000
+const NON_FINAL_CONNECT_MIN_REM_MS: u64 = 2_000
 
 /// The validated, ordered addresses a request may dial, plus what DNS left of its timeout budget.
 struct Dial {
@@ -106,6 +108,18 @@ fn remaining_budget_ms(now_ns: u64, deadline_ns: u64) -> u64 {
     if rounded == 0u64 { 1u64 } else { rounded }
 }
 
+/// Per-attempt TCP connect timeout cap. For non-final candidates with sufficient remaining
+/// budget (`rem_ms >= 2000`), caps the TCP connect phase to `min(rem_ms / 2, 3000)` so a
+/// silently blackholed / SYN-dropped IPv6 route cannot starve the next validated IPv4 candidate.
+/// For the final candidate (or tight budgets), uses the full remaining budget `rem_ms`.
+fn attempt_connect_timeout_ms(rem_ms: u64, attempt_idx: u64, total_candidates: u64) -> u64 {
+    if attempt_idx + 1u64 >= total_candidates || rem_ms < NON_FINAL_CONNECT_MIN_REM_MS {
+        return rem_ms
+    }
+    let half = rem_ms / 2u64
+    if half < NON_FINAL_CONNECT_CAP_MS { half } else { NON_FINAL_CONNECT_CAP_MS }
+}
+
 /// Returns `true` ONLY when a pre-response TCP connect / unreachable error occurred
 /// and another validated candidate IP remains.
 fn should_fallback_after_attempt(rc: i32, attempt_idx: u64, total_candidates: u64) -> bool {
@@ -165,6 +179,7 @@ fn dial_validated_request(
         if rem_ms == 0u64 {
             fail .Timeout { timeout_ms: req.timeout_ms }
         }
+        let connect_ms = attempt_connect_timeout_ms(rem_ms, idx, total)
         let attempt = attempt_pinned_request(
             parsed.is_https,
             host_bytes.view_of(),
@@ -175,6 +190,7 @@ fn dial_validated_request(
             headers_blob.view_of(),
             body_bytes.view_of(),
             has_body,
+            connect_ms,
             rem_ms,
             req.max_response_bytes,
             ca_bytes.view_of(),
@@ -204,6 +220,7 @@ priv fn attempt_pinned_request(
     headers_blob: [u8],
     body_bytes: [u8],
     has_body: u32,
+    connect_timeout_ms: u64,
     timeout_ms: u64,
     max_response_bytes: u64,
     ca_bytes: [u8],
@@ -222,6 +239,7 @@ priv fn attempt_pinned_request(
         headers_blob,
         body_bytes,
         has_body,
+        connect_timeout_ms,
         timeout_ms,
         max_response_bytes,
         ca_bytes,
