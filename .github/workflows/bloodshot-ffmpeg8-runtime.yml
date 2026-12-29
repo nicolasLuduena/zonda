@@ -1,0 +1,107 @@
+name: Bloodshot Linux FFmpeg 8 Sidecar Runtime
+
+# Reproducibly builds and optionally publishes the LGPLv2.1+-only Linux x86_64 FFmpeg 8
+# shared-library sidecar tarball used on-demand by Zonda's managed Bloodshot installer (#512).
+#
+# Per docs/adr/0006-ffmpeg-release-licensing.md, the build strictly excludes --enable-gpl,
+# --enable-nonfree, libx264, and libx265, and bundles LICENSE.LGPLv2.1 + FFMPEG-BUILD-INFO.txt.
+# After publishing a release, pin the emitted SHA-256 into `BLOODSHOT_FFMPEG8_RUNTIME_SHA256`
+# in `apps/zondad/bloodshot/runtime.blood`.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified sidecar archive to a GitHub Release tag
+        type: boolean
+        default: false
+      release_tag:
+        description: Release tag matching ^bloodshot-ffmpeg8-runtime-v[0-9]+$
+        type: string
+        default: bloodshot-ffmpeg8-runtime-v1
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build LGPL FFmpeg 8 sidecar (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq \
+            -o Acquire::Languages=none \
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential curl nasm patchelf pkg-config xz-utils zlib1g-dev libopenh264-dev
+
+      - name: Build and verify LGPL FFmpeg 8 sidecar archive
+        run: |
+          set -euo pipefail
+          bash tools/build-linux-ffmpeg8-sidecar.sh --out-dir out/bloodshot-ffmpeg8-runtime
+          ls -la out/bloodshot-ffmpeg8-runtime
+          cat out/bloodshot-ffmpeg8-runtime/*.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodshot-ffmpeg8-linux-x64-lgpl
+          path: |
+            out/bloodshot-ffmpeg8-runtime/*.tar.gz
+            out/bloodshot-ffmpeg8-runtime/*.tar.gz.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    name: Publish sidecar runtime release
+    needs: build
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bloodshot-ffmpeg8-linux-x64-lgpl
+          path: dist
+
+      - name: Verify checksum and publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^bloodshot-ffmpeg8-runtime-v[0-9]+$ ]]; then
+            echo "::error::Invalid release_tag '${RELEASE_TAG}'; expected ^bloodshot-ffmpeg8-runtime-v[0-9]+$" >&2
+            exit 1
+          fi
+          ARCHIVE="zonda-bloodshot-ffmpeg8-8.1.4-linux-x64-lgpl.tar.gz"
+          (
+            cd dist
+            sha256sum --check "${ARCHIVE}.sha256"
+          )
+          SHA="$(awk '{print $1}' "dist/${ARCHIVE}.sha256")"
+          cat > "${RUNNER_TEMP}/notes.md" <<EOF
+          Reproducible LGPLv2.1+-only FFmpeg 8.1.4 shared-library sidecar runtime for Linux x86_64 Zonda-managed Bloodshot installs (#512).
+
+          - **Asset:** \`${ARCHIVE}\`
+          - **SHA-256:** \`${SHA}\`
+          - **Licensing:** LGPLv2.1+ (\`LICENSE.LGPLv2.1\`) + BSD-2-Clause OpenH264; built without \`--enable-gpl\` or \`--enable-nonfree\` (see \`docs/adr/0006-ffmpeg-release-licensing.md\`).
+
+          Pin \`BLOODSHOT_FFMPEG8_RUNTIME_SHA256\` in \`apps/zondad/bloodshot/runtime.blood\` to \`${SHA}\`.
+          EOF
+          gh release create "${RELEASE_TAG}" \
+            --target "${TARGET_SHA}" \
+            --title "Bloodshot Linux FFmpeg 8 Sidecar Runtime (${RELEASE_TAG})" \
+            --notes-file "${RUNNER_TEMP}/notes.md" \
+            "dist/${ARCHIVE}" \
+            "dist/${ARCHIVE}.sha256"

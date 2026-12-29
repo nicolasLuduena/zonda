@@ -7,8 +7,9 @@ pub const BLOODSHOT_DIR_NAME: str = "bloodshot"
 pub const BLOODSHOT_METADATA_FILE: str = "metadata.json"
 priv const BLOODSHOT_MAX_METADATA_BYTES: u64 = 16_384
 priv const BLOODSHOT_PROBE_TIMEOUT_NS: u64 = 10_000_000_000
-priv const BLOODSHOT_DIR_MODE: u32 = 0o700
+const BLOODSHOT_DIR_MODE: u32 = 0o700
 priv const BLOODSHOT_MAX_PROBE_OUTPUT_BYTES: u64 = 8_192
+pub const BLOODSHOT_MAX_MISSING_LIB_BYTES: u64 = 128
 
 /// Persisted metadata under `<config_dir>/tools/bloodshot/metadata.json`.
 @derive(Eq, Show, std.Json)
@@ -20,6 +21,7 @@ pub struct BloodshotMetadata {
     pub available_version: Option<str> = .None
     pub last_checked_at: Option<str> = .None
     pub bin_rel_path: Option<str> = .None
+    pub runtime_rel_path: Option<str> = .None
 }
 
 /// Wire status returned by `/v1/tools/bloodshot/{status,check,install}`.
@@ -37,6 +39,9 @@ pub struct BloodshotStatus {
     /// Structured reason code (mapped to Fluent copy in UI), e.g. `missing_prerequisite`,
     /// `smoke_failed`, `unreachable`, `revoked`, `windows_not_published`.
     pub reason: Option<str> = .None
+    /// Strictly sanitized missing shared-library basename (e.g. `libGLU.so.1`) when `reason`
+    /// is `missing_prerequisite` and stderr named a missing `.so`.
+    pub missing_library: Option<str> = .None
     pub ready: bool = false
 }
 
@@ -47,6 +52,7 @@ pub struct BloodshotAvailability {
     pub source: str = "none"
     pub installed_version: Option<str> = .None
     pub unavailable_reason: Option<str> = .None
+    pub missing_library: Option<str> = .None
     pub install_hint: Option<str> = .None
 }
 
@@ -56,6 +62,7 @@ pub struct BloodshotProbeResult {
     pub ok: bool
     pub version: Option<str> = .None
     pub reason: Option<str> = .None
+    pub missing_library: Option<str> = .None
 }
 
 /// Resolved Bloodshot binary location and source precedence tier.
@@ -136,7 +143,7 @@ priv fn ensure_real_0700_dir(raw_path: str) -> str needs { std.sys.Fs } fails { 
     }
 }
 
-priv fn ensure_real_child_0700_dir(parent_canon: str, name: str) -> str needs { std.sys.Fs } fails { BloodshotError } {
+fn ensure_real_child_0700_dir(parent_canon: str, name: str) -> str needs { std.sys.Fs } fails { BloodshotError } {
     let target = bs_join(parent_canon, name)
     match (try std.sys.Fs.lstat(target)) {
         .Ok(st) => {
@@ -201,6 +208,7 @@ pub fn read_bloodshot_metadata(config_dir: str) -> Option<BloodshotMetadata> nee
     if meta.schema_version != 1u32 { return .None }
     if meta.installed_version is .Some(v) && !zonda.acp.is_safe_managed_version(v) { return .None }
     if meta.available_version is .Some(v) && !zonda.acp.is_safe_managed_version(v) { return .None }
+    if meta.runtime_rel_path is .Some(rp) && rp != BLOODSHOT_FFMPEG8_RUNTIME_REL_PATH { return .None }
     .Some(meta)
 }
 
@@ -297,14 +305,125 @@ priv fn check_external_bloodshot_binary(binary: str, path_env: str, platform: Bl
     zonda.run_tool.is_following_tool_file(located, require_exec)
 }
 
-/// Smoke-tests a candidate binary by running `[binary, "--version"]` directly (no shell).
+/// Strictly validates an ASCII shared-library basename matching `^[A-Za-z0-9._+-]+\.so(\.[0-9]+)*$`
+/// (no leading `.` or `-`, no `..`, no paths/slashes, no control/ANSI/bidi characters, len <= 128).
+pub fn sanitize_shared_library_name(raw: str) -> Option<str> {
+    if raw.len() < 4u64 || raw.len() > BLOODSHOT_MAX_MISSING_LIB_BYTES { return .None }
+    let first = raw.byte(0u64)
+    if first == '.' || first == '-' { return .None }
+    if raw.contains("..") { return .None }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '+'
+            || b == '-'
+        if !ok { return .None }
+    }
+    // Locate `.so` followed by end-of-string or zero or more `.<digits>` version suffixes.
+    let i: u64 = 1u64
+    while i + 3u64 <= raw.len() {
+        if raw.byte(i) == '.' && raw.byte(i + 1u64) == 's' && raw.byte(i + 2u64) == 'o' {
+            let tail = i + 3u64
+            if tail == raw.len() {
+                return .Some(raw.clone())
+            }
+            if raw.byte(tail) == '.' {
+                let k = tail
+                let valid_suffix = true
+                while k < raw.len() {
+                    if raw.byte(k) != '.' { valid_suffix = false; break }
+                    k += 1u64
+                    if k >= raw.len() { valid_suffix = false; break }
+                    let digits: u64 = 0u64
+                    while k < raw.len() && raw.byte(k) >= '0' && raw.byte(k) <= '9' {
+                        k += 1u64
+                        digits += 1u64
+                    }
+                    if digits == 0u64 { valid_suffix = false; break }
+                }
+                if valid_suffix {
+                    return .Some(raw.clone())
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extracts and strictly sanitizes the missing `.so` basename from dynamic-linker stderr
+/// (`error while loading shared libraries: <name>.so...`). Rejects paths with `..`, control/ANSI
+/// escapes, and non-ASCII/bidi characters so unsanitized host details can never leak.
+pub fn extract_missing_shared_library(stderr: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(stderr)
+    let marker = "error while loading shared libraries:"
+    let .Ok(idx) = try lower.find(marker) else { return .None }
+    let start = idx + marker.len()
+    let end = start
+    while end < stderr.len() {
+        let b = stderr.byte(end)
+        if b == ':' || b == '\n' || b == '\r' { break }
+        end += 1u64
+    }
+    let token = "${stderr[start..end].trim()}"
+    if token.is_empty() || token.contains("..") { return .None }
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return .None }
+    }
+    // If the linker printed a path before the library basename, strip everything up to the last slash.
+    let base_start: u64 = 0u64
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        if b == '/' || b == '\\' {
+            base_start = i + 1u64
+        }
+    }
+    let candidate = "${token[base_start..]}"
+    sanitize_shared_library_name(candidate)
+}
+
+/// Smoke-tests a candidate binary by running `[binary, "--version"]` directly (no shell)
+/// without adding any sidecar `LD_LIBRARY_PATH`.
 pub fn probe_bloodshot_binary(binary: str) -> BloodshotProbeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    probe_bloodshot_binary_with_runtime(binary, .None)
+}
+
+/// Smoke-tests a candidate binary by running `[binary, "--version"]` directly (no shell),
+/// optionally prepending a verified non-symlink `runtime_dir` to scoped `LD_LIBRARY_PATH`
+/// (Linux managed sidecar runtime only).
+pub fn probe_bloodshot_binary_with_runtime(
+    binary: str,
+    runtime_dir: Option<str>,
+) -> BloodshotProbeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let path_env = std.sys.Env.var("PATH") ?? ""
     let resolved = match (try zonda.run_tool.locate_tool_binary(binary, path_env)) {
         .Ok(p) => p,
         .Err(_) => return BloodshotProbeResult { ok: false, reason: .Some("smoke_failed") },
     }
-    let env = match (try zonda.run_tool.build_sanitized_env(.InheritSanitized(zonda.run_tool.snapshot_host_env()), Map.new())) {
+    let overrides: Map<str, str> = Map.new()
+    if !(std.os.target() is .Windows) {
+        if runtime_dir is .Some(rdir) {
+            let st_ok = match (try std.sys.Fs.lstat(rdir)) {
+                .Ok(st) => st.kind is .Dir,
+                .Err(_) => false,
+            }
+            let canon_ok = match (try std.sys.Fs.resolve(rdir)) {
+                .Ok(canon) => canon == rdir,
+                .Err(_) => false,
+            }
+            if st_ok && canon_ok {
+                if scoped_ld_library_path(rdir, std.sys.Env.var("LD_LIBRARY_PATH")) is .Some(ld_val) {
+                    overrides.insert("LD_LIBRARY_PATH", ld_val)
+                }
+            }
+        }
+    }
+    let env = match (try zonda.run_tool.build_sanitized_env(.InheritSanitized(zonda.run_tool.snapshot_host_env()), overrides)) {
         .Ok(e) => e,
         .Err(_) => [],
     }
@@ -322,8 +441,10 @@ pub fn probe_bloodshot_binary(binary: str) -> BloodshotProbeResult needs { std.s
     let stdout_s = std.text.from_utf8_lossy(output.stdout.view_of())
     let stderr_s = std.text.from_utf8_lossy(output.stderr.view_of())
     if !(output.status is .Code { code: 0 }) {
+        let missing_lib = extract_missing_shared_library(stderr_s)
         let lower_err = std.text.ascii_lower_str(stderr_s)
-        let is_prereq = lower_err.contains("shared libraries")
+        let is_prereq = missing_lib is .Some(_)
+            || lower_err.contains("shared libraries")
             || lower_err.contains("cannot open shared object")
             || lower_err.contains("dyld")
             || lower_err.contains("not found")
@@ -332,13 +453,14 @@ pub fn probe_bloodshot_binary(binary: str) -> BloodshotProbeResult needs { std.s
         return BloodshotProbeResult {
             ok: false,
             reason: .Some(if is_prereq { "missing_prerequisite" } else { "smoke_failed" }),
+            missing_library: missing_lib,
         }
     }
     let ver: Option<str> = match zonda.acp.parse_version_output(stdout_s) {
         .Some(v) => .Some(v),
         .None => zonda.acp.parse_version_output(stderr_s),
     }
-    BloodshotProbeResult { ok: true, version: ver, reason: .None }
+    BloodshotProbeResult { ok: true, version: ver, reason: .None, missing_library: .None }
 }
 
 /// Computes local Bloodshot readiness status without touching the network and without executing
@@ -420,7 +542,8 @@ pub fn bloodshot_local_status_with_path(
                     ready: true,
                 }
             }
-            let probe = probe_bloodshot_binary(bin)
+            let runtime_dir = managed_bloodshot_runtime_dir(config_dir)
+            let probe = probe_bloodshot_binary_with_runtime(bin, runtime_dir)
             let installed_ver: Option<str> = match probe.version {
                 .Some(v) => .Some(v),
                 .None => match meta {
@@ -437,6 +560,7 @@ pub fn bloodshot_local_status_with_path(
                     can_manage,
                     platform_note,
                     reason: match probe.reason { .Some(r) => .Some(r), .None => .Some("smoke_failed") },
+                    missing_library: probe.missing_library,
                     ready: false,
                 }
             }
@@ -481,6 +605,7 @@ pub fn bloodshot_runtime_availability(
         source: status.source,
         installed_version: status.installed_version,
         unavailable_reason,
+        missing_library: if status.ready { .None } else { status.missing_library },
         install_hint,
     }
 }
