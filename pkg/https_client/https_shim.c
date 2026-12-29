@@ -121,6 +121,15 @@ static uint64_t monotonic_now_ns(void) {
 #endif
 }
 
+static CURLcode g_curl_init_rc = CURLE_OK;
+static unsigned int g_curl_version_num = 0;
+static void init_curl_runtime(void) {
+    g_curl_init_rc = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (g_curl_init_rc == CURLE_OK) {
+        const curl_version_info_data *cvi = curl_version_info(CURLVERSION_NOW);
+        g_curl_version_num = cvi ? cvi->version_num : 0;
+    }
+}
 #if defined(_WIN32)
 
 typedef SRWLOCK https_mutex_t;
@@ -145,18 +154,15 @@ static inline int https_cond_timedwait_until_ns(https_cond_t *cv, https_mutex_t 
 }
 
 static INIT_ONCE g_curl_init_once = INIT_ONCE_STATIC_INIT;
-static CURLcode g_curl_init_rc = CURLE_OK;
 
 static BOOL CALLBACK init_curl_once_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-    (void)once;
-    (void)param;
-    (void)ctx;
+    (void)once; (void)param; (void)ctx;
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         g_curl_init_rc = CURLE_FAILED_INIT;
         return TRUE;
     }
-    g_curl_init_rc = curl_global_init(CURL_GLOBAL_DEFAULT);
+    init_curl_runtime();
     return TRUE;
 }
 
@@ -199,11 +205,7 @@ static inline int https_cond_timedwait_until_ns(https_cond_t *cv, https_mutex_t 
 }
 
 static pthread_once_t g_curl_init_once = PTHREAD_ONCE_INIT;
-static CURLcode g_curl_init_rc = CURLE_OK;
-
-static void init_curl_once(void) {
-    g_curl_init_rc = curl_global_init(CURL_GLOBAL_DEFAULT);
-}
+static void init_curl_once(void) { init_curl_runtime(); }
 
 static bool ensure_curl_init(void) {
     pthread_once(&g_curl_init_once, init_curl_once);
@@ -573,6 +575,8 @@ typedef struct {
     bool ssrf_socket_mismatch;
     bool dns_attempted;
     bool socket_opened_pinned;
+    bool allow_ipv6_literal_parse;
+    bool ipv6_literal_parsed;
     bool oom;
 
     long http_status;
@@ -605,6 +609,12 @@ static int zonda_block_dns_resolver(void *resolver_state, void *reserved, void *
     (void)reserved;
     HttpsReqCtx *ctx = (HttpsReqCtx *)userdata;
     if (ctx) {
+        if (ctx->allow_ipv6_literal_parse && !ctx->ipv6_literal_parsed) {
+            // libcurl < 8.13.0 ignores bracketed IPv6 literal HOST entries in CURLOPT_RESOLVE
+            // and calls the resolver hook once before its local numeric IPv6 parse (no DNS).
+            ctx->ipv6_literal_parsed = true;
+            return 0;
+        }
         ctx->dns_attempted = true;
     }
     return 1; // Unconditionally abort if libcurl ever attempts DNS resolution.
@@ -982,6 +992,10 @@ int32_t zonda_https_req_start(
         set_err(err_ptr, err_cap, "unsupported HTTP method");
         return HTTPS_ERR_INVALID_ARG;
     }
+    if (host_ptr[0] == '-' || host_ptr[0] == '+') {
+        set_err(err_ptr, err_cap, "HTTP host cannot start with '-' or '+'");
+        return HTTPS_ERR_INVALID_ARG;
+    }
     if (path_query_ptr[0] != '/') {
         set_err(err_ptr, err_cap, "HTTP path_and_query must start with '/'");
         return HTTPS_ERR_INVALID_ARG;
@@ -991,18 +1005,14 @@ int32_t zonda_https_req_start(
     char *pinned_ip = dup_cstr_checked(pinned_ip_ptr, pinned_ip_len);
     char *path_query = dup_cstr_checked(path_query_ptr, path_query_len);
     if (!host || !pinned_ip || !path_query) {
-        free(host);
-        free(pinned_ip);
-        free(path_query);
+        free(host); free(pinned_ip); free(path_query);
         set_err(err_ptr, err_cap, "request URL component contains forbidden control or NUL bytes");
         return HTTPS_ERR_INVALID_ARG;
     }
 
     HttpsReqCtx *ctx = calloc(1, sizeof(HttpsReqCtx));
     if (!ctx) {
-        free(host);
-        free(pinned_ip);
-        free(path_query);
+        free(host); free(pinned_ip); free(path_query);
         set_err(err_ptr, err_cap, "out of memory allocating HTTPS context");
         return HTTPS_ERR_OOM;
     }
@@ -1018,9 +1028,7 @@ int32_t zonda_https_req_start(
         ctx->pinned_af = AF_INET6;
         pinned_is_v6 = true;
     } else {
-        free(host);
-        free(pinned_ip);
-        free(path_query);
+        free(host); free(pinned_ip); free(path_query);
         destroy_ctx(ctx);
         set_err(err_ptr, err_cap, "invalid pinned IP address");
         return HTTPS_ERR_INVALID_ARG;
@@ -1028,9 +1036,9 @@ int32_t zonda_https_req_start(
     ctx->pinned_port_net = htons(port);
 
     // If `host` itself is an IP literal, ensure it matches `pinned_ip` byte-for-byte.
+    int host_af = 0;
     {
         uint8_t host_addr[16];
-        int host_af = 0;
         if (inet_pton(AF_INET, host, host_addr) == 1) {
             host_af = AF_INET;
         } else if (inet_pton(AF_INET6, host, host_addr) == 1) {
@@ -1039,9 +1047,7 @@ int32_t zonda_https_req_start(
         if (host_af != 0) {
             size_t cmp_len = (host_af == AF_INET) ? 4 : 16;
             if (host_af != ctx->pinned_af || memcmp(host_addr, ctx->pinned_addr, cmp_len) != 0) {
-                free(host);
-                free(pinned_ip);
-                free(path_query);
+                free(host); free(pinned_ip); free(path_query);
                 destroy_ctx(ctx);
                 set_err(err_ptr, err_cap, "host IP literal does not match validated pinned IP");
                 return HTTPS_ERR_SSRF_BLOCKED;
@@ -1054,9 +1060,7 @@ int32_t zonda_https_req_start(
     size_t url_cap = 16 + host_len + 16 + path_query_len + 4;
     char *url = malloc(url_cap);
     if (!url) {
-        free(host);
-        free(pinned_ip);
-        free(path_query);
+        free(host); free(pinned_ip); free(path_query);
         destroy_ctx(ctx);
         set_err(err_ptr, err_cap, "out of memory building URL");
         return HTTPS_ERR_OOM;
@@ -1068,7 +1072,11 @@ int32_t zonda_https_req_start(
     }
 
     // Permanent `CURLOPT_RESOLVE` entry (no `+` prefix, so slow >60s downloads never expire it).
-    {
+    // libcurl < 8.13.0 (`0x080d00`) does not support bracketed IPv6 literal HOSTs in CURLOPT_RESOLVE;
+    // for already-validated IPv6 literals on older libcurl, allow the single local numeric parse.
+    if (host_af == AF_INET6 && g_curl_version_num < 0x080d00) {
+        ctx->allow_ipv6_literal_parse = true;
+    } else {
         char resolve_entry[512];
         const char *h_open = host_needs_brackets ? "[" : "";
         const char *h_close = host_needs_brackets ? "]" : "";
@@ -1080,19 +1088,14 @@ int32_t zonda_https_req_start(
         );
         ctx->resolve_list = curl_slist_append(NULL, resolve_entry);
         if (!ctx->resolve_list) {
-            free(url);
-            free(host);
-            free(pinned_ip);
-            free(path_query);
+            free(url); free(host); free(pinned_ip); free(path_query);
             destroy_ctx(ctx);
             set_err(err_ptr, err_cap, "out of memory building CURLOPT_RESOLVE list");
             return HTTPS_ERR_OOM;
         }
     }
 
-    free(host);
-    free(pinned_ip);
-    free(path_query);
+    free(host); free(pinned_ip); free(path_query);
 
     // Parse NUL-separated header lines into `CURLOPT_HTTPHEADER`.
     // Always disable `Expect: 100-continue` so POST/PUT never stall 1s on servers without 100-continue.
@@ -1137,8 +1140,7 @@ int32_t zonda_https_req_start(
     if (has_body != 0 && body_len > 0 && body_ptr) {
         ctx->req_body = malloc(body_len);
         if (!ctx->req_body) {
-            free(url);
-            destroy_ctx(ctx);
+            free(url); destroy_ctx(ctx);
             set_err(err_ptr, err_cap, "out of memory copying request body");
             return HTTPS_ERR_OOM;
         }
@@ -1149,8 +1151,7 @@ int32_t zonda_https_req_start(
     ctx->easy = curl_easy_init();
     ctx->multi = curl_multi_init();
     if (!ctx->easy || !ctx->multi) {
-        free(url);
-        destroy_ctx(ctx);
+        free(url); destroy_ctx(ctx);
         set_err(err_ptr, err_cap, "failed to create libcurl handles");
         return HTTPS_ERR_OOM;
     }
@@ -1176,7 +1177,9 @@ int32_t zonda_https_req_start(
 
     // DNS pinning + anti-rebinding socket gate (Alt-Svc, HSTS, and DoH stay at disabled defaults).
     SETOPT(CURLOPT_IPRESOLVE, (long)(ctx->pinned_af == AF_INET6 ? CURL_IPRESOLVE_V6 : CURL_IPRESOLVE_V4));
-    SETOPT(CURLOPT_RESOLVE, ctx->resolve_list);
+    if (ctx->resolve_list) {
+        SETOPT(CURLOPT_RESOLVE, ctx->resolve_list);
+    }
     SETOPT(CURLOPT_RESOLVER_START_FUNCTION, zonda_block_dns_resolver);
     SETOPT(CURLOPT_RESOLVER_START_DATA, ctx);
     SETOPT(CURLOPT_OPENSOCKETFUNCTION, zonda_pinned_opensocket);

@@ -315,6 +315,23 @@ static int test_unpinned_dns_and_socket_mismatch_blocked(uint16_t port) {
     CHECK(mismatch_ctx.ssrf_socket_mismatch == true);
     CHECK(mismatch_ctx.socket_opened_pinned == false);
 
+    // 3. zonda_block_dns_resolver allows at most one local parse when allow_ipv6_literal_parse is set,
+    //    and blocks every subsequent call (or any call when allow_ipv6_literal_parse is false).
+    {
+        HttpsReqCtx v6_ctx = { 0 };
+        v6_ctx.allow_ipv6_literal_parse = true;
+        CHECK(zonda_block_dns_resolver(NULL, NULL, &v6_ctx) == 0);
+        CHECK(v6_ctx.ipv6_literal_parsed == true);
+        CHECK(v6_ctx.dns_attempted == false);
+        CHECK(zonda_block_dns_resolver(NULL, NULL, &v6_ctx) == 1);
+        CHECK(v6_ctx.dns_attempted == true);
+    }
+    {
+        HttpsReqCtx strict_ctx = { 0 };
+        CHECK(zonda_block_dns_resolver(NULL, NULL, &strict_ctx) == 1);
+        CHECK(strict_ctx.dns_attempted == true);
+    }
+
     return 0;
 }
 
@@ -355,11 +372,13 @@ static void *req_worker(void *arg) {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
-    // 1. Adversarial argument validation.
+    // 1. Adversarial argument validation (including CURLOPT_RESOLVE leading '-'/'+' host prefixes).
     uint64_t h = 0;
     uint8_t err[256] = { 0 };
     CHECK(zonda_https_dns_start((const uint8_t *)"bad\nhost", 8, 443, 1000, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
     CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"no-leading-slash", 16, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"-pinned.zonda.test", 18, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"+pinned.zonda.test", 18, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
     zonda_https_dns_destroy(0);
     zonda_https_req_destroy(0);
 
