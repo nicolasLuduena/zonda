@@ -6,16 +6,18 @@ name: Promote Release
 #
 #   1. `verify-rc` (unprivileged, ZERO secrets, contents: read) validates inputs strictly, verifies
 #      the RC release is a published pre-release whose commit is on `main` and matches `VERSION`,
-#      downloads only the allowlisted RC assets, re-verifies every SHA-256 digest against
-#      `SHA256SUMS.txt` (and optional `expected_sums_sha256`) and `install-linux.sh` against git,
-#      and emits exact per-asset SHA-256 outputs.
+#      verifies `vX.Y.Z` does not already exist as a Release or Git tag and is strictly newer than
+#      current `latest`, downloads only the allowlisted RC assets, re-verifies every SHA-256 digest
+#      against the required pinned `expected_sums_sha256` / `SHA256SUMS.txt` and `install-linux.sh`
+#      against git, and emits exact per-asset SHA-256 outputs.
 #   2. `sign-manifest` (isolated signing boundary, contents: read, ONLY `ZONDA_UPDATE_SIGNING_KEY`)
 #      sparse-checkouts ONLY `/scripts/` (never repo build code), verifies upstream SHA-256 digests
 #      before touching credentials, signs `latest.json` for `channel: stable`, and emits its SHA-256.
 #   3. `publish-stable` (unprivileged, ZERO signing secrets, contents: write) sparse-checkouts ONLY
-#      `/scripts/`, re-verifies every RC asset digest and `latest.json` against pinned
-#      `ZONDA_UPDATE_PUBLIC_KEYS`, writes unified `SHA256SUMS.txt`, and publishes stable `vX.Y.Z`
-#      (`--latest`) pointing at the exact RC commit.
+#      `/scripts/`, re-verifies every RC asset digest, absence of `vX.Y.Z` release/tag, SemVer
+#      monotonicity against `latest`, and `latest.json` against pinned `ZONDA_UPDATE_PUBLIC_KEYS`,
+#      writes unified `SHA256SUMS.txt`, and publishes stable `vX.Y.Z` (`--latest`) pointing at the
+#      exact RC commit.
 on:
   workflow_dispatch:
     inputs:
@@ -24,8 +26,8 @@ on:
         required: true
         type: string
       expected_sums_sha256:
-        description: Optional SHA-256 of the RC SHA256SUMS.txt for provenance pinning
-        required: false
+        description: Required SHA-256 of the RC SHA256SUMS.txt from Stage 1 publish-rc summary
+        required: true
         type: string
 
 permissions: {}
@@ -78,14 +80,31 @@ jobs:
           set -euo pipefail
 
           VERSION="$(python3 scripts/release-rc.py parse-tag "$RC_TAG")"
-          if [ -n "$EXPECTED_SUMS_SHA256" ] && ! [[ "$EXPECTED_SUMS_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "::error::Invalid expected_sums_sha256 (must be 64 hex characters)."
+          if [ -z "$EXPECTED_SUMS_SHA256" ] || ! [[ "$EXPECTED_SUMS_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::Missing or invalid expected_sums_sha256 (required: 64 hex characters from Stage 1 publish-rc summary)."
             exit 1
           fi
 
           RELEASED="$(scripts/release-published "$VERSION")"
           if [ "$RELEASED" = yes ]; then
             echo "::error::Stable release v$VERSION is already published; refusing to overwrite."
+            exit 1
+          fi
+
+          if tag_err=$(gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" 2>&1 > /dev/null); then
+            echo "::error::Git tag v$VERSION already exists; refusing to bind stable release to a pre-existing tag."
+            exit 1
+          elif [[ "$tag_err" != *"(HTTP 404)"* ]]; then
+            echo "::error::Could not verify absence of Git tag v$VERSION: $tag_err"
+            exit 1
+          fi
+
+          if latest_out=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>&1); then
+            python3 scripts/release-rc.py check-newer "$VERSION" "$latest_out"
+          elif [[ "$latest_out" == *"(HTTP 404)"* ]]; then
+            echo "No prior stable release found (HTTP 404); allowing initial stable release v$VERSION."
+          else
+            echo "::error::Could not query current latest release: $latest_out"
             exit 1
           fi
 
@@ -119,7 +138,7 @@ jobs:
               sys.exit(f"RC release {rc_tag} asset set mismatch (missing={missing}, unexpected={extra})")
           PY
 
-          RC_COMMIT="$(gh api "repos/$GH_REPO/commits/$RC_TAG" --jq '.sha')"
+          RC_COMMIT="$(gh api "repos/$GH_REPO/commits/refs/tags/$RC_TAG" --jq '.sha')"
           if ! [[ "$RC_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Could not resolve 40-char commit SHA for RC tag $RC_TAG (got '$RC_COMMIT')."
             exit 1
@@ -323,6 +342,7 @@ jobs:
           EXPECTED_INSTALL_SH_SHA: ${{ needs.verify-rc.outputs.install_sh_sha256 }}
           EXPECTED_LICENSES_SHA: ${{ needs.verify-rc.outputs.licenses_manifest_sha256 }}
           EXPECTED_FFMPEG_INFO_SHA: ${{ needs.verify-rc.outputs.ffmpeg_info_sha256 }}
+          EXPECTED_SUMS_SHA: ${{ needs.verify-rc.outputs.sums_sha256 }}
           EXPECTED_LATEST_SHA: ${{ needs.sign-manifest.outputs.latest_sha256 }}
           EXPECTED_NOTES_SHA: ${{ needs.verify-rc.outputs.notes_sha256 }}
           ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
@@ -357,6 +377,23 @@ jobs:
             exit 1
           fi
 
+          if tag_err=$(gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" 2>&1 > /dev/null); then
+            echo "::error::Git tag v$VERSION already exists; refusing to bind stable release to a pre-existing tag."
+            exit 1
+          elif [[ "$tag_err" != *"(HTTP 404)"* ]]; then
+            echo "::error::Could not verify absence of Git tag v$VERSION: $tag_err"
+            exit 1
+          fi
+
+          if latest_out=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>&1); then
+            python3 scripts/release-rc.py check-newer "$VERSION" "$latest_out"
+          elif [[ "$latest_out" == *"(HTTP 404)"* ]]; then
+            echo "No prior stable release found (HTTP 404); allowing initial stable release v$VERSION."
+          else
+            echo "::error::Could not query current latest release: $latest_out"
+            exit 1
+          fi
+
           if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then
             echo "::error::Refusing to publish release without pinned ZONDA_UPDATE_PUBLIC_KEYS repository variable."
             exit 1
@@ -366,18 +403,8 @@ jobs:
             --assets-dir release \
             release/latest.json
 
-          RELEASE_ASSETS=(
-            "FFMPEG-BUILD-INFO.txt"
-            "LICENSES-MANIFEST.md"
-            "Zonda-$VERSION-arm64.dmg"
-            "Zonda-$VERSION-windows-x64-setup.exe"
-            "Zonda-$VERSION-x86_64.AppImage"
-            "install-linux.sh"
-            "latest.json"
-            "zonda-$VERSION-linux-x64.tar.zst"
-            "zonda-$VERSION-macos-arm64.tar.zst"
-            "zonda-$VERSION-windows-x64.zip"
-          )
+          mapfile -t RC_ASSETS < <(python3 scripts/release-rc.py expected-assets "$VERSION")
+          mapfile -t RELEASE_ASSETS < <(printf '%s\n' "${RC_ASSETS[@]}" "latest.json" | LC_ALL=C sort)
 
           (
             cd release
@@ -438,5 +465,6 @@ jobs:
             echo "## Promoted stable release: \`v$VERSION\`"
             echo ""
             echo "- Source RC: \`$RC_TAG\` (\`$RC_COMMIT\`)"
+            echo "- Verified RC \`SHA256SUMS.txt\` SHA-256: \`$EXPECTED_SUMS_SHA\`"
             echo "- Signed manifest: \`latest.json\` (SHA-256: \`$EXPECTED_LATEST_SHA\`)"
           } >> "$GITHUB_STEP_SUMMARY"

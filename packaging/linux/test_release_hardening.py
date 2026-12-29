@@ -2472,6 +2472,11 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertEqual(rc_job.get("uses"), "./.github/workflows/release-bundle.yml")
         self.assertEqual(rc_job.get("with"), {"publish_rc": True})
         self.assertNotIn("publish", rc_job.get("with", {}))
+        self.assertNotIn(
+            "concurrency",
+            rc_job,
+            "release-changeset.yml caller must not duplicate concurrency group owned by release-bundle.yml publish-rc",
+        )
         self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", raw)
         self.assertNotIn("sign-update-manifest.py", raw)
 
@@ -2505,6 +2510,20 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("publish_rc", triggers["workflow_dispatch"]["inputs"])
 
         pub_rc = jobs["publish-rc"]
+        self.assertEqual(
+            pub_rc.get("concurrency"),
+            {"group": "release-publish-rc", "cancel-in-progress": False},
+            "publish-rc must serialize automated and manual RC cuts via concurrency",
+        )
+        downloaded = {
+            step.get("with", {}).get("name")
+            for step in pub_rc["steps"]
+            if str(step.get("uses", "")).startswith("actions/download-artifact@")
+        }
+        self.assertTrue(
+            {"zonda-linux-x64", "zonda-macos-arm64", "zonda-windows-x64"}.issubset(downloaded),
+            f"publish-rc must download all 3 platform artifacts, got {sorted(downloaded)}",
+        )
         pub_if = str(pub_rc.get("if", ""))
         self.assertIn("inputs.publish_rc", pub_if)
         self.assertIn("github.ref == 'refs/heads/main'", pub_if)
@@ -2517,6 +2536,8 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("scripts/release-rc.py next-tag", pub_run)
         self.assertIn("--prerelease", pub_run)
         self.assertIn("--latest=false", pub_run)
+        self.assertIn("expected_sums_sha256", pub_run)
+        self.assertIn("GITHUB_STEP_SUMMARY", pub_run)
         self.assertNotIn("release/latest.json", pub_run)
         self.assertNotIn('"latest.json"', pub_run)
 
@@ -2524,11 +2545,17 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertTrue(PROMOTE_WORKFLOW.is_file(), "missing .github/workflows/promote-release.yml")
         raw, doc = self._load_workflow(PROMOTE_WORKFLOW)
 
-        # 1. Manual workflow_dispatch ONLY, empty top-level permissions, serialized concurrency.
+        # 1. Manual workflow_dispatch ONLY, required rc_tag + expected_sums_sha256, empty top-level permissions, serialized concurrency.
         triggers = doc.get("on") or doc.get(True)
         self.assertEqual(set(triggers.keys()), {"workflow_dispatch"})
-        self.assertIn("rc_tag", triggers["workflow_dispatch"]["inputs"])
-        self.assertTrue(triggers["workflow_dispatch"]["inputs"]["rc_tag"].get("required"))
+        dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertIn("rc_tag", dispatch_inputs)
+        self.assertTrue(dispatch_inputs["rc_tag"].get("required"))
+        self.assertIn("expected_sums_sha256", dispatch_inputs)
+        self.assertTrue(
+            dispatch_inputs["expected_sums_sha256"].get("required"),
+            "expected_sums_sha256 must be required to pin RC provenance against mutable pre-releases",
+        )
         self.assertEqual(doc.get("permissions"), {}, "promote-release.yml top-level permissions must be empty")
         self.assertIs(doc.get("concurrency", {}).get("cancel-in-progress"), False)
 
@@ -2575,12 +2602,18 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertEqual(sign_sparse, ["scripts"], f"sign-manifest must sparse-checkout ONLY /scripts/, got {sign_sparse}")
         self.assertNotRegex(sign_text, re.compile(r"\b(apt-get|brew|choco)\b"))
 
-        # 4. verify-rc: runs only on main, validates RC tag & provenance, checks SHA-256 digests, NEVER rebuilds.
+        # 4. verify-rc: runs only on main, validates RC tag & provenance, rejects downgrades/pre-existing Git tags, NEVER rebuilds.
         verify_job = jobs["verify-rc"]
         self.assertEqual(verify_job.get("if"), "github.ref == 'refs/heads/main'")
         verify_run = self._job_run(verify_job)
         self.assertIn("scripts/release-rc.py parse-tag", verify_run)
+        self.assertIn('if [ -z "$EXPECTED_SUMS_SHA256" ]', verify_run)
         self.assertIn("scripts/release-published", verify_run)
+        self.assertIn('repos/$GH_REPO/git/ref/tags/v$VERSION', verify_run)
+        self.assertIn('repos/$GH_REPO/releases/latest', verify_run)
+        self.assertIn("scripts/release-rc.py check-newer", verify_run)
+        self.assertIn('repos/$GH_REPO/commits/refs/tags/$RC_TAG', verify_run)
+        self.assertNotIn('repos/$GH_REPO/commits/$RC_TAG', verify_run)
         self.assertIn("scripts/release-rc.py verify-checksums", verify_run)
         self.assertIn('meta.get("prerelease") is not True', verify_run)
         self.assertIn('meta.get("draft") is not False', verify_run)
@@ -2604,7 +2637,7 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("--require-signature", sign_run)
         self.assertIn("-o release/latest.json", sign_run)
 
-        # 6. publish-stable re-verifies every RC asset + latest.json signature against pinned pubkeys and publishes --latest.
+        # 6. publish-stable re-verifies every RC asset + tag/downgrade guards + latest.json signature and publishes --latest.
         pub_job = jobs["publish-stable"]
         self.assertEqual(self._needs_set(pub_job), {"verify-rc", "sign-manifest"})
         pub_text = self._job_text(pub_job)
@@ -2619,15 +2652,20 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
             "needs.verify-rc.outputs.install_sh_sha256",
             "needs.verify-rc.outputs.licenses_manifest_sha256",
             "needs.verify-rc.outputs.ffmpeg_info_sha256",
+            "needs.verify-rc.outputs.sums_sha256",
             "needs.verify-rc.outputs.notes_sha256",
             "needs.sign-manifest.outputs.latest_sha256",
         ):
             self.assertIn(expected_out, pub_text)
+        self.assertIn('repos/$GH_REPO/git/ref/tags/v$VERSION', pub_run)
+        self.assertIn('repos/$GH_REPO/releases/latest', pub_run)
+        self.assertIn("scripts/release-rc.py check-newer", pub_run)
         self.assertIn("scripts/sign-update-manifest.py verify", pub_run)
         self.assertIn('--public-key "$ZONDA_UPDATE_PUBLIC_KEYS"', pub_run)
-        self.assertIn("RELEASE_ASSETS=(", pub_run)
+        self.assertIn("scripts/release-rc.py expected-assets", pub_run)
         self.assertIn('"latest.json"', pub_run)
         self.assertIn('"${RELEASE_PATHS[@]}"', pub_run)
+        self.assertIn("$EXPECTED_SUMS_SHA", pub_run)
         self.assertNotIn("release/*", pub_text)
         self.assertIn("--latest", pub_run)
         self.assertIn('--target "$RC_COMMIT"', pub_run)

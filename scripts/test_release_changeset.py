@@ -143,8 +143,7 @@ esac
     def _make_rc_dir(self, version: str = "0.13.1") -> tuple[pathlib.Path, str, dict[str, str]]:
         import hashlib
 
-        rc_dir = self.tmp / f"rc-{version}"
-        rc_dir.mkdir(parents=True, exist_ok=True)
+        rc_dir = pathlib.Path(tempfile.mkdtemp(dir=self.tmp, prefix=f"rc-{version}-"))
         assets = [
             "FFMPEG-BUILD-INFO.txt",
             "LICENSES-MANIFEST.md",
@@ -182,9 +181,64 @@ esac
             "v0.13.1-rc.1;id",
             "../v0.13.1-rc.1",
             "v0.13.1-rc.1\n",
+            "v0.13.١-rc.1",
+            "v0.13.1-rc.١",
         ):
             with self.subTest(bad=bad):
                 self.run_rc("parse-tag", bad, code=2)
+
+    def test_expected_assets_cli_returns_canonical_nine_assets_and_rejects_invalid_versions(self):
+        out = self.run_rc("expected-assets", "0.13.1").stdout.splitlines()
+        self.assertEqual(
+            out,
+            [
+                "FFMPEG-BUILD-INFO.txt",
+                "LICENSES-MANIFEST.md",
+                "Zonda-0.13.1-arm64.dmg",
+                "Zonda-0.13.1-windows-x64-setup.exe",
+                "Zonda-0.13.1-x86_64.AppImage",
+                "install-linux.sh",
+                "zonda-0.13.1-linux-x64.tar.zst",
+                "zonda-0.13.1-macos-arm64.tar.zst",
+                "zonda-0.13.1-windows-x64.zip",
+            ],
+        )
+        self.assertNotIn("latest.json", out)
+        for bad in ("0.13.1-beta.1", "0.13.1-rc.1", "v0.13.1", "0.13.1\n", "0.13.١"):
+            with self.subTest(bad=bad):
+                self.run_rc("expected-assets", bad, code=2)
+
+    def test_check_newer_enforces_strict_semver_monotonicity(self):
+        for ver, latest in (
+            ("0.13.1", "v0.13.0"),
+            ("0.14.0", "v0.13.9"),
+            ("1.0.0", "v0.99.99"),
+            ("0.10.0", "v0.9.0"),
+            ("0.13.1", "0.13.0"),
+        ):
+            with self.subTest(ver=ver, latest=latest):
+                self.run_rc("check-newer", ver, latest, code=0)
+
+        for ver, latest in (
+            ("0.13.0", "v0.13.0"),
+            ("0.12.0", "v0.13.0"),
+            ("0.9.0", "v0.10.0"),
+            ("0.13.0", "v1.0.0"),
+        ):
+            with self.subTest(downgrade_or_eq=(ver, latest)):
+                self.run_rc("check-newer", ver, latest, code=1)
+
+        for ver, latest in (
+            ("v0.13.1", "v0.13.0"),
+            ("0.13.1-rc.1", "v0.13.0"),
+            ("0.13.1", "v0.13.0-rc.1"),
+            ("0.13.1\n", "v0.13.0"),
+            ("0.13.1", "v0.13.0\n"),
+            ("0.13.١", "v0.13.0"),
+            ("0.13.1", ""),
+        ):
+            with self.subTest(invalid=(ver, latest)):
+                self.run_rc("check-newer", ver, latest, code=2)
 
     def test_has_rc_and_next_tag_use_numeric_max_and_fail_closed_on_api_errors(self):
         env_empty = self._install_gh_stub("[]", "[]")
@@ -203,10 +257,17 @@ esac
         self.run_rc("has-rc", "0.13.1", env=env_err, code=1)
         self.run_rc("next-tag", "0.13.1", env=env_err, code=1)
 
-        # Reject invalid or already-rc versions.
-        for bad_ver in ("../evil", "0.13.1-rc.1", "v0.13.1"):
+        # Reject invalid, prerelease, trailing-newline, or Unicode-digit versions.
+        env_clean = self._install_gh_stub("[]", "[]")
+        for bad_ver in ("../evil", "0.13.1-rc.1", "0.13.1-beta.1", "v0.13.1", "0.13.1\n", "0.13.١"):
             with self.subTest(bad_ver=bad_ver):
-                self.run_rc("next-tag", bad_ver, env=env_empty, code=2)
+                self.run_rc("next-tag", bad_ver, env=env_clean, code=2)
+
+        # Reject traversal or malformed GH_REPO values.
+        for bad_repo in ("../evil", "owner/..", "../..", "owner/repo\n", "o/r/extra", "owner/a..b"):
+            with self.subTest(bad_repo=bad_repo):
+                bad_env = {**env_clean, "GH_REPO": bad_repo}
+                self.run_rc("has-rc", "0.13.1", env=bad_env, code=1)
 
     def test_verify_checksums_succeeds_and_emits_github_outputs(self):
         rc_dir, sums_sha, digests = self._make_rc_dir("0.13.1")
@@ -258,12 +319,24 @@ esac
         }
         for label, mutate in cases.items():
             with self.subTest(label):
+                import hashlib
+
                 rc_dir, _, _ = self._make_rc_dir("0.13.1")
                 mutate(rc_dir)
-                self.run_rc("verify-checksums", "--version", "0.13.1", "--dir", rc_dir, code=1)
+                sums_sha = hashlib.sha256((rc_dir / "SHA256SUMS.txt").read_bytes()).hexdigest()
+                self.run_rc(
+                    "verify-checksums",
+                    "--version",
+                    "0.13.1",
+                    "--dir",
+                    rc_dir,
+                    "--expected-sums-sha256",
+                    sums_sha,
+                    code=1,
+                )
 
         # Wrong expected_sums_sha256 is rejected.
-        rc_dir, _, _ = self._make_rc_dir("0.13.1")
+        rc_dir, sums_sha, _ = self._make_rc_dir("0.13.1")
         self.run_rc(
             "verify-checksums",
             "--version",
@@ -274,17 +347,20 @@ esac
             "0" * 64,
             code=1,
         )
-        # Non-hex expected_sums_sha256 is rejected.
-        self.run_rc(
-            "verify-checksums",
-            "--version",
-            "0.13.1",
-            "--dir",
-            rc_dir,
-            "--expected-sums-sha256",
-            "not-a-sha",
-            code=2,
-        )
+        # Missing, empty, trailing-newline, or non-hex expected_sums_sha256 fails closed.
+        self.run_rc("verify-checksums", "--version", "0.13.1", "--dir", rc_dir, code=2)
+        for bad_sha in ("", "not-a-sha", f"{sums_sha}\n"):
+            with self.subTest(bad_sha=bad_sha):
+                self.run_rc(
+                    "verify-checksums",
+                    "--version",
+                    "0.13.1",
+                    "--dir",
+                    rc_dir,
+                    "--expected-sums-sha256",
+                    bad_sha,
+                    code=2,
+                )
 
 
 if __name__ == "__main__":
