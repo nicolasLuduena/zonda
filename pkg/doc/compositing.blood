@@ -6,6 +6,31 @@ namespace zonda.doc
 /// How many mattes may follow each other: a layer cut out by a layer that is itself cut out, and so on.
 pub const MAX_MATTE_CHAIN: u64 = 8
 
+/// Inclusive bounds for explicit `z_order` on `TimedShapeLayer` and `TimedTextLayer`.
+pub const MIN_Z_ORDER: i32 = -10_000i32
+pub const MAX_Z_ORDER: i32 = 10_000i32
+
+pub fn validate_z_order(z: i32, field: str) fails { DocError } {
+    if z < MIN_Z_ORDER || z > MAX_Z_ORDER {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "z_order must be within [$MIN_Z_ORDER, $MAX_Z_ORDER]",
+        }
+    }
+}
+
+priv fn decode_opt_z_order(mut r: JsonReader) -> Option<i32> fails { DocError } {
+    let .Some(raw) = r.read_opt_i64()? else { return .None }
+    if raw < MIN_Z_ORDER.to_i64() || raw > MAX_Z_ORDER.to_i64() {
+        fail malformed(.Data, "z_order `$raw` out of range [$MIN_Z_ORDER, $MAX_Z_ORDER]")
+    }
+    .Some(raw.to_i32())
+}
+
+priv fn write_z_order_field(z_order: Option<i32>, mut w: std.json.Writer) {
+    if z_order is .Some(z) { w.field_i64("z_order", z.to_i64()) }
+}
+
 /// How a layer's color joins the color under it.
 @derive(Copy, Eq, Show)
 pub enum BlendMode {
@@ -295,6 +320,220 @@ pub fn Timeline.without_matte_source(tl: Timeline, source_id: str) -> Timeline {
                 out.tracks[i].clips[j].track_matte = .None
             }
         }
+    }
+    out
+}
+
+/// Which kind of timed visual item is asking for matte candidates or resolution.
+@derive(Copy, Eq, Show)
+pub enum TimedMatteTarget {
+    Track
+    TimedShape
+    TimedText
+}
+
+priv fn timed_node_key(kind: TimedMatteTarget, id: str) -> str {
+    match kind {
+        .Track => "t:$id",
+        .TimedShape => "s:$id",
+        .TimedText => "x:$id",
+    }
+}
+
+/// Resolves a timed matte `source_id` across tracks, timed shapes, and timed texts of a composition.
+/// Fails on missing or cross-kind ambiguous IDs.
+pub fn resolve_timed_matte_source(
+    tl: Timeline,
+    shapes: Vec<TimedShapeLayer>,
+    texts: Vec<TimedTextLayer>,
+    source_id: str,
+    field: str,
+) -> (TimedMatteTarget, u64) fails { DocError } {
+    let found_track: Option<u64> = .None
+    for i in 0..tl.tracks.len() { if tl.tracks[i].id == source_id { found_track = .Some(i); break } }
+    let found_shape: Option<u64> = .None
+    for i in 0..shapes.len() { if shapes[i].id == source_id { found_shape = .Some(i); break } }
+    let found_text: Option<u64> = .None
+    for i in 0..texts.len() { if texts[i].id == source_id { found_text = .Some(i); break } }
+    let hits: u64 = (if found_track.is_some() { 1 } else { 0 }) + (if found_shape.is_some() { 1 } else { 0 }) + (if found_text.is_some() { 1 } else { 0 })
+    if hits == 0 {
+        fail .MissingReference { kind: "track_matte source", id: source_id.clone() }
+    }
+    if hits > 1 {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "track_matte source_id `$source_id` matches multiple timed item kinds",
+        }
+    }
+    if found_track is .Some(i) { return (.Track, i) }
+    if found_shape is .Some(i) { return (.TimedShape, i) }
+    (.TimedText, found_text ?? 0)
+}
+
+/// Validates mattes on every timed composition in `p`.
+pub fn Project.validate_all_timed_mattes(p: Project) fails { DocError } {
+    for key in sorted_keys(p.compositions) {
+        let .Some(comp) = p.compositions.get_view(key) else { continue }
+        if comp.body is .Timed { .. } {
+            p.validate_timed_mattes(key)?
+        }
+    }
+}
+
+/// Validates the unified timed matte graph (tracks + timed shapes + timed texts) of `comp_id`:
+/// references must exist and be unambiguous, no item may matte itself, no cycles, and chain depth <= `MAX_MATTE_CHAIN`.
+pub fn Project.validate_timed_mattes(p: Project, comp_id: str) fails { DocError } {
+    let .Some(comp) = p.compositions.get_view(comp_id) else {
+        fail .MissingReference { kind: "composition", id: comp_id.clone() }
+    }
+    let .Timed { timeline } = comp.body else { return }
+    let shapes = p.timed_shapes_for(comp_id)
+    let texts = p.timed_texts_for(comp_id)
+    let sources: Vec<(str, Vec<str>)> = []
+    let ids: Set<str> = Set.new()
+    for track in timeline.tracks {
+        let key = timed_node_key(.Track, track.id)
+        let _ = ids.insert(key.clone())
+        let from: Vec<str> = []
+        let named: Set<str> = Set.new()
+        for clip in track.clips {
+            if clip.track_matte is .Some(m) {
+                if m.source_id == track.id {
+                    fail .InvalidField { field: "clip.track_matte", reason: "a track cannot be its own track matte" }
+                }
+                let src_key = timed_node_key(.Track, m.source_id)
+                if named.insert(src_key.clone()) { from.push(move src_key) }
+            }
+        }
+        if !from.is_empty() { sources.push((move key, move from)) }
+    }
+    for shape in shapes {
+        let key = timed_node_key(.TimedShape, shape.id)
+        let _ = ids.insert(key.clone())
+        if shape.track_matte is .Some(m) {
+            if m.source_id == shape.id {
+                fail .InvalidField { field: "timed_shape.track_matte", reason: "a timed shape cannot be its own track matte" }
+            }
+            let (src_kind, _) = resolve_timed_matte_source(timeline, shapes, texts, m.source_id, "timed_shape.track_matte")?
+            sources.push((move key, [timed_node_key(src_kind, m.source_id)]))
+        }
+    }
+    for text in texts {
+        let key = timed_node_key(.TimedText, text.id)
+        let _ = ids.insert(key.clone())
+        if text.track_matte is .Some(m) {
+            if m.source_id == text.id {
+                fail .InvalidField { field: "timed_text.track_matte", reason: "a timed text cannot be its own track matte" }
+            }
+            let (src_kind, _) = resolve_timed_matte_source(timeline, shapes, texts, m.source_id, "timed_text.track_matte")?
+            sources.push((move key, [timed_node_key(src_kind, m.source_id)]))
+        }
+    }
+    if sources.is_empty() { return }
+    validate_matte_graph(sources, ids, "timed layer", "track_matte")?
+}
+
+/// Valid `(source_id, display_name)` matte sources for a track, timed shape, or timed text in `comp_id`.
+pub fn Project.timed_matte_candidates(p: Project, comp_id: str, kind: TimedMatteTarget, target_id: str) -> Vec<(str, str)> {
+    let .Some(comp) = p.compositions.get_view(comp_id) else { return [] }
+    let .Timed { timeline } = comp.body else { return [] }
+    let shapes = p.timed_shapes_for(comp_id)
+    let texts = p.timed_texts_for(comp_id)
+    let sources: Vec<(str, Vec<str>)> = []
+    let all_keys: Vec<str> = []
+    let labels: Map<str, (str, str)> = Map.new()
+    for track in timeline.tracks {
+        let k = timed_node_key(.Track, track.id)
+        all_keys.push(k.clone())
+        labels.insert(k.clone(), (track.id.clone(), if track.name.trim() == "" { track.id.clone() } else { track.name.clone() }))
+        let from: Vec<str> = []
+        let named: Set<str> = Set.new()
+        for clip in track.clips {
+            if clip.track_matte is .Some(m) {
+                let sk = timed_node_key(.Track, m.source_id)
+                if named.insert(sk.clone()) { from.push(move sk) }
+            }
+        }
+        if !from.is_empty() { sources.push((move k, move from)) }
+    }
+    for shape in shapes {
+        let k = timed_node_key(.TimedShape, shape.id)
+        if !(kind is .Track) {
+            all_keys.push(k.clone())
+            labels.insert(k.clone(), (shape.id.clone(), if shape.name.trim() == "" { shape.id.clone() } else { shape.name.clone() }))
+        }
+        if shape.track_matte is .Some(m) {
+            if (try resolve_timed_matte_source(timeline, shapes, texts, m.source_id, "timed_shape.track_matte")) is .Ok((sk, _)) {
+                sources.push((move k, [timed_node_key(sk, m.source_id)]))
+            }
+        }
+    }
+    for text in texts {
+        let k = timed_node_key(.TimedText, text.id)
+        if !(kind is .Track) {
+            all_keys.push(k.clone())
+            labels.insert(k.clone(), (text.id.clone(), if text.name.trim() == "" { text.id.clone() } else { text.name.clone() }))
+        }
+        if text.track_matte is .Some(m) {
+            if (try resolve_timed_matte_source(timeline, shapes, texts, m.source_id, "timed_text.track_matte")) is .Ok((sk, _)) {
+                sources.push((move k, [timed_node_key(sk, m.source_id)]))
+            }
+        }
+    }
+    let allowed = possible_matte_sources(sources, all_keys, timed_node_key(kind, target_id))
+    let out: Vec<(str, str)> = []
+    for k in allowed {
+        let .Some((id, name)) = labels.lookup(k) else { continue }
+        if id == target_id { continue }
+        // Skip ambiguous IDs that would fail validation for timed shapes/texts.
+        if !(kind is .Track) && (try resolve_timed_matte_source(timeline, shapes, texts, id, "track_matte")) is .Err(_) { continue }
+        out.push((id, name))
+    }
+    out
+}
+
+/// True when any clip, timed shape, or timed text in `comp_id` uses `source_id` as its track matte.
+pub fn Project.is_timed_matte_source(p: Project, comp_id: str, source_id: str) -> bool {
+    if p.compositions.get_view(comp_id) is .Some(comp) && comp.body is .Timed { timeline } {
+        if timeline.is_matte_source(source_id) { return true }
+    }
+    for shape in p.timed_shapes_for(comp_id) {
+        if shape.track_matte is .Some(m) && m.source_id == source_id { return true }
+    }
+    for text in p.timed_texts_for(comp_id) {
+        if text.track_matte is .Some(m) && m.source_id == source_id { return true }
+    }
+    false
+}
+
+/// Clears `track_matte` from every clip, timed shape, and timed text in `comp_id` referencing `source_id`.
+pub fn Project.without_timed_matte_source(p: Project, comp_id: str, source_id: str) -> Project {
+    let out = p.clone()
+    if out.compositions.get_view(comp_id) is .Some(comp) && comp.body is .Timed { timeline } {
+        let updated = timeline.without_matte_source(source_id)
+        out.compositions.insert(comp_id.clone(), Composition { id: comp.id.clone(), name: comp.name.clone(), body: .Timed { timeline: move updated } })
+    }
+    let shapes = out.timed_shapes_for(comp_id)
+    if !shapes.is_empty() {
+        let changed = false
+        for i in 0..shapes.len() {
+            if shapes[i].track_matte is .Some(m) && m.source_id == source_id {
+                shapes[i].track_matte = .None
+                changed = true
+            }
+        }
+        if changed { out.timed_shapes.insert(comp_id.clone(), move shapes) }
+    }
+    let texts = out.timed_texts_for(comp_id)
+    if !texts.is_empty() {
+        let changed = false
+        for i in 0..texts.len() {
+            if texts[i].track_matte is .Some(m) && m.source_id == source_id {
+                texts[i].track_matte = .None
+                changed = true
+            }
+        }
+        if changed { out.timed_texts.insert(comp_id.clone(), move texts) }
     }
     out
 }

@@ -1,0 +1,119 @@
+/// Live 120 Hz playback compositing parity (#234): an `Add`/`Screen` flare placed below a
+/// foreground alpha cutout (via `z_order` interleaving or `AlphaInverted` track matte on a hidden
+/// cutout track) matches `render_frame` bit-for-bit across live playback and seeking.
+namespace player
+
+priv fn c234_encode_png(w: u32, h: u32, move px: Vec<u8>) -> Vec<u8> fails { render.RenderError } {
+    render.encode_png_rgba8_bytes(render.RgbaImageBuffer.new(w, h, move px)?)?
+}
+
+priv fn c234_px(img: render.RgbaImageBuffer, x: u32, y: u32) -> [u8; 4] {
+    let at = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    [img.pixels[at], img.pixels[at + 1], img.pixels[at + 2], img.pixels[at + 3]]
+}
+
+priv fn c234_near(got: [u8; 4], want: [u8; 4], tol: u8) -> bool {
+    for i in 0u64..4u64 {
+        let d = if got[i] >= want[i] { got[i] - want[i] } else { want[i] - got[i] }
+        if d > tol { return false }
+    }
+    true
+}
+
+test "compositing e2e: Add/Screen flare behind foreground alpha/matte cutout matches render_frame during 120 Hz live playback" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        frames.FramesFfi, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("zonda_234_player")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+
+        let bg_px: Vec<u8> = Vec.with_capacity(128u64 * 96u64 * 4u64)
+        let fg_px: Vec<u8> = Vec.with_capacity(128u64 * 96u64 * 4u64)
+        for y in 0u32..96u32 {
+            for _x in 0u32..128u32 {
+                bg_px.push(20u8); bg_px.push(40u8); bg_px.push(100u8); bg_px.push(255u8)
+                if y >= 48u32 {
+                    fg_px.push(30u8); fg_px.push(80u8); fg_px.push(40u8); fg_px.push(255u8)
+                } else {
+                    fg_px.push(0u8); fg_px.push(0u8); fg_px.push(0u8); fg_px.push(0u8)
+                }
+            }
+        }
+        let bg_bytes = c234_encode_png(128u32, 96u32, move bg_px)?
+        let fg_bytes = c234_encode_png(128u32, 96u32, move fg_px)?
+        std.sys.Fs.write(std.path.join(dir, "assets/sky.png"), bg_bytes)?
+        std.sys.Fs.write(std.path.join(dir, "assets/mountains.png"), fg_bytes)?
+
+        let p = zonda.doc.Project.new("Playback234", "2026-12-28T10:00:00Z")?
+        p.media.insert("sky", zonda.doc.SmartMedia {
+            id: "sky", kind: .Image, storage: .CopiedAsset, asset_path: "assets/sky.png"
+            sha256: zonda.doc.sha256_bytes(bg_bytes.view_of()), size_bytes: bg_bytes.len(), width: 128u32, height: 96u32, duration: .None
+        })
+        p.media.insert("mountains", zonda.doc.SmartMedia {
+            id: "mountains", kind: .Image, storage: .CopiedAsset, asset_path: "assets/mountains.png"
+            sha256: zonda.doc.sha256_bytes(fg_bytes.view_of()), size_bytes: fg_bytes.len(), width: 128u32, height: 96u32, duration: .None
+        })
+
+        let dur = ms(1000)
+        let center = zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        let sky_c = zonda.doc.Clip { transform: center, ..clip("c-sky", "sky", 0, 1000, 0, 1, 1)? }
+        let fg_c = zonda.doc.Clip { transform: center, ..clip("c-fg", "mountains", 0, 1000, 0, 1, 1)? }
+
+        // Composition 1: Add flare interleaved at z_order=1 between sky (track 0) and foreground cutout (track 1).
+        add_timed(mut p, "z-add", 128, 96, 1000, [
+            track("bg", .Video, [sky_c.clone()]),
+            track("fg", .Video, [fg_c.clone()]),
+        ])?
+        p.timed_shapes.insert("z-add", [zonda.doc.TimedShapeLayer {
+            id: "flare", name: "Flare", timeline_in: zonda.time.ZERO, duration: dur, visible: true, opacity: 1.0f32, transform: center
+            shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 128.0f32, height: 96.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(200, 70, 110, 255)), stroke: .None }
+            blend_mode: .Add, track_matte: .None, z_order: .Some(1)
+        }])
+
+        // Composition 2: Screen flare occluded behind mountains via hidden cutout matte track (AlphaInverted).
+        let hidden_mask = track("fg-mask", .Video, [zonda.doc.Clip { id: "c-mask", ..fg_c.clone() }])
+        hidden_mask.visible = false
+        add_timed(mut p, "matte-screen", 128, 96, 1000, [
+            track("bg", .Video, [sky_c.clone()]),
+            track("fg-vis", .Video, [zonda.doc.Clip { id: "c-fg-vis", ..fg_c.clone() }]),
+            hidden_mask,
+        ])?
+        p.timed_shapes.insert("matte-screen", [zonda.doc.TimedShapeLayer {
+            id: "flare-m", name: "Flare", timeline_in: zonda.time.ZERO, duration: dur, visible: true, opacity: 1.0f32, transform: center
+            shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 128.0f32, height: 96.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(200, 70, 110, 255)), stroke: .None }
+            blend_mode: .Screen, track_matte: .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "fg-mask" }), z_order: .None
+        }])
+        p.validate()?
+
+        let sh = window()
+        let reference = Reference.open(dir, p)?
+        let view = FilmView.whole(128, 96)
+        let cases: [(str, [u8; 4]); 2] = [
+            ("z-add", [220u8, 110u8, 210u8, 255u8]),
+            ("matte-screen", [204u8, 99u8, 167u8, 255u8]),
+        ]
+        for (comp_id, want_sky) in cases {
+            let f = Film.open(p, dir, comp_id, SLOT, .Off, true)?
+            assert f.pump(p, view, mut sh, START, HZ120)
+            f.play()
+            let worst: u8 = 0u8
+            for i in 0u64..30u64 {
+                let _ = f.pump(p, view, mut sh, START + i * HZ120, HZ120)
+                let live = on_screen(mut f, sh)?
+                let ref_img = reference.at(dir, p, comp_id, f.position(), view)?
+                worst = std.num.max(worst, render.compare_rgba_images(live, ref_img)?.max_channel_delta)
+                if i == 10u64 {
+                    assert c234_near(c234_px(live, 64u32, 16u32), want_sky, 2u8)
+                    assert c234_near(c234_px(live, 64u32, 72u32), [30u8, 80u8, 40u8, 255u8], 1u8)
+                }
+            }
+            assert worst == 0u8
+            f.close(mut sh)
+        }
+        reference.close()
+        sh.close()
+    }
+}

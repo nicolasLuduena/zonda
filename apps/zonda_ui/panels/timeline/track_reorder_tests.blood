@@ -1,0 +1,55 @@
+/// Timeline track-reorder UI wired to `Command.ReorderTrack` (#234).
+namespace zonda_ui.panels.timeline
+
+test "timeline track-reorder builder validates bounds and emits Command.ReorderTrack" {
+    let proj = zonda.doc.Project.from_json_str(MULTITRACK_PROJECT_JSON)?
+    let .Some(snap) = build_timeline_snapshot(proj, "comp-reel") else { assert false; return }
+    // `MULTITRACK_PROJECT_JSON` has 3 visual tracks: track-v1 (0), track-ov1 (1), track-cap1 (2).
+    let vid = snap.lanes[1]
+    assert vid.track_id == .Some("track-v1") && vid.track_index == .Some(0u64) && vid.track_count == 3u64
+    // Out-of-bounds backward from 0 or zero delta returns None.
+    assert build_reorder_track_transaction(proj, "comp-reel", "track-v1", -1, "Reorder") is .None
+    assert build_reorder_track_transaction(proj, "comp-reel", "track-v1", 0, "Reorder") is .None
+    assert build_reorder_track_transaction(proj, "comp-reel", "missing", 1, "Reorder") is .None
+    // Moving track-v1 forward emits ReorderTrack to index 1.
+    let .Some(tx_fwd) = build_reorder_track_transaction(proj, "comp-reel", "track-v1", 1, "Reorder track") else { assert false; return }
+    assert tx_fwd.commands == [.ReorderTrack { composition_id: "comp-reel", track_id: "track-v1", to_index: 1u64 }]
+    // Moving track-ov1 backward emits ReorderTrack to index 0.
+    let .Some(tx_bwd) = build_reorder_track_transaction(proj, "comp-reel", "track-ov1", -1, "Reorder track") else { assert false; return }
+    assert tx_bwd.commands == [.ReorderTrack { composition_id: "comp-reel", track_id: "track-ov1", to_index: 0u64 }]
+}
+
+test "timeline track-reorder buttons render cleanly and dispatch Command.ReorderTrack in en and es" {
+    for locale in ["en", "es"] {
+        let made = make_stage_with_json(MULTITRACK_PROJECT_JSON, "/projects/Reorder234", locale, .Some("deliv-reel"))?
+        let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move made.app, zonda_ui.WINDOW_W, 900.0)
+        s.app.settle()
+        s.app.errands.clear()
+        s.scene.invalidate()
+        s.pass(0.1)
+        let tree = s.tree()
+        assert tree.warnings == []
+        // Forward button on track-v1 (index 0) is enabled; backward button is disabled.
+        assert tree.find("timeline-track-forward-track-v1") is .Some(_)
+        assert tree.find("timeline-track-backward-track-v1") is .Some(_)
+        s.play("[{\"key\": \"timeline-track-backward-track-v1\"}]")?
+        assert s.app.errands.is_empty()
+
+        s.play("[{\"key\": \"timeline-track-forward-track-v1\"}]")?
+        let sent_fwd = take_timeline_edit_tx(mut s)?
+        assert sent_fwd.commands == [.ReorderTrack { composition_id: "comp-reel", track_id: "track-v1", to_index: 1u64 }]
+
+        s.play("[{\"key\": \"timeline-track-backward-track-ov1\"}]")?
+        let sent_bwd = take_timeline_edit_tx(mut s)?
+        assert sent_bwd.commands == [.ReorderTrack { composition_id: "comp-reel", track_id: "track-ov1", to_index: 0u64 }]
+    }
+}
+
+priv fn take_timeline_edit_tx(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> zonda.proto.Transaction fails { zonda.proto.ProtoError } {
+    for errand in move std.mem.replace(mut s.app.errands, []) {
+        if errand.ask is .Edit { transaction, .. } {
+            return zonda.proto.Transaction.from_json_str(transaction)?
+        }
+    }
+    fail zonda.proto.ProtoError.InvalidField { field: "errands", reason: "no edit transaction dispatched" }
+}

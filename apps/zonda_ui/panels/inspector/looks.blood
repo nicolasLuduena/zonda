@@ -4,7 +4,7 @@ namespace zonda_ui.panels.inspector
 
 /// The list that stands open under its row.
 @derive(Copy, Eq, Show)
-pub enum Picker { Blend, MatteSource }
+pub enum Picker { Blend, MatteSource, ZOrder }
 
 /// Whether the hand opened "LUT & track matte" for `on`. It holds until something in there begins or ends.
 @derive(Eq, Show)
@@ -46,11 +46,34 @@ pub struct Joined {
     pub matte: Option<zonda.doc.TrackMatte>
     /// What can cut it out, by id and name.
     pub sources: Vec<(str, str)>
+    /// Explicit z-order slot for timed shapes and timed texts (None = top default).
+    pub z_order: Option<i32> = .None
+    /// Whether this target supports a LUT filter (false for timed shapes and timed texts).
+    pub has_lut: bool = true
+    /// Back-to-front track `(id, name)` list for timed z-order slot labels.
+    pub tracks: Vec<(str, str)> = []
+}
+
+priv fn timed_track_names(project: zonda.doc.Project, composition_id: str) -> Vec<(str, str)> {
+    let .Some(comp) = project.compositions.get_view(composition_id) else { return [] }
+    let .Timed { timeline } = comp.body else { return [] }
+    [(t.id.clone(), named(t.name, t.id)) for t in timeline.tracks]
 }
 
 pub fn joined(project: zonda.doc.Project, on: Picked) -> Option<Joined> {
     match on {
         .Layer(at) => {
+            if at.is_timed() {
+                let .Some(text) = zonda_ui.panels.timeline.find_text(project, at.composition_id, at.layer_id) else { return .None }
+                return .Some(Joined {
+                    blend: text.blend_mode,
+                    matte: text.track_matte.clone(),
+                    sources: project.timed_matte_candidates(at.composition_id, .TimedText, at.layer_id),
+                    z_order: text.z_order,
+                    has_lut: false,
+                    tracks: timed_track_names(project, at.composition_id),
+                })
+            }
             let .Some(layer) = find_static_layer(project, at) else { return .None }
             let .Some(comp) = project.compositions.get_view(at.composition_id) else { return .None }
             let .Static { pages } = comp.body else { return .None }
@@ -65,16 +88,24 @@ pub fn joined(project: zonda.doc.Project, on: Picked) -> Option<Joined> {
             .Some(Joined { blend: layer.blend_mode, matte: layer.track_matte.clone(), sources })
         }
         .Clip { composition_id, track_id, clip_id } => {
+            if track_id == zonda_ui.panels.timeline.SHAPE_TRACK_ID {
+                let .Some(shape) = zonda_ui.panels.timeline.find_shape(project, composition_id, clip_id) else { return .None }
+                return .Some(Joined {
+                    blend: shape.blend_mode,
+                    matte: shape.track_matte.clone(),
+                    sources: project.timed_matte_candidates(composition_id, .TimedShape, clip_id),
+                    z_order: shape.z_order,
+                    has_lut: false,
+                    tracks: timed_track_names(project, composition_id),
+                })
+            }
             let .Some(comp) = project.compositions.get_view(composition_id) else { return .None }
             let .Timed { timeline } = comp.body else { return .None }
             for track in timeline.tracks {
                 if track.id != track_id || track.kind is .Caption { continue }
                 for clip in track.clips {
                     if clip.id != clip_id { continue }
-                    let can = timeline.matte_candidates(track_id)
-                    let sources: Vec<(str, str)> = []
-                    let k: u64 = 0
-                    for t in timeline.tracks { if k < can.len() && can[k] == t.id { sources.push((t.id.clone(), named(t.name, t.id))); k += 1 } }
+                    let sources = project.timed_matte_candidates(composition_id, .Track, track_id)
                     return .Some(Joined { blend: clip.blend_mode, matte: clip.track_matte.clone(), sources })
                 }
             }
@@ -175,7 +206,13 @@ priv fn change_joined(change: Change, on: Picked, project: zonda.doc.Project, de
             if now.matte == .Some(matte.clone()) || !now.sources.any(|s| s.0 == matte.source_id) { return .None }
             update_joined(desk.say("edit-tx-matte"), on, .None, .Some(.Set { matte: matte.clone() }))
         }
+        .ZOrder(next) => {
+            if now.has_lut || now.z_order == next { return .None }
+            let upd: zonda.proto.ZOrderUpdate = match next { .Some(z) => .Set { z_order: z }, .None => .Clear }
+            update_z_order(desk.say("edit-tx-z-order"), on, upd)
+        }
         .FilterNumber { dial, value } => {
+            if !now.has_lut { return .None }
             let .Some(knob) = dial.knob() else { return .None }
             let filters = filters_on(project, on)
             let .Some(was) = knob.value(filters) else { return .None }
@@ -192,11 +229,13 @@ priv fn change_joined(change: Change, on: Picked, project: zonda.doc.Project, de
             with_filters(project, on, move all, desk.say("edit-tx-effect-number"))
         }
         .Lut(.None) => {
+            if !now.has_lut { return .None }
             let .Some(all) = every_filter(project, on) else { return .None }
             if !all.any(|f| f.lut is .Some(_)) { return .None }
             with_filters(project, on, [f.clone() for f in all if f.lut is .None], desk.say("edit-tx-lut-off"))
         }
         .Lut(.Some(path)) => {
+            if !now.has_lut { return .None }
             let now = lut_of(filters_on(project, on))
             if now == .Some(path.clone()) { return .None }
             if now is .None { return apply_filter(zonda.presets.SHADER_FILTER_CUBE_LUT_ID, on, .Some(path.clone()), project, desk.say("edit-tx-lut")) }
@@ -211,9 +250,26 @@ priv fn change_joined(change: Change, on: Picked, project: zonda.doc.Project, de
 
 priv fn update_joined(label: str, on: Picked, blend_mode: Option<zonda.doc.BlendMode>, move track_matte: Option<zonda.proto.TrackMatteUpdate>) -> Option<zonda.proto.Transaction> {
     match on {
-        .Layer(at) => one(label, .UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), blend_mode, track_matte })
-        .Clip { composition_id, track_id, clip_id } => one(label, .UpdateClip { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone(), blend_mode, track_matte })
+        .Layer(at) => if at.is_timed() {
+            one(label, .UpdateTimedText { composition_id: at.composition_id.clone(), text_id: at.layer_id.clone(), blend_mode, track_matte })
+        } else {
+            one(label, .UpdateLayer { composition_id: at.composition_id.clone(), page_id: at.page_id.clone(), layer_id: at.layer_id.clone(), blend_mode, track_matte })
+        }
+        .Clip { composition_id, track_id, clip_id } => if track_id == zonda_ui.panels.timeline.SHAPE_TRACK_ID {
+            one(label, .UpdateTimedShape { composition_id: composition_id.clone(), shape_id: clip_id.clone(), blend_mode, track_matte })
+        } else {
+            one(label, .UpdateClip { composition_id: composition_id.clone(), track_id: track_id.clone(), clip_id: clip_id.clone(), blend_mode, track_matte })
+        }
         .Film { .. } => .None
+    }
+}
+
+priv fn update_z_order(label: str, on: Picked, upd: zonda.proto.ZOrderUpdate) -> Option<zonda.proto.Transaction> {
+    match on {
+        .Layer(at) if at.is_timed() => one(label, .UpdateTimedText { composition_id: at.composition_id.clone(), text_id: at.layer_id.clone(), z_order: .Some(upd) })
+        .Clip { composition_id, track_id, clip_id } if track_id == zonda_ui.panels.timeline.SHAPE_TRACK_ID =>
+            one(label, .UpdateTimedShape { composition_id: composition_id.clone(), shape_id: clip_id.clone(), z_order: .Some(upd) })
+        _ => .None
     }
 }
 
@@ -403,13 +459,43 @@ priv fn has_looks(project: zonda.doc.Project, on: Picked) -> bool {
     lut_of(filters_on(project, on)) is .Some(_) || (joined(project, on) is .Some(j) && j.matte is .Some(_))
 }
 
+priv fn z_order_label(z_order: Option<i32>, tracks: Vec<(str, str)>, desk: zonda_ui.Desk) -> str {
+    let .Some(z) = z_order else { return desk.say("edit-z-order-top") }
+    if z == 0i32 { return desk.say("edit-z-order-back") }
+    if z > 0i32 && z.to_u64() < tracks.len() {
+        return desk.say_about("edit-z-order-below", "name", tracks[z.to_u64()].1)
+    }
+    let args = zonda.i18n.Args.new()
+    args.number("n", z.to_i64())
+    desk.say_with("edit-z-order-level", args)
+}
+
+priv fn z_order_row(mut v: ui.View<Msg>, s: State, now: Joined, on: Picked, editable: bool, room: f32, desk: zonda_ui.Desk) {
+    if now.has_lut { return }
+    let shown = z_order_label(now.z_order, now.tracks, desk)
+    v.col("edit-z-order-group", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        picker_row(mut v, s, .ZOrder, "edit-z-order", desk.say("edit-z-order-label"), shown, editable, room, desk)
+        if s.picker != .Some(.ZOrder) || !editable { return }
+        v.col("edit-z-order-choices", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+            probe.name(mut v, "edit-z-order-choices")
+            source_choice(mut v, "edit-z-order-top", desk.say("edit-z-order-top"), now.z_order is .None, .ZOrder(.None), on, room, desk)
+            for i in 0..now.tracks.len() {
+                let slot = i.to_i32()
+                let lbl = z_order_label(.Some(slot), now.tracks, desk)
+                source_choice(mut v, "edit-z-order-slot-$i", lbl, now.z_order == .Some(slot), .ZOrder(.Some(slot)), on, room, desk)
+            }
+        }
+    }
+}
+
 /// The color table and the matte, folded away until they are used.
 priv fn looks_fold(mut v: ui.View<Msg>, s: State, now: Joined, proj: zonda.doc.Project, on: Picked, editable: bool, room: f32, desk: zonda_ui.Desk) {
-    let filters = filters_on(proj, on)
+    let filters = if now.has_lut { filters_on(proj, on) } else { [] }
     let open = s.looks_open(on, lut_of(filters) is .Some(_) || now.matte is .Some(_))
-    fold(mut v, "edit-looks", desk.say("edit-looks"), open, .Looks { on: on.clone(), open: !open }, desk)
+    let heading = desk.say(if now.has_lut { "edit-looks" } else { "edit-matte-heading" })
+    fold(mut v, "edit-looks", heading, open, .Looks { on: on.clone(), open: !open }, desk)
     if !open { return }
-    lut_group(mut v, s, filters, on, editable, room, desk)
+    if now.has_lut { lut_group(mut v, s, filters, on, editable, room, desk) }
     matte_group(mut v, s, now, on, editable, room, desk)
 }
 

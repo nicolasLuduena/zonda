@@ -164,3 +164,48 @@ test "taking a source away takes the matte off what it cut, and undo brings both
     assert bus.ce_tracks().len() == 2 && bus.ce_tracks()[0].clips[0].track_matte is .None && bus.ce_tracks()[0].clips[0].blend_mode == .Overlay
     assert bus.ce_there_and_back(first)?
 }
+
+test "timed shapes and timed texts support blend_mode, track_matte, z_order, cycle refusal, and source-removal cleanup with undo/redo" {
+    let bus = ce_bus()?
+    let first = bus.project().to_json_pretty()?
+    let shape = zonda.doc.TimedShapeLayer {
+        id: "flare", name: "Flare", timeline_in: zonda.time.ZERO, duration: ce_ms(2_000), visible: true, opacity: 1.0f32, transform: CE_PLACE
+        shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 8.0f32, height: 8.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(255, 180, 50, 255)), stroke: .None }
+    }
+    let title = zonda.doc.TimedTextLayer {
+        id: "title", name: "Title", timeline_in: zonda.time.ZERO, duration: ce_ms(2_000), visible: true, opacity: 1.0f32, transform: CE_PLACE
+        text: "Hello", language: "en"
+        style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 24.0f32, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .None }
+    }
+    bus.ce_do(.AddTimedShape { composition_id: "film", shape_layer: move shape })?
+    bus.ce_do(.AddTimedText { composition_id: "film", text_layer: move title })?
+    bus.ce_do(.UpdateTimedShape {
+        composition_id: "film", shape_id: "flare", blend_mode: .Some(.Add)
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "m" } })
+        z_order: .Some(.Set { z_order: 1 })
+    })?
+    bus.ce_do(.UpdateTimedText {
+        composition_id: "film", text_id: "title", blend_mode: .Some(.Screen)
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .Alpha, source_id: "flare" } })
+        z_order: .Some(.Set { z_order: 1 })
+    })?
+    let sh = bus.project().timed_shapes_for("film")[0]
+    let tx = bus.project().timed_texts_for("film")[0]
+    assert sh.blend_mode == .Add && sh.z_order == .Some(1) && sh.track_matte == .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "m" })
+    assert tx.blend_mode == .Screen && tx.z_order == .Some(1) && tx.track_matte == .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "flare" })
+
+    // Cycle flare -> title -> flare is refused and leaves project unchanged.
+    let before = bus.project().to_json_pretty()?
+    assert bus.ce_refuses(.UpdateTimedShape {
+        composition_id: "film", shape_id: "flare"
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .Alpha, source_id: "title" } })
+    })?
+    assert bus.project().to_json_pretty()? == before
+
+    // Removing track `m` clears flare's matte; removing `flare` clears title's matte; undo restores both.
+    bus.ce_do(.RemoveTrack { composition_id: "film", track_id: "m" })?
+    assert bus.project().timed_shapes_for("film")[0].track_matte is .None
+    bus.ce_do(.RemoveTimedShape { composition_id: "film", shape_id: "flare" })?
+    assert bus.project().timed_texts_for("film")[0].track_matte is .None
+    assert bus.ce_there_and_back(first)?
+}

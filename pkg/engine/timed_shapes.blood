@@ -37,6 +37,9 @@ pub fn apply_timed_shapes_command(
                 .None => existing.len(),
             }
             let updated = vec_insert_at(existing, insert_at, shape_layer.clone())
+            let check_proj = project.clone()
+            check_proj.timed_shapes.insert(composition_id.clone(), updated.clone())
+            try { check_proj.validate_timed_mattes(composition_id)? } catch { e => fail .Doc(e) }
             project.timed_shapes.insert(composition_id.clone(), move updated)
             (
                 zonda.proto.DiffOp.TimedShapeAdded {
@@ -66,6 +69,9 @@ pub fn apply_timed_shapes_command(
             corner_radius,
             fill_variable,
             stroke_variable,
+            blend_mode,
+            track_matte,
+            z_order,
         } => {
             let tl_duration = e4_timeline_duration(project, composition_id)?
             let shapes = project.timed_shapes_for(composition_id)
@@ -108,8 +114,14 @@ pub fn apply_timed_shapes_command(
                     .Clear => new_shape.stroke_variable = .None,
                 }
             }
+            if blend_mode is .Some(bm) { new_shape.blend_mode = bm }
+            new_shape.track_matte = zonda.proto.updated_track_matte(new_shape.track_matte, track_matte)
+            new_shape.z_order = zonda.proto.updated_z_order(new_shape.z_order, z_order)
             try { let _ = new_shape.validate(tl_duration, project.variables)? } catch { e => fail .Doc(e) }
             shapes[shape_index] = new_shape.clone()
+            let check_proj = project.clone()
+            check_proj.timed_shapes.insert(composition_id.clone(), shapes.clone())
+            try { check_proj.validate_timed_mattes(composition_id)? } catch { e => fail .Doc(e) }
             project.timed_shapes.insert(composition_id.clone(), move shapes)
             (
                 zonda.proto.DiffOp.TimedShapeUpdated {
@@ -135,24 +147,35 @@ pub fn apply_timed_shapes_command(
             if shapes[index].locked {
                 fail .LayerLocked { layer_id: shape_id.clone() }
             }
-            let (removed, remaining) = vec_remove_at(shapes, index)
+            let before: Option<zonda.doc.Project> = if project.is_timed_matte_source(composition_id, shape_id) { .Some(project.clone()) } else { .None }
+            let cleaned = project.without_timed_matte_source(composition_id, shape_id)
+            let cleaned_shapes = cleaned.timed_shapes_for(composition_id)
+            let (removed, remaining) = vec_remove_at(cleaned_shapes, index)
+            project = move cleaned
             if remaining.is_empty() {
                 let _ = project.timed_shapes.remove(composition_id)
             } else {
                 project.timed_shapes.insert(composition_id.clone(), move remaining)
             }
-            (
-                zonda.proto.DiffOp.TimedShapeRemoved {
-                    composition_id: composition_id.clone(),
-                    index,
-                    shape_layer: removed.clone(),
+            let fwd = zonda.proto.DiffOp.TimedShapeRemoved {
+                composition_id: composition_id.clone(),
+                index,
+                shape_layer: removed.clone(),
+            }
+            let inv = match before {
+                .Some(prev) => zonda.proto.DiffOp.DocumentReplaced {
+                    previous: project.clone(),
+                    next: move prev,
+                    previous_copy_docs: Map.new(),
+                    next_copy_docs: Map.new(),
                 },
-                zonda.proto.DiffOp.TimedShapeAdded {
+                .None => zonda.proto.DiffOp.TimedShapeAdded {
                     composition_id: composition_id.clone(),
                     index,
                     shape_layer: removed,
                 },
-            )
+            }
+            (move fwd, move inv)
         },
         .SetTimedShapeLock { composition_id, shape_id, locked } => {
             let _ = e4_timeline_duration(project, composition_id)?

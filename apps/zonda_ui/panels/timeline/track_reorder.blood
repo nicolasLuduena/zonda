@@ -1,0 +1,76 @@
+/// Track z-order reordering in the Timeline panel, wired directly to `Command.ReorderTrack`.
+namespace zonda_ui.panels.timeline
+
+/// Builds a validated `Command.ReorderTrack` transaction moving `track_id` by `delta`
+/// (`+1` = bring forward / higher z-order, `-1` = send backward / lower z-order) in `timeline.tracks`.
+/// Returns `.None` if the track is missing, `delta == 0`, or the destination index is out of bounds.
+pub fn build_reorder_track_transaction(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    delta: i64,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if delta == 0i64 { return .None }
+    let .Some(timeline) = get_timed_timeline(project, composition_id) else { return .None }
+    let found: Option<u64> = .None
+    for i in 0..timeline.tracks.len() {
+        if timeline.tracks[i].id == track_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(from_index) = found else { return .None }
+    let to_i64 = from_index.cast_signed().saturating_add(delta)
+    if to_i64 < 0i64 || to_i64 >= timeline.tracks.len().cast_signed() { return .None }
+    let to_index = to_i64.to_u64()
+    if to_index == from_index { return .None }
+    make_single_tx(tx_label, .ReorderTrack {
+        composition_id: composition_id.clone(),
+        track_id: track_id.clone(),
+        to_index,
+    })
+}
+
+priv fn trigger_timeline_reorder_track(mut s: State, track_id: str, delta: i64, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(comp_id) = desk.active_composition_id() else { return }
+    let label = desk.say("timeline-tx-reorder-track")
+    let _ = dispatch_tx(TAG_REORDER_TRACK, build_reorder_track_transaction(m.project, comp_id, track_id, delta, label), mut out)
+    s.last_error = .None
+}
+
+/// Renders a Timeline lane's left header with its title and (when the timed composition has
+/// multiple visual tracks) z-order reorder buttons wired to `Command.ReorderTrack`.
+priv fn view_lane_header(mut v: ui.View<Msg>, desk: zonda_ui.Desk, lane: TimelineLaneView, lane_key: str) {
+    let t = desk.theme
+    let can_reorder = lane.track_id is .Some(_) && lane.track_index is .Some(_) && lane.track_count > 1u64
+    let title_w = if can_reorder { TIMELINE_LABEL_W - 2.0 * kit.CONTROL_SM } else { TIMELINE_LABEL_W }
+    v.row("$lane_key-header", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        probe.name(mut v, "$lane_key-header")
+        let lane_title = if lane.is_guide { desk.say("timeline-lane-guide") } else { desk.say(lane.lane_kind.label_key()) }
+        let display_name = if can_reorder && lane.track_name is .Some(n) && n.trim() != "" { n.clone() } else { lane_title.clone() }
+        if lane.is_guide { probe.note(mut v, .Help, desk.say("timeline-guide-not-exported")) }
+        if lane.track_index is .Some(idx) && lane.track_count > 1u64 {
+            let args = zonda.i18n.Args.new()
+            args.number("z", (idx + 1u64).cast_signed())
+            args.number("total", lane.track_count.cast_signed())
+            probe.note(mut v, .Description, desk.say_with("timeline-track-order-desc", args))
+        }
+        zonda_ui.line(mut v, "title", lane_title, kit.sans(kit.TYPE_SMALL_PT, ui.FACE_MEDIUM), if lane.clips.is_empty() { t.text_muted } else { t.text_secondary }, title_w)
+        if can_reorder && lane.track_id is .Some(tid) && lane.track_index is .Some(idx) {
+            let fwd_tip = desk.say_about("timeline-track-forward-tooltip", "name", display_name)
+            let bwd_tip = desk.say_about("timeline-track-backward-tooltip", "name", display_name)
+            kit.icon_button(
+                mut v, "timeline-track-forward-$tid", .Up, desk.say("timeline-track-forward-label"),
+                kit.IconButtonSpec { size: .Sm, in_row: true, disabled: idx + 1u64 >= lane.track_count, tooltip: fwd_tip },
+                t, Msg.ReorderTrack { track_id: tid.clone(), delta: 1i64 },
+            )
+            kit.icon_button(
+                mut v, "timeline-track-backward-$tid", .Down, desk.say("timeline-track-backward-label"),
+                kit.IconButtonSpec { size: .Sm, in_row: true, disabled: idx == 0u64, tooltip: bwd_tip },
+                t, Msg.ReorderTrack { track_id: tid.clone(), delta: -1i64 },
+            )
+        }
+    }
+}
