@@ -24,6 +24,7 @@ FFmpeg, runner SDK paths, or custom CA overrides:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import http.client
 import json
 import math
@@ -270,9 +271,128 @@ def read_log_tail(path: Path | None, max_chars: int = 800) -> str:
         return ""
 
 
-def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+class WindowsJobObject:
+    """Win32 Job Object wrapping `zondad` to detect and kill any lingering descendants."""
+
+    def __init__(self) -> None:
+        self._handle: int = 0
+        if not is_windows():
+            return
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        handle = k32.CreateJobObjectW(None, None)
+        if not handle:
+            raise VerifyError("CreateJobObjectW failed")
+        self._handle = int(handle)
+        # Set JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000) via JobObjectExtendedLimitInformation (9).
+        class _BasicLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(f"c{i}", ctypes.c_uint64) for i in range(6)]
+
+        class _ExtendedLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInfo),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        info = _ExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetInformationJobObject.restype = ctypes.c_int
+        if not k32.SetInformationJobObject(ctypes.c_void_p(self._handle), 9, ctypes.byref(info), ctypes.sizeof(info)):
+            self.close()
+            raise VerifyError("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed")
+
+    def assign(self, proc: subprocess.Popen[str]) -> None:
+        if not self._handle:
+            return
+        k32 = ctypes.windll.kernel32
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.AssignProcessToJobObject.restype = ctypes.c_int
+        if not k32.AssignProcessToJobObject(ctypes.c_void_p(self._handle), ctypes.c_void_p(int(proc._handle))):
+            raise VerifyError(f"AssignProcessToJobObject failed for pid={proc.pid}")
+
+    def active_pids(self) -> list[int]:
+        if not self._handle:
+            return []
+        k32 = ctypes.windll.kernel32
+        k32.QueryInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        k32.QueryInformationJobObject.restype = ctypes.c_int
+
+        class _PidList(ctypes.Structure):
+            _fields_ = [
+                ("NumberOfAssignedProcesses", ctypes.c_uint32),
+                ("NumberOfProcessIdsInList", ctypes.c_uint32),
+                ("ProcessIdList", ctypes.c_size_t * 64),
+            ]
+
+        buf = _PidList()
+        ret_len = ctypes.c_uint32(0)
+        # JobObjectBasicProcessIdList = 3
+        ok = k32.QueryInformationJobObject(
+            ctypes.c_void_p(self._handle), 3, ctypes.byref(buf), ctypes.sizeof(buf), ctypes.byref(ret_len)
+        )
+        if not ok:
+            # ERROR_MORE_DATA (234) still fills buf with active PIDs.
+            if ctypes.GetLastError() != 234:
+                return []
+        count = min(int(buf.NumberOfProcessIdsInList), 64)
+        return [int(buf.ProcessIdList[i]) for i in range(count)]
+
+    def terminate(self) -> None:
+        if not self._handle:
+            return
+        k32 = ctypes.windll.kernel32
+        k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.TerminateJobObject.restype = ctypes.c_int
+        k32.TerminateJobObject(ctypes.c_void_p(self._handle), 1)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not self.active_pids():
+                break
+            time.sleep(0.05)
+
+    def close(self) -> None:
+        if not self._handle:
+            return
+        k32 = ctypes.windll.kernel32
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle(ctypes.c_void_p(self._handle))
+        self._handle = 0
+
+
+def terminate_process_tree(proc: subprocess.Popen[str], win_job: WindowsJobObject | None = None) -> None:
     """Best-effort termination of `proc` and its entire process group / process tree."""
     if is_windows():
+        if win_job is not None:
+            try:
+                win_job.terminate()
+            except Exception:
+                pass
         if proc.poll() is not None:
             return
         try:
@@ -837,6 +957,7 @@ def verify_clean_shutdown(
     daemon_pid: int | None = None,
     stdout_log: Path | None = None,
     stderr_log: Path | None = None,
+    win_job: WindowsJobObject | None = None,
 ) -> None:
     run_cmd([str(bins["zonda"]), *global_flags, "daemon", "stop"], env, timeout=20.0, label="zonda daemon stop")
     try:
@@ -853,8 +974,19 @@ def verify_clean_shutdown(
     if disc_path.exists():
         raise VerifyError(f"zondad left stale discovery file behind after clean shutdown: {disc_path}")
     pid_to_check = daemon_proc.pid if daemon_pid is None else daemon_pid
-    check_process_group_empty(pid_to_check)
-    pg_note = "process group empty" if not is_windows() else "daemon exited cleanly"
+    if is_windows():
+        if win_job is not None:
+            deadline = time.monotonic() + 2.0
+            remaining = win_job.active_pids()
+            while remaining and time.monotonic() < deadline:
+                time.sleep(0.05)
+                remaining = win_job.active_pids()
+            if remaining:
+                raise VerifyError(f"zondad Windows Job Object still has lingering descendant process(es): {remaining}")
+        pg_note = "job object empty" if win_job is not None else "daemon exited cleanly"
+    else:
+        check_process_group_empty(pid_to_check)
+        pg_note = "process group empty"
     log(f"PASS clean zondad shutdown (exit=0, daemon.json removed, {pg_note})")
 
 
@@ -906,11 +1038,14 @@ def run_verification(args: argparse.Namespace) -> dict:
     daemon_stdout_fh = None
     daemon_stderr_fh = None
     daemon_proc: subprocess.Popen[str] | None = None
+    win_job: WindowsJobObject | None = None
     try:
         verify_versions(bins, args.expected_version, env)
 
         daemon_stdout_fh = daemon_stdout_log.open("w", encoding="utf-8", errors="replace")
         daemon_stderr_fh = daemon_stderr_log.open("w", encoding="utf-8", errors="replace")
+        if is_windows():
+            win_job = WindowsJobObject()
         daemon_proc = subprocess.Popen(
             [str(bins["zondad"]), "--bind", "127.0.0.1:0", *global_flags],
             env=env,
@@ -921,6 +1056,8 @@ def run_verification(args: argparse.Namespace) -> dict:
             errors="replace",
             start_new_session=not is_windows(),
         )
+        if win_job is not None:
+            win_job.assign(daemon_proc)
         discovery = wait_for_discovery(
             runtime_dir,
             daemon_proc,
@@ -963,6 +1100,7 @@ def run_verification(args: argparse.Namespace) -> dict:
             daemon_pid=int(discovery["pid"]),
             stdout_log=daemon_stdout_log,
             stderr_log=daemon_stderr_log,
+            win_job=win_job,
         )
         daemon_proc = None
 
@@ -975,7 +1113,9 @@ def run_verification(args: argparse.Namespace) -> dict:
         return report
     finally:
         if daemon_proc is not None:
-            terminate_process_tree(daemon_proc)
+            terminate_process_tree(daemon_proc, win_job=win_job)
+        if win_job is not None:
+            win_job.close()
         for fh in (daemon_stdout_fh, daemon_stderr_fh):
             if fh is not None:
                 try:

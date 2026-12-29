@@ -443,6 +443,51 @@ sys.exit(0)
             # After emergency teardown, the process group must be completely empty.
             vib.check_process_group_empty(daemon_proc.pid)
 
+    def test_verify_clean_shutdown_checks_windows_job_object_descendants(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt = root / "rt"
+            rt.mkdir()
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 4321
+            fake_proc.wait.return_value = 0
+
+            class _FakeJob:
+                def __init__(self, pids: list[int]) -> None:
+                    self._pids = pids
+
+                def active_pids(self) -> list[int]:
+                    return list(self._pids)
+
+            with (
+                mock.patch.object(vib, "is_windows", return_value=True),
+                mock.patch.object(vib, "run_cmd"),
+                mock.patch.object(vib.time, "sleep"),
+                mock.patch.object(vib.time, "monotonic", side_effect=[0.0, 0.5, 3.0]),
+            ):
+                with self.assertRaisesRegex(vib.VerifyError, "Windows Job Object"):
+                    vib.verify_clean_shutdown(
+                        {"zonda": root / "zonda.exe"},
+                        [],
+                        rt,
+                        fake_proc,
+                        {},
+                        win_job=_FakeJob([9999]),
+                    )
+
+            with (
+                mock.patch.object(vib, "is_windows", return_value=True),
+                mock.patch.object(vib, "run_cmd"),
+            ):
+                vib.verify_clean_shutdown(
+                    {"zonda": root / "zonda.exe"},
+                    [],
+                    rt,
+                    fake_proc,
+                    {},
+                    win_job=_FakeJob([]),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
