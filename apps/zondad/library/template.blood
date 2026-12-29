@@ -26,13 +26,15 @@ pub struct PreparedTemplateApply {
     pub project_dir: str,
     pub item: zonda.doc.LibraryItem,
     pub template: zonda.doc.TemplateDocument,
-    pub file_paths: Vec<str>,
+    pub file_paths: Vec<str> = [],
+    pub picked_media_ids: Vec<str> = [],
     pub text_overrides: Map<str, str> = Map.new(),
     pub output_name: Option<str> = .None,
     pub tx_label: Option<str> = .None,
     pub runtime_assets: Vec<PreparedTemplateAsset> = [],
     pub cancel_cell: u64 = 0,
     pub cancel_ticket: u64 = 0,
+    pub mcp_library: Option<McpLibraryMeta> = .None,
 }
 
 /// `POST /v1/library/template/inspect` (runs on `service_reads`, off `EDIT_WORKERS`):
@@ -113,6 +115,7 @@ fn Front.finish_library_prepared(
     match move result {
         .Err(reply) => {
             let .Some(i) = f.find(who) else { return }
+            f.sign_ins.drop_ticket(f.clients[i].sign_in)
             f.answer(i, reply)
             f.settle(i)
         }
@@ -124,6 +127,7 @@ fn Front.finish_library_prepared(
             let project = prepared.project_dir.clone()
             let facts = f.facts()
             let agent = f.clients[i].agent.clone()
+            let mcp_library = prepared.mcp_library
             f.edits.turns += 1
             f.edits.open += 1
             let turn = f.edits.turns
@@ -136,6 +140,7 @@ fn Front.finish_library_prepared(
                 tool: .None,
                 agent,
                 library_add: .Some(move prepared),
+                mcp_library,
             })
         }
     }
@@ -199,6 +204,7 @@ fn Front.finish_library_template_prepared(
             let project = prepared.project_dir.clone()
             let facts = f.facts()
             let agent = f.clients[i].agent.clone()
+            let mcp_library = prepared.mcp_library
             f.edits.turns += 1
             f.edits.open += 1
             let turn = f.edits.turns
@@ -211,13 +217,14 @@ fn Front.finish_library_template_prepared(
                 tool: .None,
                 agent,
                 library_template_apply: .Some(move prepared),
+                mcp_library,
             })
         }
     }
 }
 
-/// Stage 1 (runs off `EDIT_WORKERS`): validates request, project, and user file paths, fetches &
-/// verifies `template.json` and any non-slot runtime assets, and stages them to unique temp files.
+/// Stage 1 (runs off `EDIT_WORKERS`): decodes HTTP JSON body and delegates to
+/// [[prepare_template_apply_request]].
 pub fn prepare_template_apply(
     body: [u8],
     facts: Facts,
@@ -233,6 +240,23 @@ pub fn prepare_template_apply(
         .Ok(r) => r,
         .Err(err) => return .Err(err.to_reply()),
     }
+    prepare_template_apply_request(req, facts, policy, stopped, base_override, cancel_cell, cancel_ticket)
+}
+
+/// Canonical Stage-1 template apply pipeline shared by `POST /v1/library/template/apply` (UI)
+/// and MCP `apply_library_template`.
+pub fn prepare_template_apply_request(
+    req: LibraryTemplateApplyRequest,
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str> = .None,
+    cancel_cell: u64 = 0,
+    cancel_ticket: u64 = 0,
+    mcp_library: Option<McpLibraryMeta> = .None,
+) -> Result<PreparedTemplateApply, Reply> needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi
+} {
     if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
 
     // Validate project upfront before touching cache or network.
@@ -243,6 +267,13 @@ pub fn prepare_template_apply(
     let snapshot = match (try zonda.doc.load_project_dir(canon_proj)) {
         .Ok(p) => p,
         .Err(e) => return .Err(EditError.Doc(e).to_reply()),
+    }
+
+    if !req.file_paths.is_empty() && !req.media_ids.is_empty() {
+        return .Err(LibraryError.InvalidRequest { reason: "specify either `file_paths` or `media_ids`, not both" }.to_reply())
+    }
+    if req.file_paths.is_empty() && req.media_ids.is_empty() {
+        return .Err(LibraryError.InvalidRequest { reason: "pick at least one video or photo" }.to_reply())
     }
 
     // Pre-validate every user file path via the canonical source-path firewall (no relative paths,
@@ -259,6 +290,20 @@ pub fn prepare_template_apply(
             return .Err(err.to_reply())
         }
         validated_user_files.push(raw_path.clone())
+    }
+    let validated_media_ids: Vec<str> = Vec.with_capacity(req.media_ids.len())
+    for mid in req.media_ids {
+        if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
+        if (try zonda.doc.validate_identifier(mid, "media_ids")) is .Err(e) {
+            return .Err(LibraryError.InvalidRequest { reason: e.message() }.to_reply())
+        }
+        let .Some(m) = snapshot.media.get_view(mid) else {
+            return .Err(EditError.Doc(.MissingReference { kind: "media", id: mid.clone() }).to_reply())
+        }
+        if !(m.kind is .Image | .Video) {
+            return .Err(LibraryError.InvalidRequest { reason: "Only videos and photos can be used with a template." }.to_reply())
+        }
+        validated_media_ids.push(mid.clone())
     }
 
     let cache_dir = match resolve_library_cache_dir(facts) {
@@ -385,12 +430,14 @@ pub fn prepare_template_apply(
         item,
         template: move tpl,
         file_paths: move validated_user_files,
-        text_overrides: req.text_overrides,
-        output_name: req.output_name,
-        tx_label: req.tx_label,
+        picked_media_ids: move validated_media_ids,
+        text_overrides: req.text_overrides.clone(),
+        output_name: req.output_name.clone(),
+        tx_label: req.tx_label.clone(),
         runtime_assets: move runtime_assets,
         cancel_cell,
         cancel_ticket,
+        mcp_library,
     })
 }
 
@@ -464,8 +511,29 @@ pub fn Desk.commit_prepared_template_apply(
         })
     }
 
-    // 2. Import user-picked photos and videos in picked order respecting the user's `copy_policy`.
-    let picked_list: Vec<zonda.proto.TemplatePickedMedia> = Vec.with_capacity(prepared.file_paths.len())
+    // 2. Collect picked media: either existing project Smart Media IDs or user-picked local files.
+    let picked_list: Vec<zonda.proto.TemplatePickedMedia> = Vec.with_capacity(
+        if !prepared.picked_media_ids.is_empty() { prepared.picked_media_ids.len() } else { prepared.file_paths.len() }
+    )
+    for mid in prepared.picked_media_ids {
+        if stopped() {
+            rollback_all_assets(d.project, newly_created_assets)
+            return (LibraryError.Cancelled.to_reply(), .None)
+        }
+        let .Some(existing) = project_before.media.get_cloned(mid) else {
+            rollback_all_assets(d.project, newly_created_assets)
+            fail d.explained([thing_key(["media", mid.clone()])], EditError.Doc(.MissingReference { kind: "media", id: mid.clone() }))
+        }
+        if !(existing.kind is .Image | .Video) {
+            rollback_all_assets(d.project, newly_created_assets)
+            return (LibraryError.InvalidRequest { reason: "Only videos and photos can be used with a template." }.to_reply(), .None)
+        }
+        picked_list.push(zonda.proto.TemplatePickedMedia {
+            display_name: existing.id.clone(),
+            media: existing,
+            already_in_project: true,
+        })
+    }
     for user_path in prepared.file_paths {
         if stopped() {
             rollback_all_assets(d.project, newly_created_assets)
@@ -552,21 +620,32 @@ pub fn Desk.commit_prepared_template_apply(
     }
 
     // 4. Commit atomically; roll back every created asset on failure.
+    let include_diff = match prepared.mcp_library {
+        .Some(meta) => meta.include_diff,
+        .None => true,
+    }
     let made = try d.commit_media(plan.transaction)
     if made is .Err(_) {
         rollback_all_assets(d.project, newly_created_assets)
     }
-    let (diff, _) = made?
+    let (diff, after) = made?
     let rev = diff.revision
     let (_, change) = Change.of(d.project, diff)?
+    let song: Option<zonda.doc.SongToAdd> = match (try zonda.doc.song_to_add(after, plan.composition_id)) {
+        .Ok(s) => s,
+        .Err(_) => .None,
+    }
+    let shown_diff: Option<zonda.proto.DocumentDiff> = if include_diff { .Some(diff) } else { .None }
     let json = encode_library_template_apply_reply(TemplateApplyReplyOut {
         project_dir: d.project.clone(),
         item_id: prepared.item.id.clone(),
         deliverable_id: plan.deliverable_id,
         composition_id: plan.composition_id,
         media_ids: plan.media_ids,
+        text_slot_layer_ids: plan.text_slot_layer_ids,
+        song_to_add: song,
         revision: rev,
-        diff: .Some(diff),
+        diff: shown_diff,
     })
     (Reply { status: 200, body: json }, .Some(change))
 }
@@ -650,6 +729,8 @@ priv struct TemplateApplyReplyOut {
     deliverable_id: str,
     composition_id: str,
     media_ids: Vec<str>,
+    text_slot_layer_ids: Map<str, str> = Map.new(),
+    song_to_add: Option<zonda.doc.SongToAdd> = .None,
     revision: u64,
     diff: Option<zonda.proto.DocumentDiff>,
 }
@@ -665,6 +746,20 @@ priv fn encode_library_template_apply_reply(reply: TemplateApplyReplyOut) -> str
     w.begin_array()
     for mid in reply.media_ids { w.str(mid) }
     w.end_array()
+    if !reply.text_slot_layer_ids.is_empty() {
+        w.key("text_slot_layer_ids")
+        w.begin_object()
+        for slot_id in zonda.doc.sorted_keys(reply.text_slot_layer_ids) {
+            if reply.text_slot_layer_ids.get_view(slot_id) is .Some(tid) {
+                w.field_str(slot_id, tid)
+            }
+        }
+        w.end_object()
+    }
+    if reply.song_to_add is .Some(song) {
+        w.key("song_to_add")
+        song.write(mut w)
+    }
     w.field_u64("revision", reply.revision)
     if reply.diff is .Some(d) {
         if (try d.to_json_pretty()) is .Ok(dj) {

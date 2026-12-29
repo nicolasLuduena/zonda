@@ -142,59 +142,53 @@ pub struct LibraryAddRequest {
     pub placement: Option<LibraryAddPlacement> = .None,
 }
 
-/// Request payload for `POST /v1/library/template/apply`.
+/// Request payload for `POST /v1/library/template/apply` (and MCP `apply_library_template`).
 @derive(Eq, Show)
 pub struct LibraryTemplateApplyRequest {
     pub project_dir: str,
     pub item_id: str,
-    pub file_paths: Vec<str>,
+    pub file_paths: Vec<str> = [],
+    pub media_ids: Vec<str> = [],
     pub text_overrides: Map<str, str> = Map.new(),
     pub output_name: Option<str> = .None,
     pub tx_label: Option<str> = .None,
 }
 
-/// Handles the Library endpoints that change no project (index, thumbnail, preview, template inspect)
-/// on the non-blocking reader worker pool. A download ends once `stopped` says so.
-pub fn answer_library_reads(
-    request: Request,
-    facts: Facts,
-    policy: zonda.tools.HttpEndpointPolicy,
-    stopped: || -> bool,
-) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
-    match (request.path, request.method) {
-        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy, stopped),
-        (path, .Post) if path == LIBRARY_THUMBNAIL_PATH => handle_library_thumbnail(request.body.view_of(), facts, policy, stopped),
-        (path, .Post) if path == LIBRARY_PREVIEW_PATH => handle_library_preview(request.body.view_of(), facts, policy, stopped),
-        (path, .Post) if path == LIBRARY_TEMPLATE_INSPECT_PATH => handle_library_template_inspect(request.body.view_of(), facts, policy, stopped),
-        (path, _) if path == LIBRARY_INDEX_PATH || path == LIBRARY_THUMBNAIL_PATH || path == LIBRARY_PREVIEW_PATH || path == LIBRARY_TEMPLATE_INSPECT_PATH => Reply.error(405, "method not allowed"),
-        _ => Reply.error(404, "not found"),
-    }
+/// Result of loading the canonical Library index (shipped starter set merged with cached/refreshed host index).
+pub struct LibraryIndexSnapshot {
+    pub configured: bool,
+    pub index: zonda.doc.LibraryIndex,
+    pub offline: bool,
+    pub error: Option<LibraryError> = .None,
+    pub starter: StarterLibrary,
+    pub cache_dir: Option<str> = .None,
 }
 
-/// `GET /v1/library/index`: loads cached index, refreshes at most once a day, keeps last good copy. What came with the app
-/// is always in the list, also without a host or a network.
-pub fn handle_library_index(
+/// Loads the canonical Library index (shipped starter set + cached/24h-refreshed host index).
+/// Used identically by `GET /v1/library/index` (UI) and MCP `search_library`.
+pub fn load_library_index_snapshot(
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
     stopped: || -> bool,
     base_override: Option<str> = .None,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+) -> Result<LibraryIndexSnapshot, LibraryError> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
     let base_opt: Option<str> = match base_override {
         .Some(b) => .Some(b.clone()),
-        .None => match library_base_url(policy) {
-            .Ok(b) => b,
-            .Err(err) => return err.to_reply(),
-        },
+        .None => library_base_url(policy)?,
     }
     let starter = StarterLibrary.open(facts)
     let .Some(base_url) = base_opt else {
-        let thumbs = starter.thumb_paths()
-        return Reply { status: 200, body: encode_library_index_reply(!starter.index.items.is_empty(), starter.index, false, .None, thumbs) }
+        let configured = !starter.index.items.is_empty()
+        return .Ok(LibraryIndexSnapshot {
+            configured,
+            index: starter.index.clone(),
+            offline: false,
+            error: .None,
+            starter,
+            cache_dir: .None,
+        })
     }
-    let cache_dir = match resolve_library_cache_dir(facts) {
-        .Ok(d) => d,
-        .Err(err) => return err.to_reply(),
-    }
+    let cache_dir = resolve_library_cache_dir(facts)?
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
     let cached = load_cached_index(cache_dir)
     let meta = load_index_meta(cache_dir)
@@ -226,9 +220,51 @@ pub fn handle_library_index(
 
     // What came with the app stays where it is, while the cache drops old pictures.
     let merged = final_index.with_shipped(starter.index)
-    let thumbs = starter.thumb_paths()
-    collect_cached_thumb_paths(cache_dir, merged, mut thumbs)
-    let body = encode_library_index_reply(true, merged, offline, error, thumbs)
+    .Ok(LibraryIndexSnapshot {
+        configured: true,
+        index: merged,
+        offline,
+        error,
+        starter,
+        cache_dir: .Some(cache_dir),
+    })
+}
+
+/// Handles the Library endpoints that change no project (index, thumbnail, preview, template inspect)
+/// on the non-blocking reader worker pool. A download ends once `stopped` says so.
+pub fn answer_library_reads(
+    request: Request,
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    match (request.path, request.method) {
+        (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy, stopped),
+        (path, .Post) if path == LIBRARY_THUMBNAIL_PATH => handle_library_thumbnail(request.body.view_of(), facts, policy, stopped),
+        (path, .Post) if path == LIBRARY_PREVIEW_PATH => handle_library_preview(request.body.view_of(), facts, policy, stopped),
+        (path, .Post) if path == LIBRARY_TEMPLATE_INSPECT_PATH => handle_library_template_inspect(request.body.view_of(), facts, policy, stopped),
+        (path, _) if path == LIBRARY_INDEX_PATH || path == LIBRARY_THUMBNAIL_PATH || path == LIBRARY_PREVIEW_PATH || path == LIBRARY_TEMPLATE_INSPECT_PATH => Reply.error(405, "method not allowed"),
+        _ => Reply.error(404, "not found"),
+    }
+}
+
+/// `GET /v1/library/index`: loads cached index, refreshes at most once a day, keeps last good copy. What came with the app
+/// is always in the list, also without a host or a network.
+pub fn handle_library_index(
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str> = .None,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let snap = match load_library_index_snapshot(facts, policy, stopped, base_override) {
+        .Ok(s) => s,
+        .Err(err) => return err.to_reply(),
+    }
+    let thumbs = snap.starter.thumb_paths()
+    if snap.cache_dir is .Some(cache_dir) {
+        collect_cached_thumb_paths(cache_dir, snap.index, mut thumbs)
+    }
+    let body = encode_library_index_reply(snap.configured, snap.index, snap.offline, snap.error, thumbs)
     Reply { status: 200, body }
 }
 
