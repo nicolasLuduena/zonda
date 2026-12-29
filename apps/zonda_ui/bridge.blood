@@ -52,6 +52,7 @@ pub enum News {
     Opened(Picture)
     Synced { ours: bool, history: bool = false, picture: Picture }
     RecentChanged(Vec<Recent>)
+    AttentionChanged { project_dir: str, pending_approvals: u64 }
     Live(zonda.client.WsEvent)
     /// Events may have been lost.
     Missed
@@ -59,7 +60,7 @@ pub enum News {
 }
 
 /// How long the worker listens to the daemon's events before it looks for a request again.
-priv const LISTEN_MS: u64 = 15
+const LISTEN_MS: u64 = 15
 /// How long it waits for a request while there is no event stream, before it tries to get one.
 priv const IDLE_NS: u64 = 1_000_000_000
 /// The longest pause between two tries to reach a daemon that went away by itself.
@@ -372,10 +373,21 @@ fn Worker.the_client(w: Worker) -> zonda.client.DaemonClient fails { zonda.clien
 }
 
 @derive(std.Json)
-priv struct ListedProject { path: str, title: str }
+@std.Json(deny_unknown_fields)
+priv struct ListedProject {
+    path: str
+    title: str
+    last_opened: str = ""
+    pending_approvals: u64 = 0
+    primary_color: Option<str> = .None
+}
 
 @derive(std.Json)
-priv struct ProjectList { projects: Vec<ListedProject> }
+@std.Json(deny_unknown_fields)
+priv struct ProjectList {
+    schema_version: u32 = 1
+    projects: Vec<ListedProject>
+}
 
 @derive(std.Json)
 priv struct ListedCommand { id: str, enabled: bool }
@@ -389,7 +401,10 @@ priv fn Worker.list(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     let route = zonda.client.build_query_route("/v1/projects", [("config_dir", w.paths.config_dir.clone())])?
     let text = w.the_client()?.call(route)?
     let list = try { std.json.decode<ProjectList>(text)? } catch { std.json.Bad { .. } => fail unreadable("list of projects") }
-    w.recent = [Recent { path: p.path.clone(), title: p.title.clone() } for p in list.projects]
+    w.recent = [Recent {
+        path: p.path.clone(), title: p.title.clone(), last_opened: p.last_opened.clone()
+        pending_approvals: p.pending_approvals, primary_color: p.primary_color.clone()
+    } for p in list.projects]
 }
 
 /// Reads the list of projects anew. When that fails the last one stays.
@@ -462,7 +477,7 @@ priv fn Worker.stream(w: Worker) -> Option<zonda.client.WsStream> needs { std.sy
     try { .Some(c.connect_ws(dir)?) } catch { err => { log("no event stream", err); .None } }
 }
 
-priv fn swap_stream(mut ws: Option<zonda.client.WsStream>, move fresh: Option<zonda.client.WsStream>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn swap_stream(mut ws: Option<zonda.client.WsStream>, move fresh: Option<zonda.client.WsStream>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if std.mem.replace(mut ws, move fresh) is .Some(old) { old.abort() }
 }
 
@@ -697,7 +712,7 @@ priv fn Worker.lose(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: 
 }
 
 /// Takes in one event of the daemon, if one comes soon.
-priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool)
+fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let heard = try { next_event(mut ws)? } catch {
         zonda.client.ClientError.Timeout { .. } => return
@@ -712,6 +727,19 @@ priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news
                 w.list()?
                 tell(news, News.RecentChanged(w.recent.clone()))
                 return
+            }
+            .ProjectAttentionUpdated { project_dir, pending_approvals } => {
+                for i in 0..w.recent.len() {
+                    if w.recent[i].path == project_dir {
+                        w.recent[i].pending_approvals = pending_approvals
+                    }
+                }
+                tell(news, News.AttentionChanged { project_dir: project_dir.clone(), pending_approvals })
+                return
+            }
+            .ResyncRequired { .. } => {
+                w.list_again()
+                tell(news, News.RecentChanged(w.recent.clone()))
             }
             .PluginsChanged { project_dir } => if w.has_open(project_dir) { w.mind_shaders(news, true) }
             _ => {}
@@ -732,60 +760,13 @@ priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news
     }
 }
 
-priv fn next_event(mut ws: Option<zonda.client.WsStream>) -> Option<zonda.client.WsEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { zonda.client.ClientError } {
-    let .Some(stream) = std.mem.replace(mut ws, .None) else { return .None }
-    let got = try stream.next_event(LISTEN_MS)
-    swap_stream(mut ws, .Some(move stream))
-    match move got { .Ok(event) => move event, .Err(e) => fail e }
-}
-
-/// The event stream is gone. When the daemon still answers, a new one starts, with a fresh copy of
-/// the project, because changes may have been missed.
-fn ws_event_name(event: zonda.client.WsEvent) -> str {
-    match event {
-        .Hello { .. } => "hello"
-        .Diff { .. } => "diff"
-        .ResyncRequired { .. } => "resync_required"
-        .AgentEvent { .. } => "agent_event"
-        .PermissionRequest { .. } => "permission_request"
-        .PermissionClosed { .. } => "permission_closed"
-        .ChatSessionConfigUpdated { .. } => "chat_session_config_updated"
-        .ExportJobEvent { .. } => "export_job_event"
-        .MediaJobEvent { .. } => "media_job_event"
-        .SwitchProjectRequested { .. } => "switch_project_requested"
-        .ProjectsListUpdated => "projects_list_updated"
-        .TurnReceiptUpdated { .. } => "turn_receipt_updated"
-        .ChatTitleUpdated { .. } => "chat_title_updated"
-        .MediaFilesChanged { .. } => "media_files_changed"
-        .PluginsChanged { .. } => "plugins_changed"
-        .FileWatchLimited { .. } => "file_watch_limited"
-    }
-}
-
-priv fn Worker.log_ws_event(w: Worker, event: zonda.client.WsEvent) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if !w.trace_enabled || w.trace_path == "" { return }
-    let fields: Vec<str> = [
-        zonda_ui.dev.field_str("action", "ws_event")
-        zonda_ui.dev.field_str("event", ws_event_name(event))
-    ]
-    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, w.trace_secrets)
-}
-
-priv fn Worker.log_ws_error(w: Worker, message: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if !w.trace_enabled || w.trace_path == "" { return }
-    let fields: Vec<str> = [
-        zonda_ui.dev.field_str("action", "ws_error")
-        zonda_ui.dev.field_str("error", message)
-    ]
-    zonda_ui.dev.append_remote(w.trace_path, "daemon", fields.view_of(), w.trace_start_ns, w.trace_secrets)
-}
-
-priv fn Worker.listen_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, reason: str)
+fn Worker.listen_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, reason: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     swap_stream(mut ws, .None)
     let .Some(c) = w.client else { return }
     if !c.is_alive(ALIVE_MS) { w.lose(mut ws, news, reason); return }
     swap_stream(mut ws, w.stream())
+    w.list_again()
     w.refresh()
     let _ = w.look_for_shaders()
     tell(news, News.Synced { ours: false, picture: w.picture(ws is .Some(_)) })

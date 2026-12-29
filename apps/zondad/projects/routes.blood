@@ -1,5 +1,24 @@
 namespace zondad
 
+/// One project item returned by `GET /v1/projects`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ListedProjectItem {
+    pub path: str,
+    pub title: str,
+    pub last_opened: str,
+    pub pending_approvals: u64 = 0,
+    pub primary_color: Option<str> = .None,
+}
+
+/// Response returned by `GET /v1/projects`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ListedProjectsResponse {
+    pub schema_version: u32,
+    pub projects: Vec<ListedProjectItem>,
+}
+
 /// `GET /v1/projects`: lists recent projects from `<config_dir>/projects.json` in Blood.
 pub fn projects_list() -> Group {
     Group {
@@ -8,8 +27,42 @@ pub fn projects_list() -> Group {
     }
 }
 
+priv fn hex_byte(v: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = ((v >> 4u8) & 0x0Fu8).to_u64()
+    let lo = (v & 0x0Fu8).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+priv fn clamp_unit_to_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) { return 0u8 }
+    let clamped = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    std.f64.round(clamped * 255.0).to_u8()
+}
+
+/// Extracts `#RRGGBB` from a `zonda.json` document's `variables["color.primary"]` color value.
+pub fn extract_primary_color_hex(doc_json: str) -> Option<str> {
+    let cur = std.json.Cursor.new(doc_json)
+    let .Ok(vars) = (try cur.field("variables")) else { return .None }
+    let .Ok(primary) = (try vars.field("color.primary")) else { return .None }
+    let .Ok(val) = (try primary.field("value")) else { return .None }
+    let .Ok(kind) = (try { val.field("type")?.as_str()? }) else { return .None }
+    if kind != "color" { return .None }
+    let .Ok(rgba) = (try val.field("value")) else { return .None }
+    let .Ok(r) = (try { rgba.field("r")?.as_f64()? }) else { return .None }
+    let .Ok(g) = (try { rgba.field("g")?.as_f64()? }) else { return .None }
+    let .Ok(b) = (try { rgba.field("b")?.as_f64()? }) else { return .None }
+    let .Ok(a) = (try { rgba.field("a")?.as_f64()? }) else { return .None }
+    if !std.f64.is_finite(a) || a <= 0.0 { return .None }
+    .Some("#${hex_byte(clamp_unit_to_u8(r))}${hex_byte(clamp_unit_to_u8(g))}${hex_byte(clamp_unit_to_u8(b))}")
+}
+
 /// Handles `GET /v1/projects` (`crates/zondad/src/server.rs:handle_list_projects`).
-pub fn answer_projects_list(request: Request, facts: Facts) -> Reply needs { std.sys.Fs } {
+pub fn answer_projects_list(
+    request: Request,
+    facts: Facts,
+    plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> Reply needs { std.sys.Fs } {
     if !(request.method is .Get) {
         return Reply.error(405, "method not allowed")
     }
@@ -24,5 +77,21 @@ pub fn answer_projects_list(request: Request, facts: Facts) -> Reply needs { std
     } catch {
         err => return err.to_reply(),
     }
-    Reply { status: 200, body: registry.to_json() }
+    let budget = ColorProbeBudget.default()
+    let items: Vec<ListedProjectItem> = []
+    for entry in registry.projects {
+        let (canonical, primary_color) = probe_project_primary_color_cached(entry.path, plugin_cache, mut budget)
+        items.push(ListedProjectItem {
+            path: entry.path.clone(),
+            title: entry.title.clone(),
+            last_opened: entry.last_opened.clone(),
+            pending_approvals: resolve_entry_attention(facts, entry.path, canonical),
+            primary_color,
+        })
+    }
+    let response = ListedProjectsResponse {
+        schema_version: registry.schema_version,
+        projects: move items,
+    }
+    Reply { status: 200, body: std.json.encode(response) }
 }

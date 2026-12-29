@@ -22,9 +22,15 @@ pub struct BloodshotInstallConfig {
     pub linux_spki_b64: str = BLOODSHOT_LINUX_SPKI_B64
     pub platform: BloodshotPlatform
     pub codesign_program: str = "/usr/bin/codesign"
+    /// Pinned LGPL-only Linux x64 FFmpeg 8 sidecar runtime archive URL & SHA-256 (#512).
+    pub ffmpeg8_runtime_url: str = BLOODSHOT_FFMPEG8_RUNTIME_URL
+    pub ffmpeg8_runtime_sha256: str = BLOODSHOT_FFMPEG8_RUNTIME_SHA256
+    pub ffmpeg8_runtime_max_bytes: u64 = BLOODSHOT_FFMPEG8_MAX_ARCHIVE_BYTES
+    pub ffmpeg8_runtime_max_extracted_bytes: u64 = BLOODSHOT_FFMPEG8_MAX_EXTRACTED_BYTES
 }
 
-/// Resolves production config, permitting `ZONDA_BLOODSHOT_BASE_URL` strictly under `ZT_LOOPBACK=1`.
+/// Resolves production config, permitting `ZONDA_BLOODSHOT_BASE_URL` and test FFmpeg 8 runtime
+/// overrides strictly under `ZT_LOOPBACK=1`.
 pub fn bloodshot_install_config_from_env() -> BloodshotInstallConfig needs { std.sys.Env, std.sys.Fs } fails { BloodshotError } {
     let allow_loopback = variable("ZT_LOOPBACK") == .Some("1")
     let base_url = if allow_loopback {
@@ -46,12 +52,24 @@ pub fn bloodshot_install_config_from_env() -> BloodshotInstallConfig needs { std
     } else {
         BLOODSHOT_LINUX_SPKI_B64
     }
+    let ffmpeg8_url = if allow_loopback {
+        variable("ZONDA_BLOODSHOT_FFMPEG8_URL") ?? BLOODSHOT_FFMPEG8_RUNTIME_URL
+    } else {
+        BLOODSHOT_FFMPEG8_RUNTIME_URL
+    }
+    let ffmpeg8_sha = if allow_loopback {
+        variable("ZONDA_BLOODSHOT_FFMPEG8_SHA256") ?? BLOODSHOT_FFMPEG8_RUNTIME_SHA256
+    } else {
+        BLOODSHOT_FFMPEG8_RUNTIME_SHA256
+    }
     BloodshotInstallConfig {
         base_url,
         allow_loopback,
         tls,
         linux_spki_b64: spki,
         platform: current_bloodshot_platform(),
+        ffmpeg8_runtime_url: ffmpeg8_url,
+        ffmpeg8_runtime_sha256: ffmpeg8_sha,
     }
 }
 
@@ -253,14 +271,17 @@ pub fn verify_macos_bloodshot_codesign(codesign_program: str, staged_binary: str
     }
 }
 
-priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
     match (try std.sys.Fs.remove_tree(path)) { .Ok(_) => (), .Err(_) => () }
 }
 
-priv fn cleanup_old_bloodshot_releases(bs_dir: str, keep_version: str) needs { std.sys.Fs } {
+priv fn cleanup_old_bloodshot_releases(bs_dir: str, keep_version: str, keep_runtime: bool) needs { std.sys.Fs } {
     let .Ok(entries) = try std.sys.Fs.list(bs_dir) else { return }
     for entry in entries {
-        if entry.name == keep_version || entry.name == BLOODSHOT_METADATA_FILE || entry.name == BLOODSHOT_LOCK_FILE {
+        if entry.name == keep_version
+            || entry.name == BLOODSHOT_METADATA_FILE
+            || entry.name == BLOODSHOT_LOCK_FILE
+            || (keep_runtime && entry.name == BLOODSHOT_RUNTIME_DIR_NAME) {
             continue
         }
         let target = bs_join(bs_dir, entry.name)
@@ -316,7 +337,8 @@ pub fn install_or_update_bloodshot(
     if !repair {
         if managed_bloodshot_binary(config_dir) is .Some(existing_bin) {
             if prev_meta is .Some(pm) && pm.installed_version == .Some(manifest.version.clone()) {
-                let probe = probe_bloodshot_binary(existing_bin)
+                let existing_runtime = managed_bloodshot_runtime_dir(config_dir)
+                let probe = probe_bloodshot_binary_with_runtime(existing_bin, existing_runtime)
                 if probe.ok {
                     let next_meta = BloodshotMetadata {
                         schema_version: 1u32,
@@ -325,6 +347,7 @@ pub fn install_or_update_bloodshot(
                         available_version: .Some(manifest.version.clone()),
                         last_checked_at: .Some(zonda.secrets.now_rfc3339()),
                         bin_rel_path: pm.bin_rel_path.clone(),
+                        runtime_rel_path: pm.runtime_rel_path.clone(),
                     }
                     match (try write_bloodshot_metadata_atomic(bs_dir, next_meta)) { .Ok(_) => (), .Err(_) => () }
                     return bloodshot_local_status(config_dir, project_dir, config.platform, policy)
@@ -417,15 +440,66 @@ pub fn install_or_update_bloodshot(
         }
     }
 
-    // Smoke-test the staged binary before atomic swap.
+    // Smoke-test the staged binary natively first (zero sidecar download when native succeeds).
     let smoke = probe_bloodshot_binary(staged_bin)
+    let prepared_runtime: Option<PreparedFfmpeg8Runtime> = .None
+    let uses_ffmpeg8_runtime = false
     if !smoke.ok {
-        remove_dir_quiet(staging)
-        let reason = smoke.reason ?? "smoke_failed"
-        if reason == "missing_prerequisite" {
-            fail .MissingPrerequisite { detail: "Bloodshot failed host prerequisite check during smoke test" }
+        let missing_ffmpeg8: Option<str> = match smoke.missing_library {
+            .Some(lib) if config.platform is .LinuxX64 && is_bloodshot_ffmpeg8_soname(lib) => .Some(lib.clone()),
+            _ => .None,
         }
-        fail .SmokeFailed { detail: "staged Bloodshot binary failed `--version` smoke test" }
+        match missing_ffmpeg8 {
+            .Some(missing_soname) => {
+                let prep = match (try prepare_bloodshot_ffmpeg8_runtime(bs_dir, config, repair, missing_soname, stamp, stopped)) {
+                    .Ok(p) => p,
+                    .Err(re) => {
+                        remove_dir_quiet(staging)
+                        fail re
+                    }
+                }
+                let scoped_smoke = probe_bloodshot_binary_with_runtime(staged_bin, .Some(prep.probe_dir.clone()))
+                if !scoped_smoke.ok {
+                    discard_prepared_ffmpeg8_runtime(prep)
+                    remove_dir_quiet(staging)
+                    let reason = scoped_smoke.reason ?? "smoke_failed"
+                    if reason == "missing_prerequisite" {
+                        let detail = match scoped_smoke.missing_library {
+                            .Some(lib) => "Bloodshot failed host prerequisite check: missing shared library `$lib`",
+                            .None => "Bloodshot failed host prerequisite check during smoke test",
+                        }
+                        fail .MissingPrerequisite { detail, missing_library: scoped_smoke.missing_library }
+                    }
+                    fail .SmokeFailed { detail: "staged Bloodshot binary failed `--version` smoke test with FFmpeg 8 sidecar runtime" }
+                }
+                uses_ffmpeg8_runtime = true
+                prepared_runtime = .Some(prep)
+            }
+            .None => {
+                remove_dir_quiet(staging)
+                let reason = smoke.reason ?? "smoke_failed"
+                if reason == "missing_prerequisite" {
+                    let detail = match smoke.missing_library {
+                        .Some(lib) => "Bloodshot failed host prerequisite check: missing shared library `$lib`",
+                        .None => "Bloodshot failed host prerequisite check during smoke test",
+                    }
+                    fail .MissingPrerequisite { detail, missing_library: smoke.missing_library }
+                }
+                fail .SmokeFailed { detail: "staged Bloodshot binary failed `--version` smoke test" }
+            }
+        }
+    }
+
+    // Commit staged FFmpeg 8 sidecar runtime (if newly staged) before swapping binary.
+    let committed_runtime: Option<CommittedFfmpeg8Runtime> = match prepared_runtime {
+        .Some(prep) => match (try commit_prepared_ffmpeg8_runtime(prep, stamp)) {
+            .Ok(cr) => .Some(cr),
+            .Err(ce) => {
+                remove_dir_quiet(staging)
+                fail ce
+            }
+        },
+        .None => .None,
     }
 
     // Atomic swap with rollback if metadata write or rename fails.
@@ -435,6 +509,7 @@ pub fn install_or_update_bloodshot(
     if (try std.sys.Fs.lstat(final_dir)) is .Ok(_) {
         if (try std.sys.Fs.rename(final_dir, backup_dir)) is .Err(re) {
             remove_dir_quiet(staging)
+            if committed_runtime is .Some(cr) { rollback_committed_ffmpeg8_runtime(cr) }
             fail bs_io_err(final_dir, re)
         }
         moved_existing = true
@@ -443,6 +518,7 @@ pub fn install_or_update_bloodshot(
     if (try std.sys.Fs.rename(staging, final_dir)) is .Err(re) {
         remove_dir_quiet(staging)
         if moved_existing { match (try std.sys.Fs.rename(backup_dir, final_dir)) { .Ok(_) => (), .Err(_) => () } }
+        if committed_runtime is .Some(cr) { rollback_committed_ffmpeg8_runtime(cr) }
         fail bs_io_err(final_dir, re)
     }
 
@@ -453,15 +529,18 @@ pub fn install_or_update_bloodshot(
         available_version: .Some(manifest.version.clone()),
         last_checked_at: .Some(zonda.secrets.now_rfc3339()),
         bin_rel_path: .Some(bin_name),
+        runtime_rel_path: if uses_ffmpeg8_runtime { .Some(BLOODSHOT_FFMPEG8_RUNTIME_REL_PATH) } else { .None },
     }
     if (try write_bloodshot_metadata_atomic(bs_dir, next_meta)) is .Err(we) {
         remove_dir_quiet(final_dir)
         if moved_existing { match (try std.sys.Fs.rename(backup_dir, final_dir)) { .Ok(_) => (), .Err(_) => () } }
+        if committed_runtime is .Some(cr) { rollback_committed_ffmpeg8_runtime(cr) }
         if prev_meta is .Some(pm) { match (try write_bloodshot_metadata_atomic(bs_dir, pm)) { .Ok(_) => (), .Err(_) => () } }
         fail we
     }
 
+    if committed_runtime is .Some(cr) { finalize_committed_ffmpeg8_runtime(cr) }
     if moved_existing { remove_dir_quiet(backup_dir) }
-    cleanup_old_bloodshot_releases(bs_dir, manifest.version)
+    cleanup_old_bloodshot_releases(bs_dir, manifest.version, uses_ffmpeg8_runtime)
     bloodshot_local_status(config_dir, project_dir, config.platform, policy)
 }

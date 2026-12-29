@@ -1,0 +1,458 @@
+/// Clipboard rich-paste parsing, rich-text guard, URI-list validation, bounded image
+/// downscaling/re-encoding, atomic content-addressed staging into
+/// `<project_dir>/.zonda/chat-attachments/<sha256>.<ext>`, and attachment thumbnail
+/// decoding for the ACP Chat composer (#170).
+namespace zonda_ui.panels.chat
+
+pub const CHAT_ATTACHMENTS_DIR_NAME: str = "chat-attachments"
+/// Compact thumbnail pixel budget (2x density for `kit.ICON_MAIN` = 18 pt chip previews).
+pub const ATTACH_THUMB_PX: u32 = 40u32
+/// Maximum number of cached attachment thumbnail textures kept in memory.
+pub const MAX_ATTACH_THUMBS: u64 = 64u64
+/// Maximum number of cached attachment thumbnail failure tombstones.
+pub const MAX_ATTACH_THUMB_FAILED: u64 = 64u64
+/// Maximum `text/uri-list` payload bytes parsed synchronously on paste (256 KiB).
+pub const MAX_URI_LIST_BYTES: u64 = 256u64 * 1024u64
+/// Maximum candidate file URIs extracted from one clipboard paste before disk validation.
+const MAX_URI_LIST_CANDIDATES: u64 = 64u64
+
+priv const GIF87A_SIG: [u8; 6] = b"GIF87a"
+priv const GIF89A_SIG: [u8; 6] = b"GIF89a"
+priv const RIFF_SIG: [u8; 4] = b"RIFF"
+priv const WEBP_SIG: [u8; 4] = b"WEBP"
+priv const MAX_RESIZE_PASSES: u64 = 10u64
+priv const MIN_RESIZE_SIDE: u32 = 64u32
+
+/// Structured failure for clipboard image validation, resizing, or staging.
+@derive(Copy, Eq, Show)
+pub enum PasteImageError {
+    NoProject
+    Invalid
+    TooLarge
+    SaveFailed
+}
+
+/// Output of validating, optionally resizing, and atomically staging a pasted image.
+@derive(Eq)
+pub struct StagedPastedImage {
+    pub path: str
+    pub ext: str
+    pub sha256: str
+    pub byte_len: u64
+    pub thumb_w: u32
+    pub thumb_h: u32
+    pub thumb_rgba: Vec<u8>
+}
+
+/// Rich-text paste guard: returns `true` when plain text is non-empty AND RTF is offered
+/// (`text/rtf`, `application/rtf`, `public.rtf`, or `Rich Text Format`), so Word/Excel/rich-text
+/// copies paste as text rather than attaching a rendered bitmap.
+pub fn is_rich_text_paste(text: str, offered_types: [str], rtf: Option<str> = .None) -> bool {
+    if text.is_empty() { return false }
+    if rtf.is_some() { return true }
+    for raw in offered_types {
+        let t = "${raw.trim()}"
+        if std.text.eq_ignore_ascii_case(t, "text/rtf")
+            || std.text.eq_ignore_ascii_case(t, "application/rtf")
+            || std.text.eq_ignore_ascii_case(t, "public.rtf")
+            || std.text.eq_ignore_ascii_case(t, "Rich Text Format")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the highest-priority file-list MIME type present in `offered_types`, preserving the
+/// exact raw format string advertised by the clipboard source.
+pub fn pick_file_list_mime(offered_types: [str]) -> Option<str> {
+    for want in ["text/uri-list", "x-special/gnome-copied-files"] {
+        for offered in offered_types {
+            if std.text.eq_ignore_ascii_case("${offered.trim()}", want) {
+                return .Some(offered.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn first_offered_alias(offered_types: [str], aliases: [str]) -> Option<str> {
+    for want in aliases {
+        for offered in offered_types {
+            if std.text.eq_ignore_ascii_case("${offered.trim()}", want) {
+                return .Some(offered.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns at most one offered image MIME type per canonical format family, ordered by
+/// priority: PNG → WebP → JPEG → GIF → BMP (max 5 entries, case-insensitive).
+pub fn pick_image_mimes_ordered(offered_types: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if first_offered_alias(offered_types, ["image/png", "public.png", "png"]) is .Some(m) { out.push(move m) }
+    if first_offered_alias(offered_types, ["image/webp", "org.webmproject.webp", "webp"]) is .Some(m) { out.push(move m) }
+    if first_offered_alias(offered_types, ["image/jpeg", "image/jpg", "public.jpeg", "jfif"]) is .Some(m) { out.push(move m) }
+    if first_offered_alias(offered_types, ["image/gif", "com.compuserve.gif", "gif"]) is .Some(m) { out.push(move m) }
+    if first_offered_alias(offered_types, ["image/bmp", "bmp", "image/x-bmp", "image/x-ms-bmp"]) is .Some(m) { out.push(move m) }
+    out
+}
+
+/// Normalizes CRLF and lone CR line endings to LF while preserving every line break intact.
+fn normalize_multiline_paste(text: str) -> str {
+    let bytes: [u8] = text
+    let has_cr = for i in 0u64..bytes.len {
+        if bytes[i] == 13u8 { break true }
+    } else { false }
+    if !has_cr { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] == 13u8 {
+            out.push_byte(10u8)
+            if i + 1u64 < bytes.len && bytes[i + 1u64] == 10u8 { i += 2u64 } else { i += 1u64 }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Strictly parses a single `file://` URI for `flavor`, rejecting non-file schemes, remote
+/// authorities, UNC/SMB/device paths (`//`, `/\`, `\/`, `\\`, `//./`, `//?/`), drive-relative
+/// Windows paths (`file:///C:rel`), malformed percent-escapes, NUL/control bytes, invalid UTF-8,
+/// and path traversal segments (`..`).
+fn parse_file_uri_in(raw: str, flavor: std.path.PathFlavor) -> Option<str> {
+    let trimmed = "${raw.trim()}"
+    if trimmed.len() < 8u64 { return .None }
+    if !std.text.eq_ignore_ascii_case("${trimmed[..7]}", "file://") { return .None }
+    let rest = "${trimmed[7..]}"
+    let rest_bytes: [u8] = rest
+    let slash_idx: Option<u64> = for i in 0u64..rest_bytes.len {
+        if rest_bytes[i] == '/' { break .Some(i) }
+    } else { .None }
+    let .Some(slash) = slash_idx else { return .None }
+    let authority = "${rest[..slash]}"
+    if !authority.is_empty() && !std.text.eq_ignore_ascii_case(authority, "localhost") {
+        return .None
+    }
+    let encoded_path = "${rest[slash..]}"
+    let ep_bytes: [u8] = encoded_path
+    if ep_bytes.len == 0u64 { return .None }
+    let decoded_buf = std.bytes.Bytes.with_capacity(ep_bytes.len)
+    let i: u64 = 0u64
+    while i < ep_bytes.len {
+        let b = ep_bytes[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == '?' || b == '#' { return .None }
+        if b == '%' {
+            if i + 2u64 >= ep_bytes.len { return .None }
+            let .Some(hi) = hex_nibble(ep_bytes[i + 1u64]) else { return .None }
+            let .Some(lo) = hex_nibble(ep_bytes[i + 2u64]) else { return .None }
+            let val: u8 = (hi << 4u8) | lo
+            if val < 0x20u8 || val == 0x7Fu8 { return .None }
+            decoded_buf.push_byte(val)
+            i += 3u64
+        } else {
+            decoded_buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    let decoded_res = try std.text.from_utf8(decoded_buf.into_vec())
+    let .Ok(decoded) = move decoded_res else { return .None }
+    // Reject UNC/SMB and device prefixes across all flavors (`//`, `/\`, `\/`, `\\`, `//./`, `//?/`).
+    if decoded.len() >= 2u64 {
+        let b0 = decoded.byte(0)
+        let b1 = decoded.byte(1)
+        if (b0 == '/' || b0 == '\\') && (b1 == '/' || b1 == '\\') {
+            return .None
+        }
+    }
+    let path = if flavor is .Windows {
+        // Strictly require `/[A-Za-z]:/` or `/[A-Za-z]:\` (rejecting drive-relative `/C:rel.txt`
+        // and non-drive paths).
+        if decoded.len() < 4u64
+            || decoded.byte(0) != '/'
+            || !is_ascii_letter(decoded.byte(1))
+            || decoded.byte(2) != ':'
+            || (decoded.byte(3) != '/' && decoded.byte(3) != '\\')
+        {
+            return .None
+        }
+        "${decoded[1..]}"
+    } else {
+        decoded
+    }
+    if (try zonda.doc.validate_no_traversal_str(path)) is .Err(_) { return .None }
+    .Some(move path)
+}
+
+/// Strictly parses a single `file://` URI for the host path flavor.
+fn parse_file_uri(raw: str) -> Option<str> {
+    parse_file_uri_in(raw, std.path.host_flavor())
+}
+
+/// Parses a bounded clipboard `text/uri-list` or `x-special/gnome-copied-files` payload into
+/// validated, deduplicated local file paths (capped to `MAX_URI_LIST_BYTES` and
+/// `MAX_URI_LIST_CANDIDATES`).
+fn parse_clipboard_uri_list(raw: str, mime: str = "text/uri-list") -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let is_gnome = std.text.eq_ignore_ascii_case("${mime.trim()}", "x-special/gnome-copied-files")
+    let bounded = if raw.len() > MAX_URI_LIST_BYTES {
+        let cut = raw.floor_char_boundary(MAX_URI_LIST_BYTES)
+        let nl = cut
+        while nl > 0u64 && raw.byte(nl - 1u64) != 10u8 { nl -= 1u64 }
+        let end = if nl > 0u64 { nl } else { cut }
+        "${raw[..end]}"
+    } else {
+        raw.clone()
+    }
+    let first_non_empty = true
+    for line in bounded.split("\n") {
+        if out.len() >= MAX_URI_LIST_CANDIDATES { break }
+        let trimmed = "${line.trim()}"
+        if trimmed.is_empty() { continue }
+        if first_non_empty {
+            first_non_empty = false
+            if is_gnome && (std.text.eq_ignore_ascii_case(trimmed, "copy") || std.text.eq_ignore_ascii_case(trimmed, "cut")) {
+                continue
+            }
+        }
+        if trimmed.starts_with("#") { continue }
+        if parse_file_uri(trimmed) is .Some(path) {
+            if seen.insert(path.clone()) {
+                out.push(move path)
+            }
+        }
+    }
+    out
+}
+
+/// Filters candidate local file paths to existing regular non-symlink files with no traversal,
+/// short-circuiting as soon as `MAX_ATTACHMENTS + 1` valid files are found.
+fn filter_valid_local_files(paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let valid: Vec<str> = []
+    let cap = MAX_ATTACHMENTS + 1u64
+    for path in paths {
+        if valid.len() >= cap { break }
+        if (try zonda.doc.validate_no_traversal_str(path)) is .Err(_) { continue }
+        let st_res = try std.sys.Fs.stat(path)
+        let .Ok(st) = st_res else { continue }
+        if st.kind is .Symlink || !(st.kind is .File) { continue }
+        valid.push(path.clone())
+    }
+    valid
+}
+
+/// Detects the canonical image extension strictly from magic bytes (`png`, `jpg`, `webp`, `gif`,
+/// or `bmp` for Windows DIB clipboard conversion).
+fn detect_pasted_image_ext(bytes: [u8]) -> Option<str> {
+    if bytes.len >= 8u64 && std.bytes.eq(bytes[0..8], PNG_SIGNATURE) { return .Some("png") }
+    if bytes.len >= 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 { return .Some("jpg") }
+    if bytes.len >= 12u64 && std.bytes.eq(bytes[0..4], RIFF_SIG) && std.bytes.eq(bytes[8..12], WEBP_SIG) { return .Some("webp") }
+    if bytes.len >= 6u64 && (std.bytes.eq(bytes[0..6], GIF87A_SIG) || std.bytes.eq(bytes[0..6], GIF89A_SIG)) { return .Some("gif") }
+    if bytes.len >= 2u64 && bytes[0] == 'B' && bytes[1] == 'M' { return .Some("bmp") }
+    .None
+}
+
+/// True when `path` has an image extension recognized by the canonical ACP MIME detector.
+fn is_image_attachment_path(path: str) -> bool {
+    zonda.acp.detect_mime_type(path).starts_with("image/")
+}
+
+priv fn has_translucent_pixel(img: view zonda.picture.RgbaImageBuffer) -> bool {
+    let pixels = img.pixels.view_of()
+    let i: u64 = 3u64
+    while i < pixels.len {
+        if pixels[i] < 255u8 { return true }
+        i += 4u64
+    }
+    false
+}
+
+priv fn downscale_rgba(src: zonda.picture.RgbaImageBuffer, dst_w: u32, dst_h: u32) -> zonda.picture.RgbaImageBuffer {
+    if src.width == 0u32 || src.height == 0u32 {
+        return zonda.picture.RgbaImageBuffer { width: 0u32, height: 0u32, pixels: [] }
+    }
+    zonda_ui.shrink(src, [0.0, 0.0, src.width.to_f32(), src.height.to_f32()], dst_w, dst_h)
+}
+
+/// Builds a compact aspect-preserving RGBA8 thumbnail fitting within `ATTACH_THUMB_PX × ATTACH_THUMB_PX`.
+fn attachment_thumb_rgba(decoded: zonda.picture.RgbaImageBuffer) -> (u32, u32, Vec<u8>) {
+    if decoded.width == 0u32 || decoded.height == 0u32 { return (0u32, 0u32, []) }
+    if decoded.width <= ATTACH_THUMB_PX && decoded.height <= ATTACH_THUMB_PX {
+        return (decoded.width, decoded.height, decoded.pixels.clone())
+    }
+    let (tw_f, th_f) = zonda_ui.fit_in(
+        decoded.width.to_f32(),
+        decoded.height.to_f32(),
+        ATTACH_THUMB_PX.to_f32(),
+        ATTACH_THUMB_PX.to_f32(),
+    )
+    let tw = std.num.clamp(tw_f.to_u32(), 1u32, ATTACH_THUMB_PX)
+    let th = std.num.clamp(th_f.to_u32(), 1u32, ATTACH_THUMB_PX)
+    let small = downscale_rgba(decoded, tw, th)
+    (small.width, small.height, move small.pixels)
+}
+
+/// Ensures `bytes` fits within `max_bytes` (`MAX_IMAGE_ATTACHMENT_BYTES`), trying lossless PNG
+/// first for BMP (`CF_DIB`) captures and re-encoding / progressively downscaling when oversized.
+fn fit_image_within_limit(
+    bytes: [u8],
+    ext: str,
+    decoded: zonda.picture.RgbaImageBuffer,
+    max_bytes: u64 = zonda.acp.MAX_IMAGE_ATTACHMENT_BYTES,
+) -> (Vec<u8>, str) fails { PasteImageError } {
+    if bytes.len <= max_bytes && ext != "bmp" {
+        let copy: Vec<u8> = Vec.with_capacity(bytes.len)
+        copy.push_bytes(bytes)
+        return (move copy, ext.clone())
+    }
+    let has_alpha = has_translucent_pixel(decoded)
+    // For BMP (Windows CF_DIB) or transparent images, try lossless PNG first at native resolution.
+    if ext == "bmp" || has_alpha {
+        if (try zonda.picture.encode_png_bytes(decoded)) is .Ok(png) && png.len() <= max_bytes {
+            return (move png, "png")
+        }
+    }
+    if !has_alpha {
+        if (try zonda.picture.encode_jpg_bytes(decoded, 88u8)) is .Ok(jpg) && jpg.len() <= max_bytes {
+            return (move jpg, "jpg")
+        }
+        if (try zonda.picture.encode_jpg_bytes(decoded, 76u8)) is .Ok(jpg) && jpg.len() <= max_bytes {
+            return (move jpg, "jpg")
+        }
+    }
+    let cur = decoded.clone()
+    let pass: u64 = 0u64
+    while pass < MAX_RESIZE_PASSES && (cur.width > MIN_RESIZE_SIDE || cur.height > MIN_RESIZE_SIDE) {
+        let nw = std.num.max(1u32, (cur.width.to_u64() * 3u64 / 4u64).to_u32())
+        let nh = std.num.max(1u32, (cur.height.to_u64() * 3u64 / 4u64).to_u32())
+        if nw == cur.width && nh == cur.height { break }
+        cur = downscale_rgba(cur, nw, nh)
+        if !has_alpha {
+            if (try zonda.picture.encode_jpg_bytes(cur, 82u8)) is .Ok(jpg) && jpg.len() <= max_bytes {
+                return (move jpg, "jpg")
+            }
+            if (try zonda.picture.encode_jpg_bytes(cur, 70u8)) is .Ok(jpg) && jpg.len() <= max_bytes {
+                return (move jpg, "jpg")
+            }
+        } else if (try zonda.picture.encode_png_bytes(cur)) is .Ok(png) && png.len() <= max_bytes {
+            return (move png, "png")
+        }
+        pass += 1u64
+    }
+    fail PasteImageError.TooLarge
+}
+
+priv fn ensure_safe_child_dir(root: str, child: str) -> str needs { std.sys.Fs } fails { PasteImageError } {
+    let flavor = std.path.host_flavor()
+    let joined = std.path.join_in(flavor, root, child)
+    if (try std.sys.Fs.stat(joined)) is .Ok(pre_st) {
+        if pre_st.kind is .Symlink || !(pre_st.kind is .Dir) { fail PasteImageError.SaveFailed }
+    }
+    let existing = try { zonda.doc.verify_existing_child_within_root(root, child)? } catch {
+        _ => fail PasteImageError.SaveFailed,
+    }
+    let dir_path = match existing {
+        .Some(p) => p,
+        .None => {
+            let created = try std.sys.Fs.create_dir_mode(joined, 493u32)
+            if created is .Err(e) && !(e.kind is .Exists) { fail PasteImageError.SaveFailed }
+            if (try std.sys.Fs.stat(joined)) is .Ok(post_st) {
+                if post_st.kind is .Symlink || !(post_st.kind is .Dir) { fail PasteImageError.SaveFailed }
+            }
+            let verified = try { zonda.doc.verify_existing_child_within_root(root, child)? } catch {
+                _ => fail PasteImageError.SaveFailed,
+            }
+            let .Some(p) = verified else { fail PasteImageError.SaveFailed }
+            p
+        }
+    }
+    let st = try { std.sys.Fs.stat(dir_path)? } catch { _ => fail PasteImageError.SaveFailed }
+    if st.kind is .Symlink || !(st.kind is .Dir) { fail PasteImageError.SaveFailed }
+    dir_path
+}
+
+/// Safely creates and verifies `<canonical_project_dir>/.zonda/chat-attachments/` without
+/// following symlinks or escaping the project root.
+fn ensure_chat_attachments_dir(project_dir: str) -> str needs { std.sys.Fs } fails { PasteImageError } {
+    if zonda.doc.is_blank(project_dir) { fail PasteImageError.NoProject }
+    try { zonda.doc.validate_no_traversal_str(project_dir)? } catch { _ => fail PasteImageError.SaveFailed }
+    let canonical_project = try { std.sys.Fs.resolve(project_dir)? } catch { _ => fail PasteImageError.SaveFailed }
+    let proj_st = try { std.sys.Fs.stat(canonical_project)? } catch { _ => fail PasteImageError.SaveFailed }
+    if !(proj_st.kind is .Dir) { fail PasteImageError.SaveFailed }
+    let zonda_dir = ensure_safe_child_dir(canonical_project, ".zonda")?
+    ensure_safe_child_dir(zonda_dir, CHAT_ATTACHMENTS_DIR_NAME)?
+}
+
+/// Validates image magic bytes, decodes boundedly, downscales/re-encodes to `<= max_bytes`,
+/// and atomically stages the image into `<project_dir>/.zonda/chat-attachments/<sha256>.<ext>`.
+fn stage_pasted_image_bytes(
+    project_dir: str,
+    raw_bytes: [u8],
+    max_bytes: u64 = zonda.acp.MAX_IMAGE_ATTACHMENT_BYTES,
+) -> StagedPastedImage needs { std.sys.Fs } fails { PasteImageError } {
+    if zonda.doc.is_blank(project_dir) { fail PasteImageError.NoProject }
+    if raw_bytes.len == 0u64 { fail PasteImageError.Invalid }
+    if raw_bytes.len > zonda.picture.MAX_COPY_IMPORT_BYTES { fail PasteImageError.TooLarge }
+    let .Some(ext) = detect_pasted_image_ext(raw_bytes) else { fail PasteImageError.Invalid }
+    let decoded = try { zonda.picture.decode_image_bytes_bounded(raw_bytes)? } catch {
+        zonda.picture.PictureError.Doc(.AssetTooLarge { .. }) => fail PasteImageError.TooLarge,
+        _ => fail PasteImageError.Invalid,
+    }
+    let (final_bytes, final_ext) = fit_image_within_limit(raw_bytes, ext, decoded, max_bytes)?
+    let sha256 = zonda.doc.sha256_bytes(final_bytes.view_of())
+    let attach_dir = ensure_chat_attachments_dir(project_dir)?
+    let file_name = "${sha256}.${final_ext}"
+    let target_path = std.path.join_in(std.path.host_flavor(), attach_dir, file_name)
+
+    match (try std.sys.Fs.stat(target_path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .File) { fail PasteImageError.SaveFailed }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            try { let _ = zonda.doc.write_atomic(attach_dir, file_name, final_bytes.view_of())? } catch {
+                _ => fail PasteImageError.SaveFailed,
+            }
+        }
+        .Err(_) => fail PasteImageError.SaveFailed,
+    }
+
+    let (thumb_w, thumb_h, thumb_rgba) = attachment_thumb_rgba(decoded)
+    StagedPastedImage {
+        path: target_path,
+        ext: final_ext,
+        sha256,
+        byte_len: final_bytes.len(),
+        thumb_w,
+        thumb_h,
+        thumb_rgba: move thumb_rgba,
+    }
+}
+
+/// Decodes a staged local image attachment into a compact RGBA8 thumbnail without following
+/// symlinks and bounded to `MAX_COPY_IMPORT_BYTES`.
+fn decode_attachment_thumb_path(path: str) -> Option<(u32, u32, Vec<u8>)> needs { std.sys.Fs } {
+    if (try zonda.doc.validate_no_traversal_str(path)) is .Err(_) { return .None }
+    let bytes_res = try read_bounded_regular_file_nofollow(path, zonda.picture.MAX_COPY_IMPORT_BYTES)
+    let .Ok(bytes) = move bytes_res else { return .None }
+    if detect_pasted_image_ext(bytes.view_of()) is .None { return .None }
+    let dec_res = try zonda.picture.decode_image_bytes_bounded(bytes.view_of())
+    let .Ok(decoded) = move dec_res else { return .None }
+    let (w, h, rgba) = attachment_thumb_rgba(decoded)
+    if w == 0u32 || h == 0u32 { .None } else { .Some((w, h, move rgba)) }
+}
