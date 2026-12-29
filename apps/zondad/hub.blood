@@ -25,6 +25,13 @@ struct Hello { r#type: str, protocol_version: u32, subscribed_project: Option<st
 @derive(std.Json)
 struct Resync { r#type: str, project_dir: str, latest_revision: u64 }
 
+/// Minimal project-level attention broadcast sent to every connected WS client.
+/// Deliberately carries ONLY the project path and pending approval count — never prompt text,
+/// tool inputs, or secrets.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ProjectAttentionUpdated { r#type: str, project_dir: str, pending_approvals: u64 }
+
 fn text_frame(text: str) -> std.bytes.Bytes { http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None) }
 
 /// Starts client `i`'s subscription: `request` asks for the events of one project or of all.
@@ -193,4 +200,43 @@ fn Front.tell_all(mut f: Front, event: str) needs { std.sys.Net, std.sys.Poll } 
 /// The files of `project` were changed behind the daemon's back, and are now at `revision`.
 fn Front.tell_reread(mut f: Front, project: str, revision: u64) needs { std.sys.Net, std.sys.Poll } {
     f.tell(project, std.json.encode(Resync { r#type: "resync_required", project_dir: project.clone(), latest_revision: revision }), revision)
+}
+
+/// Total pending approvals for `project` (ACP agent permission prompts + paid cloud job prompts).
+fn Front.pending_approvals_for(f: Front, project: str) -> u64 {
+    let total = f.chat_approvals.get(project) ?? 0u64
+    for q in f.media.paid {
+        if q.job.project == project { total += 1u64 }
+    }
+    total
+}
+
+/// Snapshot of every project with at least one pending approval.
+fn Front.pending_approvals_map(f: Front) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for project in f.chat_approvals.keys_view() {
+        let n = f.chat_approvals.get(project) ?? 0u64
+        if n > 0u64 { out.insert(project.clone(), n) }
+    }
+    for q in f.media.paid {
+        let prev = out.get(q.job.project) ?? 0u64
+        out.insert(q.job.project.clone(), prev + 1u64)
+    }
+    out
+}
+
+/// Broadcasts a minimal `project_attention_updated` event to every connected WS client whenever
+/// `project`'s pending approval count changes.
+fn Front.sync_attention(mut f: Front, project: str) needs { std.sys.Net, std.sys.Poll } {
+    let now = f.pending_approvals_for(project)
+    let prev = f.last_attention.get(project) ?? 0u64
+    if now == prev { return }
+    if now == 0u64 { let _ = f.last_attention.remove(project) }
+    else { f.last_attention.insert(project.clone(), now) }
+    let payload = std.json.encode(ProjectAttentionUpdated {
+        r#type: "project_attention_updated",
+        project_dir: project.clone(),
+        pending_approvals: now,
+    })
+    f.tell_all(payload)
 }

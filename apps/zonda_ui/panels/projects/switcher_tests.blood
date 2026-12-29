@@ -1,0 +1,408 @@
+/// Unit and headless UI tests for the Project bubble, top-bar switcher menu,
+/// All projects palette view, and cross-project attention state (#189).
+namespace zonda_ui.panels.projects
+
+priv fn bubble_stage() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let sh = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    sh.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    sh.desk.ws_live = true
+    sh.desk.now_s = zonda_ui.seconds_of("2026-12-16T12:05:00Z") ?? 0i64
+    let doc = zonda.doc.Project.new("Zonda launch", "2026-12-15T00:00:00Z")?
+    doc.variables.insert("color.primary", zonda.doc.Variable {
+        id: zonda.doc.VariableId.from_unchecked("color.primary")
+        name: .Some("Primary")
+        value: .Color(zonda.doc.ColorRgba.from_u8(232u8, 74u8, 39u8, 255u8))
+    })
+    let json = doc.to_json_pretty()?
+    sh.desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: "/work/zonda-launch"
+        revision: 1u64
+        project: move doc
+        project_json: move json
+    })
+    sh.desk.learn_facts()
+    sh.desk.recent = [
+        zonda_ui.Recent { path: "/work/zonda-launch", title: "Zonda launch", last_opened: "2026-12-16T12:03:00Z", primary_color: .Some("#E84A27") }
+        zonda_ui.Recent { path: "/clients/mate-co", title: "Mate & Co", last_opened: "2026-12-15T10:00:00Z", pending_approvals: 1u64, primary_color: .Some("#1E58F5") }
+        zonda_ui.Recent { path: "/shows/podcast-clips", title: "Podcast clips", last_opened: "2026-12-12T08:00:00Z" }
+        zonda_ui.Recent { path: "/work/spring-reel", title: "Spring reel", last_opened: "2026-12-10T08:00:00Z" }
+        zonda_ui.Recent { path: "/work/autumn-deck", title: "Autumn deck", last_opened: "2026-12-08T08:00:00Z" }
+        zonda_ui.Recent { path: "/archive/sixth-project", title: "Sixth project", last_opened: "2026-12-01T08:00:00Z" }
+        zonda_ui.Recent { path: "/archive/seventh-project", title: "Seventh project", last_opened: "2026-11-28T08:00:00Z" }
+    ]
+    sh.desk.sync_recent_approvals()
+    probe.Stage.open(move sh, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+}
+
+priv fn texts_of(tree: probe.Tree) -> str {
+    let all: Vec<str> = []
+    for e in tree.elements {
+        if e.text is .Some(t) && t != "" { all.push(t.clone()) }
+        if e.label is .Some(l) && l != "" { all.push(l.clone()) }
+    }
+    std.text.join(all, "\n")
+}
+
+priv fn subtree_text(tree: probe.Tree, key: str) -> str {
+    let .Some(el) = tree.find(key) else { return "" }
+    let outer = el.rect
+    let parts: Vec<str> = []
+    for child in tree.elements {
+        let .Some(t) = child.text else { continue }
+        if t == "" { continue }
+        let cx = child.rect[0] + child.rect[2] * 0.5
+        let cy = child.rect[1] + child.rect[3] * 0.5
+        if cx >= outer[0] - 0.5 && cx <= outer[0] + outer[2] + 0.5 && cy >= outer[1] - 0.5 && cy <= outer[1] + outer[3] + 0.5 {
+            parts.push(t.clone())
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn focus_switcher_trigger(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) fails { probe.Refused } {
+    for _ in 0u64..16u64 {
+        if s.get("projects-switcher-trigger")?.focused { return }
+        s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+    }
+    assert s.get("projects-switcher-trigger")?.focused
+}
+
+test "project bubble computes initials, brand colour, deterministic fallback, and readable contrast" {
+    assert project_initials("Zonda launch") == "ZL"
+    assert project_initials("Mate & Co") == "MC"
+    assert project_initials("Podcast clips") == "PC"
+    assert project_initials("Zonda") == "ZO"
+    assert project_initials("X") == "X"
+    assert project_initials("   & - / ") == "?"
+    assert project_initials("ñandú azul") == "ÑA"
+
+    for look in [kit.Look.Dark, kit.Look.Light] {
+        let t = kit.theme_of(look)
+        // Brand Kit color.primary overrides path fallback.
+        let brand_bg = bubble_bg_color(.Some("#E84A27"), "/work/a", t)
+        assert brand_bg == kit.doc_color_to_ui(232.0 / 255.0, 74.0 / 255.0, 39.0 / 255.0, 1.0)
+        // Invalid hex or None falls back deterministically by path.
+        let fb1 = bubble_bg_color(.None, "/work/alpha", t)
+        let fb2 = bubble_bg_color(.Some("not-hex"), "/work/alpha", t)
+        assert fb1 == fb2
+        // Every fallback colour and arbitrary Brand Kit colour gets >= 4.5:1 ink contrast.
+        for path in ["/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j"] {
+            let bg = bubble_fallback_color(path, t)
+            let ink = bubble_ink_color(bg, t)
+            assert kit.contrast(ink, bg) >= 4.5
+        }
+        for hex in ["#000000", "#FFFFFF", "#FFE600", "#808080", "#E84A27", "#1E58F5", "#187041", "#F09AB4"] {
+            let bg = bubble_bg_color(.Some(hex.clone()), "/work/p", t)
+            let ink = bubble_ink_color(bg, t)
+            assert kit.contrast(ink, bg) >= 4.5
+        }
+    }
+}
+
+test "top-bar project bubble is 32px, menu bubbles are 22px, and menu caps at 5 recents with Needs approval" {
+    let s = bubble_stage()?
+    let t = s.tree()
+    assert t.warnings == []
+
+    // Top-bar bubble is a 32x32 circle inside projects-switcher-trigger showing "ZL".
+    let bar_bubble = s.get("project-bubble")?
+    assert std.f64.abs(bar_bubble.rect[2] - 32.0) < 0.5
+    assert std.f64.abs(bar_bubble.rect[3] - 32.0) < 0.5
+    assert element_visible_text(t, "project-bubble") == "ZL"
+    assert t.find("projects-switcher-panel") is .None
+
+    // Click trigger opens switcher menu with 5 recents + All projects… + New project….
+    s.play("[{\"key\": \"projects-switcher-trigger\"}]")?
+    let open = s.tree()
+    assert open.warnings == []
+    assert open.find("projects-switcher-panel") is .Some(_)
+    assert open.find("recent-projects-list") is .Some(_)
+    for i in 0u64..5u64 { assert open.find("recent-project-$i") is .Some(_) }
+    assert open.find("recent-project-5") is .None
+    assert open.find("btn-all-projects") is .Some(_)
+    assert open.find("btn-new-project") is .Some(_)
+
+    // List bubbles are 22x22 circles.
+    let list_bubble = s.get("recent-project-bubble-1")?
+    assert std.f64.abs(list_bubble.rect[2] - 22.0) < 0.5
+    assert std.f64.abs(list_bubble.rect[3] - 22.0) < 0.5
+    assert element_visible_text(open, "recent-project-bubble-1") == "MC"
+
+    // Project with pending approval shows "Needs approval" instead of its date; dated project shows date.
+    let row0 = subtree_text(open, "recent-project-0")
+    let row1 = subtree_text(open, "recent-project-1")
+    let row2 = subtree_text(open, "recent-project-2")
+    assert row0.contains("Zonda launch") && row0.contains("2m") && !row0.contains("Needs approval")
+    assert row1.contains("Mate & Co") && row1.contains("Needs approval") && !row1.contains("Dec")
+    assert row2.contains("Podcast clips") && row2.contains("12 Dec")
+
+    // Clearing the approval via AttentionChanged clears "Needs approval" back to the date immediately!
+    s.app.take_in(.AttentionChanged { project_dir: "/clients/mate-co", pending_approvals: 0u64 })
+    s.scene.invalidate()
+    s.pass(0.05)
+    let cleared = s.tree()
+    let row1_after = subtree_text(cleared, "recent-project-1")
+    assert !row1_after.contains("Needs approval") && row1_after.contains("15 Dec")
+
+    // Spanish localization of menu items and Needs approval.
+    s.app.take_in(.AttentionChanged { project_dir: "/clients/mate-co", pending_approvals: 1u64 })
+    s.app.set_locale("es")
+    s.scene.invalidate()
+    s.pass(0.05)
+    let es_tree = s.tree()
+    assert es_tree.warnings == []
+    assert subtree_text(es_tree, "recent-project-1").contains("Necesita aprobación")
+    assert element_visible_text(es_tree, "btn-all-projects") == "Todos los proyectos…"
+    assert element_visible_text(es_tree, "btn-new-project") == "Nuevo proyecto…"
+
+    // Escape closes the switcher menu.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.tree().find("projects-switcher-panel") is .None
+}
+
+test "top-bar switcher menu supports keyboard Enter/Space/arrows and hover open with delayed leave close" {
+    let s = bubble_stage()?
+
+    // Open via keyboard Enter and Space on focused projects-switcher-trigger.
+    for key_name in ["Enter", " "] {
+        focus_switcher_trigger(mut s)?
+        s.play("[{\"type\": \"key\", \"name\": \"$key_name\"}]")?
+        assert s.app.panels.projects.is_switcher_open()
+        assert s.tree().find("projects-switcher-panel") is .Some(_)
+        // Arrow Down highlights row 0, then row 1; Enter switches to Mate & Co and closes menu.
+        s.app.errands.clear()
+        s.play("[{\"type\": \"key\", \"name\": \"Down\"}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"Down\"}, {\"t\": 0.10, \"type\": \"key\", \"name\": \"Enter\"}]")?
+        assert !s.app.panels.projects.is_switcher_open()
+        assert s.app.errands.any(|e| e.ask is .OpenProject { path: "/clients/mate-co" })
+    }
+
+    // Hover opens menu after HOVER_OPEN_DELAY_NS and closes after HOVER_CLOSE_DELAY_NS on leave.
+    let trig = s.get("projects-switcher-trigger")?.rect
+    let tr = ui.Rect { x: trig[0].to_f32(), y: trig[1].to_f32(), w: trig[2].to_f32(), h: trig[3].to_f32() }
+    let cx = tr.x + tr.w * 0.5
+    let cy = tr.y + tr.h * 0.5
+    let t0: u64 = 1_000_000_000u64
+
+    // First hover sample starts debounce, does not open immediately.
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0)
+    assert !s.app.panels.projects.is_switcher_open()
+    // After HOVER_OPEN_DELAY_NS it opens in .Hover mode.
+    assert s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0 + HOVER_OPEN_DELAY_NS)
+    assert s.app.panels.projects.is_switcher_open()
+    s.scene.invalidate()
+    s.pass(0.05)
+    let mrect_raw = s.get("projects-switcher-panel")?.rect
+    let mr = ui.Rect { x: mrect_raw[0].to_f32(), y: mrect_raw[1].to_f32(), w: mrect_raw[2].to_f32(), h: mrect_raw[3].to_f32() }
+
+    // Moving pointer into the gap/bridge or into the menu keeps it open.
+    let t1 = t0 + HOVER_OPEN_DELAY_NS + 50_000_000u64
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), cx, tr.y + tr.h + 2.0, .Some(tr), .Some(mr), t1)
+    assert s.app.panels.projects.is_switcher_open()
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), mr.x + 20.0, mr.y + 20.0, .Some(tr), .Some(mr), t1 + 50_000_000u64)
+    assert s.app.panels.projects.is_switcher_open()
+
+    // Moving pointer far outside starts leave delay; still open before HOVER_CLOSE_DELAY_NS.
+    let t2 = t1 + 100_000_000u64
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .Some(mr), t2)
+    assert s.app.panels.projects.is_switcher_open()
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .Some(mr), t2 + HOVER_CLOSE_DELAY_NS - 10_000_000u64)
+    assert s.app.panels.projects.is_switcher_open()
+    // Re-entering before delay cancels close.
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), mr.x + 20.0, mr.y + 20.0, .Some(tr), .Some(mr), t2 + HOVER_CLOSE_DELAY_NS - 5_000_000u64)
+    assert s.app.panels.projects.is_switcher_open()
+
+    // Leaving for the full HOVER_CLOSE_DELAY_NS closes the menu cleanly.
+    let t3 = t2 + 500_000_000u64
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .Some(mr), t3)
+    assert s.app.panels.projects.is_switcher_open()
+    assert s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .Some(mr), t3 + HOVER_CLOSE_DELAY_NS)
+    assert !s.app.panels.projects.is_switcher_open()
+}
+
+test "All projects palette lists all projects with bubbles, paths, dates, attention, path search, and trailing actions" {
+    let s = bubble_stage()?
+
+    // Open menu -> click All projects… -> opens Command Palette in .Projects scope with input focused.
+    s.play("[{\"key\": \"projects-switcher-trigger\"}, {\"t\": 0.08, \"key\": \"btn-all-projects\"}]")?
+    assert s.app.desk.overlay == .Some(.Palette)
+    assert s.app.panels.palette.scope() == .Some(.Projects)
+    assert s.get("command-palette-input")?.focused
+
+    let open = s.tree()
+    assert open.warnings == []
+    // All 7 projects are present in All projects (not capped at 5), with New project… and Open folder… at the end.
+    let filtered = s.app.panels.palette.palette.filtered()
+    assert filtered.len() == 9u64
+    assert filtered[7].item.tag == "btn-new-project"
+    assert filtered[8].item.tag == "btn-open-folder"
+    assert filtered[7].item.title == "New project…"
+    assert filtered[8].item.title == "Open folder…"
+
+    // Project row shows 22px bubble, name, path, and Needs approval (or date).
+    let pal_bubble = s.get("palette-project-bubble-0")?
+    assert std.f64.abs(pal_bubble.rect[2] - 22.0) < 0.5
+    assert std.f64.abs(pal_bubble.rect[3] - 22.0) < 0.5
+    let all_text = texts_of(open)
+    assert all_text.contains("Needs approval")
+    assert all_text.contains("12 Dec")
+
+    // Search matches folder path ("archive" matches Sixth project & Seventh project in /archive/*).
+    s.play("[{\"type\": \"type\", \"text\": \"archive\", \"every\": 0.01}]")?
+    let by_path = s.app.panels.palette.palette.filtered()
+    assert by_path.any(|m| m.item.title == "Sixth project")
+    assert by_path.any(|m| m.item.title == "Seventh project")
+    assert !by_path.any(|m| m.item.title == "Zonda launch")
+
+    // Keyboard-only confirmation without mouse selects the matched project and dispatches OpenProject.
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.desk.overlay is .None
+    assert s.app.errands.any(|e| e.ask is .OpenProject { path: "/archive/sixth-project" })
+
+    // Clearing attention updates All projects live as well.
+    s.play("[{\"key\": \"projects-switcher-trigger\"}, {\"t\": 0.08, \"key\": \"btn-all-projects\"}]")?
+    assert texts_of(s.tree()).contains("Needs approval")
+    s.app.take_in(.AttentionChanged { project_dir: "/clients/mate-co", pending_approvals: 0u64 })
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert !texts_of(s.tree()).contains("Needs approval")
+}
+
+test "switcher menu activates highlighted row with Space and never hijacks keys while typing (#189 review #2, #3)" {
+    let s = bubble_stage()?
+
+    // 1. Space activates highlighted row inside open switcher menu (#2).
+    focus_switcher_trigger(mut s)?
+    s.play("[{\"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert s.app.panels.projects.is_switcher_open()
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"Down\"}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"Down\"}, {\"t\": 0.10, \"type\": \"key\", \"name\": \" \"}]")?
+    assert !s.app.panels.projects.is_switcher_open()
+    assert s.app.errands.any(|e| e.ask is .OpenProject { path: "/clients/mate-co" })
+
+    // 2. While typing in a text field, hovering projects-switcher-trigger NEVER auto-opens (#3).
+    let trig = s.get("projects-switcher-trigger")?.rect
+    let tr = ui.Rect { x: trig[0].to_f32(), y: trig[1].to_f32(), w: trig[2].to_f32(), h: trig[3].to_f32() }
+    let cx = tr.x + tr.w * 0.5
+    let cy = tr.y + tr.h * 0.5
+    let t0: u64 = 5_000_000_000u64
+    s.app.desk.typing = true
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0)
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0 + 2u64 * HOVER_OPEN_DELAY_NS)
+    assert !s.app.panels.projects.is_switcher_open()
+
+    // 3. Even if menu is open while typing, switcher-keys are NOT mounted so Down/Enter/Space are not hijacked (#3).
+    s.app.panels.projects.switcher.menu = .Some(SwitcherMenu { by: .Press, anchor: tr, on: .Some(1u64), left_since_ns: .None })
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"Down\"}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"Enter\"}, {\"t\": 0.10, \"type\": \"key\", \"name\": \" \"}]")?
+    assert s.app.errands.is_empty()
+    assert s.app.panels.projects.is_switcher_open()
+    assert s.app.panels.projects.switcher.menu is .Some(m) && m.on == .Some(1u64)
+
+    // 4. Starting to type closes a hover-opened menu on next follow_switcher tick (#3).
+    s.app.panels.projects.switcher.menu = .Some(SwitcherMenu { by: .Hover, anchor: tr, on: .None, left_since_ns: .None })
+    assert s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0 + 3u64 * HOVER_OPEN_DELAY_NS)
+    assert !s.app.panels.projects.is_switcher_open()
+}
+
+test "hover menu respects blocking modals, occluded hover rects, and Escape suppress until pointer leaves (#189 review #4, #6)" {
+    let s = bubble_stage()?
+    let trig = s.get("projects-switcher-trigger")?.rect
+    let tr = ui.Rect { x: trig[0].to_f32(), y: trig[1].to_f32(), w: trig[2].to_f32(), h: trig[3].to_f32() }
+    let cx = tr.x + tr.w * 0.5
+    let cy = tr.y + tr.h * 0.5
+    let t0: u64 = 10_000_000_000u64
+
+    // 1. Occluded hover (pointer inside trigger_rect but over another node or None) NEVER opens menu (#4).
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, ui.key("modal-scrim"), cx, cy, .Some(tr), .None, t0)
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, ui.key("modal-scrim"), cx, cy, .Some(tr), .None, t0 + 2u64 * HOVER_OPEN_DELAY_NS)
+    assert !s.app.panels.projects.is_switcher_open()
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), cx, cy, .Some(tr), .None, t0 + 4u64 * HOVER_OPEN_DELAY_NS)
+    assert !s.app.panels.projects.is_switcher_open()
+
+    // 2. When media.library.about is open, Shell.follow_hover blocks switcher AND Escape closes about first (#4).
+    s.app.panels.media.library.about = .Some(zonda_ui.panels.media.LibraryAbout {
+        owner_prefix: "media-about", title: "Clip", author: "Author", source_page: "https://example.com",
+        licence: "CC0", licence_page: "https://example.com/cc0", date_checked: "2026-12-01",
+        anchor: ui.Rect.new(10.0, 10.0, 100.0, 30.0),
+    })
+    let places: Vec<Option<ui.Rect>> = [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .Some(tr), .None]
+    let under = probe.Under { over: switcher_trigger_id(), focused: ui.Id.none(), focus_visible: false, x: cx, y: cy, places }
+    let _ = s.app.follow_hover(under, t0)
+    let _ = s.app.follow_hover(under, t0 + 2u64 * HOVER_OPEN_DELAY_NS)
+    assert !s.app.panels.projects.is_switcher_open()
+    // Even if switcher was open, Escape closes media.library.about first and never gets stolen.
+    s.app.panels.projects.switcher.menu = .Some(SwitcherMenu { by: .Press, anchor: tr, on: .None, left_since_ns: .None })
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.panels.media.library.about is .None
+    // Next Escape closes the switcher.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert !s.app.panels.projects.is_switcher_open()
+
+    // 3. Pressing Escape on a hover-opened menu suppresses immediate re-open while pointer stays on trigger (#6).
+    let t1 = t0 + 10_000_000_000u64
+    // Move pointer off first so any earlier dismiss resets cleanly.
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .None, t1)
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t1 + 10_000_000u64)
+    assert s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t1 + 10_000_000u64 + HOVER_OPEN_DELAY_NS)
+    assert s.app.panels.projects.is_switcher_open()
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert !s.app.panels.projects.is_switcher_open()
+    // Staying on trigger for 5x delay does NOT re-open.
+    let t2 = t1 + 500_000_000u64
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t2)
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t2 + 5u64 * HOVER_OPEN_DELAY_NS)
+    assert !s.app.panels.projects.is_switcher_open()
+    // Leaving trigger and returning re-enables hover open cleanly.
+    let t3 = t2 + 1_000_000_000u64
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .None, t3)
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t3 + 10_000_000u64)
+    assert s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t3 + 10_000_000u64 + HOVER_OPEN_DELAY_NS)
+    assert s.app.panels.projects.is_switcher_open()
+}
+
+test "Disconnected clears stale approvals, removing color.primary clears bubble, and RecentChanged refreshes All projects (#189 review #5, #9, #10)" {
+    let s = bubble_stage()?
+
+    // 1. Removing color.primary from open project clears primary_color in All projects & Desk immediately (#9).
+    s.play("[{\"key\": \"projects-switcher-trigger\"}, {\"t\": 0.08, \"key\": \"btn-all-projects\"}]")?
+    assert s.app.desk.project_primary_hex("/work/zonda-launch") == .Some("#E84A27")
+    if std.mem.replace(mut s.app.desk.mirror, .None) is .Some(m) {
+        let next = m
+        let _ = next.project.variables.remove("color.primary")
+        s.app.desk.mirror = .Some(move next)
+        s.app.desk.learn_facts()
+    }
+    assert s.app.desk.project_primary_hex("/work/zonda-launch") is .None
+    s.app.out.speak_for(.Palette)
+    s.app.panels.palette.refresh(s.app.desk, mut s.app.out)
+    let active_row = s.app.panels.palette.palette.filtered()[0].item
+    assert active_row.project_meta is .Some(meta) && meta.primary_color is .None
+
+    // 2. Disconnected clears pending_approvals across Desk, recent, and open All projects palette (#5).
+    assert texts_of(s.tree()).contains("Needs approval")
+    s.app.take_in(.Disconnected { reason: "daemon lost" })
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.app.desk.pending_approvals.is_empty()
+    assert s.app.desk.pending_approvals_for("/clients/mate-co") == 0u64
+    assert !texts_of(s.tree()).contains("Needs approval")
+
+    // 3. RecentChanged updates open All projects palette even when stale commands_json holds old projects (#10).
+    s.app.desk.commands_json = "{\"schema_version\":1,\"active_project\":\"/work/zonda-launch\",\"commands\":[],\"projects\":[{\"path\":\"/stale/only\",\"title\":\"Stale Only\",\"last_opened\":\"2026-01-01T00:00:00Z\",\"is_active\":false}]}"
+    s.app.take_in(.RecentChanged([
+        zonda_ui.Recent { path: "/work/brand-new", title: "Brand New Project", last_opened: "2026-12-16T12:04:00Z" }
+    ]))
+    let after_add = s.app.panels.palette.palette.filtered()
+    assert after_add.any(|m| m.item.title == "Brand New Project")
+    assert !after_add.any(|m| m.item.title == "Stale Only")
+    assert !after_add.any(|m| m.item.title == "Sixth project")
+
+    // Clearing all recents via RecentChanged([]) clears project rows instead of reverting to stale commands_json.
+    s.app.take_in(.RecentChanged([]))
+    let after_empty = s.app.panels.palette.palette.filtered()
+    assert !after_empty.any(|m| m.item.title == "Brand New Project")
+    assert !after_empty.any(|m| m.item.title == "Stale Only")
+}

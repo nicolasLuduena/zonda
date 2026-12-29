@@ -1,0 +1,122 @@
+/// Bounded in-memory cache and per-request probe budget for Brand Kit `color.primary` lookups
+/// on `GET /v1/projects` and `GET /v1/commands` (#189).
+namespace zondad
+
+/// Maximum number of project color entries retained in memory across list requests.
+pub const MAX_CACHED_PROJECT_COLORS: u64 = 256
+/// Maximum number of uncached `zonda.json` files read during a single list request.
+pub const MAX_COLOR_PROBES_PER_LIST: u64 = 32
+/// Maximum total bytes of uncached `zonda.json` files read during a single list request (8 MiB).
+pub const MAX_COLOR_PROBE_BYTES_PER_LIST: u64 = 8 * 1024 * 1024
+
+/// One cached primary-color lookup keyed by canonical `zonda.json` path and stat signature.
+struct CachedPrimaryColor {
+    modified_ns: i64,
+    size: u64,
+    color: Option<str>,
+}
+
+/// Outcome of probing [[ProjectColorCache]].
+pub enum ColorCacheHit {
+    Hit(Option<str>),
+    Miss,
+}
+
+/// Bounded in-memory `(canonical_doc_path, mtime, size) -> Option<str>` cache shared by worker threads.
+pub struct ProjectColorCache {
+    entries: Map<str, CachedPrimaryColor> = Map.new(),
+}
+
+pub fn ProjectColorCache.new() -> ProjectColorCache {
+    ProjectColorCache { entries: Map.new() }
+}
+
+fn ProjectColorCache.len(c: ProjectColorCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn ProjectColorCache.lookup(c: ProjectColorCache, doc_path: str, modified_ns: i64, size: u64) -> ColorCacheHit {
+    if c.entries.lookup(doc_path) is .Some(entry) {
+        if entry.modified_ns == modified_ns && entry.size == size {
+            return .Hit(entry.color.clone())
+        }
+    }
+    .Miss
+}
+
+pub fn ProjectColorCache.insert(mut c: ProjectColorCache, doc_path: str, modified_ns: i64, size: u64, color: Option<str>) {
+    if !c.entries.contains(doc_path) && c.len() >= MAX_CACHED_PROJECT_COLORS {
+        c.entries.clear()
+    }
+    c.entries.insert(doc_path.clone(), CachedPrimaryColor { modified_ns, size, color: color.clone() })
+}
+
+/// Per-list-call budget limiting uncached disk probes and total bytes read so `WORKERS` cannot be starved.
+@derive(Copy, Eq)
+pub struct ColorProbeBudget {
+    pub remaining_probes: u64 = MAX_COLOR_PROBES_PER_LIST,
+    pub remaining_bytes: u64 = MAX_COLOR_PROBE_BYTES_PER_LIST,
+    pub disk_reads: u64 = 0,
+}
+
+pub fn ColorProbeBudget.default() -> ColorProbeBudget {
+    ColorProbeBudget {}
+}
+
+/// Resolves a project's canonical directory (when valid and present) and safely probes its Brand Kit
+/// `color.primary` hex string using `cache` and `budget`.
+/// Cache hits do not consume `budget`; misses enforce canonical containment, `lstat` regular-file
+/// checks, bounded `O_NONBLOCK | O_NOFOLLOW` reads, and JSON depth limits.
+pub fn probe_project_primary_color_cached(
+    project_dir: str,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    mut budget: ColorProbeBudget,
+) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    if (try zonda.doc.validate_no_traversal_str(project_dir)) is .Err(_) { return (.None, .None) }
+    let .Ok(canonical) = (try zonda.doc.canonicalize_existing(project_dir)) else { return (.None, .None) }
+    if !registry_path_is_dir(canonical) { return (.Some(canonical), .None) }
+    let .Ok(.Some(doc_path)) = (try zonda.doc.verify_existing_child_within_root(canonical, zonda.doc.PROJECT_FILE_NAME)) else {
+        return (.Some(canonical), .None)
+    }
+    let .Ok(st) = (try std.sys.Fs.lstat(doc_path)) else { return (.Some(canonical), .None) }
+    if !(st.kind is .File) { return (.Some(canonical), .None) }
+    let modified_ns = st.modified.ns
+    let size = st.len
+
+    let cached = cache.with { m => m.with { c => c.project_colors.lookup(doc_path, modified_ns, size) } }
+    if cached is .Hit(color) {
+        return (.Some(canonical), color)
+    }
+
+    let limits = zonda.doc.ParseLimits.default()
+    if size > limits.max_bytes { return (.Some(canonical), .None) }
+    if budget.remaining_probes == 0u64 || size > budget.remaining_bytes {
+        return (.Some(canonical), .None)
+    }
+    budget.remaining_probes -= 1u64
+    budget.remaining_bytes -= size
+    budget.disk_reads += 1u64
+
+    let .Ok(bytes) = (try read_bounded_regular_file(doc_path, limits.max_bytes)) else {
+        return (.Some(canonical), .None)
+    }
+    let color: Option<str> = if (try zonda.doc.validate_json_depth(bytes, limits.max_depth)) is .Ok(_) {
+        match (try std.text.from_utf8_slice(bytes)) {
+            .Ok(text) => extract_primary_color_hex(text),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    cache.with { m => m.with { mut c => c.project_colors.insert(doc_path, modified_ns, size, color.clone()) } }
+    (.Some(canonical), color)
+}
+
+/// Looks up pending approval counts for a registry entry by its canonical directory first,
+/// falling back to the raw `entry.path` stored in `projects.json`.
+pub fn resolve_entry_attention(facts: Facts, raw_path: str, canonical_dir: Option<str>) -> u64 {
+    if canonical_dir is .Some(canon) {
+        if facts.pending_approvals.lookup(canon) is .Some(n) { return n }
+    }
+    facts.pending_approvals.lookup(raw_path) ?? 0u64
+}
