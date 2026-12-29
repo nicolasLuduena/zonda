@@ -205,3 +205,21 @@ port implements the published curve and matrices; no GPL code, such as Blender's
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
+
+---
+
+### Bundled Agent Identification Marks (`apps/kit/icons.blood`)
+
+Zonda bundles minimal single-color geometric vector marks locally in
+`apps/kit/icons.blood` (`Icon.AgentClaude`, `Icon.AgentOpenAi`, `Icon.AgentGemini`,
+`Icon.AgentOpenCode`) to identify connected ACP agent harnesses offline with zero
+runtime network fetches.
+
+- **Claude** is a trademark of Anthropic, PBC.
+- **OpenAI** and **Codex** are trademarks of OpenAI, Inc.
+- **Gemini** is a trademark of Google LLC.
+- **OpenCode** is a trademark of SST / Anomaly Innovations, Inc. (OpenCode, MIT).
+
+All product names, logos, and marks are property of their respective owners and
+are used nominatively solely to indicate compatibility with external ACP agents
+chosen by the user.

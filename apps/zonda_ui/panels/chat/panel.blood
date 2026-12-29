@@ -76,6 +76,7 @@ pub enum TurnSide { Before, After }
 
 pub struct State {
     pub pane: ChatPaneState = ChatPaneState {}
+    pub sidebar: SidebarState = SidebarState {}
     /// The past conversations lie over the open one.
     pub list_open: bool = false
     pub list_search: str = ""
@@ -192,6 +193,11 @@ pub enum Msg {
     ToggleList
     CloseList
     SearchList(str)
+    SidebarSearch(str)
+    SidebarSearchTyping(bool)
+    ToggleArchivedGroup
+    ArchiveThread { thread_id: str, archived: bool }
+    ContinueInterrupted
     /// Without a `thread_id` it is the open conversation.
     BeginRename { thread_id: Option<str>, in_list: bool }
     RenameInput(str)
@@ -1164,6 +1170,11 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             // What is found shows from its top, however far the list was scrolled.
             s.places_left += 1
         }
+        .SidebarSearch(text) => request_sidebar_search(mut s, desk, mut out, text)
+        .SidebarSearchTyping(yes) => { s.sidebar.search_typing = yes; out.ask(.Typing(yes)) }
+        .ToggleArchivedGroup => s.sidebar.archived_open = !s.sidebar.archived_open
+        .ArchiveThread { thread_id, archived } => request_archive_thread(mut s, desk, mut out, thread_id, archived)
+        .ContinueInterrupted => continue_interrupted_reply(mut s, desk, mut out)
         .BeginRename { thread_id, in_list } => {
             if !in_list { s.close_list(mut out) }
             s.begin_rename(thread_id, in_list, desk, mut cmds)
@@ -1205,6 +1216,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.turn_scroll_y = 0.0
             s.scrolled_by_hand = false
             s.close_list(mut out)
+            out.ask(.ShowTab(.Chat))
             // Another one than is open: it is read from its end, where it stopped.
             request_thread(desk, mut out, thread_id)
         }
@@ -1214,6 +1226,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.close_list(mut out)
             s.naming = .None
             s.invalidate_pending_pastes()
+            out.ask(.ShowTab(.Chat))
             cmds.focus(composer_input_id())
             // An empty conversation is a new one already.
             if !s.is_sending() {
@@ -1423,6 +1436,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.is_reconnecting = false
             s.list_open = false
             s.list_search = ""
+            s.sidebar.reset_for_project()
             s.naming = .None
             s.pointed_name = .None
             s.went_back = .None
@@ -1549,8 +1563,18 @@ priv fn handle_ws_event(
                 }
                 // Also in the chats that aren't on screen.
                 match ev {
-                    .TurnFailed { error } => s.turn_ended(thread_id, turn_id, .Some(error.clone()), desk, mut out)
-                    .TurnCompleted { .. } => s.turn_ended(thread_id, turn_id, .None, desk, mut out)
+                    .TurnFailed { error } => {
+                        let st: zonda.chats.ChatThreadStatus = if zonda.chats.is_interrupted_error(error) || zonda.client.is_connection_trouble(error) { .Interrupted } else { .Failed }
+                        s.pane.set_thread_status(thread_id, st)
+                        s.turn_ended(thread_id, turn_id, .Some(error.clone()), desk, mut out)
+                    }
+                    .TurnCompleted { .. } => {
+                        s.pane.set_thread_status(thread_id, .Idle)
+                        s.turn_ended(thread_id, turn_id, .None, desk, mut out)
+                    }
+                    .MessageChunk { .. } | .ThoughtChunk { .. } | .ToolCall(_) | .ToolCallUpdate(_) => {
+                        if !pane_thread_has_pending_permission(s.pane, thread_id) { s.pane.set_thread_status(thread_id, .Working) }
+                    }
                     _ => {}
                 }
             }
@@ -1563,10 +1587,14 @@ priv fn handle_ws_event(
             let parsed = try decode_permission_request(request_json)
             if parsed is .Ok(req) {
                 let _ = s.pane.push_permission_request(thread_id, turn_id, req)
+                s.pane.set_thread_status(thread_id, .NeedsApproval)
             }
         }
         .PermissionClosed { project_dir, thread_id, request_id } => {
-            if desk.is_open(project_dir) { let _ = s.pane.take_permission(thread_id, request_id) }
+            if desk.is_open(project_dir) {
+                let _ = s.pane.take_permission(thread_id, request_id)
+                if !pane_thread_has_pending_permission(s.pane, thread_id) { s.pane.set_thread_status(thread_id, .Working) }
+            }
         }
         .ChatSessionConfigUpdated {
             project_dir,
@@ -1604,6 +1632,13 @@ priv fn handle_ws_event(
         .ChatTitleUpdated { project_dir, thread_id, title, title_source } => {
             if desk.is_open(project_dir) { s.pane.set_title(thread_id, title, title_source_of(title_source)) }
         }
+        .ChatThreadUpdated { project_dir, thread_json } => {
+            if !desk.is_open(project_dir) { return }
+            if (try std.json.decode<zonda.chats.ChatThreadSummary>(thread_json)) is .Ok(summary) {
+                s.pane.upsert_thread_summary(summary.clone())
+                s.sidebar.sync_search_summary(summary)
+            }
+        }
         _ => {}
     }
 }
@@ -1619,6 +1654,7 @@ priv fn handle_answer(
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
+    if handle_sidebar_answer(mut s, tag, result, desk, mut out) { return }
     if tag == TAG_RENAME {
         match result {
             .Ok(body) => {

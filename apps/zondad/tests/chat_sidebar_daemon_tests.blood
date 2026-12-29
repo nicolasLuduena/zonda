@@ -1,0 +1,193 @@
+/// Daemon tests for Chats sidebar endpoints (#188): `/v1/chats/archive`, `/v1/chats/search`,
+/// indexed `/v1/chats/list`, secret scrubbing, corrupt file isolation, and live `chat_thread_updated` status.
+namespace zondad
+
+priv fn make_sidebar_project(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${root}/${name}"
+    std.sys.Fs.make_dir_all(dir)?
+    let proj = """
+        {"schema_version":1,"title":"Sidebar Demo","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+         "compositions":{"comp-1":{"id":"comp-1","name":"Poster","body":{"kind":"static","pages":[{"id":"p1","name":"Page 1","width":1080,"height":1350,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}}},
+         "deliverables":{"d1":{"id":"d1","name":"Hero Poster","composition_id":"comp-1","format":"png","width":1080,"height":1350}}}
+        """
+    std.sys.write_text("${dir}/zonda.json", proj)?
+    dir
+}
+
+priv fn save_fixture_chat(
+    project: str,
+    id: str,
+    profile: zonda.chats.AgentProfileKind,
+    title: Option<str>,
+    updated_at: str,
+    prompt: str,
+    reply: str,
+    archived: bool = false,
+    turn_status: zonda.acp.TurnStatus = .Completed,
+    turn_error: Option<str> = .None,
+) needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let store = zonda.chats.ChatStore.new(project)?
+    let thread = zonda.chats.ChatThread.new(id, project, profile, title, updated_at)?
+    thread.archived = archived
+    if !prompt.is_empty() || !reply.is_empty() {
+        thread.turns.push(zonda.chats.ChatTurn {
+            turn_id: "turn-1",
+            turn_index: 1u64,
+            prompt: prompt.clone(),
+            assistant_text: reply.clone(),
+            status: turn_status,
+            stop_reason: if turn_status == .Failed { .Some(.Error) } else { .Some(.EndTurn) },
+            error: turn_error.clone(),
+            started_at: updated_at.clone(),
+            completed_at: if turn_status == .Running { .None } else { .Some(updated_at.clone()) },
+        })
+        thread.settle_title()
+    }
+    let _ = store.save_thread(thread)?
+}
+
+test "chats archive and restore never delete, preserve updated_at, emit chat_thread_updated, and survive restart" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-archive")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let config = "${tmp.path()}/config"
+        std.sys.Fs.make_dir_all(config)?
+
+        save_fixture_chat(project, "chat-arch-1", .ClaudeCode, .Some("Launch Deck"), "2026-12-16T10:00:00Z", "Build launch deck", "Ready.")?
+
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let done = std.sync.Channel.new<Done>(64)
+        defer { std.sync.Channel.release(move done) }
+        let jobs = std.sync.Channel.new<ChatJob>(32)
+        defer { std.sync.Channel.release(move jobs) }
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let outcome: Option<str> = scope {
+            let host = fork { host_chats(chats, done, waker, 0u16, "", jobs) }
+            let t = Talk { chats, jobs, done, project: project.clone(), config: config.clone() }
+            let err: Option<str> = try {
+                // Archive the thread: file stays on disk, updated_at preserved, WS event emitted.
+                let res = t.ask(zonda.chats.CHAT_ARCHIVE_PATH, ",\"thread_id\":\"chat-arch-1\",\"archived\":true")?
+                res.is(200, "\"archived\":true")?
+                let decoded = std.json.decode<zonda.chats.ChatArchiveResponse>(res.body) ?? fail Failure { message: "bad archive response" }
+                sure(decoded.thread.archived && decoded.thread.updated_at == "2026-12-16T10:00:00Z", "archive response fields")?
+                let ev = t.event("\"chat_thread_updated\"")?
+                has(ev, ["\"id\":\"chat-arch-1\"", "\"archived\":true"])?
+
+                // Verify file still exists on disk and survives fresh ChatStore reload (restart).
+                let store = zonda.chats.ChatStore.new(project)?
+                let persisted = store.load_thread("chat-arch-1")?
+                sure(persisted.archived && persisted.updated_at == "2026-12-16T10:00:00Z", "archived persists on disk")?
+
+                // Restore the thread.
+                let res2 = t.ask(zonda.chats.CHAT_ARCHIVE_PATH, ",\"thread_id\":\"chat-arch-1\",\"archived\":false")?
+                res2.is(200, "\"archived\":false")?
+                let ev2 = t.event("\"chat_thread_updated\"")?
+                has(ev2, ["\"id\":\"chat-arch-1\"", "\"archived\":false"])?
+                sure(!store.load_thread("chat-arch-1")?.archived, "restored persists on disk")?
+                .None
+            } catch {
+                Failure { message } => .Some(message),
+                e => .Some(e.message()),
+            }
+            let _ = jobs.send(.Stop)
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move host)
+            err
+        }
+        if outcome is .Some(msg) {
+            std.sys.Stdio.eprintln("chat_sidebar_daemon_tests failed: ${msg}")
+            fail Failure { message: msg }
+        }
+    }
+}
+
+test "chats search matches titles, prompts, replies, agent names, archived chats, bounds results, isolates corrupt files, and scrubs secrets" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let config = "${tmp.path()}/config"
+        std.sys.Fs.make_dir_all(config)?
+
+        save_fixture_chat(project, "chat-title", .ClaudeCode, .Some("Carousel for v0.3.0"), "2026-12-16T12:00:00Z", "Make slides", "Done.")?
+        save_fixture_chat(project, "chat-prompt", .Codex, .Some("Reel edits"), "2026-12-16T11:00:00Z", "Tighten the punchy intro hook", "Trimmed to 3s.")?
+        save_fixture_chat(project, "chat-reply", .GeminiCli, .Some("Captions"), "2026-12-16T10:00:00Z", "Translate subtitles", "Added Rioplatense phrasing.")?
+        save_fixture_chat(project, "chat-archived", .OpenCode, .Some("Old launch brief"), "2026-12-15T09:00:00Z", "Archive me with keyword zenith", "Stored.", true)?
+        save_fixture_chat(project, "chat-secret", .ClaudeCode, .Some("Keys check"), "2026-12-14T09:00:00Z", "Use ${KEY} please", "Token ${KEY} applied.")?
+        save_fixture_chat(project, "chat-interrupted", .ClaudeCode, .Some("Stopped task"), "2026-12-13T09:00:00Z", "Finish export", "", false, .Failed, .Some(zonda.chats.INTERRUPTED_TURN_ERROR))?
+        save_fixture_chat(project, "chat-failed", .ClaudeCode, .Some("Broken task"), "2026-12-12T09:00:00Z", "Run tool", "", false, .Failed, .Some("tool crashed"))?
+
+        // Drop a corrupt chat file beside valid ones to verify isolation.
+        let chats_dir = zonda.chats.ChatStore.new(project)?.chats_dir()
+        std.sys.write_text("${chats_dir}/chat-corrupt.json", "{invalid-json")?
+
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        chats.with { mut c => c.learn([KEY]) }
+        let done = std.sync.Channel.new<Done>(64)
+        defer { std.sync.Channel.release(move done) }
+        let jobs = std.sync.Channel.new<ChatJob>(32)
+        defer { std.sync.Channel.release(move jobs) }
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let outcome: Option<str> = scope {
+            let host = fork { host_chats(chats, done, waker, 0u16, "", jobs) }
+            let t = Talk { chats, jobs, done, project: project.clone(), config: config.clone() }
+            let err: Option<str> = try {
+                // Title match
+                let r_title = t.ask(zonda.chats.CHAT_SEARCH_PATH, ",\"query\":\"carousel\"")?
+                r_title.is(200, "\"chat-title\"")?
+                lacks(r_title.body, ["\"chat-prompt\""])?
+
+                // Prompt match
+                let r_prompt = t.ask(zonda.chats.CHAT_SEARCH_PATH, ",\"query\":\"punchy intro\"")?
+                r_prompt.is(200, "\"chat-prompt\"")?
+
+                // Reply match
+                let r_reply = t.ask(zonda.chats.CHAT_SEARCH_PATH, ",\"query\":\"rioplatense\"")?
+                r_reply.is(200, "\"chat-reply\"")?
+
+                // Agent name match (Codex/OpenAI, Gemini, OpenCode)
+                let r_agent = t.ask(zonda.chats.CHAT_SEARCH_PATH, ",\"query\":\"openai\"")?
+                r_agent.is(200, "\"chat-prompt\"")?
+                let r_gem = t.ask(zonda.chats.CHAT_SEARCH_PATH, ",\"query\":\"gemini\"")?
+                r_gem.is(200, "\"chat-reply\"")?
+
+                // Archived chat included in search
+                let r_arch = t.ask(zonda.chats.CHAT_SEARCH_PATH, ",\"query\":\"zenith\"")?
+                r_arch.is(200, "\"chat-archived\"")?
+                has(r_arch.body, ["\"archived\":true"])?
+
+                // Secret scrubbing: searching for a secret MUST NOT match or leak it.
+                let r_sec = t.ask(zonda.chats.CHAT_SEARCH_PATH, ",\"query\":${quoted(KEY)}")?
+                r_sec.is(200, "\"total_matches\":0")?
+                lacks(r_sec.body, [KEY])?
+
+                // Bounded results (`limit: 2`)
+                let r_bound = t.ask(zonda.chats.CHAT_SEARCH_PATH, ",\"query\":\"\",\"limit\":2")?
+                let dec_bound = std.json.decode<zonda.chats.ChatSearchResponse>(r_bound.body) ?? fail Failure { message: "bad search decode" }
+                sure(dec_bound.threads.len() == 2u64 && dec_bound.total_matches == 7u64 && dec_bound.truncated, "bounded search")?
+
+                // List reports interrupted & failed statuses and isolates corrupt file.
+                let r_list = t.ask(LIST_PATH, "")?
+                has(r_list.body, ["\"id\":\"chat-interrupted\"", "\"status\":\"interrupted\"", "\"id\":\"chat-failed\"", "\"status\":\"failed\"", "\"chat-corrupt\""])?
+                .None
+            } catch {
+                Failure { message } => .Some(message),
+            }
+            let _ = jobs.send(.Stop)
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move host)
+            err
+        }
+        if outcome is .Some(msg) {
+            std.sys.Stdio.eprintln("chat_sidebar_daemon_tests failed: ${msg}")
+            fail Failure { message: msg }
+        }
+    }
+}

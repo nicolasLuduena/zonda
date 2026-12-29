@@ -404,7 +404,7 @@ chat-send-tooltip = Enviar (Intro)
 chat-cancel = Cancelar
 chat-cancel-tooltip = Detener a la IA
 chat-action-failed = Error en el chat: { $reason }
-chat-turn-interrupted = Zonda se cerró antes de que tu IA terminara esto.
+chat-turn-interrupted = Esta respuesta se detuvo antes de terminar.
 chat-unreadable-notice = { $count ->
     [one] No se pudo cargar 1 conversación: { $names }. Su archivo no se modificó.
    *[other] No se pudieron cargar { $count } conversaciones: { $names }. Sus archivos no se modificaron.
@@ -2255,3 +2255,31 @@ chat-composer-hint = Enter para enviar · Shift+Enter nueva línea
 chat-retry-send = Reintentar
 chat-retry-send-tooltip = Volver a intentar enviar este mensaje
 chat-error-dismiss = Cerrar error
+
+# Barra lateral de chats
+chat-sidebar-heading = Chats
+chat-sidebar-new = + Nuevo
+chat-sidebar-search = Buscar chats…
+chat-sidebar-search-none = Ningún chat coincide con esa búsqueda.
+chat-sidebar-search-more = { $count ->
+    [one] Mostrando los primeros resultados (1 coincidencia más)
+   *[other] Mostrando los primeros resultados ({ $count } coincidencias más)
+}
+chat-sidebar-group-today = Hoy
+chat-sidebar-group-yesterday = Ayer
+chat-sidebar-group-earlier = Anteriores
+chat-sidebar-archived-heading = Archivados { $count }
+chat-sidebar-archived-badge = Archivado
+chat-sidebar-status-approval = Necesita aprobación
+chat-sidebar-status-working = Trabajando…
+chat-sidebar-status-interrupted = Interrumpido
+chat-sidebar-status-failed = Falló
+chat-archive = Archivar
+chat-archive-tooltip = Archivar este chat
+chat-restore = Restaurar
+chat-restore-tooltip = Restaurar este chat del archivo
+chat-archive-failed = No se pudo actualizar el archivo del chat: { $reason }
+chat-turn-continue = Continuar
+chat-turn-continue-tooltip = Pedir a la IA que continúe esta respuesta
+chat-continue-prompt = Continúa
+time-days-short = { $count } d

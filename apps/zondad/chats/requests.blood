@@ -30,6 +30,8 @@ fn ChatDesk.attend(d: ChatDesk, who: u64, request: Request, facts: Facts) needs 
             path if path == CLOSE_PATH => .Some(d.close(body)?),
             path if path == TURN_DIFF_PATH => .Some(turn_diff(body)?),
             path if path == zonda.chats.CHAT_RENAME_PATH => .Some(d.rename(body)?),
+            path if path == zonda.chats.CHAT_ARCHIVE_PATH => .Some(d.archive(body)?),
+            path if path == zonda.chats.CHAT_SEARCH_PATH => .Some(d.search_chats(body)?),
             path if path == CONFIG_PATH => d.change_config(who, body, settings)?,
             path if path == PERMISSION_PATH => d.give_permission(who, body)?,
             _ => .Some(Reply.error(404, "not found")),
@@ -181,6 +183,7 @@ fn ChatDesk.start_chat(d: ChatDesk, body: [u8], settings: ChatSettingsConfig) ->
         let clean = d.clean_chat(project, chat)
         let _ = store.save_thread(clean)?
         d.chats.with { mut c => c.choose_agent(project, thread, profile) }
+        d.show_thread_updated(project, clean.summary())
         chat_reply(project, clean, .None, .None)
     } catch { e => fail EditError.Chat(e) }
 }
@@ -213,16 +216,35 @@ fn ChatDesk.list_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } fa
     let secrets = d.secrets()
     let asks: Vec<str> = []
     let running: Vec<str> = []
-    let found = try { zonda.chats.ChatStore.new(project)?.scan_threads_with(|chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary {
-        if with_asks {
+    let (working_ids, approval_ids) = d.chats.with { mut c => c.live_thread_states(project) }
+    let disk_running: Set<str> = Set.new()
+    let found = if with_asks {
+        try { zonda.chats.ChatStore.new(project)?.scan_threads_with(|chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary {
+            if chat.has_running_turn() { let _ = disk_running.insert(chat.id.clone()) }
             for turn in chat.turns {
                 if turn.status is .Running { running.push("${quoted(chat.id)}:${quoted(turn.turn_id)}") }
                 if zonda.doc.is_blank(turn.prompt) { continue }
                 asks.push("${quoted("${chat.id}/${turn.turn_id}")}:${quoted(cut_text(zonda.redact.scrub_string(turn.prompt, secrets), LISTED_ASK_BYTES))}")
             }
-        }
-        clean_entry(chat, secrets)
-    })? } catch { e => fail EditError.Chat(e) }
+            clean_entry(chat, secrets)
+        })? } catch { e => fail EditError.Chat(e) }
+    } else {
+        let indexed = try {
+            zonda.chats.ChatStore.new(project)?.scan_threads_indexed_with(
+                |chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary { clean_entry(chat, secrets) },
+                |sum: zonda.chats.ChatThreadSummary| -> zonda.chats.ChatThreadSummary { scrub_cached_summary(sum, secrets) },
+            )?
+        } catch { e => fail EditError.Chat(e) }
+        for id in indexed.disk_running { let _ = disk_running.insert(id.clone()) }
+        indexed.scan
+    }
+    for i in 0..found.threads.len() {
+        apply_live_status_to(mut found.threads[i], LiveStatusFlags {
+            has_live_turn: working_ids.contains(found.threads[i].id),
+            has_pending_approval: approval_ids.contains(found.threads[i].id),
+            has_disk_running: disk_running.contains(found.threads[i].id),
+        })
+    }
     let unreadable = if found.unreadable.is_empty() { "" } else { ",\"unreadable\":${std.json.encode(found.unreadable)}" }
     Reply { status: 200, body: "{\"project_dir\":${quoted(project)},\"threads\":${std.json.encode(found.threads)}${unreadable},\"more_unreadable\":${found.more_unreadable}${if with_asks { ",\"asks\":{${std.text.join(asks, ",")}},\"running\":{${std.text.join(running, ",")}}" } else { "" }}}" }
 }
@@ -414,6 +436,13 @@ fn ChatDesk.prepare_turn(
         fail zonda.acp.AcpError.SessionClosed
     }
     d.report(.ChatTurn { project: key.project.clone(), change: 1 })
+    let started_summary = clean.summary()
+    apply_live_status_to(mut started_summary, LiveStatusFlags {
+        has_live_turn: true,
+        has_pending_approval: false,
+        has_disk_running: true,
+    })
+    d.show_thread_updated(key.project, started_summary)
     if clean.title != before.title { d.show_title(key.project, clean.summary()) }
     TurnStart {
         turn_id: turn.turn_id, turn_index: index, prompt: text.clone(), attachments: attachments.clone(), context: context.clone(),
@@ -527,6 +556,7 @@ fn ChatDesk.end_start(d: ChatDesk, project: str, thread: str, stopped: Closing, 
         let (_, told) = d.save_held_end(key, TurnEnd.stopped(.Cancelled, zonda.secrets.now_rfc3339()), .None)
         d.report(.ChatTurn { project: project.clone(), change: -1 })
         d.show_all(key, turn.turn_id, told)
+        d.show_live_summary(key)
     }
     if !is_cancelled { d.refuse_in(key, asker, PROMPT_PATH, .SessionClosed) }
     d.refuse_in(key, setter, CONFIG_PATH, .SessionClosed)

@@ -9,6 +9,33 @@ const INTERNALS_DIR_NAME: str = ".zonda"
 /// Schema version for persisted `.zonda/chats/<thread-id>.json` files.
 pub const CHAT_SCHEMA_VERSION: u32 = 1
 
+/// Error text persisted when Zonda stops before a running turn finishes.
+pub const INTERRUPTED_TURN_ERROR: str = "Zonda stopped before this turn finished"
+
+/// Error text persisted when an ACP agent session closes before completing a turn.
+pub const AGENT_GONE_TURN_ERROR: str = "ACP session closed before turn completion"
+
+/// Live or persisted display status of a chat thread row.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ChatThreadStatus {
+    Idle
+    Working
+    NeedsApproval
+    Interrupted
+    Failed
+}
+
+/// Whether `raw` is a persisted interrupted-turn error message.
+pub fn is_interrupted_error(raw: str) -> bool {
+    raw == INTERRUPTED_TURN_ERROR || raw == AGENT_GONE_TURN_ERROR
+}
+
+/// Whether `turn` stopped before finishing rather than failing with another error.
+pub fn is_interrupted_turn(turn: ChatTurn) -> bool {
+    turn.status == .Failed && turn.error is .Some(err) && is_interrupted_error(err)
+}
+
 const MAX_UNREADABLE_REASON_CHARS: u64 = 300
 
 /// How many unreadable chats `ChatStore.scan_threads` describes. It only counts the others.
@@ -427,6 +454,7 @@ pub struct ChatThread {
     pub agent_title: Option<str> = .None
     pub preferences: ChatThreadPreferences = ChatThreadPreferences {}
     pub agent_session: Option<AgentSession> = .None
+    pub archived: bool = false
     pub created_at: str
     pub updated_at: str
     pub turns: Vec<ChatTurn> = []
@@ -445,6 +473,7 @@ priv struct ChatThreadOut {
     @std.Json(omit_empty: true) agent_title: Option<str> = .None
     @std.Json(omit_empty: true) preferences: Option<ChatThreadPreferencesWire> = .None
     @std.Json(omit_empty: true) agent_session: Option<AgentSession> = .None
+    @std.Json(omit_empty: true) archived: Option<bool> = .None
     created_at: str
     updated_at: str
     turns: Vec<ChatTurn> = []
@@ -463,6 +492,7 @@ priv struct ChatThreadIn {
     @std.Json(omit_empty: true) agent_title: Option<str> = .None
     preferences: ChatThreadPreferences = ChatThreadPreferences {}
     agent_session: Option<AgentSession> = .None
+    archived: bool = false
     created_at: str
     updated_at: str
     turns: Vec<ChatTurn> = []
@@ -480,6 +510,7 @@ priv fn ChatThread.to_out(t: ChatThread) -> ChatThreadOut {
         agent_title: t.agent_title.clone(),
         preferences: if t.preferences.is_default() { .None } else { .Some(t.preferences.to_wire()) },
         agent_session: t.agent_session.clone(),
+        archived: if t.archived { .Some(true) } else { .None },
         created_at: t.created_at.clone(),
         updated_at: t.updated_at.clone(),
         turns: t.turns.clone(),
@@ -498,6 +529,7 @@ priv fn ChatThread.from_in(w: ChatThreadIn) -> ChatThread {
         agent_title: w.agent_title.clone(),
         preferences: w.preferences.clone(),
         agent_session: w.agent_session.clone(),
+        archived: w.archived,
         created_at: w.created_at.clone(),
         updated_at: w.updated_at.clone(),
         turns: w.turns.clone(),
@@ -536,6 +568,33 @@ pub struct ChatThreadSummary {
     pub turn_count: u64
     pub created_at: str
     pub updated_at: str
+    pub archived: bool = false
+    /// Live or persisted thread status. Absent when healthy/idle.
+    @std.Json(omit_empty: true) pub status: Option<ChatThreadStatus> = .None
+}
+
+/// Effective row status for a summary, defaulting absent status to `.Idle`.
+pub fn ChatThreadSummary.effective_status(s: ChatThreadSummary) -> ChatThreadStatus {
+    s.status ?? .Idle
+}
+
+/// Persisted status derived from the thread's latest turn on disk.
+pub fn ChatThread.persisted_status(t: ChatThread) -> ChatThreadStatus {
+    if t.turns.is_empty() { return .Idle }
+    let last = t.turns[t.turns.len() - 1]
+    match last.status {
+        .Running => .Working
+        .Failed => if is_interrupted_turn(last) { .Interrupted } else { .Failed }
+        .Completed | .Cancelled => .Idle
+    }
+}
+
+/// Whether any persisted turn on disk is still recorded as `.Running`.
+pub fn ChatThread.has_running_turn(t: ChatThread) -> bool {
+    for turn in t.turns {
+        if turn.status == .Running { return true }
+    }
+    false
 }
 
 /// A chat file under `.zonda/chats/` that exists but could not be read as a `ChatThread`.
@@ -596,6 +655,7 @@ pub fn ChatThread.without_turns(t: ChatThread) -> ChatThread {
         agent_title: t.agent_title.clone(),
         preferences: t.preferences.clone(),
         agent_session: t.agent_session.clone(),
+        archived: t.archived,
         created_at: t.created_at.clone(),
         updated_at: t.updated_at.clone(),
         turns: [],
@@ -604,6 +664,7 @@ pub fn ChatThread.without_turns(t: ChatThread) -> ChatThread {
 
 pub fn ChatThread.summary(t: ChatThread) -> ChatThreadSummary {
     let (title, title_source) = t.shown_title()
+    let st = t.persisted_status()
     ChatThreadSummary {
         id: t.id.clone(),
         profile: t.profile,
@@ -612,5 +673,7 @@ pub fn ChatThread.summary(t: ChatThread) -> ChatThreadSummary {
         turn_count: t.turns.len(),
         created_at: t.created_at.clone(),
         updated_at: t.updated_at.clone(),
+        archived: t.archived,
+        status: if st is .Idle { .None } else { .Some(st) },
     }
 }

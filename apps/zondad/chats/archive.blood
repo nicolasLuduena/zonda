@@ -1,0 +1,178 @@
+/// Archiving/unarchiving chats, off-UI-thread bounded search, live status overlays,
+/// and `chat_thread_updated` WebSocket broadcasts.
+namespace zondad
+
+/// Scrubs any secret from a cached summary's title without re-reading the chat file.
+fn scrub_cached_summary(summary: zonda.chats.ChatThreadSummary, secrets: Vec<str>) -> zonda.chats.ChatThreadSummary {
+    if secrets.is_empty() { return summary.clone() }
+    let out = summary.clone()
+    out.title = clean_saved_title(out.title, secrets)
+    out
+}
+
+/// Live in-memory and on-disk running flags used to resolve a chat summary's effective status.
+@derive(Copy)
+struct LiveStatusFlags {
+    has_live_turn: bool = false,
+    has_pending_approval: bool = false,
+    has_disk_running: bool = false,
+}
+
+/// Applies live in-memory room state (`NeedsApproval` > `Working` > persisted/interrupted) to `entry`.
+fn apply_live_status_to(mut entry: zonda.chats.ChatThreadSummary, flags: LiveStatusFlags) {
+    if flags.has_pending_approval {
+        entry.status = .Some(.NeedsApproval)
+    } else if flags.has_live_turn {
+        entry.status = .Some(.Working)
+    } else if flags.has_disk_running || entry.status == .Some(.Working) {
+        entry.status = .Some(.Interrupted)
+    }
+}
+
+/// Broadcasts a `chat_thread_updated` event to every subscriber of `project`.
+fn ChatDesk.show_thread_updated(d: ChatDesk, project: str, entry: zonda.chats.ChatThreadSummary) {
+    d.show(project, "{\"type\":\"chat_thread_updated\",\"project_dir\":${quoted(project)},\"thread\":${std.json.encode(entry)}}")
+}
+
+/// Loads `key`'s saved summary (with current live room status) and broadcasts `chat_thread_updated`.
+fn ChatDesk.show_live_summary(d: ChatDesk, key: RoomKey) needs { std.sys.Fs } {
+    let loaded = try { zonda.chats.ChatStore.new(key.project)?.load_thread(key.thread)? }
+    let .Ok(chat) = loaded else { return }
+    let entry = clean_entry(chat, d.secrets())
+    let (has_live, has_approval) = d.chats.with { mut c => c.thread_live_state(key.project, key.thread) }
+    apply_live_status_to(mut entry, LiveStatusFlags {
+        has_live_turn: has_live,
+        has_pending_approval: has_approval,
+        has_disk_running: chat.has_running_turn(),
+    })
+    d.show_thread_updated(key.project, entry)
+}
+
+/// Archives or restores a chat thread without deleting its file or changing `updated_at`.
+fn ChatDesk.archive(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir", "thread_id", "archived"], [])?
+    let (project, thread) = chat_named_in(asked)?
+    let archived = match asked.get_view("archived") {
+        .Some(v) => v.as_bool() ?? fail malformed("expected true or false for `archived`"),
+        .None => fail malformed("missing field `archived`"),
+    }
+    let entry = try { d.set_archived(project, thread, archived)? } catch { e => fail EditError.Chat(e) }
+    Reply { status: 200, body: std.json.encode(zonda.chats.ChatArchiveResponse { project_dir: project, thread: entry }) }
+}
+
+fn ChatDesk.set_archived(d: ChatDesk, project: str, thread: str, archived: bool) -> zonda.chats.ChatThreadSummary needs { std.sys.Clock, std.sys.Fs } fails { zonda.acp.AcpError } {
+    let _ = zonda.chats.validate_thread_id(thread)?
+    let store = zonda.chats.ChatStore.new(project)?
+    d.hold_file(project, thread)
+    defer { d.let_go(project, thread) }
+    let going = d.chats.with { mut c => c.deleting.contains(project) }
+    if going { fail being_deleted(project) }
+    let saved = store.load_thread(thread)?
+    let clean = d.clean_chat(project, saved)
+    clean.archived = archived
+    if clean != saved { let _ = store.save_thread(clean)? }
+    let entry = clean_entry(clean, d.secrets())
+    let (has_live, has_approval) = d.chats.with { mut c => c.thread_live_state(project, thread) }
+    apply_live_status_to(mut entry, LiveStatusFlags {
+        has_live_turn: has_live,
+        has_pending_approval: has_approval,
+        has_disk_running: clean.has_running_turn(),
+    })
+    d.show_thread_updated(project, entry)
+    entry
+}
+
+/// Searches chats in `project_dir` off the UI thread with bounded results.
+/// Matches titles, prompts, replies, and agent names across both active and archived chats,
+/// scrubbing secrets before matching so secrets can never be probed via search.
+fn ChatDesk.search_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir", "query"], ["limit"])?
+    let query = text_of(asked, "query")?
+    if query.len() > zonda.chats.MAX_CHAT_SEARCH_QUERY_BYTES {
+        fail EditError.Refused {
+            status: 400,
+            message: "chat search query exceeds maximum allowed length (${zonda.chats.MAX_CHAT_SEARCH_QUERY_BYTES} bytes)",
+        }
+    }
+    let limit = zonda.chats.DEFAULT_CHAT_SEARCH_LIMIT
+    if asked.get_view("limit") is .Some(v) && !v.is_null() {
+        let raw = v.as_u64() ?? fail malformed("expected whole number for `limit`")
+        limit = std.num.clamp<u64>(raw, 1u64, zonda.chats.MAX_CHAT_SEARCH_LIMIT)
+    }
+    let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
+    let secrets = d.secrets()
+    let store = try { zonda.chats.ChatStore.new(project)? } catch { e => fail EditError.Chat(e) }
+    let indexed = try {
+        store.scan_threads_indexed_with(
+            |chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary { clean_entry(chat, secrets) },
+            |sum: zonda.chats.ChatThreadSummary| -> zonda.chats.ChatThreadSummary { scrub_cached_summary(sum, secrets) },
+        )?
+    } catch { e => fail EditError.Chat(e) }
+
+    let (working_ids, approval_ids) = d.chats.with { mut c => c.live_thread_states(project) }
+    let disk_running: Set<str> = Set.new()
+    for id in indexed.disk_running { let _ = disk_running.insert(id.clone()) }
+
+    let needle = std.text.lower("${query.trim()}")
+    let matched: Vec<zonda.chats.ChatThreadSummary> = []
+    let total_matches: u64 = 0
+    let truncated = false
+
+    for raw_entry in indexed.scan.threads {
+        let entry = raw_entry.clone()
+        apply_live_status_to(mut entry, LiveStatusFlags {
+            has_live_turn: working_ids.contains(entry.id),
+            has_pending_approval: approval_ids.contains(entry.id),
+            has_disk_running: disk_running.contains(entry.id),
+        })
+        let is_match = if needle.is_empty() {
+            true
+        } else if summary_matches_needle(entry, needle) {
+            true
+        } else {
+            thread_body_matches_needle(d, store, project, entry.id, needle)
+        }
+        if !is_match { continue }
+        total_matches += 1
+        if matched.len() < limit {
+            matched.push(move entry)
+        } else {
+            truncated = true
+        }
+    }
+
+    Reply {
+        status: 200,
+        body: std.json.encode(zonda.chats.ChatSearchResponse {
+            project_dir: project,
+            query,
+            threads: matched,
+            total_matches,
+            truncated,
+        }),
+    }
+}
+
+priv fn summary_matches_needle(entry: zonda.chats.ChatThreadSummary, needle_lower: str) -> bool {
+    if entry.title is .Some(t) && std.text.lower(t).contains(needle_lower) { return true }
+    zonda.chats.agent_matches_query(entry.profile, needle_lower)
+}
+
+priv fn thread_body_matches_needle(
+    d: ChatDesk,
+    store: zonda.chats.ChatStore,
+    project: str,
+    thread_id: str,
+    needle_lower: str,
+) -> bool needs { std.sys.Fs } {
+    let loaded = try store.load_thread(thread_id)
+    let .Ok(chat) = loaded else { return false }
+    let hidden = with_names(d.hidden_in(project, thread_id), saved_names(chat))
+    for turn in chat.turns {
+        let prompt = if hidden.is_empty() { turn.prompt.clone() } else { zonda.redact.scrub_string(turn.prompt, hidden) }
+        if std.text.lower(prompt).contains(needle_lower) { return true }
+        let reply = if hidden.is_empty() { turn.assistant_text.clone() } else { zonda.redact.scrub_string(turn.assistant_text, hidden) }
+        if std.text.lower(reply).contains(needle_lower) { return true }
+    }
+    false
+}
