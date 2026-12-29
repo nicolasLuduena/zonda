@@ -1,0 +1,58 @@
+// Crash-recovery tests for atomic `history.db` genesis and read-side hot-journal settlement.
+namespace zonda.snapshots;
+
+test "list_snapshots recovers armed hot rollback journal left by crashed writer without losing snapshots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-hot-read-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "hot-journal-read")?
+        let empty_docs: Map<str, str> = Map.new()
+        let empty_tr: Map<str, str> = Map.new()
+        let limits = ParseLimits.default()
+        let proj = make_basic_project_json("Hot Journal Studio", "2026-12-29T10:00:00Z", "Poster", 1)
+
+        let s1 = create_snapshot(dir, proj, empty_docs, empty_tr, 0, "Committed Base", .Named, "2026-12-29T10:01:00Z", limits)?
+        let db_path = "${dir}/.zonda/history.db"
+        let journal_path = "${db_path}-journal"
+        let original_db = std.sys.Fs.read(db_path)?
+        assert original_db.len() >= 4096
+
+        // Plant an armed hot rollback journal containing the original valid page 1,
+        // simulating a writer killed mid-commit before deleting the journal.
+        std.sys.Fs.write(journal_path, make_armed_single_page_journal(original_db.view_of(), 0x11223344u32))?
+        assert std.sys.Fs.exists(journal_path)?
+
+        // Reading snapshots settles the hot journal under lock and returns the committed snapshot intact.
+        let listed = list_snapshots(dir)?
+        assert listed.len() == 1
+        assert listed[0] == s1
+        assert !std.sys.Fs.exists(journal_path)?
+    }
+}
+
+test "atomic genesis leaves no zero-byte history.db when .zonda is read-only" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-ro-gen-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "ro-genesis")?
+        let zonda_dir = "${dir}/.zonda"
+        let db_path = "${zonda_dir}/history.db"
+        let empty_docs: Map<str, str> = Map.new()
+        let empty_tr: Map<str, str> = Map.new()
+        let limits = ParseLimits.default()
+        let proj = make_basic_project_json("RO Genesis", "2026-12-29T10:00:00Z", "Poster", 1)
+
+        let fd = std.sys.Fs.open(zonda_dir, .Read)?
+        defer {
+            let _ = try std.sys.set_file_mode(fd, 0o755u32)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        std.sys.set_file_mode(fd, 0o555u32)?
+
+        let res = try create_snapshot(dir, proj, empty_docs, empty_tr, 0, "Should Fail", .Named, "2026-12-29T10:01:00Z", limits)
+        assert res.is_err()
+        assert !std.sys.Fs.exists(db_path)?
+        assert list_snapshots(dir)?.is_empty()
+    }
+}

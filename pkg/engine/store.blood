@@ -23,13 +23,17 @@ pub fn ProjectStore.open_with_limits(
     project_dir: str,
     limits: zonda.doc.ParseLimits,
 ) -> ProjectStore needs { std.sys.Fs } fails { EngineError } {
-    let project = try {
-        zonda.doc.load_project_dir_with_limits(project_dir, limits)?
+    let canonical_dir = try {
+        zonda.doc.validate_no_traversal_str(project_dir)?
+        zonda.doc.canonicalize_existing(project_dir)?
     } catch {
         e => fail .Doc(e),
     }
-    let canonical_dir = try {
-        zonda.doc.canonicalize_existing(project_dir)?
+    if engine_path_is_dir(canonical_dir) {
+        recover_pending_commit_journal(canonical_dir, limits)?
+    }
+    let project = try {
+        zonda.doc.load_project_dir_with_limits(canonical_dir, limits)?
     } catch {
         e => fail .Doc(e),
     }
@@ -221,6 +225,7 @@ pub fn ProjectStore.set_project_title_without_undo(
 
 /// The files that a staged change writes and removes.
 priv struct WritePlan {
+    project_json: str
     history_json: str
     copy_docs_to_write: Vec<str>
     copy_docs_to_remove: Vec<str>
@@ -322,7 +327,13 @@ priv fn ProjectStore.plan_writes(
         transcript_restores,
         store.limits,
     )?
-    WritePlan { history_json, copy_docs_to_write: to_write, copy_docs_to_remove: to_remove, transcript_writes }
+    WritePlan {
+        project_json: move project_json,
+        history_json,
+        copy_docs_to_write: to_write,
+        copy_docs_to_remove: to_remove,
+        transcript_writes,
+    }
 }
 
 priv fn ProjectStore.persist_and_swap(
@@ -332,9 +343,20 @@ priv fn ProjectStore.persist_and_swap(
     transcript_restores: Vec<RemovedTranscriptRestore>,
 ) needs { std.sys.Fs } fails { EngineError } {
     let plan = store.plan_writes(mut staged, min_undo_entries, transcript_restores)?
-    let WritePlan { history_json, copy_docs_to_write: to_write, copy_docs_to_remove: to_remove, transcript_writes } = move plan
+    let WritePlan { project_json, history_json, copy_docs_to_write: to_write, copy_docs_to_remove: to_remove, transcript_writes } = move plan
     let prev_copy_docs = store.bus.copy_docs()
     let next_copy_docs = staged.copy_docs()
+
+    // Single atomic commit point: persist the full redo journal before mutating any live file.
+    let journal = build_commit_journal(
+        project_json,
+        history_json,
+        to_write,
+        next_copy_docs,
+        to_remove,
+        transcript_writes,
+    )?
+    save_commit_journal(store.project_dir, journal)?
 
     // Changed and new Copy Docs go first, then transcripts. From here on every failure puts back what was written.
     let written: Vec<str> = []
@@ -343,6 +365,7 @@ priv fn ProjectStore.persist_and_swap(
         let res = try zonda.doc.write_copy_doc_atomic(store.project_dir, path, content)
         if res is .Err(e) {
             rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            let _ = remove_commit_journal_quiet(store.project_dir)
             fail .Doc(e)
         }
         written.push(path.clone())
@@ -354,6 +377,7 @@ priv fn ProjectStore.persist_and_swap(
         if res is .Err(e) {
             rollback_transcript_writes(store.project_dir, written_transcripts, true)
             rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            let _ = remove_commit_journal_quiet(store.project_dir)
             fail .Doc(e)
         }
         written_transcripts.push(write.clone())
@@ -363,6 +387,7 @@ priv fn ProjectStore.persist_and_swap(
     if project_res is .Err(e) {
         rollback_transcript_writes(store.project_dir, written_transcripts, true)
         rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+        let _ = remove_commit_journal_quiet(store.project_dir)
         fail .Doc(e)
     }
 
@@ -374,6 +399,7 @@ priv fn ProjectStore.persist_and_swap(
             let restored = restore_project_quiet(store.project_dir, store.bus.project())
             rollback_transcript_writes(store.project_dir, written_transcripts, restored)
             rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            if restored { let _ = remove_commit_journal_quiet(store.project_dir) }
             fail err
         },
     }
@@ -387,14 +413,16 @@ priv fn ProjectStore.persist_and_swap(
                 let _ = write_copy_doc_quiet(store.project_dir, gone, prev_copy_docs.lookup(gone) ?? "")
             }
             let restored = restore_project_quiet(store.project_dir, store.bus.project())
-            let _ = restore_history_quiet(store.project_dir, store.bus)
+            let hist_restored = restore_history_quiet(store.project_dir, store.bus)
             rollback_transcript_writes(store.project_dir, written_transcripts, restored)
             rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            if restored && hist_restored { let _ = remove_commit_journal_quiet(store.project_dir) }
             fail .Doc(e)
         }
         removed.push(path.clone())
     }
 
+    let _ = remove_commit_journal_quiet(store.project_dir)
     store.bus = move staged
 }
 

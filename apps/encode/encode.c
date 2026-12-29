@@ -2070,8 +2070,39 @@ int32_t encode_finish(
         return ENCODE_ERR_ENCODE_FAILED;
     }
 
-    // Close FFmpeg handles before verifying destination and renaming.
+    // Flush and close AVIO explicitly so late write/ENOSPC errors never publish a truncated MP4.
+    if (h->octx && h->octx->pb && !(h->octx->oformat->flags & AVFMT_NOFILE)) {
+        int close_ret = avio_closep(&h->octx->pb);
+        if (close_ret < 0) {
+            format_av_err(close_ret, avmsg, sizeof(avmsg));
+            snprintf(msg, sizeof(msg), "failed to flush MP4 output: %s", avmsg);
+            set_err(ebuf, err_cap, msg);
+            fail_cleanup(h);
+            return ENCODE_ERR_ENCODE_FAILED;
+        }
+    }
     close_mux_only(h);
+
+    // Sync staged MP4 to stable storage before atomic rename.
+    {
+#if defined(_WIN32)
+        wchar_t *wt = zonda_utf8_to_wide(h->temp_path);
+        HANDLE sh = wt ? CreateFileW(wt, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+        free(wt);
+        BOOL ok = (sh != INVALID_HANDLE_VALUE) && FlushFileBuffers(sh);
+        int sync_err = ok ? 0 : zonda_win32_err_to_errno(GetLastError());
+        if (sh != INVALID_HANDLE_VALUE) CloseHandle(sh);
+        if (!ok) { *out_errno = sync_err; set_err(ebuf, err_cap, h->temp_path); fail_cleanup(h); return ENCODE_ERR_IO; }
+#else
+        int sfd = open(h->temp_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int sync_rc = (sfd >= 0) ? fsync(sfd) : -1;
+        int sync_err = errno;
+        if (sfd >= 0) close(sfd);
+        if (sync_rc != 0 && sync_err != EINVAL && sync_err != ENOTSUP && sync_err != ENOSYS) {
+            *out_errno = sync_err; set_err(ebuf, err_cap, h->temp_path); fail_cleanup(h); return ENCODE_ERR_IO;
+        }
+#endif
+    }
 
     rc = verify_export_parent_unchanged(h->is_project_root, h->root_dir, h->parent_dir, ebuf, err_cap, out_errno);
     if (rc != ENCODE_OK) {

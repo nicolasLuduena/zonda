@@ -1,0 +1,146 @@
+// Crash-recovery tests for `.zonda/commit.journal.json` in `ProjectStore`.
+namespace zonda.engine
+
+priv fn make_copy_doc_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let page = zonda.doc.Page {
+        id: "p1",
+        name: "Page 1",
+        width: 1080,
+        height: 1080,
+        background: zonda.doc.ColorRgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+        layers: [],
+    }
+    let comp = zonda.doc.Composition {
+        id: "comp-1",
+        name: "Main",
+        body: .Static { pages: [move page] },
+    }
+    let deliv = zonda.doc.Deliverable {
+        id: "deliv-1",
+        name: "Post",
+        composition_id: "comp-1",
+        format: .Png,
+        width: 1080,
+        height: 1080,
+        copy_docs: [],
+    }
+    let project = zonda.doc.Project.new("Journal Test", "2026-12-29T10:00:00Z")?
+    project.compositions.insert("comp-1", move comp)
+    project.deliverables.insert("deliv-1", move deliv)
+    project.validate()?
+    project
+}
+
+test "commit journal replays mid-commit crash to exact AFTER state across zonda.json, history and Copy Docs" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_journal_recover_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let _ = zonda.doc.save_project_dir(dir, make_copy_doc_project()?)?
+
+        let store = ProjectStore.open(dir)?
+        let before_doc = std.sys.Fs.read_text("$dir/zonda.json")?
+        let create_tx = zonda.proto.Transaction.new("Create script and rename", [
+            zonda.proto.Command.SetProjectTitle { title: "After Crash" },
+            zonda.proto.Command.CreateCopyDoc {
+                deliverable_id: "deliv-1",
+                copy_doc: zonda.doc.CopyDoc { id: "cd-1", title: "Script", path: "docs/script.md" },
+                content: "# Script\nHello world\n",
+            },
+        ])?
+        let _ = store.commit(create_tx, "2026-12-29T10:01:00Z")?
+        let after_doc = std.sys.Fs.read_text("$dir/zonda.json")?
+        let after_hist = std.sys.Fs.read_text("$dir/.zonda/undo_history.json")?
+        let after_copy = std.sys.Fs.read_text("$dir/docs/script.md")?
+        assert !std.sys.Fs.exists("$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME")?
+
+        // Simulate SIGKILL right after journal + Copy Doc write, BEFORE zonda.json and undo_history.json were renamed.
+        let journal = CommitJournal {
+            schema_version: COMMIT_JOURNAL_SCHEMA_VERSION,
+            project_json: after_doc.clone(),
+            history_json: after_hist.clone(),
+            copy_docs_to_write: [JournalCopyDocWrite { path: "docs/script.md", content: after_copy.clone() }],
+            copy_docs_to_remove: [],
+            transcript_writes: [],
+        }
+        save_commit_journal(dir, journal)?
+        std.sys.Fs.write("$dir/zonda.json", std.bytes.of_str(before_doc))?
+        std.sys.Fs.remove("$dir/.zonda/undo_history.json")?
+
+        // Opening the project replays the journal atomically to the exact AFTER state and removes the journal.
+        let recovered = ProjectStore.open(dir)?
+        assert !std.sys.Fs.exists("$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME")?
+        assert recovered.project().title == "After Crash"
+        assert recovered.revision() == 1
+        assert recovered.copy_doc_content("docs/script.md") == .Some("# Script\nHello world\n")
+        assert std.sys.Fs.read_text("$dir/zonda.json")? == after_doc
+        assert std.sys.Fs.read_text("$dir/.zonda/undo_history.json")? == after_hist
+
+        // Undo still works cleanly on the recovered store.
+        let _ = recovered.undo()?
+        assert recovered.project().title == "Journal Test"
+        assert recovered.copy_doc_content("docs/script.md") is .None
+        assert !std.sys.Fs.exists("$dir/docs/script.md")?
+    }
+}
+
+test "commit journal replays Copy Doc deletion after crash before unlink" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_journal_del_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let _ = zonda.doc.save_project_dir(dir, make_copy_doc_project()?)?
+
+        let store = ProjectStore.open(dir)?
+        let _ = store.commit(
+            zonda.proto.Transaction.single("Add note", zonda.proto.Command.UpsertCopyDoc {
+                path: "docs/note.md",
+                content: "draft",
+            })?,
+            "2026-12-29T10:01:00Z",
+        )?
+        let _ = store.commit(
+            zonda.proto.Transaction.single("Delete note", zonda.proto.Command.DeleteCopyDoc {
+                path: "docs/note.md",
+            })?,
+            "2026-12-29T10:02:00Z",
+        )?
+        let after_doc = std.sys.Fs.read_text("$dir/zonda.json")?
+        let after_hist = std.sys.Fs.read_text("$dir/.zonda/undo_history.json")?
+
+        // Simulate SIGKILL after zonda.json + undo_history.json updated, BEFORE docs/note.md was unlinked.
+        let _ = zonda.doc.write_copy_doc_atomic(dir, "docs/note.md", "draft")?
+        save_commit_journal(dir, CommitJournal {
+            schema_version: COMMIT_JOURNAL_SCHEMA_VERSION,
+            project_json: after_doc,
+            history_json: after_hist,
+            copy_docs_to_write: [],
+            copy_docs_to_remove: ["docs/note.md"],
+            transcript_writes: [],
+        })?
+
+        let recovered = ProjectStore.open(dir)?
+        assert !std.sys.Fs.exists("$dir/docs/note.md")?
+        assert !std.sys.Fs.exists("$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME")?
+        assert recovered.copy_doc_content("docs/note.md") is .None
+        assert recovered.revision() == 2
+    }
+}
+
+test "corrupt commit journal fails cleanly without silently overwriting zonda.json" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_journal_corrupt_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.sys.Fs.resolve(td.path())?
+        let _ = zonda.doc.save_project_dir(dir, make_copy_doc_project()?)?
+        let _ = ProjectStore.open(dir)?
+        let doc_before = std.sys.Fs.read("$dir/zonda.json")?
+
+        let jpath = "$dir/.zonda/$COMMIT_JOURNAL_FILE_NAME"
+        std.sys.Fs.write(jpath, std.bytes.of_str("{truncated"))?
+        let err = try ProjectStore.open(dir)
+        assert err is .Err(.CorruptHistory { .. })
+        assert std.sys.Fs.read("$dir/zonda.json")? == doc_before
+        assert std.sys.Fs.read_text(jpath)? == "{truncated"
+    }
+}
