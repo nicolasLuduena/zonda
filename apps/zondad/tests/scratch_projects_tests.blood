@@ -1,0 +1,451 @@
+/// Unit, security/adversarial, and live daemon tests for Scratch projects (#190):
+/// start without a project, auto-naming without undo, hardened forced discard (including
+/// during an active agent turn), safe Keep move (same-FS, cross-FS copy+verify+remove,
+/// collision suffix, deferred move during active turn, rollback on failure, and post-move
+/// chat continuation with recap).
+namespace zondad
+
+priv fn scratch_door_get(door: OwnDoor, path: str, limit_ms: u64 = 10_000) -> (u16, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Unanswered } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    let fd = std.sys.Net.connect(door.addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? fail Unanswered.Unreached
+    let socket = http.Socket.from_fd(move fd) ?? fail Unanswered.Unreached
+    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${door.port}\r\nAuthorization: Bearer ${door.token}\r\nConnection: close\r\n\r\n"
+    let answer = std.bytes.Bytes.new()
+    let whole = true
+    socket.write_all(std.bytes.of_str(req), until) ?? { whole = false }
+    while whole {
+        let n = socket.read(mut answer, 65_536, until) ?? { whole = false; break }
+        if n == 0 { break }
+    }
+    socket.close_before(0)
+    if !whole { fail .Lost }
+    let bytes = answer.view_of()
+    let head = std.bytes.find(bytes, 0, bytes.len(), b"\r\n\r\n") + 4
+    if head > bytes.len() || head < 16 || !std.bytes.starts_with(bytes, b"HTTP/1.1 ") { fail .Lost }
+    let status = std.num.parse_u64(std.text.from_utf8_slice(bytes[9..12]) ?? "") ?? fail .Lost
+    (status.to_u16(), std.text.from_utf8_lossy(bytes[head..bytes.len()]))
+}
+
+priv fn door_post_text(door: OwnDoor, path: str, body: str, limit_ms: u64 = 20_000) -> (u16, str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Unanswered } {
+    let (status, raw) = door.post(path, body, limit_ms)?
+    (status, std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn wait_until_file(path: str, limit_ms: u64 = 10_000) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        if std.sys.Fs.exists(path) ?? false { return true }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn wait_until_gone(path: str, limit_ms: u64 = 10_000) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        if !(std.sys.Fs.exists(path) ?? true) { return true }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    !(std.sys.Fs.exists(path) ?? true)
+}
+
+priv fn wait_for_snapshot_title(door: OwnDoor, project_dir: str, want: str, limit_ms: u64 = 10_000) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        let res = try door_post_text(door, "/v1/projects/snapshot", "{\"project_dir\":${quoted(project_dir)}}")
+        if res is .Ok((200u16, body)) && body.contains("\"title\":${quoted(want)}") { return .Some(body) }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    .None
+}
+
+priv fn pid_is_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("/proc/${pid}") ?? false
+}
+
+priv fn wait_for_scratch_idle(door: OwnDoor, project_dir: str, want_chats: u64, limit_ms: u64 = 10_000) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        let res = try door_post_text(door, "/v1/projects/scratch/status", "{\"project_dir\":${quoted(project_dir)}}")
+        if res is .Ok((200u16, bs)) {
+            if (try std.json.decode<ScratchStatusResponse>(bs)) is .Ok(st_dec) {
+                if !st_dec.is_untouched && st_dec.chat_count == want_chats && !st_dec.agent_working { return true }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    false
+}
+
+priv fn wait_for_heard_contains(path: str, a: str, b: str, limit_ms: u64 = 10_000) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        let heard = std.sys.Fs.read_text(path) ?? ""
+        if heard.contains(a) && heard.contains(b) { return true }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    false
+}
+
+priv fn wait_for_pid_exit_and_settle(pid: u64, settle_ms: i64 = 300i64, limit_ms: u64 = 5_000) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    let dead = false
+    while std.sys.Clock.now() < until {
+        if !pid_is_alive(pid) { dead = true; break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    if dead && settle_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(settle_ms)) }
+    dead
+}
+
+test "scratch_folder follows explicit config_dir and data-dir defaults alongside agents_folder" {
+    provide { std.sys.Host } {
+        assert scratch_folder("/tmp/custom-cfg") == .Some("/tmp/custom-cfg/scratch")
+        assert scratch_folder("/tmp/../escape") is .None
+        let default_scratch = scratch_folder("")
+        let default_agents = agents_folder("")
+        assert default_scratch is .Some(s) && s.ends_with("/scratch")
+        assert default_agents is .Some(a) && a.ends_with("/agents")
+        if default_scratch is .Some(s) && default_agents is .Some(a) {
+            assert s[..(s.len() - 7u64)] == a[..(a.len() - 6u64)]
+        }
+    }
+}
+
+test "safe_folder_name_from_title sanitizes names and allocate_kept_project_destination suffixes collisions" {
+    provide { std.sys.Host } {
+        let td = zondad_test_temp_dir("zondad_scratch_name_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        assert safe_folder_name_from_title("  My / Great : Idea?  ") == "My Great Idea"
+        assert safe_folder_name_from_title("CON") == "Project"
+        assert safe_folder_name_from_title("...") == "Project"
+
+        let reg = ProjectRegistry.empty()
+        let p1 = allocate_kept_project_destination(root, "My Idea", reg)?
+        assert p1 == std.path.join(root, "My Idea")
+
+        // Existing folder on disk causes "My Idea 2".
+        std.sys.Fs.make_dir_all(p1)?
+        let p2 = allocate_kept_project_destination(root, "My Idea", reg)?
+        assert p2 == std.path.join(root, "My Idea 2")
+
+        // Existing registry entry (even if folder missing) causes "My Idea 3".
+        registry_record_opened(mut reg, p2, "My Idea 2", NOW)
+        let p3 = allocate_kept_project_destination(root, "My Idea", reg)?
+        assert p3 == std.path.join(root, "My Idea 3")
+    }
+}
+
+test "safe_move_dir_with_mode handles same-FS rename, cross-FS copy+verify+remove, and rejects symlinks cleanly" {
+    provide { std.sys.Host } {
+        let td = zondad_test_temp_dir("zondad_scratch_move_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        // 1. Same-FS rename move.
+        let src1 = std.path.join(root, "src1")
+        let dst1 = std.path.join(root, "dst1")
+        std.sys.Fs.make_dir_all(std.path.join(src1, "sub"))?
+        std.sys.write_text(std.path.join(src1, "zonda.json"), "{\"title\":\"A\"}")?
+        std.sys.write_text(std.path.join(src1, "sub/note.txt"), "hello world")?
+        safe_move_dir_with_mode(src1, dst1, false)?
+        assert !(std.sys.Fs.exists(src1) ?? true)
+        assert std.sys.Fs.read_text(std.path.join(dst1, "sub/note.txt"))? == "hello world"
+
+        // 2. Forced cross-FS fallback: recursive copy + SHA-256 verify + remove original.
+        let src2 = std.path.join(root, "src2")
+        let dst2 = std.path.join(root, "dst2")
+        std.sys.Fs.make_dir_all(std.path.join(src2, ".zonda/chats"))?
+        std.sys.write_text(std.path.join(src2, "zonda.json"), "{\"title\":\"Cross\"}")?
+        std.sys.write_text(std.path.join(src2, ".zonda/chats/c1.json"), "{\"id\":\"c1\"}")?
+        safe_move_dir_with_mode(src2, dst2, true)?
+        assert !(std.sys.Fs.exists(src2) ?? true)
+        assert std.sys.Fs.read_text(std.path.join(dst2, "zonda.json"))? == "{\"title\":\"Cross\"}"
+        assert std.sys.Fs.read_text(std.path.join(dst2, ".zonda/chats/c1.json"))? == "{\"id\":\"c1\"}"
+
+        // 3. Symlink inside source tree is rejected during cross-FS copy, leaving source intact and partial dst cleaned!
+        let outside = std.path.join(root, "secret.txt")
+        std.sys.write_text(outside, "top-secret")?
+        let src3 = std.path.join(root, "src3")
+        let dst3 = std.path.join(root, "dst3")
+        std.sys.Fs.make_dir_all(src3)?
+        std.sys.write_text(std.path.join(src3, "zonda.json"), "{\"title\":\"Sym\"}")?
+        std.sys.Fs.symlink(outside, std.path.join(src3, "leak.txt"))?
+        let sym_res = try safe_move_dir_with_mode(src3, dst3, true)
+        assert sym_res is .Err(_)
+        assert std.sys.Fs.exists(std.path.join(src3, "zonda.json"))?
+        assert !(std.sys.Fs.exists(dst3) ?? true)
+    }
+}
+
+test "adversarial discard validation rejects non-temporary, outside-scratch, symlinks, traversal, root, nested, and Gate/MCP bypasses" {
+    provide { std.sys.Host } {
+        let td = zondad_test_temp_dir("zondad_scratch_adv_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = std.path.join(root, "cfg")
+        let scratch = std.path.join(cfg, "scratch")
+        let projects = std.path.join(root, "projects")
+        std.sys.Fs.make_dir_all(scratch)?
+        std.sys.Fs.make_dir_all(projects)?
+
+        // Legitimate temporary scratch project vs non-temporary project inside scratch vs normal project outside scratch.
+        let good_dir = init_project(std.path.join(scratch, "good-1"), "Good", NOW)?.folder
+        let perm_in_scratch = init_project(std.path.join(scratch, "perm-1"), "Perm", NOW)?.folder
+        let outside_dir = init_project(std.path.join(projects, "Outside"), "Outside", NOW)?.folder
+        let nested_dir = init_project(std.path.join(good_dir, "nested"), "Nested", NOW)?.folder
+        let file_in_scratch = std.path.join(scratch, "regular-file")
+        std.sys.write_text(file_in_scratch, "not a dir")?
+        let sym_escape = std.path.join(scratch, "sym-escape")
+        std.sys.Fs.symlink(outside_dir, sym_escape)?
+        let sym_internal = std.path.join(scratch, "sym-internal")
+        std.sys.Fs.symlink(good_dir, sym_internal)?
+        let sym_dangling = std.path.join(scratch, "sym-dangling")
+        std.sys.Fs.symlink(std.path.join(root, "nonexistent-target"), sym_dangling)?
+
+        let reg = ProjectRegistry.empty()
+        registry_record_scratch_opened(mut reg, good_dir, "Good", NOW)
+        registry_record_opened(mut reg, perm_in_scratch, "Perm", NOW)
+        registry_record_scratch_opened(mut reg, outside_dir, "Outside", NOW) // Even if tampered temporary=true!
+        registry_record_scratch_opened(mut reg, sym_escape, "SymEsc", NOW)
+        registry_record_scratch_opened(mut reg, sym_internal, "SymInt", NOW)
+        registry_record_scratch_opened(mut reg, nested_dir, "Nested", NOW)
+        let _ = registry_save(reg, cfg)?
+
+        // Legitimate direct child marked temporary=true succeeds readonly preflight.
+        assert (try validate_discardable_scratch_project_readonly(good_dir, cfg, scratch)) is .Ok(_)
+
+        // 1. Non-temporary project (even inside scratch/) rejected with 403.
+        let r_perm = try validate_discardable_scratch_project_readonly(perm_in_scratch, cfg, scratch)
+        assert r_perm is .Err(e) && e.to_reply().status == 403
+
+        // 2. Project outside scratch/ (even if registry tampered temporary=true!) rejected with 403.
+        let r_out = try validate_discardable_scratch_project_readonly(outside_dir, cfg, scratch)
+        assert r_out is .Err(e) && e.to_reply().status == 403
+
+        // 3. Symlink inside scratch/ pointing outside -> rejected.
+        let r_sym_esc = try validate_discardable_scratch_project_readonly(sym_escape, cfg, scratch)
+        assert r_sym_esc is .Err(e) && (e.to_reply().status == 400 || e.to_reply().status == 403)
+
+        // 4. Symlink inside scratch/ pointing to another scratch project -> rejected.
+        let r_sym_int = try validate_discardable_scratch_project_readonly(sym_internal, cfg, scratch)
+        assert r_sym_int is .Err(e) && (e.to_reply().status == 400 || e.to_reply().status == 403)
+
+        // 5. Dangling symlink inside scratch/ -> rejected.
+        let r_dang = try validate_discardable_scratch_project_readonly(sym_dangling, cfg, scratch)
+        assert r_dang is .Err(e) && (e.to_reply().status == 400 || e.to_reply().status == 403)
+
+        // 6. Traversal with `..` -> rejected.
+        let r_trav = try validate_discardable_scratch_project_readonly("${scratch}/../projects/Outside", cfg, scratch)
+        assert r_trav is .Err(e) && (e.to_reply().status == 400 || e.to_reply().status == 403)
+
+        // 7. Scratch root itself -> rejected.
+        let r_root = try validate_discardable_scratch_project_readonly(scratch, cfg, scratch)
+        assert r_root is .Err(e) && (e.to_reply().status == 400 || e.to_reply().status == 403)
+
+        // 8. Nested subdirectory (not a direct child of scratch/) -> rejected.
+        let r_nest = try validate_discardable_scratch_project_readonly(nested_dir, cfg, scratch)
+        assert r_nest is .Err(e) && (e.to_reply().status == 400 || e.to_reply().status == 403)
+
+        // 9. Regular file inside scratch/ -> rejected.
+        let r_file = try validate_discardable_scratch_project_readonly(file_in_scratch, cfg, scratch)
+        assert r_file is .Err(e) && (e.to_reply().status == 400 || e.to_reply().status == 403)
+
+        // 10. HTTP Gate & method security: Agent tokens, Origin, foreign Host, bad token all rejected on scratch routes!
+        assert verdict("POST /v1/projects/scratch/discard HTTP/1.1", "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${OTHER}\r\n") == "401 invalid bearer token"
+        assert verdict("POST /v1/projects/scratch/keep HTTP/1.1", "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${OTHER}\r\n") == "401 invalid bearer token"
+        assert verdict("POST /v1/projects/scratch/new HTTP/1.1", "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${OTHER}\r\n") == "401 invalid bearer token"
+        assert verdict("POST /v1/projects/scratch/discard HTTP/1.1", "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${TOKEN}\r\nOrigin: https://evil.example\r\n") == "403 unexpected Origin header rejected"
+        assert verdict("POST /v1/projects/scratch/discard HTTP/1.1", "Host: evil.example:4321\r\nAuthorization: Bearer ${TOKEN}\r\n") == "403 forbidden Host header"
+        assert verdict("POST /v1/projects/scratch/discard HTTP/1.1", "Host: 127.0.0.1:4321\r\n") == "401 missing Authorization header"
+
+        // 11. MCP exposes NO discard tool for agents.
+        let tools_json = rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", .Owner)
+        assert !tools_json.contains("discard")
+    }
+}
+
+test "live zondad scratch lifecycle: create, auto-name without undo, stop after user rename, keep with collision & recap, and failed keep stays intact" {
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
+        let td = std.test.TempDir.with_prefix("zondad_scratch_live_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = "${root}/cfg"
+        let projects = "${root}/projects"
+        let agent_dir = "${root}/gated-agent"
+        let agent_bin = write_gated_agent(agent_dir, [[says("Drafting carousel"), titles("\"Launch Carousel\"")]])?
+        std.sys.Fs.make_dir_all(projects)?
+
+        let cmd = std.sys.command(zondad)
+        cmd.args = ["--runtime-dir", "${root}/run", "--config-dir", cfg.clone(), "--projects-dir", projects.clone()]
+        cmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${root}/run/daemon.json")?
+
+        // 1. Start without a project -> real Project inside <cfg>/scratch/<id>/, temporary=true, untouched=true.
+        let (st_new, body_new) = door_post_text(door, "/v1/projects/scratch/new", "{\"title\":\"Untitled\"}")?
+        assert st_new == 200u16
+        let created_dir = std.json.Value.parse(body_new)?.get("project_dir")?.as_str() ?? ""
+        assert created_dir.starts_with("${cfg}/scratch/")
+        assert std.sys.Fs.exists("${created_dir}/zonda.json")?
+
+        // Listed in GET /v1/projects and GET /v1/commands with temporary: true.
+        let (st_list, body_list) = scratch_door_get(door, "/v1/projects")?
+        assert st_list == 200u16 && body_list.contains("\"temporary\":true")
+        let (st_cmd, body_cmd) = scratch_door_get(door, "/v1/commands?project=${pct_encode(created_dir)}")?
+        assert st_cmd == 200u16 && body_cmd.contains("\"temporary\":true")
+
+        // Untouched before any prompt or edit.
+        let (st_u, body_u) = door_post_text(door, "/v1/projects/scratch/status", "{\"project_dir\":${quoted(created_dir)}}")?
+        assert st_u == 200u16
+        let status_u = std.json.decode<ScratchStatusResponse>(body_u)?
+        assert status_u.temporary && status_u.is_untouched && status_u.chat_count == 0u64
+
+        // Non-POST method on discard returns 405.
+        let (st_get_disc, _) = scratch_door_get(door, "/v1/projects/scratch/discard")?
+        assert st_get_disc == 405u16
+
+        // 2. Start first chat & prompt -> auto-names from prompt then agent title WITHOUT adding an undo step!
+        let (st_cs, _) = door_post_text(door, "/v1/chats/start", "{\"project_dir\":${quoted(created_dir)},\"thread_id\":\"chat-1\",\"profile\":\"mock\",\"program\":${quoted(agent_bin)}}")?
+        assert st_cs == 200u16
+        let (st_pr, _) = door_post_text(door, "/v1/chats/prompt", "{\"project_dir\":${quoted(created_dir)},\"thread_id\":\"chat-1\",\"prompt\":\"Build a launch video\"}")?
+        assert st_pr == 200u16
+        let snap_after_agent = wait_for_snapshot_title(door, created_dir, "Launch Carousel")
+        let .Some(snap_body) = snap_after_agent else { fail Failure { message: "scratch project did not auto-rename to Launch Carousel" } }
+        assert snap_body.contains("\"can_undo\":false")
+
+        // Release gate 1 so turn 1 finishes.
+        open_gate(agent_dir, 1)?
+        assert wait_for_scratch_idle(door, created_dir, 1u64)
+
+        // 3. Explicit user SetProjectTitle stops auto-naming permanently!
+        let manual_tx = "{\"project_dir\":${quoted(created_dir)},\"transaction\":{\"label\":\"Rename\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"My Chosen Title\"}]}}"
+        let (st_tx, _) = door_post_text(door, "/v1/projects/tx", manual_tx)?
+        assert st_tx == 200u16
+        let reg_manual = load_project_registry(cfg)?
+        let .Some(me) = registry_find_by_path(reg_manual, created_dir) else { fail Failure { message: "missing entry" } }
+        assert me.title == "My Chosen Title" && !me.auto_named
+
+        // 4. Failed Keep (destination projects_dir is a regular file, not a dir) leaves scratch project intact & usable!
+        let blocked_root = "${root}/not-a-dir"
+        std.sys.write_text(blocked_root, "blocker")?
+        let (st_fail_keep, _) = door_post_text(door, "/v1/projects/scratch/keep", "{\"project_dir\":${quoted(created_dir)},\"name\":\"Blocked\",\"projects_dir\":${quoted(blocked_root)}}")?
+        assert st_fail_keep >= 400u16
+        assert std.sys.Fs.exists("${created_dir}/zonda.json")?
+        let (st_still, body_still) = door_post_text(door, "/v1/projects/scratch/status", "{\"project_dir\":${quoted(created_dir)}}")?
+        assert st_still == 200u16
+        let still_dec = std.json.decode<ScratchStatusResponse>(body_still)?
+        assert still_dec.temporary && still_dec.title == "My Chosen Title"
+
+        // 5. Keep with collision: pre-create `${projects}/My Chosen Title` so Keep lands in `My Chosen Title 2`!
+        std.sys.Fs.make_dir_all("${projects}/My Chosen Title")?
+        let (st_keep, body_keep) = door_post_text(door, "/v1/projects/scratch/keep", "{\"project_dir\":${quoted(created_dir)},\"name\":\"My Chosen Title\",\"projects_dir\":${quoted(projects)}}")?
+        assert st_keep == 200u16
+        let kept = std.json.decode<ScratchKeepResponse>(body_keep)?
+        assert kept.moved && !kept.pending_move
+        assert kept.project_dir == "${projects}/My Chosen Title 2"
+        assert !(std.sys.Fs.exists(created_dir) ?? true)
+        assert std.sys.Fs.exists("${kept.project_dir}/zonda.json")?
+
+        // Chat file project_dir was rewritten and undo history was preserved (can_undo == true from manual rename!).
+        let chat_file = std.sys.Fs.read_text("${kept.project_dir}/.zonda/chats/chat-1.json")?
+        assert chat_file.contains(kept.project_dir)
+        let (st_ksnap, body_ksnap) = door_post_text(door, "/v1/projects/snapshot", "{\"project_dir\":${quoted(kept.project_dir)}}")?
+        assert st_ksnap == 200u16 && body_ksnap.contains("\"can_undo\":true")
+
+        // Sending a follow-up prompt in the kept project continues cleanly (with #187 recap since cwd changed!).
+        let (st_pr2, _) = door_post_text(door, "/v1/chats/prompt", "{\"project_dir\":${quoted(kept.project_dir)},\"thread_id\":\"chat-1\",\"prompt\":\"Continue after keep\",\"program\":${quoted(agent_bin)}}")?
+        assert st_pr2 == 200u16
+        open_gate(agent_dir, 1)?
+        assert wait_for_heard_contains("${agent_dir}/heard", "Continue after keep", "zonda-chat-recap")
+    }
+}
+
+test "live zondad discard during running agent kills process, removes scratch folder, and nothing recreates it; deferred keep moves once turn finishes" {
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
+        let td = std.test.TempDir.with_prefix("zondad_scratch_active_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = "${root}/cfg"
+        let projects = "${root}/projects"
+        std.sys.Fs.make_dir_all(projects)?
+
+        let cmd = std.sys.command(zondad)
+        cmd.args = ["--runtime-dir", "${root}/run", "--config-dir", cfg.clone(), "--projects-dir", projects.clone()]
+        cmd.env = .Some(["HOME=${root}"])
+        let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move daemon) }
+        let door = film_door("${root}/run/daemon.json")?
+
+        // === Part A: Forced Discard during a running (SIGTERM-trapping) agent turn ===
+        let agent_a_dir = "${root}/agent-discard"
+        let agent_a = write_gated_agent(agent_a_dir, [[says("Working...")], [says("Should never finish")]])?
+        let (st_a, body_a) = door_post_text(door, "/v1/projects/scratch/new", "{\"title\":\"Temp A\"}")?
+        assert st_a == 200u16
+        let scratch_a = std.json.Value.parse(body_a)?.get("project_dir")?.as_str() ?? ""
+
+        let (st_sa, _) = door_post_text(door, "/v1/chats/start", "{\"project_dir\":${quoted(scratch_a)},\"thread_id\":\"chat-a\",\"profile\":\"mock\",\"program\":${quoted(agent_a)}}")?
+        assert st_sa == 200u16
+        let (st_pa, _) = door_post_text(door, "/v1/chats/prompt", "{\"project_dir\":${quoted(scratch_a)},\"thread_id\":\"chat-a\",\"prompt\":\"Long task\"}")?
+        assert st_pa == 200u16
+        assert wait_until_file("${agent_a_dir}/pid")
+        let agent_pid = std.num.parse_u64((std.sys.Fs.read_text("${agent_a_dir}/pid") ?? "").trim()) ?? 0u64
+        assert agent_pid > 0u64
+
+        // Confirm status reports agent_working == true before discarding.
+        let (st_chk, body_chk) = door_post_text(door, "/v1/projects/scratch/status", "{\"project_dir\":${quoted(scratch_a)}}")?
+        assert st_chk == 200u16 && std.json.decode<ScratchStatusResponse>(body_chk)?.agent_working
+
+        // Discard while running!
+        let (st_disc, body_disc) = door_post_text(door, "/v1/projects/scratch/discard", "{\"project_dir\":${quoted(scratch_a)}}")?
+        assert st_disc == 200u16
+        let disc = std.json.decode<ScratchDiscardResponse>(body_disc)?
+        assert !(std.sys.Fs.exists(scratch_a) ?? true)
+        assert std.sys.Fs.exists(disc.trashed_to)?
+
+        // Agent process is dead and nothing recreates scratch_a afterwards!
+        assert wait_for_pid_exit_and_settle(agent_pid)
+        assert !(std.sys.Fs.exists(scratch_a) ?? true)
+        let reg_after_disc = load_project_registry(cfg)?
+        assert registry_find_by_path(reg_after_disc, scratch_a) is .None
+
+        // === Part B: Keep during a running agent turn (permanent at once, moves folder once turn finishes!) ===
+        let agent_b_dir = "${root}/agent-keep"
+        let agent_b = write_gated_agent(agent_b_dir, [[says("Still working...")]])?
+        let (st_b, body_b) = door_post_text(door, "/v1/projects/scratch/new", "{\"title\":\"Temp B\"}")?
+        assert st_b == 200u16
+        let scratch_b = std.json.Value.parse(body_b)?.get("project_dir")?.as_str() ?? ""
+
+        let (st_sb, _) = door_post_text(door, "/v1/chats/start", "{\"project_dir\":${quoted(scratch_b)},\"thread_id\":\"chat-b\",\"profile\":\"mock\",\"program\":${quoted(agent_b)}}")?
+        assert st_sb == 200u16
+        let (st_pb, _) = door_post_text(door, "/v1/chats/prompt", "{\"project_dir\":${quoted(scratch_b)},\"thread_id\":\"chat-b\",\"prompt\":\"Keep me while running\"}")?
+        assert st_pb == 200u16
+        assert wait_until_file("${agent_b_dir}/pid")
+
+        let (st_kb, body_kb) = door_post_text(door, "/v1/projects/scratch/keep", "{\"project_dir\":${quoted(scratch_b)},\"name\":\"Kept While Busy\",\"projects_dir\":${quoted(projects)}}")?
+        assert st_kb == 200u16
+        let kept_b = std.json.decode<ScratchKeepResponse>(body_kb)?
+        assert !kept_b.moved && kept_b.pending_move
+
+        // Immediately marked permanent and renamed in registry while turn is still active!
+        let reg_busy = load_project_registry(cfg)?
+        let .Some(be) = registry_find_by_path(reg_busy, scratch_b) else { fail Failure { message: "missing busy kept entry" } }
+        assert !be.temporary && be.title == "Kept While Busy"
+
+        // Release gate 1 so the turn ends -> daemon automatically moves the folder to `${projects}/Kept While Busy`!
+        open_gate(agent_b_dir, 1)?
+        let final_dest = "${projects}/Kept While Busy"
+        assert wait_until_file("${final_dest}/zonda.json")
+        assert wait_until_gone(scratch_b)
+        let reg_final = load_project_registry(cfg)?
+        let .Some(fe) = registry_find_by_path(reg_final, final_dest) else { fail Failure { message: "missing moved entry" } }
+        assert !fe.temporary && fe.title == "Kept While Busy"
+    }
+}

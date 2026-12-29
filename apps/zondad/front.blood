@@ -166,6 +166,8 @@ enum Job {
     Library_mcp_add { who: u64, request: LibraryAddRequest, meta: McpLibraryMeta, facts: Facts, cell: u64, ticket: u64 },
     /// Stage 1 of MCP `apply_library_template`: runs on `service_reads`, hands `PreparedTemplateApply` to `edits`.
     Library_mcp_template_apply { who: u64, request: LibraryTemplateApplyRequest, meta: McpLibraryMeta, facts: Facts, cell: u64, ticket: u64 },
+    /// Preflight security check for forced scratch discard before stopping any project work.
+    Preflight_discard { who: u64, request: Request, facts: Facts },
 }
 /// Dedicated secret-refresh job routed to its own unstarvable worker channel.
 struct SecretRefreshJob {
@@ -207,6 +209,12 @@ enum Done {
     ChatAttention { project: str },
     /// A chat's turn began (1) or is over (-1).
     ChatTurn { project: str, change: i64 },
+    /// Every chat of a discarded scratch project has stopped and drained.
+    ProjectChatsClosed { project: str },
+    /// The project's first chat got a prompt or agent title (for scratch auto-naming).
+    FirstChatTitled { project: str, title: str },
+    /// Preflight check for forced scratch discard succeeded; ready to stop & trash.
+    Discard_ready { who: u64, project: str, request: Request },
     /// Every chat is closed, for good.
     ChatsEnded,
 }
@@ -263,6 +271,9 @@ struct Front {
     config_dir: Option<str>,
     default_config_dir: Option<str> = .None,
     agents_dir: Option<str>,
+    scratch_dir: Option<str> = .None,
+    pending_discards: Vec<PendingDiscard> = [],
+    pending_keep_moves: Vec<PendingKeepMove> = [],
     /// Cached scrubbable user secrets from `<config_dir>/secrets.json` and External MCP config for live WS and HTTP redaction.
     secret_cache: SecretCache,
     /// Last `Chats.secrets_gen` synced into `secret_cache`.
@@ -604,6 +615,7 @@ fn Front.facts(f: Front) -> Facts {
         config_dir: f.default_config_dir.clone() ?? "",
         chat_config_dir: f.config_dir.clone(),
         agents_dir: f.agents_dir.clone(),
+        scratch_dir: f.scratch_dir.clone(),
         guard: f.guard.clone(),
         projects_dir: f.projects_dir.clone(),
         ws_subscribers: ws_subscribed_projects(f.feeds),
@@ -734,9 +746,9 @@ fn Front.finished(
         .Library_prepared { who, result } => f.finish_library_prepared(who, move result)
         .Library_template_prepared { who, result } => f.finish_library_template_prepared(who, move result)
         .Job_progress { number, value } => f.job_progressed(number, value),
-        .Job_ended { number, caller, outcome, voice_outcome } => f.job_ended(number, outcome, caller, voice_outcome),
+        .Job_ended { number, caller, outcome, voice_outcome } => { f.job_ended(number, outcome, caller, voice_outcome); f.advance_pending_discards() }
         .Edited { done: ended } => f.edited(move ended),
-        .Heard { project, work, plan, heard } => f.heard(project, move work, move plan, move heard),
+        .Heard { project, work, plan, heard } => { f.heard(project, move work, move plan, move heard); f.advance_pending_discards() }
         .Sorted { who, request, sorted } => f.sorted(who, move request, move sorted, cancel, chats),
         .ExportStart { who, plan } => f.export_started(who, move plan, cancel),
         .ExportList { who, project_dir } => f.export_list(who, project_dir),
@@ -748,6 +760,7 @@ fn Front.finished(
         }
         .ExportFinished { project_dir, job_id, outcome } => {
             f.export_finished(project_dir, job_id, move outcome, cancel)
+            f.advance_pending_discards()
         }
         // What was found before the user turned it off is found again once it is on.
         .Files { project, found } => if f.live_reload { f.files_found(project, move found) },
@@ -762,8 +775,12 @@ fn Front.finished(
         }
         .ChatTurn { project, change } => {
             let n = (f.chat_turns.remove(project) ?? 0) + change
-            if n != 0 { f.chat_turns.insert(project, n) }
+            if n != 0 { f.chat_turns.insert(project.clone(), n) }
+            if n <= 0 { f.advance_pending_keep_moves(project) }
         }
+        .ProjectChatsClosed { project } => f.mark_discard_chats_closed(project),
+        .FirstChatTitled { project, title } => f.enqueue_auto_rename(project, title),
+        .Discard_ready { who, project, request } => f.begin_pending_discard(who, project, move request, cancel),
         .ChatsEnded => f.chats_ended = true,
     }
 }

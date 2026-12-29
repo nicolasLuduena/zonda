@@ -11,6 +11,10 @@ A local workspace folder on disk (defaulting to `~/ZondaProjects/<name>`, or any
 
 Alongside those, a Project folder contains `docs/` (attached Markdown Copy Docs), `assets/` (imported media, transcripts, and AI outputs), `exports/` (rendered outputs), and optional project-local `plugins/`.
 
+## Scratch project
+
+A real **Project** created without a naming step in a temporary folder (`$XDG_DATA_HOME/zonda/scratch/<id>/`, falling back to `~/.local/share/zonda/scratch/<id>/`, or `<config_dir>/scratch/<id>/` under an explicit config-dir override) and marked `temporary` in `projects.json`. Chats, Deliverables, Smart Media, Undo/Redo, Time Travel Snapshots, and export all work identically to a normal Project. Its title automatically follows its first chat without adding an undo step until the user types a name. Leaving an untouched scratch project from the UI removes it silently; leaving a used one asks whether to **Keep** (moving it safely to the user's Projects folder as a normal Project), **Discard** (stopping any running agent, exports, and media jobs immediately and moving it to Zonda trash), or **Decide later** (keeping it listed as `Temporary`). Closing the app and agent-initiated `switch_project` never ask and never discard.
+
 ## Deliverable
 
 A concrete exportable output unit inside a Project (for example, a still graphic, multi-page carousel, video cut, or locale variant inside a Campaign Pack) that binds a target output format, dimensions, locale, attached Copy Docs, or Platform Preset to one or more Compositions.

@@ -24,7 +24,7 @@ fn ChatDesk.keep(d: ChatDesk, key: RoomKey, move first: Order) needs { Parent, s
             // The turn these are about ended before they were read.
             .Cancel { who } => d.answer_cancel(who, key, false),
             .Permission { who, request } => d.answer_permission(who, key, request, false),
-            .Stop => { slot.close(); slot = SessionSlot.empty() }
+            .Stop | .ForceDiscard => { slot.close(); slot = SessionSlot.empty() }
         }
         order = match d.await_order(key, mut slot) { .Some(next) => next, .None => break }
     }
@@ -237,25 +237,43 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
     d.answer_prompt(who, key, start.turn_id, start.turn_index)
 
     let kept = move left
+    let discarded = false
     let end = if refused is .Some(e) {
         TurnEnd.broken(e, zonda.secrets.now_rfc3339())
     } else {
         let SessionSlot { session, record, external_mcp } = move kept
         let .Some(agent) = move session else { return SessionSlot.empty() }
         let end = d.follow(key, start.turn_id, mut agent, mut record, with_recap, start.file_bytes, !records.is_empty())
-        if with_recap {
-            match end.stop_reason {
-                .EndTurn | .MaxTokens => d.note_recap(key, mut record, false),
-                // The agent leaves a prompt that it refuses out of its session, and all after it.
-                .Refusal => d.note_recap(key, mut record, true),
-                // What it said before it asked its user to sign in was no work yet.
-                .Error if end.error == .Some(SIGNED_OUT) && !d.has_steps(key) => d.note_recap(key, mut record, true),
-                .Cancelled | .Error => (),
+        discarded = d.chats.with { c => c.is_discarding(key.id) }
+        if discarded {
+            agent.close()
+            kept = SessionSlot.empty()
+            end
+        } else {
+            if with_recap {
+                match end.stop_reason {
+                    .EndTurn | .MaxTokens => d.note_recap(key, mut record, false),
+                    // The agent leaves a prompt that it refuses out of its session, and all after it.
+                    .Refusal => d.note_recap(key, mut record, true),
+                    // What it said before it asked its user to sign in was no work yet.
+                    .Error if end.error == .Some(SIGNED_OUT) && !d.has_steps(key) => d.note_recap(key, mut record, true),
+                    .Cancelled | .Error => (),
+                }
             }
+            let _ = d.take_agent_title(key, mut agent)
+            kept = SessionSlot { session: .Some(move agent), record, external_mcp }
+            end
         }
-        let _ = d.take_agent_title(key, mut agent)
-        kept = SessionSlot { session: .Some(move agent), record, external_mcp }
-        end
+    }
+    if discarded || d.chats.with({ c => c.is_discarding(key.id) }) {
+        kept.close()
+        let _ = d.chats.with { mut c =>
+            let _ = c.finish(key.id, end, .None)
+            c.agent_gone(key.id)
+        }
+        d.report(.ChatAttention { project: key.project.clone() })
+        d.report(.ChatTurn { project: key.project.clone(), change: -1 })
+        return SessionSlot.empty()
     }
     let receipt = d.receipt(key, start.turn_id)
     let (last, told) = d.save_end(key, end, receipt)
@@ -366,6 +384,13 @@ fn refused_attachments(start: TurnStart) -> Vec<zonda.chats.ChatAttachmentRecord
 /// Takes back a turn that did not start, and answers the client that wanted it. The chat keeps
 /// `session`.
 fn ChatDesk.give_up(d: ChatDesk, key: RoomKey, start: TurnStart, session: Option<zonda.chats.AgentSession>, error: zonda.acp.AcpError) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let discarding = d.chats.with { c => c.is_discarding(key.id) }
+    if discarding {
+        let was_there = d.chats.with { mut c => c.drop_live(key.id) }
+        if was_there { d.report(.ChatTurn { project: key.project.clone(), change: -1 }) }
+        d.refuse_in(key, d.leave(key.id), PROMPT_PATH, error)
+        return
+    }
     d.hold_file(key.project, key.thread)
     // A turn that is no longer there was ended by someone else meanwhile, and stays in the file.
     let was_there = d.chats.with { mut c => c.set_profile(key.id, start.profile_before); c.drop_live(key.id) }
@@ -422,6 +447,10 @@ priv fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zond
                     // One that cannot be told is stopped when the time is up.
                     agent.cancel() ?? ()
                     stop_at = .Some(std.sys.Clock.now() + CLOSE_GRACE_MS * 1_000_000)
+                }
+                .Some(.ForceDiscard) => {
+                    // Forced scratch discard: stop immediately without waiting or saving.
+                    return TurnEnd.stopped(.Cancelled, zonda.secrets.now_rfc3339())
                 }
                 // Nobody can enter for a prompt while there is a live turn.
                 .Some(.Prompt { .. }) => (),

@@ -47,6 +47,48 @@ switcher-archive-failed = Could not update project archive state: { $reason }
 palette-archived-toggle-show = Show archived ({ $count })
 palette-archived-toggle-hide = Hide archived ({ $count })
 
+# Scratch projects (#190)
+scratch-start-without-project = Start without a project
+scratch-start-without-project-hint = Try an idea now and decide later whether to keep it
+scratch-temporary-badge = Temporary
+scratch-keep-button = Keep project…
+scratch-keep-button-tooltip = Name this temporary project and move it to your Projects folder
+scratch-default-title = Untitled
+scratch-leave-title = Keep this project?
+scratch-keep-only-title = Keep project
+scratch-holds-summary = This temporary project has { $items }.
+scratch-holds-deliverables = { $count ->
+    [one] 1 deliverable
+   *[other] { $count } deliverables
+}
+scratch-holds-chats = { $count ->
+    [one] 1 chat
+   *[other] { $count } chats
+}
+scratch-holds-media = { $count ->
+    [one] 1 media file
+   *[other] { $count } media files
+}
+scratch-holds-copy-docs = { $count ->
+    [one] 1 copy doc
+   *[other] { $count } copy docs
+}
+scratch-holds-other-edits = unsaved changes
+scratch-list-two = { $a } and { $b }
+scratch-list-pair = { $a }, { $b }
+scratch-agent-working-note = An agent is currently working. Keeping moves the folder once its turn ends; discarding stops it immediately.
+scratch-agent-working-keep-only-note = An agent is currently working. The project becomes permanent now and its folder will move once its turn ends.
+scratch-name-label = Project name
+scratch-name-placeholder = Project name…
+scratch-action-keep = Keep
+scratch-action-discard = Discard
+scratch-action-decide-later = Decide later
+scratch-action-cancel = Cancel
+scratch-err-empty-name = Enter a project name to keep it.
+scratch-keep-failed = Could not keep project: { $reason }
+scratch-discard-failed = Could not discard project: { $reason }
+scratch-create-failed = Could not start temporary project: { $reason }
+
 # Workspace stage (U1 shell readiness)
 stage-project-path-label = WORKSPACE PATH
 stage-mirror-heading = READ-ONLY MIRROR

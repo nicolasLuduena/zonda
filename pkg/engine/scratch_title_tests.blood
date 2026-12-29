@@ -1,0 +1,57 @@
+/// Unit tests for undo-free scratch project auto-naming (`set_project_title_without_undo`).
+namespace zonda.engine
+
+test "CommandBus.set_project_title_without_undo updates title and revision without adding undo or clearing redo" {
+    let proj = zonda.doc.Project.new("Untitled", "2026-12-20T10:00:00Z")?
+    let bus = CommandBus.new(move proj)?
+    assert bus.revision() == 0u64
+    assert !bus.can_undo() && !bus.can_redo()
+
+    // 1. Auto-naming an untouched project updates title & revision with zero undo steps.
+    let diff1 = bus.set_project_title_without_undo("Launch Carousel", "2026-12-20T10:01:00Z")?
+    assert diff1 is .Some(d) && d.base_revision == 0u64 && d.revision == 1u64
+    assert bus.project().title == "Launch Carousel"
+    assert bus.revision() == 1u64
+    assert !bus.can_undo() && !bus.can_redo()
+
+    // 2. Setting the exact same title again is a no-op (no diff, no revision bump).
+    let noop = bus.set_project_title_without_undo("Launch Carousel", "2026-12-20T10:02:00Z")?
+    assert noop is .None
+    assert bus.revision() == 1u64
+
+    // 3. Normal user edit pushes undo; undoing pushes redo; subsequent auto-name preserves both stacks!
+    let tx = zonda.proto.Transaction {
+        label: "User edit",
+        commands: [.SetProjectTitle { title: "Manual Name" }],
+    }
+    let _ = bus.commit(tx, "2026-12-20T10:03:00Z")?
+    assert bus.can_undo() && !bus.can_redo()
+    let _ = bus.undo()?
+    assert !bus.can_undo() && bus.can_redo()
+    assert bus.project().title == "Launch Carousel"
+
+    let diff2 = bus.set_project_title_without_undo("Agent Title", "2026-12-20T10:05:00Z")?
+    assert diff2 is .Some(_)
+    assert bus.project().title == "Agent Title"
+    assert !bus.can_undo() && bus.can_redo()
+}
+
+test "ProjectStore.set_project_title_without_undo persists to disk without creating undo history" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_engine_scratch_title_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let proj = zonda.doc.Project.new("Scratch", "2026-12-20T10:00:00Z")?
+        let _ = zonda.doc.save_project_dir(dir, proj)?
+
+        let store = ProjectStore.open(dir)?
+        let diff = store.set_project_title_without_undo("Podcast Trailer", "2026-12-20T10:01:00Z")?
+        assert diff is .Some(_)
+        assert store.project().title == "Podcast Trailer"
+        assert !store.can_undo() && !store.can_redo()
+
+        let reopened = ProjectStore.open(dir)?
+        assert reopened.project().title == "Podcast Trailer"
+        assert !reopened.can_undo() && !reopened.can_redo()
+    }
+}

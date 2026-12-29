@@ -14,6 +14,8 @@ enum ChatJob {
     InvalidateIdle,
     /// A paid cloud job approval opened or closed for `(project, thread)`; broadcast live status.
     PaidApproval { project: str, thread: str, pending: bool },
+    /// Force-stop every chat, kill agent processes, and wait for keepers & file locks of `project` to drain.
+    ForceCloseProject { project: str },
     /// Close every chat.
     Stop,
 }
@@ -79,7 +81,7 @@ fn host_chats(
                     }
                     chats.with { mut c => c.asking.push(who) }
                 },
-                .Stop => (),
+                .ForceCloseProject { .. } | .Stop => (),
             }
             let _ = work.send(move job)
             tasks += 1
@@ -103,6 +105,7 @@ fn ChatDesk.serve(d: ChatDesk, work: std.sync.Channel<ChatJob>) needs { Parent, 
             let at_home = ChatDesk { chats: d.chats, done: d.done, waker: d.waker, port: d.port, guard: d.guard.clone(), config_dir: cfg }
             at_home.attend(who, request, facts)
         }
+        .ForceCloseProject { project } => d.force_close_project(project),
         .Stop => d.close_all(),
         .Left { .. } | .Secrets { .. } | .InvalidateIdle | .PaidApproval { .. } => (),
     }
@@ -115,6 +118,24 @@ fn ChatDesk.client_left(d: ChatDesk, who: u64) needs { std.sys.Fs } {
         d.report(.ChatTurn { project: project.clone(), change: -1 })
         d.show_live_summary(RoomKey { id: 0, project, thread })
     }
+}
+
+/// Force-stops every chat of `project`, kills running agent processes without writing to disk,
+/// waits for every keeper task and chat file lock to drain, and reports `Done.ProjectChatsClosed`.
+fn ChatDesk.force_close_project(d: ChatDesk, project: str) needs { std.sys.Clock } {
+    let stopped_starts = d.chats.with { mut c => c.begin_force_discard_project(project) }
+    for (asker, setter, had_live) in stopped_starts {
+        if had_live { d.report(.ChatTurn { project: project.clone(), change: -1 }) }
+        if asker != NO_CLIENT { d.refuse(asker, PROMPT_PATH, .SessionClosed) }
+        if setter != NO_CLIENT { d.refuse(setter, CONFIG_PATH, .SessionClosed) }
+    }
+    loop {
+        let busy = d.chats.with { c => c.has_active_session_or_turn(project) || c.holds_files_of(project) }
+        if !busy { break }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+    d.report(.ChatAttention { project: project.clone() })
+    d.report(.ProjectChatsClosed { project: project.clone() })
 }
 
 /// Closes every chat, for good. They are closed at the same time, because each may take seconds.

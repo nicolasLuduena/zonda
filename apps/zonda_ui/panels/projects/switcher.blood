@@ -190,6 +190,7 @@ pub fn bubble_ink_color(bg: ui.Color, t: kit.Theme) -> ui.Color {
 }
 
 /// Renders the round Project bubble (`32px` in the top bar, `22px` in lists).
+/// Temporary scratch projects render as a dashed circular bubble with high-contrast initials.
 /// Deliberate circular exception documented in `docs/design/ui-style.md`.
 pub fn project_bubble<M>(
     mut v: ui.View<M>,
@@ -199,11 +200,40 @@ pub fn project_bubble<M>(
     primary_hex: Option<str>,
     size: f32,
     t: kit.Theme,
+    temporary: bool = false,
 ) {
-    let bg = bubble_bg_color(primary_hex, path, t)
-    let ink = bubble_ink_color(bg, t)
     let initials = project_initials(title)
     let font = if size >= BUBBLE_BAR_SIZE { kit.font_small_medium() } else { kit.sans(kit.TYPE_TINY_PT, ui.FACE_SEMIBOLD) }
+    if temporary {
+        let fill_bg = t.bg_surface_raised
+        let ring_ink = t.text_secondary
+        let ink = bubble_ink_color(fill_bg, t)
+        let box_st = v.style(ui.Style { bg: .Some(fill_bg), corners: .Circle, clip_children: true })
+        v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: box_st }) { mut v =>
+            v.decorative()
+            probe.name(mut v, key)
+            probe.note(mut v, .Description, "temporary-dashed")
+            let dashes: u64 = if size >= BUBBLE_BAR_SIZE { 10u64 } else { 8u64 }
+            let stroke_w: f32 = if size >= BUBBLE_BAR_SIZE { 1.5 } else { 1.25 }
+            let mid = ui.canvas.Pt.new(size / 2.0, size / 2.0)
+            let ring_r = std.num.max(size / 2.0 - stroke_w * 0.75, 2.0)
+            let step = 6.283185307f32 / dashes.to_f32()
+            let sweep = step * 0.56f32
+            v.canvas_static("dashed-ring", ui.Size { w: size, h: size }) { mut c =>
+                for d in 0u64..dashes {
+                    let a0 = d.to_f32() * step
+                    c.arc(mid, ring_r, a0, a0 + sweep, ui.canvas.StrokeStyle { width: stroke_w, ink: ring_ink })
+                }
+            }
+            v.row("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let txt_st = v.style(ui.Style { font, color: .Some(ink) })
+                v.text("initials", initials, txt_st)
+            }
+        }
+        return
+    }
+    let bg = bubble_bg_color(primary_hex, path, t)
+    let ink = bubble_ink_color(bg, t)
     let box_st = v.style(ui.Style { bg: .Some(bg), corners: .Circle, clip_children: true })
     v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: box_st }) { mut v =>
         v.decorative()
@@ -236,7 +266,8 @@ pub fn switcher_recent_entries(desk: zonda_ui.Desk) -> Vec<zonda_ui.Recent> {
     out
 }
 
-/// Total selectable rows in the switcher menu: active recent projects + optional Archived toggle/rows + All projects… + New project….
+/// Total selectable rows in the switcher menu: active recent projects + optional Archived toggle/rows
+/// + All projects… + New project… + Start without a project.
 pub fn switcher_total_rows(s: State, desk: zonda_ui.Desk) -> u64 {
     let archived = switcher_archived_entries(desk)
     let archived_rows = if archived.is_empty() {
@@ -246,7 +277,7 @@ pub fn switcher_total_rows(s: State, desk: zonda_ui.Desk) -> u64 {
     } else {
         1u64
     }
-    switcher_recent_entries(desk).len() + archived_rows + 2u64
+    switcher_recent_entries(desk).len() + archived_rows + 3u64
 }
 
 pub fn State.is_switcher_open(s: State) -> bool { s.switcher.menu is .Some(_) }
@@ -437,6 +468,10 @@ pub fn pick_switcher(mut s: State, at: Option<u64>, desk: zonda_ui.Desk, mut out
     if i == cursor + 1u64 && desk.is_connected() {
         let name = desk.launch.new_project_name.clone() ?? ""
         out.ask(.NewProject { name, untitled: desk.say("switcher-default-project-name") })
+        return
+    }
+    if i == cursor + 2u64 && desk.is_connected() {
+        out.ask(.NewScratchProject { title: desk.say("scratch-default-title") })
     }
 }
 
@@ -450,7 +485,7 @@ priv fn switcher_est_height(recents_count: u64, archived_count: u64, show_archiv
     } else {
         1u64
     }
-    let rows = recents_count + archived_rows + 2u64
+    let rows = recents_count + archived_rows + 3u64
     let pad = 2.0 * kit.SPACE_SM
     let sep = if recents_count > 0u64 || archived_count > 0u64 { 2.0 * kit.SPACE_XS + kit.HAIRLINE_W } else { 0.0 }
     pad + rows.to_f32() * SWITCHER_ROW_H + (if rows > 1u64 { (rows - 1u64).to_f32() * kit.SPACE_HAIR } else { 0.0 }) + sep
@@ -522,8 +557,10 @@ pub fn view_switcher_menu(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                 }
                 let all_idx = cursor
                 let new_idx = cursor + 1u64
+                let scratch_idx = cursor + 2u64
                 switcher_action_row(mut v, "btn-all-projects", desk.say("switcher-all-projects"), open.on == .Some(all_idx), false, inner_w, t, Msg.OpenAllProjects)
                 switcher_action_row(mut v, "btn-new-project", desk.say("switcher-new-project-menu"), open.on == .Some(new_idx), !desk.is_connected(), inner_w, t, Msg.CreateNewProject)
+                switcher_action_row(mut v, "btn-start-without-project", desk.say("scratch-start-without-project"), open.on == .Some(scratch_idx), !desk.is_connected(), inner_w, t, Msg.StartScratchProject)
             }
         }
     }
@@ -574,7 +611,21 @@ priv fn switcher_action_row(
     }
 }
 
-/// Renders the top-bar project switcher trigger: 32px circular bubble, project name, and chevron.
+/// Extra top-bar width occupied by the active project's badges and Keep project… button.
+pub fn top_bar_project_extra_w<M>(mut v: ui.View<M>, desk: zonda_ui.Desk) -> f32 {
+    let extra: f32 = 0.0
+    if desk.is_active_project_archived() {
+        extra += kit.badge_width(mut v, desk.say("switcher-project-archived-badge")) + kit.SPACE_XS
+    }
+    if desk.is_active_project_temporary() {
+        extra += kit.badge_width(mut v, desk.say("scratch-temporary-badge")) + kit.SPACE_XS
+        extra += kit.SPACE_XS + kit.button_width(mut v, desk.say("scratch-keep-button"), kit.ButtonSpec { kind: .Secondary, size: .Md })
+    }
+    extra
+}
+
+/// Renders the top-bar project switcher trigger (32px circular/dashed bubble, project name,
+/// Archived/Temporary badges, chevron) plus the `Keep project…` button for temporary scratch projects.
 pub fn view_switcher_trigger<M: std.Clone>(
     mut v: ui.View<M>,
     desk: zonda_ui.Desk,
@@ -587,6 +638,7 @@ pub fn view_switcher_trigger<M: std.Clone>(
 ) {
     let t = desk.theme
     let path = desk.project_dir() ?? ""
+    let is_temp = desk.is_active_project_temporary()
     let primary_hex: Option<str> = if path != "" { desk.project_primary_hex(path) } else { .None }
     let anchor = desk.places.switcher_trigger ?? fallback_anchor
     let look = kit.button_style(t, .Quiet)
@@ -599,13 +651,28 @@ pub fn view_switcher_trigger<M: std.Clone>(
         probe.note(mut v, .Label, title)
         probe.note(mut v, .Help, desk.say("switcher-open-tooltip"))
         v.describe(if s.is_switcher_open() { ui.EXPANDED } else { 0u8 }, "")
-        project_bubble(mut v, "project-bubble", title, path, primary_hex, BUBBLE_BAR_SIZE, t)
+        project_bubble(mut v, "project-bubble", title, path, primary_hex, BUBBLE_BAR_SIZE, t, is_temp)
         v.row("name-and-arrow", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
             zonda_ui.line(mut v, "title", title, name_font, t.text_primary, name_w)
             if desk.is_active_project_archived() {
                 kit.badge(mut v, "project-archived-badge", desk.say("switcher-project-archived-badge"), .Neutral, t)
             }
+            if is_temp {
+                kit.badge(mut v, "project-temporary-badge", desk.say("scratch-temporary-badge"), .Neutral, t)
+            }
             kit.icon(mut v, "chevron", .Open, kit.ICON_ARROW, t.text_muted)
         }
+    }
+    if is_temp {
+        v.spacer("sp-keep", .Fixed { pt: kit.SPACE_XS }, .Fixed { pt: 0.0 })
+        let keep_label = desk.say("scratch-keep-button")
+        let keep_spec = kit.ButtonSpec {
+            kind: .Secondary
+            size: .Md
+            disabled: !desk.is_connected()
+            aria_label: keep_label.clone()
+            tooltip: desk.say("scratch-keep-button-tooltip")
+        }
+        kit.button(mut v, "btn-keep-project", keep_label, keep_spec, t, wrap(.OpenKeepScratch))
     }
 }

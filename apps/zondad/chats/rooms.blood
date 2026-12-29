@@ -40,6 +40,8 @@ enum Order {
     Permission { who: u64, request: ChatPermissionAnswerRequest },
     /// End the turn, save it, and stop the agent.
     Stop,
+    /// Immediately kill the agent and exit without writing to disk (forced scratch discard).
+    ForceDiscard,
 }
 
 /// What an agent's tool calls changed during the running turn.
@@ -68,6 +70,8 @@ struct Room {
     /// The keeper takes no more orders and is on its way out.
     leaving: bool = false,
     closing: bool = false,
+    /// Project is being force-discarded: kill agent immediately and write nothing to disk.
+    discarding: bool = false,
     /// Nobody finds this room any more. It exists until its keeper has gone.
     detached: bool = false,
     orders: Vec<Order> = [],
@@ -677,6 +681,72 @@ fn Chats.has_active_mcp_token(c: Chats, project: str) -> bool {
 
 // ---- Deleting projects ----
 
+/// Whether an agent currently runs a turn (or is preparing one) in `project`.
+fn Chats.has_active_turn_for(c: Chats, project: str) -> bool {
+    for r in c.rooms {
+        if r.project == project && !r.detached && (r.live is .Some(_) || (r.entered && r.asker != NO_CLIENT)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether room `id` belongs to a project currently being force-discarded.
+fn Chats.is_discarding(c: Chats, id: u64) -> bool {
+    let .Some(i) = c.at(id) else { return false }
+    c.rooms[i].discarding || c.deleting.contains(c.rooms[i].project)
+}
+
+/// Blocks new chat activity in `project`, revokes all MCP tokens, and tells idle rooms to stop
+/// so a Keep folder move can proceed cleanly.
+fn Chats.begin_move_idle(mut c: Chats, project: str) -> bool {
+    if !c.deleting.contains(project) { c.deleting.push(project.clone()) }
+    for i in 0..c.rooms.len() {
+        if c.rooms[i].project != project || c.rooms[i].detached { continue }
+        let id = c.rooms[i].id
+        c.revoke(id)
+        if !c.rooms[i].closing {
+            c.rooms[i].closing = true
+            if c.rooms[i].keeper { c.rooms[i].orders.push(.Stop); c.ring(id) }
+        }
+    }
+    true
+}
+
+/// Immediately blocks all chat activity for `project`, revokes all MCP tokens, marks every room
+/// as `discarding` (no disk writes), cancels/detaches starting turns, and orders every keeper
+/// to kill its agent process immediately. Returns `(asker, setter, had_live_turn)` tuples for
+/// detached starting rooms so callers can answer waiting clients.
+fn Chats.begin_force_discard_project(mut c: Chats, project: str) -> Vec<(u64, u64, bool)> {
+    if !c.deleting.contains(project) { c.deleting.push(project.clone()) }
+    let stopped_starts: Vec<(u64, u64, bool)> = []
+    for i in 0..c.rooms.len() {
+        if c.rooms[i].project != project { continue }
+        let id = c.rooms[i].id
+        c.rooms[i].discarding = true
+        c.rooms[i].closing = true
+        c.rooms[i].pending_permissions.clear()
+        c.rooms[i].unsaved = .None
+        c.revoke(id)
+        if !c.rooms[i].detached && (c.rooms[i].asker != NO_CLIENT || c.rooms[i].setter != NO_CLIENT) {
+            let asker = c.rooms[i].asker
+            let setter = c.rooms[i].setter
+            c.rooms[i].asker = NO_CLIENT
+            c.rooms[i].setter = NO_CLIENT
+            let had_live = std.mem.replace(mut c.rooms[i].live, .None) is .Some(_)
+            c.rooms[i].detached = true
+            c.ring(id)
+            stopped_starts.push((asker, setter, had_live))
+        }
+        if c.rooms[i].keeper {
+            c.rooms[i].orders.clear()
+            c.rooms[i].orders.push(.ForceDiscard)
+            c.ring(id)
+        }
+    }
+    stopped_starts
+}
+
 /// Whether an agent runs in one of the project's chats, also one that waits for the next prompt,
 /// or somebody prepares a turn.
 fn Chats.has_active_session_or_turn(c: Chats, project: str) -> bool {
@@ -715,9 +785,7 @@ fn Chats.begin_clear(mut c: Chats, project: str) -> bool {
 fn Chats.end_clear(mut c: Chats, project: str) { c.clearing.retain(|one| one != project) }
 
 /// Ends what [[begin_delete]] began. When the project is gone, so are its chats.
-fn end_delete(chats: std.sync.Mutex<Chats>, project: str, gone: bool) {
-    chats.with { mut c => c.deleted(project, gone) }
-}
+fn end_delete(chats: std.sync.Mutex<Chats>, project: str, gone: bool) { chats.with { mut c => c.deleted(project, gone) } }
 
 fn Chats.deleted(mut c: Chats, project: str, gone: bool) {
     for i in 0..c.deleting.len() { if c.deleting[i] == project { let _ = c.deleting.remove(i) ?? return; break } }

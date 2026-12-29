@@ -1,0 +1,362 @@
+/// Safe cross-filesystem project moves, unique folder name allocation, and post-move path rewrites
+/// for keeping (promoting) temporary scratch projects and trashing across mounts.
+namespace zondad
+
+priv const MAX_MOVE_DEPTH: u64 = 32
+priv const MAX_MOVE_ENTRIES: u64 = 50_000
+priv const COPY_CHUNK_BYTES: u64 = 65_536
+priv const MAX_PROJECT_FOLDER_NAME_CHARS: u64 = 80
+
+priv fn is_exdev(kind: std.sys.IoKind) -> bool {
+    kind is .Other { code } && code == std.os.EXDEV
+}
+
+priv fn is_windows_reserved_name(stem: str) -> bool {
+    let raw = std.bytes.of_str(stem)
+    if raw.len() < 3u64 || raw.len() > 4u64 { return false }
+    let up: Vec<u8> = [if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b } for b in raw]
+    let upper = match (try std.text.from_utf8(up)) { .Ok(s) => s, .Err(_) => "" }
+    match upper {
+        "CON" | "PRN" | "AUX" | "NUL"
+        | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+        | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9" => true
+        _ => false
+    }
+}
+
+/// Derives a safe, single-component, cross-platform folder name from a user-entered project title.
+/// Never returns empty, `.`, `..`, traversal characters, or Windows reserved device names.
+pub fn safe_folder_name_from_title(title: str) -> str {
+    let flat = zonda.chats.title_line(title, MAX_PROJECT_FOLDER_NAME_CHARS)
+    let raw = std.bytes.of_str(flat)
+    let cleaned: Vec<u8> = []
+    for b in raw {
+        if b < 0x20u8 || b == 0x7fu8
+            || b == '/' || b == '\\' || b == ':' || b == '*'
+            || b == '?' || b == '"' || b == '<' || b == '>' || b == '|'
+        {
+            cleaned.push(' ')
+        } else {
+            cleaned.push(b)
+        }
+    }
+    let text = match (try std.text.from_utf8(cleaned)) { .Ok(s) => s, .Err(_) => "" }
+    let parts = [p.clone() for p in text.split(" ") if p != ""]
+    let joined = std.text.join(parts, " ")
+    let jb = std.bytes.of_str(joined)
+    let end = jb.len()
+    while end > 0u64 && (jb[end - 1u64] == '.' || jb[end - 1u64] == ' ') { end -= 1u64 }
+    let trimmed = if end < jb.len() { "${joined[..end]}" } else { joined }
+    let stem = match (try trimmed.find(".")) {
+        .Ok(dot) => "${trimmed[..dot]}"
+        .Err(_) => trimmed.clone()
+    }
+    if !trimmed.is_empty() && trimmed != "." && trimmed != ".."
+        && !is_windows_reserved_name(stem)
+        && (try zonda.doc.validate_project_name(trimmed)).is_ok()
+    {
+        return trimmed
+    }
+    "Project"
+}
+
+/// Ensures `projects_root` exists as a real non-symlink directory and allocates a unique child
+/// folder `<root>/<base>`, appending ` 2`, ` 3`, ... if a folder or registered project already
+/// occupies that name.
+pub fn allocate_kept_project_destination(
+    projects_root: str,
+    desired_title: str,
+    reg: ProjectRegistry,
+) -> str needs { std.sys.Fs } fails { EditError } {
+    try { zonda.doc.validate_no_traversal_str(projects_root)? } catch { e => fail EditError.Doc(e) }
+    let clean_root = tidy(projects_root)
+    match (try std.sys.Fs.lstat(clean_root)) {
+        .Ok(st) => {
+            if st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: clean_root }) }
+            if !(st.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: clean_root }) }
+        },
+        .Err(err) if err.kind is .NotFound => {
+            try { std.sys.Fs.make_dir_all(clean_root)? } catch { e => fail io_edit_error(clean_root, e.kind) }
+        },
+        .Err(err) => fail io_edit_error(clean_root, err.kind),
+    }
+    let real_root = try { zonda.doc.canonicalize_existing(clean_root)? } catch { e => fail EditError.Doc(e) }
+    let base = safe_folder_name_from_title(desired_title)
+    let first = std.path.join_in(std.path.host_flavor(), real_root, base)
+    let first_free = match (try std.sys.Fs.lstat(first)) {
+        .Ok(_) => false,
+        .Err(err) if err.kind is .NotFound => !reg.projects.any(|e| e.path == first),
+        .Err(err) => fail io_edit_error(first, err.kind),
+    }
+    if first_free {
+        if !path_within_root(first, real_root) || first == real_root {
+            fail EditError.Doc(.PathTraversal { path: first })
+        }
+        return first
+    }
+    for n in 2u64..10_001u64 {
+        let candidate = std.path.join_in(std.path.host_flavor(), real_root, "${base} ${n}")
+        let taken_on_disk = match (try std.sys.Fs.lstat(candidate)) {
+            .Ok(_) => true,
+            .Err(err) if err.kind is .NotFound => false,
+            .Err(err) => fail io_edit_error(candidate, err.kind),
+        }
+        if taken_on_disk { continue }
+        let taken_in_reg = reg.projects.any(|e| e.path == candidate)
+        if taken_in_reg { continue }
+        if !path_within_root(candidate, real_root) || candidate == real_root {
+            fail EditError.Doc(.PathTraversal { path: candidate })
+        }
+        return candidate
+    }
+    fail invalid_lifecycle("unable to allocate unique project folder under `${real_root}`")
+}
+
+/// Safely moves directory `src` to non-existent `dst`:
+/// 1. Tries atomic same-filesystem `rename`.
+/// 2. On `EXDEV` (cross-device link), recursively copies every directory and regular file
+///    (rejecting symlinks and special files), verifies SHA-256 and byte length of every copied
+///    file and total file count, and ONLY removes `src` after full verification succeeds.
+/// 3. On any failure before verification completes, cleans up partial `dst` and leaves `src`
+///    completely intact.
+pub fn safe_move_dir(src: str, dst: str) needs { std.sys.Fs } fails { EditError } {
+    safe_move_dir_with_mode(src, dst, false)?
+}
+
+/// Like [[safe_move_dir]]; when `force_copy` is `true`, exercises the cross-filesystem
+/// copy -> SHA-256 verify -> remove path directly (used by unit tests on single-FS hosts).
+pub fn safe_move_dir_with_mode(src: str, dst: str, force_copy: bool) needs { std.sys.Fs } fails { EditError } {
+    try {
+        zonda.doc.validate_no_traversal_str(src)?
+        zonda.doc.validate_no_traversal_str(dst)?
+    } catch { e => fail EditError.Doc(e) }
+    let clean_src = tidy(src)
+    let clean_dst = tidy(dst)
+    if clean_src == clean_dst {
+        fail invalid_lifecycle("source and destination project folders are identical")
+    }
+    if path_within_root(clean_dst, clean_src) || path_within_root(clean_src, clean_dst) {
+        fail invalid_lifecycle("destination folder overlaps source folder")
+    }
+    let src_stat = try { std.sys.Fs.lstat(clean_src)? } catch { err => fail io_edit_error(clean_src, err.kind) }
+    if src_stat.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: clean_src }) }
+    if !(src_stat.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: clean_src }) }
+    match (try std.sys.Fs.lstat(clean_dst)) {
+        .Ok(_) => fail EditError.Refused { status: 409, message: "destination folder already exists: ${clean_dst}" },
+        .Err(err) if err.kind is .NotFound => (),
+        .Err(err) => fail io_edit_error(clean_dst, err.kind),
+    }
+
+    if !force_copy {
+        match (try std.sys.Fs.rename(clean_src, clean_dst)) {
+            .Ok(_) => return,
+            .Err(err) if is_exdev(err.kind) => (),
+            .Err(err) => fail io_edit_error(clean_dst, err.kind),
+        }
+    }
+
+    // Cross-filesystem path (or forced copy-verify test): copy, verify every file, then remove src.
+    let copied = try copy_dir_verified(clean_src, clean_dst)
+    if copied is .Err(e) {
+        if (try std.sys.Fs.remove_tree(clean_dst)) is .Err(_) { () }
+        fail e
+    }
+    try { std.sys.Fs.remove_tree(clean_src)? } catch {
+        err => fail io_edit_error(clean_src, err.kind),
+    }
+}
+
+@derive(Copy)
+priv struct CopyStats {
+    files: u64 = 0,
+    total_bytes: u64 = 0,
+    entries: u64 = 0,
+}
+
+priv fn copy_dir_verified(src: str, dst: str) needs { std.sys.Fs } fails { EditError } {
+    let stats = CopyStats {}
+    copy_dir_recursive(src, dst, 0u64, mut stats)?
+    let verify_files: u64 = 0u64
+    let verify_bytes: u64 = 0u64
+    count_dir_files(dst, 0u64, mut verify_files, mut verify_bytes)?
+    if verify_files != stats.files || verify_bytes != stats.total_bytes {
+        fail EditError.Refused {
+            status: 500,
+            message: "project move verification failed: copied file count or size mismatch",
+        }
+    }
+}
+
+priv fn copy_dir_recursive(src: str, dst: str, depth: u64, mut stats: CopyStats) needs { std.sys.Fs } fails { EditError } {
+    if depth > MAX_MOVE_DEPTH {
+        fail invalid_lifecycle("project directory nesting exceeds maximum copy depth")
+    }
+    try { std.sys.Fs.create_dir(dst)? } catch { err => fail io_edit_error(dst, err.kind) }
+    let entries = try { std.sys.Fs.list(src)? } catch { err => fail io_edit_error(src, err.kind) }
+    let flavor = std.path.host_flavor()
+    for entry in entries {
+        stats.entries += 1u64
+        if stats.entries > MAX_MOVE_ENTRIES {
+            fail invalid_lifecycle("project directory exceeds maximum copy entry count")
+        }
+        let child_src = std.path.join_in(flavor, src, entry.name)
+        let child_dst = std.path.join_in(flavor, dst, entry.name)
+        let st = try { std.sys.Fs.lstat(child_src)? } catch { err => fail io_edit_error(child_src, err.kind) }
+        match st.kind {
+            .Dir => copy_dir_recursive(child_src, child_dst, depth + 1u64, mut stats)?,
+            .File => {
+                let bytes = copy_file_verified(child_src, child_dst, st.len)?
+                stats.files += 1u64
+                stats.total_bytes += bytes
+            },
+            .Symlink => fail EditError.Doc(.PathTraversal { path: child_src }),
+            _ => fail EditError.Refused { status: 400, message: "unsupported non-regular file inside project: ${child_src}" },
+        }
+    }
+}
+
+priv fn copy_file_verified(src: str, dst: str, expected_len: u64) -> u64 needs { std.sys.Fs } fails { EditError } {
+    let raw = read_regular_file_all(src)?
+    if raw.len() != expected_len {
+        fail EditError.Refused { status: 500, message: "source file changed while copying: ${src}" }
+    }
+    let src_hash = std.crypto.sha256(raw.view_of())
+    try { std.sys.Fs.write(dst, raw)? } catch { err => fail io_edit_error(dst, err.kind) }
+    let written = read_regular_file_all(dst)?
+    if written.len() != raw.len() || !std.crypto.ct_eq(src_hash, std.crypto.sha256(written.view_of())) {
+        fail EditError.Refused { status: 500, message: "checksum mismatch verifying copied file: ${dst}" }
+    }
+    raw.len()
+}
+
+priv fn read_regular_file_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EditError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        err => {
+            if err.kind is .Other { code } && code == std.os.ELOOP {
+                fail EditError.Doc(.PathTraversal { path: path.clone() })
+            }
+            fail io_edit_error(path, err.kind)
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail io_edit_error(path, err.kind) }
+    if !(st.kind is .File) {
+        fail EditError.Refused { status: 400, message: "expected a regular file at ${path}" }
+    }
+    let cap = if st.len < COPY_CHUNK_BYTES { st.len } else { COPY_CHUNK_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        let got = try { std.sys.Fs.read_some_max(fd, mut buf, COPY_CHUNK_BYTES)? } catch {
+            err => fail io_edit_error(path, err.kind),
+        }
+        if got == 0u64 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn count_dir_files(dir: str, depth: u64, mut files: u64, mut total_bytes: u64) needs { std.sys.Fs } fails { EditError } {
+    if depth > MAX_MOVE_DEPTH {
+        fail invalid_lifecycle("copied directory nesting exceeds maximum depth")
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { err => fail io_edit_error(dir, err.kind) }
+    let flavor = std.path.host_flavor()
+    for entry in entries {
+        let child = std.path.join_in(flavor, dir, entry.name)
+        let st = try { std.sys.Fs.lstat(child)? } catch { err => fail io_edit_error(child, err.kind) }
+        match st.kind {
+            .Dir => count_dir_files(child, depth + 1u64, mut files, mut total_bytes)?,
+            .File => {
+                files += 1u64
+                total_bytes += st.len
+            },
+            .Symlink => fail EditError.Doc(.PathTraversal { path: child }),
+            _ => fail EditError.Refused { status: 500, message: "unexpected special file in copied directory: ${child}" },
+        }
+    }
+}
+
+priv fn rewrite_path_prefix(path: str, old_root: str, new_root: str) -> Option<str> {
+    if path == old_root { return .Some(new_root.clone()) }
+    let flavor = std.path.host_flavor()
+    let norm_old = std.path.trim_dir_in(flavor, old_root)
+    let norm_new = std.path.trim_dir_in(flavor, new_root)
+    let slash_prefix = "${norm_old}/"
+    if path.starts_with(slash_prefix) {
+        return .Some("${norm_new}/${path[slash_prefix.len()..]}")
+    }
+    if flavor is .Windows {
+        let back_prefix = "${norm_old}\\"
+        if path.starts_with(back_prefix) {
+            return .Some("${norm_new}\\${path[back_prefix.len()..]}")
+        }
+    }
+    .None
+}
+
+/// Rewrites `project_dir` in persisted `.zonda/chats/*.json` files, invalidates stale `.index.json`
+/// so fingerprints rebuild cleanly, and updates any `PathReference` inside `zonda.json` that
+/// pointed into `old_dir`. Leaves `agent_session.cwd` at `old_dir` (and ensures `needs_recap`
+/// when turns exist) so the next agent prompt gets the #187 recap if the agent keys sessions by cwd.
+pub fn rewrite_moved_project_paths(dest_dir: str, old_dir: str) needs { std.sys.Fs } fails { EditError } {
+    let real_dest = try { zonda.doc.canonicalize_existing(dest_dir)? } catch { e => fail EditError.Doc(e) }
+
+    // 1. Rewrite `project_dir` and any `display_path` prefix in `.zonda/chats/*.json`.
+    let chat_store = try { zonda.chats.ChatStore.new(real_dest)? } catch { e => fail EditError.Chat(e) }
+    let chats_dir = chat_store.chats_dir()
+    if registry_path_is_dir(chats_dir) {
+        let entries = try { std.sys.Fs.list(chats_dir)? } catch { err => fail io_edit_error(chats_dir, err.kind) }
+        for entry in entries {
+            if entry.name.starts_with(".") || !entry.name.ends_with(".json") { continue }
+            let stem = "${entry.name[0..entry.name.len() - 5]}"
+            if (try zonda.chats.validate_thread_id(stem)).is_err() { continue }
+            let loaded = try chat_store.load_thread(stem)
+            let .Ok(thread) = move loaded else { continue }
+            let changed = false
+            if thread.project_dir != real_dest {
+                thread.project_dir = real_dest.clone()
+                changed = true
+            }
+            if thread.agent_session is .Some(sess) {
+                let next_sess = sess.clone()
+                if next_sess.cwd != real_dest && !thread.turns.is_empty() && !next_sess.needs_recap {
+                    next_sess.needs_recap = true
+                    thread.agent_session = .Some(next_sess)
+                    changed = true
+                }
+            }
+            for i in 0u64..thread.turns.len() {
+                for j in 0u64..thread.turns[i].attachments.len() {
+                    if thread.turns[i].attachments[j].display_path is .Some(dp) {
+                        if rewrite_path_prefix(dp, old_dir, real_dest) is .Some(rewritten) {
+                            thread.turns[i].attachments[j].display_path = .Some(rewritten)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if changed {
+                let _ = try { chat_store.save_thread_file(thread)? } catch { e => fail EditError.Chat(e) }
+            }
+        }
+        // Remove stale `.index.json` so next scan rebuilds fresh file fingerprints at the new location.
+        if (try std.sys.Fs.remove(chat_store.index_path())) is .Err(_) { () }
+    }
+
+    // 2. Rewrite any `PathReference` inside `zonda.json` whose absolute path was under `old_dir`.
+    let project = try { zonda.doc.load_project_dir(real_dest)? } catch { e => fail EditError.Doc(e) }
+    let media_changed = false
+    for id in zonda.doc.sorted_keys(project.media) {
+        let .Some(item) = project.media.lookup(id) else { continue }
+        if item.storage is .PathReference {
+            if rewrite_path_prefix(item.asset_path, old_dir, real_dest) is .Some(rewritten) {
+                let updated = item.clone()
+                updated.asset_path = rewritten
+                project.media.insert(id.clone(), move updated)
+                media_changed = true
+            }
+        }
+    }
+    if media_changed {
+        let _ = try { zonda.doc.save_project_dir(real_dest, project)? } catch { e => fail EditError.Doc(e) }
+    }
+}
