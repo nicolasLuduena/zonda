@@ -108,15 +108,14 @@ static int start_loopback_server(LoopbackServer *srv, pthread_t *th) {
     return 0;
 }
 
-static int run_http_get(uint16_t port, const char *path, uint64_t max_bytes, int32_t expected_rc) {
+static int run_http_get_host(const char *host, const char *pinned_ip, uint16_t port, const char *path, uint64_t max_bytes, int32_t expected_rc) {
     uint64_t req_h = 0;
     uint8_t err[512] = { 0 };
-    const char *host = "127.0.0.1";
-    const char *hdrs = "X-Client\x1f""zonda-test\x1e";
+    const char *hdrs = "X-Client: zonda-test";
     int32_t rc = zonda_https_req_start(
         0u,
         (const uint8_t *)host, strlen(host), port,
-        (const uint8_t *)host, strlen(host),
+        (const uint8_t *)pinned_ip, strlen(pinned_ip),
         (const uint8_t *)path, strlen(path),
         HTTPS_METHOD_GET,
         (const uint8_t *)hdrs, strlen(hdrs),
@@ -126,7 +125,16 @@ static int run_http_get(uint16_t port, const char *path, uint64_t max_bytes, int
         &req_h, err, sizeof(err)
     );
     if (rc != HTTPS_OK || req_h == 0) {
-        fprintf(stderr, "req_start failed rc=%d err=%s\n", rc, (char *)err);
+        fprintf(stderr, "req_start failed host=%s rc=%d err=%s\n", host, rc, (char *)err);
+        return 1;
+    }
+
+    // Verify permanent CURLOPT_RESOLVE entry (no '+' prefix that expires after 60s).
+    HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)req_h;
+    if (!ctx->resolve_list || !ctx->resolve_list->data || ctx->resolve_list->data[0] == '+') {
+        fprintf(stderr, "resolve_list missing or non-permanent: %s\n",
+            (ctx->resolve_list && ctx->resolve_list->data) ? ctx->resolve_list->data : "(null)");
+        zonda_https_req_destroy(req_h);
         return 1;
     }
 
@@ -136,11 +144,17 @@ static int run_http_get(uint16_t port, const char *path, uint64_t max_bytes, int
         poll_rc = zonda_https_req_poll(req_h, 25u, &done, err, sizeof(err));
     }
     if (!done || poll_rc != expected_rc) {
-        fprintf(stderr, "req_poll mismatch path=%s done=%u rc=%d expected=%d err=%s\n", path, done, poll_rc, expected_rc, (char *)err);
+        fprintf(stderr, "req_poll mismatch host=%s path=%s done=%u rc=%d expected=%d err=%s\n", host, path, done, poll_rc, expected_rc, (char *)err);
         zonda_https_req_destroy(req_h);
         return 1;
     }
     if (expected_rc == HTTPS_OK) {
+        if (!ctx->socket_opened_pinned || ctx->dns_attempted) {
+            fprintf(stderr, "unexpected pinning flags host=%s opened=%d dns=%d\n",
+                host, ctx->socket_opened_pinned, ctx->dns_attempted);
+            zonda_https_req_destroy(req_h);
+            return 1;
+        }
         if (zonda_https_req_status(req_h) != 200u) {
             zonda_https_req_destroy(req_h);
             return 1;
@@ -165,6 +179,159 @@ static int run_http_get(uint16_t port, const char *path, uint64_t max_bytes, int
         }
     }
     zonda_https_req_destroy(req_h);
+    return 0;
+}
+
+static int run_http_get(uint16_t port, const char *path, uint64_t max_bytes, int32_t expected_rc) {
+    return run_http_get_host("127.0.0.1", "127.0.0.1", port, path, max_bytes, expected_rc);
+}
+
+static int test_classify_curl_result(void) {
+    uint8_t err[256] = { 0 };
+
+    // (a) ssrf_socket_mismatch is ALWAYS blocked, even with CURLE_OK / socket_opened_pinned / body_overflow.
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.ssrf_socket_mismatch = true;
+        ctx.socket_opened_pinned = true;
+        ctx.body_overflow = true;
+        CHECK(classify_curl_result(&ctx, CURLE_OK, err, sizeof(err)) == HTTPS_ERR_SSRF_BLOCKED);
+        CHECK(strstr((const char *)err, "SSRF-validated IP") != NULL);
+    }
+
+    // (b) code != CURLE_OK + dns_attempted -> HTTPS_ERR_SSRF_BLOCKED.
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.dns_attempted = true;
+        CHECK(classify_curl_result(&ctx, CURLE_COULDNT_RESOLVE_HOST, err, sizeof(err)) == HTTPS_ERR_SSRF_BLOCKED);
+        CHECK(strstr((const char *)err, "unexpected secondary DNS lookup blocked by SSRF pinning") != NULL);
+        CHECK(classify_curl_result(&ctx, CURLE_ABORTED_BY_CALLBACK, err, sizeof(err)) == HTTPS_ERR_SSRF_BLOCKED);
+    }
+
+    // (c) code == CURLE_OK + socket_opened_pinned == false -> fail closed with HTTPS_ERR_SSRF_BLOCKED.
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.socket_opened_pinned = false;
+        CHECK(classify_curl_result(&ctx, CURLE_OK, err, sizeof(err)) == HTTPS_ERR_SSRF_BLOCKED);
+        CHECK(strstr((const char *)err, "SSRF-verified socket") != NULL);
+    }
+
+    // (d) code == CURLE_OK + socket_opened_pinned == true + dns_attempted == true -> HTTPS_OK
+    //     (non-fatal auxiliary lookup blocked on wire while pinned socket completed transfer).
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.socket_opened_pinned = true;
+        ctx.dns_attempted = true;
+        CHECK(classify_curl_result(&ctx, CURLE_OK, err, sizeof(err)) == HTTPS_OK);
+    }
+
+    // (e) body_overflow + dns_attempted == true -> HTTPS_ERR_PAYLOAD_TOO_LARGE (not misclassified as SSRF).
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.socket_opened_pinned = true;
+        ctx.dns_attempted = true;
+        ctx.body_overflow = true;
+        CHECK(classify_curl_result(&ctx, CURLE_WRITE_ERROR, err, sizeof(err)) == HTTPS_ERR_PAYLOAD_TOO_LARGE);
+    }
+
+    // (f) header_overflow / oom / timed_out take precedence over auxiliary dns_attempted.
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.dns_attempted = true;
+        ctx.header_overflow = true;
+        CHECK(classify_curl_result(&ctx, CURLE_WRITE_ERROR, err, sizeof(err)) == HTTPS_ERR_HEADERS_TOO_LARGE);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.dns_attempted = true;
+        ctx.oom = true;
+        CHECK(classify_curl_result(&ctx, CURLE_WRITE_ERROR, err, sizeof(err)) == HTTPS_ERR_OOM);
+    }
+    {
+        HttpsReqCtx ctx = { 0 };
+        ctx.dns_attempted = true;
+        ctx.timed_out = true;
+        CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
+    }
+
+    return 0;
+}
+
+static int test_unpinned_dns_and_socket_mismatch_blocked(uint16_t port) {
+    // 1. Removing the pinned CURLOPT_RESOLVE entry forces libcurl to invoke zonda_block_dns_resolver,
+    //    which aborts the transfer and classifies as HTTPS_ERR_SSRF_BLOCKED with zero socket opened.
+    uint64_t req_h = 0;
+    uint8_t err[512] = { 0 };
+    const char *host = "pinned.zonda.test";
+    const char *pinned_ip = "127.0.0.1";
+    CHECK(zonda_https_req_start(
+        0u,
+        (const uint8_t *)host, strlen(host), port,
+        (const uint8_t *)pinned_ip, strlen(pinned_ip),
+        (const uint8_t *)"/ok", 3,
+        HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0u,
+        3000u, 1024u, NULL, 0,
+        &req_h, err, sizeof(err)
+    ) == HTTPS_OK);
+
+    HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)req_h;
+    char remove_entry[128];
+    snprintf(remove_entry, sizeof(remove_entry), "-%s:%u", host, (unsigned)port);
+    struct curl_slist *remove_list = curl_slist_append(NULL, remove_entry);
+    CHECK(remove_list != NULL);
+    CHECK(curl_easy_setopt(ctx->easy, CURLOPT_RESOLVE, remove_list) == CURLE_OK);
+
+    uint32_t done = 0;
+    int32_t poll_rc = HTTPS_OK;
+    for (int i = 0; i < 200 && !done; i++) {
+        poll_rc = zonda_https_req_poll(req_h, 25u, &done, err, sizeof(err));
+    }
+    CHECK(done == 1u);
+    CHECK(poll_rc == HTTPS_ERR_SSRF_BLOCKED);
+    CHECK(ctx->dns_attempted == true);
+    CHECK(ctx->socket_opened_pinned == false);
+    CHECK(strstr((const char *)err, "unexpected secondary DNS lookup blocked by SSRF pinning") != NULL);
+
+    zonda_https_req_destroy(req_h);
+    curl_slist_free_all(remove_list);
+
+    // 2. Direct opensocket verification rejects any mismatched sockaddr without setting socket_opened_pinned.
+    HttpsReqCtx mismatch_ctx = { 0 };
+    mismatch_ctx.pinned_af = AF_INET;
+    CHECK(inet_pton(AF_INET, "127.0.0.1", mismatch_ctx.pinned_addr) == 1);
+    mismatch_ctx.pinned_port_net = htons(port);
+
+    struct curl_sockaddr bad_addr = { 0 };
+    bad_addr.family = AF_INET;
+    bad_addr.socktype = SOCK_STREAM;
+    bad_addr.protocol = IPPROTO_TCP;
+    bad_addr.addrlen = sizeof(struct sockaddr_in);
+    struct sockaddr_in *sin = (struct sockaddr_in *)&bad_addr.addr;
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(port);
+    CHECK(inet_pton(AF_INET, "127.0.0.2", &sin->sin_addr) == 1);
+
+    CHECK(zonda_pinned_opensocket(&mismatch_ctx, CURLSOCKTYPE_IPCXN, &bad_addr) == CURL_SOCKET_BAD);
+    CHECK(mismatch_ctx.ssrf_socket_mismatch == true);
+    CHECK(mismatch_ctx.socket_opened_pinned == false);
+
+    // 3. zonda_block_dns_resolver allows at most one local parse when allow_ipv6_literal_parse is set,
+    //    and blocks every subsequent call (or any call when allow_ipv6_literal_parse is false).
+    {
+        HttpsReqCtx v6_ctx = { 0 };
+        v6_ctx.allow_ipv6_literal_parse = true;
+        CHECK(zonda_block_dns_resolver(NULL, NULL, &v6_ctx) == 0);
+        CHECK(v6_ctx.ipv6_literal_parsed == true);
+        CHECK(v6_ctx.dns_attempted == false);
+        CHECK(zonda_block_dns_resolver(NULL, NULL, &v6_ctx) == 1);
+        CHECK(v6_ctx.dns_attempted == true);
+    }
+    {
+        HttpsReqCtx strict_ctx = { 0 };
+        CHECK(zonda_block_dns_resolver(NULL, NULL, &strict_ctx) == 1);
+        CHECK(strict_ctx.dns_attempted == true);
+    }
+
     return 0;
 }
 
@@ -205,21 +372,29 @@ static void *req_worker(void *arg) {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
-    // 1. Adversarial argument validation.
+    // 1. Adversarial argument validation (including CURLOPT_RESOLVE leading '-'/'+' host prefixes).
     uint64_t h = 0;
     uint8_t err[256] = { 0 };
     CHECK(zonda_https_dns_start((const uint8_t *)"bad\nhost", 8, 443, 1000, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
     CHECK(zonda_https_req_start(0, (const uint8_t *)"127.0.0.1", 9, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"no-leading-slash", 16, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"-pinned.zonda.test", 18, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
+    CHECK(zonda_https_req_start(0, (const uint8_t *)"+pinned.zonda.test", 18, 80, (const uint8_t *)"127.0.0.1", 9, (const uint8_t *)"/ok", 3, HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0, 1000, 1024, NULL, 0, &h, err, sizeof(err)) == HTTPS_ERR_INVALID_ARG);
     zonda_https_dns_destroy(0);
     zonda_https_req_destroy(0);
 
-    // 2. Loopback HTTP server checks (valid, oversized response, early destroy of slow request, concurrent threads).
+    // 2. Unit tests for classify_curl_result SSRF / pinning / overflow precedence.
+    CHECK(test_classify_curl_result() == 0);
+
+    // 3. Loopback HTTP server checks (IP literal, domain hostname pinned to 127.0.0.1,
+    //    oversized response, unpinned DNS blocking, early teardown, concurrent threads).
     LoopbackServer srv = { 0 };
     pthread_t srv_th;
     CHECK(start_loopback_server(&srv, &srv_th) == 0);
 
     CHECK(run_http_get(srv.port, "/ok", 1024u, HTTPS_OK) == 0);
+    CHECK(run_http_get_host("pinned.zonda.test", "127.0.0.1", srv.port, "/ok", 1024u, HTTPS_OK) == 0);
     CHECK(run_http_get(srv.port, "/big", 512u, HTTPS_ERR_PAYLOAD_TOO_LARGE) == 0);
+    CHECK(test_unpinned_dns_and_socket_mismatch_blocked(srv.port) == 0);
 
     // Early teardown mid-request (mirrors `stopped` / `scope_cancelled()` cancellation).
     uint64_t slow_h = 0;

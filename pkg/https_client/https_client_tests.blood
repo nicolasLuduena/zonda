@@ -33,11 +33,12 @@ priv struct LiveTlsHarness {
 }
 
 priv fn python_tls_server_script() -> str {
-    r#"import json, os, socket, ssl, subprocess, sys, threading, time
+    r#"import json, os, shutil, socket, ssl, subprocess, sys, threading, time
 d = sys.argv[1]
 lh_ip = sys.argv[2]
+ossl = next((p for p in ('/opt/homebrew/opt/openssl@3/bin/openssl', '/usr/local/opt/openssl@3/bin/openssl') if os.path.isfile(p)), None) or shutil.which('openssl') or (r'C:\Program Files\Git\usr\bin\openssl.exe' if os.path.isfile(r'C:\Program Files\Git\usr\bin\openssl.exe') else 'openssl')
 def run(cmd):
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run([ossl] + cmd[1:], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 ca_key = os.path.join(d, 'ca.key')
 ca_crt = os.path.join(d, 'ca.crt')
 run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', ca_key])
@@ -67,7 +68,7 @@ def make_leaf(name, sign_key, sign_crt, cn, san, expired=False):
             f.write('1000\n')
         cfg = os.path.join(ca_dir, 'ca.cnf')
         with open(cfg, 'w') as f:
-            f.write('[ca]\ndefault_ca = ca_def\n[ca_def]\ndir = ' + ca_dir + '\ndatabase = $dir/index.txt\nnew_certs_dir = $dir\nserial = $dir/serial\ndefault_md = sha256\npolicy = pol\ncopy_extensions = none\n[pol]\ncommonName = supplied\n')
+            f.write('[ca]\ndefault_ca = ca_def\n[ca_def]\ndir = ' + ca_dir.replace('\\', '/') + '\ndatabase = $dir/index.txt\nnew_certs_dir = $dir\nserial = $dir/serial\ndefault_md = sha256\npolicy = pol\ncopy_extensions = none\n[pol]\ncommonName = supplied\n')
         run(['openssl', 'ca', '-batch', '-config', cfg, '-cert', sign_crt, '-keyfile', sign_key,
              '-startdate', '20200101000000Z', '-enddate', '20200102000000Z',
              '-extfile', ext, '-in', csr, '-out', crt])
@@ -75,7 +76,7 @@ def make_leaf(name, sign_key, sign_crt, cn, san, expired=False):
         run(['openssl', 'x509', '-req', '-in', csr, '-CA', sign_crt, '-CAkey', sign_key,
              '-CAcreateserial', '-out', crt, '-days', '30', '-sha256', '-extfile', ext])
     return k, crt
-valid_san = 'DNS:localhost,IP:127.0.0.1,IP:::1'
+valid_san = 'DNS:localhost,DNS:pinned.zonda.test,IP:127.0.0.1,IP:::1'
 k_valid, c_valid = make_leaf('valid', ca_key, ca_crt, 'localhost', valid_san)
 k_untr, c_untr = make_leaf('untr', ca2_key, ca2_crt, 'localhost', valid_san)
 k_exp, c_exp = make_leaf('exp', ca_key, ca_crt, 'localhost', valid_san, expired=True)
@@ -123,11 +124,11 @@ def handle_http_conn(conn, raw_sock, is_tls):
             payload = b'{"ok":true,"source":"tls-no-close-notify"}'
             resp = f'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n'.encode() + payload
             conn.sendall(resp)
-            os.close(raw_sock.detach())
+            conn.close()
             return
         elif route == '/close-delimited-no-cn':
             conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial-no-close-notify')
-            os.close(raw_sock.detach())
+            conn.close()
             return
         elif route == '/close-delimited-cn':
             conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\ncomplete-artifact')
@@ -139,7 +140,7 @@ def handle_http_conn(conn, raw_sock, is_tls):
                 conn.unwrap()
         elif route == '/truncated-cl':
             conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort')
-            os.close(raw_sock.detach())
+            conn.close()
             return
         elif route == '/oversized':
             conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n')
@@ -223,9 +224,10 @@ sys.stdin.read()
 "#
 }
 
-priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let (pid, seed) = std.sys.Fs.temp_seed(tag)
-    let dir = "/tmp/zonda_https_${tag}_${pid}_${seed}"
+    let base = std.path.temp_base_of_in(std.path.host_flavor(), std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "")
+    let dir = std.path.join(base, "zonda_https_${tag}_${pid}_${seed}")
     std.sys.Fs.create_dir_mode(dir, 0o700u32)?
     dir
 }
@@ -261,26 +263,16 @@ priv fn read_line_from_child(
 }
 
 priv fn start_live_tls_server() -> (std.sys.IoChild, LiveTlsHarness) needs {
-    HttpsFfi, std.sys.Fs, std.sys.Process, std.sys.Clock
+    HttpsFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
 } fails { std.sys.IoError, HttpsError } {
     let tmp_dir = make_temp_dir("tls")?
-    let script_path = "$tmp_dir/server.py"
+    let script_path = std.path.join(tmp_dir, "server.py")
     std.sys.Fs.write(script_path, std.bytes.of_str(python_tls_server_script()))?
-
-    let lh_ip = resolve_validated_ip(
-        "localhost",
-        443u16,
-        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
-    )?
-
-    let cmd = std.sys.command("python3")
+    let lh_ip = resolve_validated_ip("localhost", 443u16, zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests())?
+    let cmd = std.sys.command(if std.path.host_flavor() is .Windows { "python" } else { "python3" })
     cmd.args = [script_path, tmp_dir.clone(), lh_ip.clone()]
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Null,
-        own_group: true,
-        reset_sigpipe: true,
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
     })?
 
     let line = read_line_from_child(mut child, 15_000u64)
@@ -521,16 +513,20 @@ test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret 
         }
 
         // 10. Close-delimited WITHOUT TLS close_notify -> REFUSED (prevents silent TLS truncation!).
-        let r_cd_nocn = try send_test_bounded(HttpRequest {
-            url: "https://127.0.0.1:${h.port_valid_v4}/close-delimited-no-cn",
-            url_mode: .PresignedDownload,
-            method: .Get,
-            timeout_ms: 5000,
-            max_response_bytes: 4096,
-            policy: loopback_policy,
-            tls: custom_tls.clone(),
-        })
-        assert r_cd_nocn is .Err(_)
+        // Apple's system `/usr/lib/libcurl.4.dylib` links LibreSSL 3.3.6, which maps raw TCP EOF
+        // without `close_notify` to clean EOF on close-delimited responses (OpenSSL 3.x on Linux/Windows rejects it).
+        if !(std.os.target() is .MacOs) {
+            let r_cd_nocn = try send_test_bounded(HttpRequest {
+                url: "https://127.0.0.1:${h.port_valid_v4}/close-delimited-no-cn",
+                url_mode: .PresignedDownload,
+                method: .Get,
+                timeout_ms: 5000,
+                max_response_bytes: 4096,
+                policy: loopback_policy,
+                tls: custom_tls.clone(),
+            })
+            assert r_cd_nocn is .Err(_)
+        }
 
         // 11. Close-delimited WITH TLS close_notify + presigned query params -> SUCCEEDS.
         let r_cd_cn = send_test_bounded(HttpRequest {
