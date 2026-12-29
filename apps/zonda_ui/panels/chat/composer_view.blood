@@ -35,6 +35,49 @@ pub fn staged_attachment_kind_label(desk: zonda_ui.Desk, attachment: StagedChatA
 priv const ATTACHED_MAX_W: f32 = 190.0
 priv const KIND_MAX_W: f32 = 56.0
 
+/// Whether `attachment` should render a compact image thumbnail preview on its composer chip.
+priv fn attachment_is_image(attachment: StagedChatAttachment, desk: zonda_ui.Desk) -> bool {
+    match attachment {
+        .LocalFile { path, .. } => is_image_attachment_path(path),
+        .ProjectSmartMedia { asset_id, .. } => {
+            desk.mirror is .Some(m)
+                && m.project.media.get_view(asset_id) is .Some(media)
+                && media.kind == .Image
+        }
+        .ProjectCopyDoc { .. } => false,
+    }
+}
+
+/// Resolves an uploaded thumbnail texture and its natural dimensions `(w, h)` when ready.
+priv fn attachment_thumb_image(
+    s: State,
+    attachment: StagedChatAttachment,
+    desk: zonda_ui.Desk,
+) -> Option<(ui.ImageId, f32, f32)> {
+    match attachment {
+        .LocalFile { path, .. } => {
+            let key = attach_thumb_key(desk.project_dir() ?? "", path)
+            let .Some(img_id) = s.attach_thumb_images.lookup(key) else { return .None }
+            if img_id.is_none() { return .None }
+            let (w, h) = match s.attach_thumb_dims.lookup(key) {
+                .Some((dw, dh)) if dw > 0u32 && dh > 0u32 => (dw.to_f32(), dh.to_f32()),
+                _ => (kit.ICON_MAIN, kit.ICON_MAIN),
+            }
+            .Some((img_id, w, h))
+        }
+        .ProjectSmartMedia { asset_id, .. } => {
+            let .Some(.Still(img_id)) = desk.shots.of_file(asset_id) else { return .None }
+            if img_id.is_none() { return .None }
+            let (w, h) = match desk.shots.size_of(asset_id) {
+                .Some(sz) if sz.w > 0.0 && sz.h > 0.0 => (sz.w, sz.h),
+                _ => (kit.ICON_MAIN, kit.ICON_MAIN),
+            }
+            .Some((img_id, w, h))
+        }
+        .ProjectCopyDoc { .. } => .None,
+    }
+}
+
 /// Renders the staged attachments chip strip (2 chips per row) inside `chat-composer-bar`.
 priv fn view_attachment_strip(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.Desk) {
     let attachments = pane_staged_attachments(s.pane)
@@ -60,15 +103,33 @@ priv fn view_attachment_strip(mut v: ui.View<Msg>, s: State, width: f32, desk: z
                     let attachment = attachments[idx]
                     let name = staged_attachment_display_name(attachment)
                     let kind = staged_attachment_kind_label(desk, attachment)
-                    let chip_st = v.style(ui.Style { bg: .Some(t.bg_surface), radius: kit.RADIUS_SMALL, pad: ui.Insets { left: kit.SPACE_SM } })
+                    let is_img = attachment_is_image(attachment, desk)
+                    let pad_left = if is_img { kit.SPACE_XS } else { kit.SPACE_SM }
+                    let chip_st = v.style(ui.Style { bg: .Some(t.bg_surface), radius: kit.RADIUS_SMALL, pad: ui.Insets { left: pad_left } })
                     v.row("chat-attachment-chip-$idx", ui.Box { w: .Hug, h: .Fixed { pt: kit.CONTROL_SM }, max_w: ATTACHED_MAX_W, align: .Center, gap: kit.SPACE_XS, style: chip_st }) { mut v =>
                         probe.name(mut v, "chat-attachment-chip-$idx")
+                        let thumb_w = if is_img { kit.ICON_MAIN + kit.SPACE_XS } else { 0.0 }
+                        if is_img {
+                            let thumb_st = v.style(ui.Style { bg: .Some(t.bg_input), radius: kit.RADIUS_SMALL, clip_children: true })
+                            v.stack("chat-attachment-thumb-$idx", ui.Box { w: .Fixed { pt: kit.ICON_MAIN }, h: .Fixed { pt: kit.ICON_MAIN }, align: .Center, justify: .Center, style: thumb_st }) { mut v =>
+                                probe.name(mut v, "chat-attachment-thumb-$idx")
+                                match attachment_thumb_image(s, attachment, desk) {
+                                    .Some((img_id, dw, dh)) => {
+                                        let (rw, rh) = zonda_ui.fit_in(dw, dh, kit.ICON_MAIN, kit.ICON_MAIN)
+                                        v.image("pixels", ui.Size { w: rw, h: rh }, img_id)
+                                    }
+                                    .None => {
+                                        kit.icon(mut v, "placeholder", .Picture, kit.ICON_ROW, t.text_muted)
+                                    }
+                                }
+                            }
+                        }
                         let kind_w = if !kind.is_empty() {
                             std.num.min<f32>(KIND_MAX_W, std.f32.ceil(v.measure_text(kind, kind_font))) + kit.SPACE_XS
                         } else {
                             0.0
                         }
-                        let name_room = std.num.max<f32>(40.0, ATTACHED_MAX_W - kit.SPACE_SM - kit.SPACE_XS - kit.CONTROL_SM - kind_w)
+                        let name_room = std.num.max<f32>(40.0, ATTACHED_MAX_W - pad_left - kit.SPACE_XS - kit.CONTROL_SM - kind_w - thumb_w)
                         zonda_ui.line(mut v, "name", name, name_font, t.text_secondary, name_room)
                         if !kind.is_empty() {
                             zonda_ui.line(mut v, "kind", kind, kind_font, t.text_muted, KIND_MAX_W)

@@ -152,10 +152,14 @@ UI_LINUX_INTERNAL bool x11_set_panel_origin(LinuxShell *s, float x, float y) {
     return !xcb_connection_has_error(s->xcb);
 }
 
-#define X11_CLIP_MAX             (4u * 1024u * 1024u)
-#define X11_CLIP_TIMEOUT_NS      100000000uLL
-#define X11_CLIP_HARD_TIMEOUT_NS 500000000uLL
-#define X11_CLIP_PEND_TTL_NS     1000000000uLL
+#define X11_CLIP_MAX                  (4u * 1024u * 1024u)
+#define X11_CLIP_MIME_MAX             (25u * 1024u * 1024u)
+#define X11_CLIP_TIMEOUT_NS           100000000uLL
+#define X11_CLIP_HARD_TIMEOUT_NS      500000000uLL
+#define X11_CLIP_MIME_HARD_TIMEOUT_NS 2000000000uLL
+#define X11_CLIP_PEND_TTL_NS          1000000000uLL
+#define X11_CLIP_OFFERED_CAP          64u
+#define X11_CLIP_MIME_NAME_CAP        128u
 
 typedef struct X11ClipState {
     const LinuxShell *owner;
@@ -173,10 +177,19 @@ typedef struct X11ClipState {
     uint8_t          *pend;
     size_t            pend_len;
     uint64_t          pend_ns;
+    uint8_t          *pend_types;
+    size_t            pend_types_len;
+    uint64_t          pend_types_ns;
+    char              pend_mime_name[X11_CLIP_MIME_NAME_CAP];
+    uint8_t          *pend_mime;
+    size_t            pend_mime_len;
+    uint64_t          pend_mime_ns;
     bool              reading;
     bool              read_done;
     bool              read_ok;
     bool              read_incr;
+    bool              read_atoms;
+    size_t            read_max;
     xcb_atom_t        read_target;
     uint8_t          *read_buf;
     size_t            read_len;
@@ -188,6 +201,8 @@ static X11ClipState    g_x11_clip[UI_MAX_WINDOWS];
 
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_types(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_mime(LinuxShell *s, const uint8_t *mime, size_t mime_len, uint8_t *out, uint64_t cap);
 
 static X11ClipState *x11_clip_find(const LinuxShell *s) {
     if (!s) return NULL;
@@ -211,6 +226,8 @@ static X11ClipState *x11_clip_acquire(const LinuxShell *s) {
     if (slot) {
         free(slot->buf);
         free(slot->pend);
+        free(slot->pend_types);
+        free(slot->pend_mime);
         free(slot->read_buf);
         memset(slot, 0, sizeof(*slot));
         slot->owner = s;
@@ -226,6 +243,8 @@ static void x11_clip_release(const LinuxShell *s) {
         if (g_x11_clip[i].owner == s) {
             free(g_x11_clip[i].buf);
             free(g_x11_clip[i].pend);
+            free(g_x11_clip[i].pend_types);
+            free(g_x11_clip[i].pend_mime);
             free(g_x11_clip[i].read_buf);
             memset(&g_x11_clip[i], 0, sizeof(g_x11_clip[i]));
             break;
@@ -234,11 +253,28 @@ static void x11_clip_release(const LinuxShell *s) {
     pthread_mutex_unlock(&g_x11_clip_mu);
 }
 
+static void x11_clip_clear_pend_types(X11ClipState *cs) {
+    free(cs->pend_types);
+    cs->pend_types = NULL;
+    cs->pend_types_len = 0u;
+    cs->pend_types_ns = 0uLL;
+}
+
+static void x11_clip_clear_pend_mime(X11ClipState *cs) {
+    free(cs->pend_mime);
+    cs->pend_mime = NULL;
+    cs->pend_mime_len = 0u;
+    cs->pend_mime_ns = 0uLL;
+    cs->pend_mime_name[0] = '\0';
+}
+
 static void x11_clip_clear_pend(X11ClipState *cs) {
     free(cs->pend);
     cs->pend = NULL;
     cs->pend_len = 0u;
     cs->pend_ns = 0uLL;
+    x11_clip_clear_pend_types(cs);
+    x11_clip_clear_pend_mime(cs);
 }
 
 static uint64_t x11_clip_copy_out(const uint8_t *src, size_t slen, uint8_t *out, uint64_t cap) {
@@ -252,12 +288,13 @@ static uint64_t x11_clip_copy_out(const uint8_t *src, size_t slen, uint8_t *out,
 
 static bool x11_clip_append(X11ClipState *cs, const uint8_t *src, size_t n) {
     if (n == 0u) return true;
-    if (n > X11_CLIP_MAX - cs->read_len) return false;
+    size_t limit = cs->read_max > 0u ? cs->read_max : X11_CLIP_MAX;
+    if (n > limit - cs->read_len) return false;
     size_t need = cs->read_len + n;
     if (need > cs->read_cap) {
         size_t ncap = cs->read_cap > 0u ? cs->read_cap : 4096u;
         while (ncap < need) {
-            if (ncap >= X11_CLIP_MAX / 2u) { ncap = X11_CLIP_MAX; break; }
+            if (ncap >= limit / 2u) { ncap = limit; break; }
             ncap *= 2u;
         }
         uint8_t *nbuf = realloc(cs->read_buf, ncap);
@@ -271,9 +308,10 @@ static bool x11_clip_append(X11ClipState *cs, const uint8_t *src, size_t n) {
 }
 
 static void x11_clip_read_prop(LinuxShell *s, X11ClipState *cs, xcb_atom_t prop) {
+    size_t limit = cs->read_max > 0u ? cs->read_max : X11_CLIP_MAX;
     xcb_get_property_reply_t *r = xcb_get_property_reply(
         s->xcb,
-        xcb_get_property(s->xcb, 1, s->xwin, prop, XCB_GET_PROPERTY_TYPE_ANY, 0u, (X11_CLIP_MAX + 3u) / 4u),
+        xcb_get_property(s->xcb, 1, s->xwin, prop, XCB_GET_PROPERTY_TYPE_ANY, 0u, (uint32_t)((limit + 3u) / 4u)),
         NULL
     );
     if (!r) {
@@ -288,7 +326,8 @@ static void x11_clip_read_prop(LinuxShell *s, X11ClipState *cs, xcb_atom_t prop)
         return;
     }
     int vlen = xcb_get_property_value_length(r);
-    if (r->format != 8u || vlen < 0) {
+    uint8_t want_fmt = cs->read_atoms ? 32u : 8u;
+    if (r->format != want_fmt || vlen < 0) {
         free(r);
         cs->read_done = true;
         cs->read_ok = false;
@@ -1571,6 +1610,8 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         cs->read_done = false;
         cs->read_ok = false;
         cs->read_incr = false;
+        cs->read_atoms = false;
+        cs->read_max = X11_CLIP_MAX;
         cs->read_target = tgt;
         xcb_convert_selection(s->xcb, s->xwin, cs->atom_clipboard, tgt, cs->atom_prop, XCB_CURRENT_TIME);
         xcb_flush(s->xcb);
@@ -1618,6 +1659,233 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         cs->pend = got;
         cs->pend_len = got_len;
         cs->pend_ns = mono_ns();
+        return (uint64_t)got_len;
+    }
+    uint64_t ret = x11_clip_copy_out(got, got_len, out, cap);
+    free(got);
+    return ret;
+}
+
+static bool x11_clip_valid_mime_bytes(const uint8_t *mime, size_t ml) {
+    if (!mime || ml == 0u || ml >= X11_CLIP_MIME_NAME_CAP) return false;
+    for (size_t i = 0u; i < ml; i++) {
+        uint8_t b = mime[i];
+        if (b < 0x20u || b == 0x7Fu) return false;
+    }
+    return true;
+}
+
+static uint8_t *x11_clip_convert_one(
+    LinuxShell *s,
+    X11ClipState *cs,
+    xcb_atom_t tgt,
+    size_t max_bytes,
+    uint64_t hard_timeout_ns,
+    bool as_atoms,
+    size_t *out_len
+) {
+    if (out_len) *out_len = 0u;
+    if (tgt == XCB_ATOM_NONE) return NULL;
+    xcb_delete_property(s->xcb, s->xwin, cs->atom_prop);
+    free(cs->read_buf);
+    cs->read_buf = NULL;
+    cs->read_len = 0u;
+    cs->read_cap = 0u;
+    cs->reading = true;
+    cs->read_done = false;
+    cs->read_ok = false;
+    cs->read_incr = false;
+    cs->read_atoms = as_atoms;
+    cs->read_max = max_bytes;
+    cs->read_target = tgt;
+    xcb_convert_selection(s->xcb, s->xwin, cs->atom_clipboard, tgt, cs->atom_prop, XCB_CURRENT_TIME);
+    xcb_flush(s->xcb);
+    int xfd = xcb_get_file_descriptor(s->xcb);
+    uint64_t start_ns = mono_ns();
+    uint64_t deadline = start_ns + X11_CLIP_TIMEOUT_NS;
+    uint64_t hard_end = start_ns + hard_timeout_ns;
+    size_t last_len = 0u;
+    bool last_incr = false;
+    for (;;) {
+        pump_x11(s);
+        if (xcb_connection_has_error(s->xcb)) { shell_die(s); break; }
+        if (cs->read_done) break;
+        uint64_t now = mono_ns();
+        if (cs->read_incr && (!last_incr || cs->read_len > last_len)) {
+            last_incr = true;
+            last_len = cs->read_len;
+            uint64_t ext = now + X11_CLIP_TIMEOUT_NS;
+            deadline = ext < hard_end ? ext : hard_end;
+        }
+        if (now >= deadline) break;
+        int rem = (int)((deadline - now + 999999uLL) / 1000000uLL);
+        if (rem > 50) rem = 50;
+        struct pollfd pfd = { .fd = xfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr < 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            if (pr > 0) shell_die(s);
+            break;
+        }
+    }
+    cs->reading = false;
+    cs->read_atoms = false;
+    uint8_t *got = cs->read_buf;
+    size_t got_len = cs->read_ok ? cs->read_len : 0u;
+    cs->read_buf = NULL;
+    cs->read_len = 0u;
+    cs->read_cap = 0u;
+    if (!got || got_len == 0u) {
+        free(got);
+        return NULL;
+    }
+    if (out_len) *out_len = got_len;
+    return got;
+}
+
+UI_LINUX_INTERNAL uint64_t x11_clipboard_types(LinuxShell *s, uint8_t *out, uint64_t cap) {
+    if (!s || !s->xcb || !s->xwin) return 0uLL;
+    if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+    X11ClipState *cs = x11_clip_find(s);
+    if (!cs || cs->reading) return 0uLL;
+    pump_x11(s);
+    if (s->dead || xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+    static const char local_types[] = "text/plain;charset=utf-8\nUTF8_STRING\ntext/plain";
+    if (cs->owns_sel) {
+        return (cs->buf && cs->len > 0u) ? x11_clip_copy_out((const uint8_t *)local_types, sizeof(local_types) - 1u, out, cap) : 0uLL;
+    }
+    if (out && cap > 0uLL && cs->pend_types && cs->pend_types_len > 0u) {
+        bool fresh = (mono_ns() - cs->pend_types_ns) <= X11_CLIP_PEND_TTL_NS;
+        uint64_t ret = fresh ? x11_clip_copy_out(cs->pend_types, cs->pend_types_len, out, cap) : 0uLL;
+        x11_clip_clear_pend_types(cs);
+        if (fresh) return ret;
+    } else if (cs->pend_types) {
+        x11_clip_clear_pend_types(cs);
+    }
+    if (cs->atom_clipboard == XCB_ATOM_NONE || cs->atom_prop == XCB_ATOM_NONE || cs->atom_targets == XCB_ATOM_NONE) {
+        return (cs->has_local && cs->buf && cs->len > 0u)
+            ? x11_clip_copy_out((const uint8_t *)local_types, sizeof(local_types) - 1u, out, cap) : 0uLL;
+    }
+    xcb_get_selection_owner_reply_t *own = xcb_get_selection_owner_reply(
+        s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
+    );
+    xcb_window_t owner_win = own ? own->owner : XCB_WINDOW_NONE;
+    free(own);
+    if (owner_win == s->xwin) {
+        return (cs->buf && cs->len > 0u) ? x11_clip_copy_out((const uint8_t *)local_types, sizeof(local_types) - 1u, out, cap) : 0uLL;
+    }
+    if (owner_win == XCB_WINDOW_NONE) {
+        return (cs->has_local && cs->buf && cs->len > 0u)
+            ? x11_clip_copy_out((const uint8_t *)local_types, sizeof(local_types) - 1u, out, cap) : 0uLL;
+    }
+    size_t raw_len = 0u;
+    uint8_t *raw = x11_clip_convert_one(s, cs, cs->atom_targets, 4096u, X11_CLIP_HARD_TIMEOUT_NS, true, &raw_len);
+    if (!raw || raw_len < sizeof(xcb_atom_t)) {
+        free(raw);
+        return 0uLL;
+    }
+    size_t natoms = raw_len / sizeof(xcb_atom_t);
+    if (natoms > X11_CLIP_OFFERED_CAP) natoms = X11_CLIP_OFFERED_CAP;
+    char names[X11_CLIP_OFFERED_CAP][X11_CLIP_MIME_NAME_CAP];
+    uint32_t nnames = 0u;
+    size_t total = 0u;
+    for (size_t i = 0u; i < natoms; i++) {
+        xcb_atom_t a = XCB_ATOM_NONE;
+        memcpy(&a, raw + i * sizeof(xcb_atom_t), sizeof(xcb_atom_t));
+        if (a == XCB_ATOM_NONE) continue;
+        xcb_get_atom_name_reply_t *nr = xcb_get_atom_name_reply(s->xcb, xcb_get_atom_name(s->xcb, a), NULL);
+        if (!nr) continue;
+        int nl = xcb_get_atom_name_name_length(nr);
+        const char *ns = xcb_get_atom_name_name(nr);
+        if (nl > 0 && x11_clip_valid_mime_bytes((const uint8_t *)ns, (size_t)nl)) {
+            bool dup = false;
+            for (uint32_t k = 0u; k < nnames; k++) {
+                if (strlen(names[k]) == (size_t)nl && memcmp(names[k], ns, (size_t)nl) == 0) { dup = true; break; }
+            }
+            if (!dup && nnames < X11_CLIP_OFFERED_CAP) {
+                memcpy(names[nnames], ns, (size_t)nl);
+                names[nnames][nl] = '\0';
+                if (total > 0u) total += 1u;
+                total += (size_t)nl;
+                nnames++;
+            }
+        }
+        free(nr);
+    }
+    free(raw);
+    if (total == 0u) return 0uLL;
+    uint8_t *joined = malloc(total);
+    if (!joined) return 0uLL;
+    size_t pos = 0u;
+    for (uint32_t i = 0u; i < nnames; i++) {
+        size_t ml = strlen(names[i]);
+        if (pos > 0u) joined[pos++] = (uint8_t)'\n';
+        memcpy(joined + pos, names[i], ml);
+        pos += ml;
+    }
+    if (!out || cap == 0uLL) {
+        cs->pend_types = joined;
+        cs->pend_types_len = total;
+        cs->pend_types_ns = mono_ns();
+        return (uint64_t)total;
+    }
+    uint64_t ret = x11_clip_copy_out(joined, total, out, cap);
+    free(joined);
+    return ret;
+}
+
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_mime(LinuxShell *s, const uint8_t *mime, size_t mime_len, uint8_t *out, uint64_t cap) {
+    if (!s || !s->xcb || !s->xwin || !x11_clip_valid_mime_bytes(mime, mime_len)) return 0uLL;
+    if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+    X11ClipState *cs = x11_clip_find(s);
+    if (!cs || cs->reading) return 0uLL;
+    pump_x11(s);
+    if (s->dead || xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+    char mime_str[X11_CLIP_MIME_NAME_CAP];
+    memcpy(mime_str, mime, mime_len);
+    mime_str[mime_len] = '\0';
+    bool is_text = strcmp(mime_str, "text/plain;charset=utf-8") == 0
+        || strcmp(mime_str, "UTF8_STRING") == 0
+        || strcmp(mime_str, "text/plain") == 0
+        || strcmp(mime_str, "STRING") == 0;
+    if (cs->owns_sel) return is_text ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+    if (out && cap > 0uLL && cs->pend_mime && cs->pend_mime_len > 0u && strcmp(cs->pend_mime_name, mime_str) == 0) {
+        bool fresh = (mono_ns() - cs->pend_mime_ns) <= X11_CLIP_PEND_TTL_NS;
+        uint64_t ret = fresh ? x11_clip_copy_out(cs->pend_mime, cs->pend_mime_len, out, cap) : 0uLL;
+        x11_clip_clear_pend_mime(cs);
+        if (fresh) return ret;
+    } else if (cs->pend_mime) {
+        x11_clip_clear_pend_mime(cs);
+    }
+    if (cs->atom_clipboard == XCB_ATOM_NONE || cs->atom_prop == XCB_ATOM_NONE) {
+        return (cs->has_local && is_text) ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+    }
+    xcb_get_selection_owner_reply_t *own = xcb_get_selection_owner_reply(
+        s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
+    );
+    xcb_window_t owner_win = own ? own->owner : XCB_WINDOW_NONE;
+    free(own);
+    if (owner_win == s->xwin) return is_text ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+    if (owner_win == XCB_WINDOW_NONE) {
+        return (cs->has_local && is_text) ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+    }
+    xcb_intern_atom_reply_t *ir = xcb_intern_atom_reply(
+        s->xcb, xcb_intern_atom(s->xcb, 1, (uint16_t)mime_len, mime_str), NULL
+    );
+    xcb_atom_t tgt = ir ? ir->atom : XCB_ATOM_NONE;
+    free(ir);
+    if (tgt == XCB_ATOM_NONE) return 0uLL;
+    size_t got_len = 0u;
+    uint8_t *got = x11_clip_convert_one(s, cs, tgt, X11_CLIP_MIME_MAX, X11_CLIP_MIME_HARD_TIMEOUT_NS, false, &got_len);
+    if (!got || got_len == 0u) {
+        free(got);
+        return 0uLL;
+    }
+    if (!out || cap == 0uLL) {
+        memcpy(cs->pend_mime_name, mime_str, mime_len + 1u);
+        cs->pend_mime = got;
+        cs->pend_mime_len = got_len;
+        cs->pend_mime_ns = mono_ns();
         return (uint64_t)got_len;
     }
     uint64_t ret = x11_clip_copy_out(got, got_len, out, cap);

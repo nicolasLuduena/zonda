@@ -807,3 +807,86 @@ int32_t blood_ui_notify(
     errno = ENOSYS;
     return DLG_ERR_UNSUPPORTED;
 }
+
+static const uint64_t MAC_CLIP_MIME_MAX = 25uLL * 1024uLL * 1024uLL;
+
+static uint64_t mac_clip_copy(const void *src, uint64_t len, uint8_t *out, uint64_t cap) {
+    if (!src || len == 0uLL || len > MAC_CLIP_MIME_MAX) return 0uLL;
+    if (!out || cap == 0uLL) return len;
+    if (len > cap) return 0uLL;
+    memcpy(out, src, (size_t)len);
+    if (len < cap) out[len] = 0u;
+    return len;
+}
+
+uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap) {
+    if (host == 0uLL || !ui_mac_shell_alive(host)) return 0uLL;
+    __block NSData *joined = nil;
+    mac_run_on_main(^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSMutableArray<NSString *> *types = [NSMutableArray array];
+            NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+                options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+            if (urls && [urls count] > 0) [types addObject:@"text/uri-list"];
+            if ([pb dataForType:NSPasteboardTypePNG] || [pb dataForType:NSPasteboardTypeTIFF]) [types addObject:@"image/png"];
+            if ([pb dataForType:@"public.jpeg"]) [types addObject:@"image/jpeg"];
+            if ([pb dataForType:@"org.webmproject.webp"]) [types addObject:@"image/webp"];
+            if ([pb dataForType:@"com.compuserve.gif"]) [types addObject:@"image/gif"];
+            if ([pb dataForType:NSPasteboardTypeRTF]) [types addObject:@"text/rtf"];
+            if ([pb stringForType:NSPasteboardTypeString]) [types addObject:@"text/plain;charset=utf-8"];
+            if ([types count] > 0) {
+                joined = [[types componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+            }
+        }
+    });
+    if (!joined) return 0uLL;
+    return mac_clip_copy([joined bytes], (uint64_t)[joined length], out, cap);
+}
+
+uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64_t mime_len, uint8_t *out, uint64_t cap) {
+    if (host == 0uLL || !ui_mac_shell_alive(host) || !mime || mime_len == 0uLL || mime_len >= 128uLL) return 0uLL;
+    char mime_str[128];
+    memcpy(mime_str, mime, (size_t)mime_len);
+    mime_str[mime_len] = '\0';
+    __block NSData *payload = nil;
+    mac_run_on_main(^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (strcmp(mime_str, "text/uri-list") == 0) {
+                NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+                    options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+                if (urls && [urls count] > 0) {
+                    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:[urls count]];
+                    for (NSURL *u in urls) {
+                        NSString *abs = [u absoluteString];
+                        if (abs) [lines addObject:abs];
+                    }
+                    payload = [[lines componentsJoinedByString:@"\r\n"] dataUsingEncoding:NSUTF8StringEncoding];
+                }
+            } else if (strcmp(mime_str, "image/png") == 0 || strcmp(mime_str, "public.png") == 0) {
+                payload = [pb dataForType:NSPasteboardTypePNG];
+                if (!payload) {
+                    NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+                    if (tiff) {
+                        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                        if (rep) payload = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    }
+                }
+            } else if (strcmp(mime_str, "image/jpeg") == 0 || strcmp(mime_str, "public.jpeg") == 0) {
+                payload = [pb dataForType:@"public.jpeg"];
+            } else if (strcmp(mime_str, "image/webp") == 0 || strcmp(mime_str, "org.webmproject.webp") == 0) {
+                payload = [pb dataForType:@"org.webmproject.webp"];
+            } else if (strcmp(mime_str, "image/gif") == 0 || strcmp(mime_str, "com.compuserve.gif") == 0) {
+                payload = [pb dataForType:@"com.compuserve.gif"];
+            } else if (strcmp(mime_str, "text/rtf") == 0 || strcmp(mime_str, "application/rtf") == 0) {
+                payload = [pb dataForType:NSPasteboardTypeRTF];
+            } else if (strcmp(mime_str, "text/plain;charset=utf-8") == 0 || strcmp(mime_str, "text/plain") == 0) {
+                NSString *s = [pb stringForType:NSPasteboardTypeString];
+                if (s) payload = [s dataUsingEncoding:NSUTF8StringEncoding];
+            }
+        }
+    });
+    if (!payload) return 0uLL;
+    return mac_clip_copy([payload bytes], (uint64_t)[payload length], out, cap);
+}

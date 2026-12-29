@@ -925,3 +925,204 @@ int32_t blood_ui_notify(
     errno = ENOSYS;
     return DLG_ERR_UNSUPPORTED;
 }
+
+#define WIN_CLIP_MIME_MAX ((size_t)(25u * 1024u * 1024u))
+
+static uint64_t win_clip_copy(const uint8_t *src, size_t len, uint8_t *out, uint64_t cap) {
+    if (!src || len == 0u || len > WIN_CLIP_MIME_MAX) return 0uLL;
+    if (!out || cap == 0uLL) return (uint64_t)len;
+    if ((uint64_t)len > cap) return 0uLL;
+    memcpy(out, src, len);
+    if ((uint64_t)len < cap) out[len] = 0u;
+    return (uint64_t)len;
+}
+
+static bool win_clip_append_type(char *buf, size_t cap, size_t *len_io, const char *name) {
+    size_t nl = strlen(name);
+    size_t sep = (*len_io > 0u) ? 1u : 0u;
+    if (*len_io + sep + nl + 1u > cap) return false;
+    if (sep) buf[(*len_io)++] = '\n';
+    memcpy(buf + *len_io, name, nl);
+    *len_io += nl;
+    buf[*len_io] = '\0';
+    return true;
+}
+
+static bool win_clip_append_bytes(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
+    if (n == 0u) return true;
+    if (n > WIN_CLIP_MIME_MAX - *len) return false;
+    size_t need = *len + n;
+    if (need > *cap) {
+        size_t ncap = (*cap > 0u) ? *cap : 512u;
+        while (ncap < need) {
+            if (ncap >= WIN_CLIP_MIME_MAX / 2u) { ncap = WIN_CLIP_MIME_MAX; break; }
+            ncap *= 2u;
+        }
+        uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len = need;
+    return true;
+}
+
+static bool win_clip_append_uri(uint8_t **buf, size_t *len, size_t *cap, const char *utf8_path, size_t plen) {
+    static const char hex[] = "0123456789ABCDEF";
+    static const char prefix[] = "file:///";
+    if (*len > 0u && !win_clip_append_bytes(buf, len, cap, (const uint8_t *)"\r\n", 2u)) return false;
+    if (!win_clip_append_bytes(buf, len, cap, (const uint8_t *)prefix, sizeof(prefix) - 1u)) return false;
+    for (size_t i = 0u; i < plen; i++) {
+        uint8_t b = (uint8_t)utf8_path[i];
+        if (b == (uint8_t)'\\') b = (uint8_t)'/';
+        bool safe = (b >= (uint8_t)'a' && b <= (uint8_t)'z') || (b >= (uint8_t)'A' && b <= (uint8_t)'Z') ||
+                    (b >= (uint8_t)'0' && b <= (uint8_t)'9') || b == (uint8_t)'/' || b == (uint8_t)':' ||
+                    b == (uint8_t)'-' || b == (uint8_t)'.' || b == (uint8_t)'_' || b == (uint8_t)'~';
+        if (safe) {
+            if (!win_clip_append_bytes(buf, len, cap, &b, 1u)) return false;
+        } else {
+            uint8_t esc[3] = { (uint8_t)'%', (uint8_t)hex[b >> 4], (uint8_t)hex[b & 0x0Fu] };
+            if (!win_clip_append_bytes(buf, len, cap, esc, 3u)) return false;
+        }
+    }
+    return true;
+}
+
+uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap) {
+    if (host == 0uLL) return 0uLL;
+    if (!OpenClipboard(NULL)) return 0uLL;
+    char buf[1024];
+    size_t len = 0u;
+    buf[0] = '\0';
+    if (IsClipboardFormatAvailable(CF_HDROP)) (void)win_clip_append_type(buf, sizeof(buf), &len, "text/uri-list");
+    UINT fmt_png = RegisterClipboardFormatW(L"PNG");
+    UINT fmt_ipng = RegisterClipboardFormatW(L"image/png");
+    if ((fmt_png && IsClipboardFormatAvailable(fmt_png)) || (fmt_ipng && IsClipboardFormatAvailable(fmt_ipng))) {
+        (void)win_clip_append_type(buf, sizeof(buf), &len, "image/png");
+    }
+    UINT fmt_webp = RegisterClipboardFormatW(L"image/webp");
+    if (fmt_webp && IsClipboardFormatAvailable(fmt_webp)) (void)win_clip_append_type(buf, sizeof(buf), &len, "image/webp");
+    UINT fmt_jfif = RegisterClipboardFormatW(L"JFIF");
+    UINT fmt_ijpg = RegisterClipboardFormatW(L"image/jpeg");
+    if ((fmt_jfif && IsClipboardFormatAvailable(fmt_jfif)) || (fmt_ijpg && IsClipboardFormatAvailable(fmt_ijpg))) {
+        (void)win_clip_append_type(buf, sizeof(buf), &len, "image/jpeg");
+    }
+    UINT fmt_gif = RegisterClipboardFormatW(L"image/gif");
+    if (fmt_gif && IsClipboardFormatAvailable(fmt_gif)) (void)win_clip_append_type(buf, sizeof(buf), &len, "image/gif");
+    if (IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5)) {
+        (void)win_clip_append_type(buf, sizeof(buf), &len, "image/bmp");
+    }
+    UINT fmt_rtf = RegisterClipboardFormatW(L"Rich Text Format");
+    if (fmt_rtf && IsClipboardFormatAvailable(fmt_rtf)) (void)win_clip_append_type(buf, sizeof(buf), &len, "text/rtf");
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) (void)win_clip_append_type(buf, sizeof(buf), &len, "text/plain;charset=utf-8");
+    CloseClipboard();
+    return win_clip_copy((const uint8_t *)buf, len, out, cap);
+}
+
+static uint64_t win_clip_read_hglobal(UINT fmt, uint8_t *out, uint64_t cap) {
+    if (!fmt) return 0uLL;
+    HANDLE h = GetClipboardData(fmt);
+    if (!h) return 0uLL;
+    SIZE_T sz = GlobalSize(h);
+    if (sz == 0u || sz > WIN_CLIP_MIME_MAX) return 0uLL;
+    const uint8_t *p = (const uint8_t *)GlobalLock(h);
+    if (!p) return 0uLL;
+    uint64_t ret = win_clip_copy(p, (size_t)sz, out, cap);
+    GlobalUnlock(h);
+    return ret;
+}
+
+uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64_t mime_len, uint8_t *out, uint64_t cap) {
+    if (host == 0uLL || !mime || mime_len == 0uLL || mime_len >= 128uLL) return 0uLL;
+    char mime_str[128];
+    memcpy(mime_str, mime, (size_t)mime_len);
+    mime_str[mime_len] = '\0';
+    if (!OpenClipboard(NULL)) return 0uLL;
+    uint64_t ret = 0uLL;
+    if (strcmp(mime_str, "text/uri-list") == 0) {
+        HANDLE h = GetClipboardData(CF_HDROP);
+        if (h) {
+            HDROP drop = (HDROP)GlobalLock(h);
+            if (drop) {
+                UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0u);
+                if (count > 64u) count = 64u;
+                uint8_t *uri_buf = NULL;
+                size_t uri_len = 0u, uri_cap = 0u;
+                bool ok = true;
+                for (UINT i = 0u; i < count && ok; i++) {
+                    UINT wlen = DragQueryFileW(drop, i, NULL, 0u);
+                    if (wlen == 0u || wlen > 32768u) continue;
+                    WCHAR *wpath = (WCHAR *)malloc(((size_t)wlen + 1u) * sizeof(WCHAR));
+                    if (!wpath) { ok = false; break; }
+                    if (DragQueryFileW(drop, i, wpath, wlen + 1u) == wlen) {
+                        int u8len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, (int)wlen, NULL, 0, NULL, NULL);
+                        if (u8len > 0) {
+                            char *u8 = (char *)malloc((size_t)u8len + 1u);
+                            if (u8) {
+                                if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, (int)wlen, u8, u8len, NULL, NULL) == u8len) {
+                                    ok = win_clip_append_uri(&uri_buf, &uri_len, &uri_cap, u8, (size_t)u8len);
+                                }
+                                free(u8);
+                            }
+                        }
+                    }
+                    free(wpath);
+                }
+                GlobalUnlock(h);
+                if (ok && uri_buf && uri_len > 0u) ret = win_clip_copy(uri_buf, uri_len, out, cap);
+                free(uri_buf);
+            }
+        }
+    } else if (strcmp(mime_str, "image/png") == 0 || strcmp(mime_str, "png") == 0) {
+        ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"PNG"), out, cap);
+        if (ret == 0uLL) ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"image/png"), out, cap);
+    } else if (strcmp(mime_str, "image/webp") == 0 || strcmp(mime_str, "webp") == 0) {
+        ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"image/webp"), out, cap);
+    } else if (strcmp(mime_str, "image/jpeg") == 0 || strcmp(mime_str, "jfif") == 0) {
+        ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"JFIF"), out, cap);
+        if (ret == 0uLL) ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"image/jpeg"), out, cap);
+    } else if (strcmp(mime_str, "image/gif") == 0 || strcmp(mime_str, "gif") == 0) {
+        ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"image/gif"), out, cap);
+    } else if (strcmp(mime_str, "image/bmp") == 0 || strcmp(mime_str, "bmp") == 0) {
+        HANDLE h = GetClipboardData(CF_DIB);
+        if (h) {
+            SIZE_T dib_sz = GlobalSize(h);
+            if (dib_sz >= sizeof(BITMAPINFOHEADER) && dib_sz <= WIN_CLIP_MIME_MAX - 14u) {
+                const uint8_t *dib = (const uint8_t *)GlobalLock(h);
+                if (dib) {
+                    BITMAPINFOHEADER bih;
+                    memcpy(&bih, dib, sizeof(bih));
+                    uint32_t hdr_sz = bih.biSize;
+                    if (hdr_sz >= sizeof(BITMAPINFOHEADER) && hdr_sz <= dib_sz) {
+                        uint32_t colors = bih.biClrUsed;
+                        if (colors == 0u && bih.biBitCount <= 8u && bih.biBitCount > 0u) colors = 1u << bih.biBitCount;
+                        uint32_t mask_bytes = (bih.biCompression == BI_BITFIELDS && hdr_sz == sizeof(BITMAPINFOHEADER)) ? 12u : 0u;
+                        uint64_t off = 14uLL + (uint64_t)hdr_sz + (uint64_t)colors * 4uLL + (uint64_t)mask_bytes;
+                        uint64_t total = 14uLL + (uint64_t)dib_sz;
+                        if (off <= total && total <= (uint64_t)WIN_CLIP_MIME_MAX) {
+                            if (!out || cap == 0uLL) {
+                                ret = total;
+                            } else if (total <= cap) {
+                                uint8_t bfh[14] = { 0 };
+                                bfh[0] = (uint8_t)'B'; bfh[1] = (uint8_t)'M';
+                                uint32_t fsz = (uint32_t)total;
+                                uint32_t doff = (uint32_t)off;
+                                memcpy(bfh + 2, &fsz, 4u);
+                                memcpy(bfh + 10, &doff, 4u);
+                                memcpy(out, bfh, 14u);
+                                memcpy(out + 14u, dib, (size_t)dib_sz);
+                                ret = total;
+                            }
+                        }
+                    }
+                    GlobalUnlock(h);
+                }
+            }
+        }
+    } else if (strcmp(mime_str, "text/rtf") == 0 || strcmp(mime_str, "application/rtf") == 0) {
+        ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"Rich Text Format"), out, cap);
+    }
+    CloseClipboard();
+    return ret;
+}

@@ -1,0 +1,578 @@
+/// Headless UI, security, and off-thread worker tests for Chat composer rich clipboard paste:
+/// images (PNG/JPEG/WebP/GIF/BMP), oversized downscale/re-encode (<= 4 MiB), `text/uri-list`
+/// copied files, `is_rich_text_paste` RTF guard, multi-line text auto-grow, `MAX_ATTACHMENTS`
+/// inline errors, thumbnail preview chips, and metadata-only persisted chat history (#170).
+namespace zonda_ui.panels.chat
+
+priv fn paste_tmp_dir(tag: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+    let flavor = std.path.host_flavor()
+    let dir = std.path.join_in(flavor, base, "zonda-chat-paste-${tag}-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn try_symlink(target: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.symlink(target, link)?
+        true
+    } catch {
+        e => if std.os.target() is .Windows { false } else { fail e }
+    }
+}
+
+priv fn make_test_rgba(w: u32, h: u32, alpha: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            out.push(((x * 7u32 + y * 3u32) % 256u32).to_u8())
+            out.push(((x * 5u32 + y * 11u32) % 256u32).to_u8())
+            out.push(((x * 13u32 + y * 17u32) % 256u32).to_u8())
+            out.push(alpha)
+        }
+    }
+    out
+}
+
+/// Minimal valid 1×1 GIF89a image for testing GIF clipboard paste.
+priv fn make_tiny_gif() -> Vec<u8> {
+    [
+        0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, // GIF89a
+        0x01u8, 0x00u8, 0x01u8, 0x00u8, // 1x1
+        0x80u8, 0x00u8, 0x00u8, // GCT flag, 2 colors
+        0xFFu8, 0x00u8, 0x00u8, // color 0: red
+        0xFFu8, 0xFFu8, 0xFFu8, // color 1: white
+        0x2Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, // Image descriptor
+        0x02u8, 0x02u8, 0x4Cu8, 0x01u8, 0x00u8, // LZW data
+        0x3Bu8, // Trailer
+    ]
+}
+
+priv fn open_paste_stage(
+    project_dir: Option<str>,
+    locale: str = "en",
+    w: f32 = zonda_ui.WINDOW_W,
+    h: f32 = zonda_ui.WINDOW_H,
+) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some(locale.clone()), layout: .Some(.ChatFirst) }, true)?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, w, h)
+    let mirror: Option<zonda_ui.Mirror> = match project_dir {
+        .Some(dir) => .Some(zonda_ui.Mirror {
+            project_dir: dir.clone(),
+            revision: 1u64,
+            can_undo: false,
+            project: zonda.doc.Project.from_json_str(COMPOSER_PROJECT_JSON)?,
+            project_json: COMPOSER_PROJECT_JSON,
+        }),
+        .None => .None,
+    }
+    let recent: Vec<zonda_ui.Recent> = match project_dir {
+        .Some(dir) => [zonda_ui.Recent { path: dir.clone(), title: "Paste Studio" }],
+        .None => [],
+    }
+    stage.app.take_in(.Connected {
+        pid: 1u32,
+        port: 2u16,
+        picture: zonda_ui.Picture {
+            recent: move recent,
+            mirror: move mirror,
+            ws_live: true,
+            commands_json: "[]",
+            enabled_commands: [],
+        },
+    })
+    stage.app.desk.layout.selection.active_chat_tab = .Chat
+    stage.app.desk.layout.set_right_open(true)
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.05)
+    stage
+}
+
+priv fn file_uri_for(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    if normalized.starts_with("/") {
+        "file://${normalized.replace(" ", "%20")}"
+    } else {
+        "file:///${normalized.replace(" ", "%20")}"
+    }
+}
+
+priv fn drain_chat_io_for_test(mut s: State, mut sh: ui.Window, desk: zonda_ui.Desk) -> bool
+    needs { ui.WindowHost, std.sys.Fs }
+{
+    let changed = false
+    for _pass in 0u64..2u64 {
+        s.enqueue_attachment_thumbs(desk)
+        let batch = std.mem.replace(mut s.chat_io_queue, [])
+        if batch.is_empty() { break }
+        for job in move batch {
+            let ans = run_chat_io_job(move job)
+            changed = s.apply_chat_io_answer(move ans, desk) || changed
+        }
+    }
+    let gpu_changed = s.sync_attach_thumb_gpu(mut sh)
+    changed || gpu_changed
+}
+
+test "rich-text paste guard prefers plain text when RTF is offered alongside a bitmap" {
+    assert is_rich_text_paste("Quarterly revenue", ["text/plain", "text/rtf", "image/png"])
+    assert is_rich_text_paste("Table cell", ["APPLICATION/RTF", "image/png"])
+    assert is_rich_text_paste("Word copy", ["Rich Text Format", "image/bmp"])
+    assert is_rich_text_paste("Explicit rtf", ["image/png"], .Some("{\\rtf1 hi}"))
+    // Empty plain text must NOT block image pasting even if RTF is advertised.
+    assert !is_rich_text_paste("", ["text/rtf", "image/png"])
+    // Pure image or plain text without RTF does not trip the guard.
+    assert !is_rich_text_paste("caption", ["text/plain", "image/png"])
+
+    let stage = open_paste_stage(.Some("/projects/PasteStudio"))?
+    let img = zonda.picture.RgbaImageBuffer.new(8u32, 8u32, make_test_rgba(8u32, 8u32, 255u8))?
+    let png = zonda.picture.encode_png_bytes(img)?
+    stage.app.tell(.Some(.Chat), .ClipboardRich {
+        tag: TAG_PASTE_BOX,
+        data: zonda_ui.ClipboardData {
+            offered_types: ["text/plain;charset=utf-8", "text/rtf", "image/png"],
+            text: "Line 1 from Office\r\nLine 2 from Office",
+            rtf: .Some("{\\rtf1 ...}"),
+            image_mime: .Some("image/png"),
+            image_bytes: .Some(move png),
+        },
+    })
+    assert stage.app.panels.chat.composer_input == "Line 1 from Office\nLine 2 from Office"
+    assert stage.app.panels.chat.pane.staged_attachments_val.is_empty()
+    assert stage.app.panels.chat.chat_io_queue.is_empty()
+}
+
+test "prioritized MIME selection picks PNG > WebP > JPEG > GIF > BMP and handles aliases" {
+    assert pick_image_mime(["image/gif", "image/jpeg", "image/png"]) == .Some("image/png")
+    assert pick_image_mime(["image/jpeg", "org.webmproject.webp"]) == .Some("org.webmproject.webp")
+    assert pick_image_mime(["com.compuserve.gif", "jfif"]) == .Some("jfif")
+    assert pick_image_mime(["com.compuserve.gif"]) == .Some("com.compuserve.gif")
+    assert pick_image_mime(["image/bmp"]) == .Some("image/bmp")
+    assert pick_image_mime(["text/plain", "text/html"]) is .None
+
+    assert pick_file_list_mime(["x-special/gnome-copied-files", "text/uri-list"]) == .Some("text/uri-list")
+    assert pick_file_list_mime(["x-special/gnome-copied-files"]) == .Some("x-special/gnome-copied-files")
+}
+
+test "URI-list parser handles percent-decoding, comments, gnome header, and rejects traversal/remote hosts" {
+    let valid_uri_list = "# comment line\r\n\r\nfile:///tmp/my%20photo.png\r\nfile://localhost/tmp/brief%20(final).md\r\nfile:///tmp/my%20photo.png\r\n"
+    let parsed = parse_clipboard_uri_list(valid_uri_list)
+    assert parsed == ["/tmp/my photo.png", "/tmp/brief (final).md"]
+
+    let gnome = "copy\nfile:///tmp/a.png\nfile:///tmp/b.jpg\n"
+    assert parse_clipboard_uri_list(gnome, "x-special/gnome-copied-files") == ["/tmp/a.png", "/tmp/b.jpg"]
+
+    // Adversarial URIs must all be rejected.
+    assert parse_file_uri("https://example.com/a.png") is .None
+    assert parse_file_uri("file://evil.example/share/a.png") is .None
+    assert parse_file_uri("file:///tmp/../etc/passwd") is .None
+    assert parse_file_uri("file:///tmp/bad%ZZ.png") is .None
+    assert parse_file_uri("file:///tmp/nul%00.png") is .None
+    assert parse_file_uri("file:///tmp/nl%0A.png") is .None
+    assert parse_file_uri("file:///tmp/a.png?query=1") is .None
+    assert parse_file_uri("file:///tmp/a.png#frag") is .None
+}
+
+test "pasting PNG, JPEG, WebP, and GIF stages content-addressed files, deduplicates, and renders thumbnails off-thread" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+    } {
+        let project_dir = paste_tmp_dir("formats")?
+        defer { let _ = try std.sys.Fs.remove_tree(project_dir) }
+
+        let img1 = zonda.picture.RgbaImageBuffer.new(32u32, 24u32, make_test_rgba(32u32, 24u32, 255u8))?
+        let png_bytes = zonda.picture.encode_png_bytes(img1)?
+        let jpg_bytes = zonda.picture.encode_jpg_bytes(img1, 90u8)?
+        let webp_bytes = zonda.picture.encode_webp_bytes(img1)?
+        let gif_bytes = make_tiny_gif()
+
+        let stage = open_paste_stage(.Some(project_dir.clone()))?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "PasteFormats", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        stage.app.dress(mut sh)
+        defer {
+            stage.app.panels.chat.release_previews(mut sh)
+            sh.close()
+        }
+
+        let jobs = std.sync.Channel.new<IoJob>(16)
+        defer { std.sync.Channel.release(move jobs) }
+        let answers = std.sync.Channel.new<IoAnswer>(16)
+        defer { std.sync.Channel.release(move answers) }
+
+        scope {
+            let worker = fork { work_chat_io(jobs, answers) }
+
+            // Paste PNG, duplicate PNG (must deduplicate!), JPEG, WebP, and GIF.
+            for (mime, payload) in [
+                ("image/png", png_bytes.clone()),
+                ("image/png", png_bytes.clone()),
+                ("image/jpeg", jpg_bytes.clone()),
+                ("image/webp", webp_bytes.clone()),
+                ("image/gif", gif_bytes.clone()),
+            ] {
+                stage.app.tell(.Some(.Chat), .ClipboardRich {
+                    tag: TAG_PASTE_BOX,
+                    data: zonda_ui.ClipboardData {
+                        offered_types: [mime.clone()],
+                        image_mime: .Some(mime.clone()),
+                        image_bytes: .Some(payload.clone()),
+                    },
+                })
+                let _ = stage.app.pump_chat_io(jobs, answers, mut sh)
+            }
+
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        // Duplicate PNG was deduplicated -> 4 attachments, sequential pasted-image-1..4 names.
+        let staged = stage.app.panels.chat.pane.staged_attachments_val
+        assert staged.len() == 4u64
+        let expected_names = ["pasted-image-1.png", "pasted-image-2.jpg", "pasted-image-3.webp", "pasted-image-4.gif"]
+        let flavor = std.path.host_flavor()
+        let canonical_proj = std.sys.Fs.resolve(project_dir)?
+        let expected_dir = std.path.join_in(flavor, std.path.join_in(flavor, canonical_proj, ".zonda"), CHAT_ATTACHMENTS_DIR_NAME)
+
+        for i in 0u64..4u64 {
+            assert staged[i] is .LocalFile { .. }
+            if staged[i] is .LocalFile { path, name } {
+                assert name == expected_names[i]
+                assert path.starts_with(expected_dir)
+                assert !path.contains("assets")
+                // File exists on disk as a regular file and has an uploaded thumbnail GPU handle.
+                let st = std.sys.Fs.stat(path)?
+                assert st.kind is .File && st.len <= zonda.acp.MAX_IMAGE_ATTACHMENT_BYTES
+                let key = attach_thumb_key(project_dir, path)
+                assert stage.app.panels.chat.attach_thumb_images.lookup(key) is .Some(img_id) && !img_id.is_none()
+            }
+        }
+
+        // User `assets/` folder was never created or touched.
+        let assets_path = std.path.join_in(flavor, canonical_proj, "assets")
+        assert (try std.sys.Fs.stat(assets_path)).is_err()
+
+        // Verify thumbnail chips render cleanly with zero layout warnings in EN and ES.
+        stage.scene.invalidate()
+        let kind = stage.scene.step_host(stage.app, mut sh)
+        let _ = sh.present(mut stage.scene, kind, true)
+        let tree = stage.tree()
+        assert tree.warnings == []
+        for i in 0u64..4u64 {
+            assert tree.find("chat-attachment-chip-$i") is .Some(_)
+            assert tree.find("chat-attachment-thumb-$i") is .Some(_)
+            assert tree.find("chat-attachment-remove-$i") is .Some(_)
+        }
+
+        // Verify ACP prompt encoding (image block vs resource_link) and metadata-only history invariant!
+        let .LocalFile { path: png_staged_path, .. } = staged[0] else { assert false }
+        let (img_block, img_rec) = zonda.acp.encode_attachment_from_path(
+            png_staged_path,
+            .LocalFile,
+            zonda.acp.PromptCapabilities { image: true },
+            .None,
+            .None,
+        )?
+        assert img_block is .Image { mime_type: "image/png", .. }
+        assert img_rec.block_kind == .Image && img_rec.mime_type == "image/png"
+        let rec_json = img_rec.encode_json()
+        assert !rec_json.contains("data_base64") && !rec_json.contains("iVBOR")
+
+        let (link_block, link_rec) = zonda.acp.encode_attachment_from_path(
+            png_staged_path,
+            .LocalFile,
+            zonda.acp.PromptCapabilities { image: false },
+            .None,
+            .None,
+        )?
+        assert link_block is .ResourceLink { mime_type: .Some("image/png"), .. }
+        assert link_rec.block_kind == .ResourceLink
+    }
+}
+
+test "oversized clipboard images (> 4 MiB) downscale/re-encode to fit <= 4 MiB; unrecoverable fails cleanly" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+    } {
+        let project_dir = paste_tmp_dir("oversized")?
+        defer { let _ = try std.sys.Fs.remove_tree(project_dir) }
+
+        // 1. Real oversized PNG exceeding `MAX_IMAGE_ATTACHMENT_BYTES` (4 MiB): high-entropy
+        // 1400×1400 RGB noise PNG is > 4 MiB raw; must re-encode/downscale to <= 4 MiB!
+        let w: u32 = 1400u32
+        let h: u32 = 1400u32
+        let noise: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+        let state: u64 = 0x1234_5678_9ABC_DEF0u64
+        for _ in 0u64..(w.to_u64() * h.to_u64()) {
+            state = state ^ (state << 13u64)
+            state = state ^ (state >> 7u64)
+            state = state ^ (state << 17u64)
+            noise.push((state & 0xFFu64).to_u8())
+            noise.push(((state >> 8u64) & 0xFFu64).to_u8())
+            noise.push(((state >> 16u64) & 0xFFu64).to_u8())
+            noise.push(255u8)
+        }
+        let big_img = zonda.picture.RgbaImageBuffer.new(w, h, move noise)?
+        let big_png = zonda.picture.encode_png_bytes(big_img)?
+        assert big_png.len() > zonda.acp.MAX_IMAGE_ATTACHMENT_BYTES
+
+        let staged = stage_pasted_image_bytes(project_dir, big_png.view_of())?
+        assert staged.byte_len <= zonda.acp.MAX_IMAGE_ATTACHMENT_BYTES
+        let st = std.sys.Fs.stat(staged.path)?
+        assert st.len == staged.byte_len && st.len <= zonda.acp.MAX_IMAGE_ATTACHMENT_BYTES
+
+        // 2. Translucent PNG exceeding a tight cap downscales cleanly while keeping PNG alpha.
+        let alpha_noise: Vec<u8> = Vec.with_capacity(256u64 * 256u64 * 4u64)
+        let astate: u64 = 0xCAFE_BABE_1357_2468u64
+        for _ in 0u64..(256u64 * 256u64) {
+            astate = astate ^ (astate << 13u64)
+            astate = astate ^ (astate >> 7u64)
+            astate = astate ^ (astate << 17u64)
+            alpha_noise.push((astate & 0xFFu64).to_u8())
+            alpha_noise.push(((astate >> 8u64) & 0xFFu64).to_u8())
+            alpha_noise.push(((astate >> 16u64) & 0xFFu64).to_u8())
+            alpha_noise.push(128u8)
+        }
+        let alpha_img = zonda.picture.RgbaImageBuffer.new(256u32, 256u32, move alpha_noise)?
+        let alpha_png = zonda.picture.encode_png_bytes(alpha_img)?
+        let tight_cap = alpha_png.len() / 2u64
+        let (fitted, fitted_ext) = fit_image_within_limit(alpha_png.view_of(), "png", alpha_img, tight_cap)?
+        assert fitted_ext == "png" && fitted.len() <= tight_cap
+
+        // 3. Impossible cap fails closed with `PasteImageError.TooLarge`.
+        let impossible = try fit_image_within_limit(alpha_png.view_of(), "png", alpha_img, 16u64)
+        assert impossible is .Err(.TooLarge)
+    }
+}
+
+test "pasting copied files via text/uri-list attaches regular files, rejects symlinks, and enforces MAX_ATTACHMENTS=12 with localized error" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+    } {
+        let project_dir = paste_tmp_dir("files")?
+        defer { let _ = try std.sys.Fs.remove_tree(project_dir) }
+        let flavor = std.path.host_flavor()
+
+        // Create 14 real files + 1 symlink.
+        let uris = ""
+        for i in 0u64..14u64 {
+            let p = std.path.join_in(flavor, project_dir, "doc ${i}.txt")
+            std.sys.Fs.write(p, std.bytes.of_str("hello ${i}"))?
+            uris.push("${file_uri_for(p)}\r\n")
+        }
+        let target_file = std.path.join_in(flavor, project_dir, "doc 0.txt")
+        let sym_file = std.path.join_in(flavor, project_dir, "escape-link.txt")
+        let made_sym = try_symlink(target_file, sym_file)?
+        if made_sym {
+            uris.push("${file_uri_for(sym_file)}\r\n")
+        }
+
+        let stage = open_paste_stage(.Some(project_dir.clone()), "es")?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "PasteFiles", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        stage.app.dress(mut sh)
+        defer {
+            stage.app.panels.chat.release_previews(mut sh)
+            sh.close()
+        }
+
+        stage.app.tell(.Some(.Chat), .ClipboardRich {
+            tag: TAG_PASTE_BOX,
+            data: zonda_ui.ClipboardData {
+                offered_types: ["text/uri-list"],
+                uri_list: .Some(move uris),
+                uri_list_mime: "text/uri-list",
+            },
+        })
+        let _ = drain_chat_io_for_test(mut stage.app.panels.chat, mut sh, stage.app.desk)
+
+        // Exactly 12 attached, symlink excluded, localized Spanish inline error shown!
+        assert stage.app.panels.chat.pane.staged_attachments_val.len() == MAX_ATTACHMENTS
+        for item in stage.app.panels.chat.pane.staged_attachments_val {
+            if item is .LocalFile { path, .. } { assert !path.contains("escape-link") }
+        }
+        let expected_err = stage.app.desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")
+        assert stage.app.panels.chat.pane.chat_error_val == .Some(expected_err)
+
+        // Pasting ONLY a symlink fails closed with localized error.
+        if made_sym {
+            stage.app.panels.chat.pane.clear_staged_attachments()
+            stage.app.panels.chat.pane.set_chat_error(.None)
+            stage.app.tell(.Some(.Chat), .ClipboardRich {
+                tag: TAG_PASTE_BOX,
+                data: zonda_ui.ClipboardData {
+                    offered_types: ["text/uri-list"],
+                    uri_list: .Some("${file_uri_for(sym_file)}\r\n"),
+                    uri_list_mime: "text/uri-list",
+                },
+            })
+            let _ = drain_chat_io_for_test(mut stage.app.panels.chat, mut sh, stage.app.desk)
+            assert stage.app.panels.chat.pane.staged_attachments_val.is_empty()
+            assert stage.app.panels.chat.pane.chat_error_val == .Some(stage.app.desk.say("chat-paste-files-invalid"))
+        }
+    }
+}
+
+test "pasting an image without an open project, with corrupt bytes, or into a symlinked .zonda fails closed with localized errors" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+    } {
+        // 1. No open project -> localized inline error, no file written.
+        let no_proj_stage = open_paste_stage(.None, "en")?
+        let img = zonda.picture.RgbaImageBuffer.new(4u32, 4u32, make_test_rgba(4u32, 4u32, 255u8))?
+        let png = zonda.picture.encode_png_bytes(img)?
+        no_proj_stage.app.tell(.Some(.Chat), .ClipboardRich {
+            tag: TAG_PASTE_BOX,
+            data: zonda_ui.ClipboardData {
+                offered_types: ["image/png"],
+                image_mime: .Some("image/png"),
+                image_bytes: .Some(png.clone()),
+            },
+        })
+        assert no_proj_stage.app.panels.chat.pane.staged_attachments_val.is_empty()
+        assert no_proj_stage.app.panels.chat.pane.chat_error_val == .Some(no_proj_stage.app.desk.say("chat-paste-no-project"))
+
+        // 2. Corrupt image bytes with fallback text -> falls back to inserting text cleanly.
+        let project_dir = paste_tmp_dir("errors")?
+        defer { let _ = try std.sys.Fs.remove_tree(project_dir) }
+        let stage = open_paste_stage(.Some(project_dir.clone()), "en")?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "PasteErr", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        stage.app.dress(mut sh)
+        defer {
+            stage.app.panels.chat.release_previews(mut sh)
+            sh.close()
+        }
+
+        stage.app.tell(.Some(.Chat), .ClipboardRich {
+            tag: TAG_PASTE_BOX,
+            data: zonda_ui.ClipboardData {
+                offered_types: ["image/png", "text/plain"],
+                text: "fallback\nsecond line",
+                image_mime: .Some("image/png"),
+                image_bytes: .Some([0x00u8, 0x01u8, 0x02u8, 0x03u8]),
+            },
+        })
+        let _ = drain_chat_io_for_test(mut stage.app.panels.chat, mut sh, stage.app.desk)
+        assert stage.app.panels.chat.pane.staged_attachments_val.is_empty()
+        assert stage.app.panels.chat.composer_input == "fallback\nsecond line"
+
+        // 3. Corrupt image bytes with NO fallback text -> localized inline error.
+        stage.app.tell(.Some(.Chat), .ClipboardRich {
+            tag: TAG_PASTE_BOX,
+            data: zonda_ui.ClipboardData {
+                offered_types: ["image/png"],
+                image_mime: .Some("image/png"),
+                image_bytes: .Some([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8]),
+            },
+        })
+        let _ = drain_chat_io_for_test(mut stage.app.panels.chat, mut sh, stage.app.desk)
+        assert stage.app.panels.chat.pane.chat_error_val == .Some(stage.app.desk.say("chat-paste-image-invalid"))
+
+        // 4. Symlinked `.zonda/chat-attachments` directory -> rejected cleanly without writing outside project!
+        let outside_dir = paste_tmp_dir("outside")?
+        defer { let _ = try std.sys.Fs.remove_tree(outside_dir) }
+        let flavor = std.path.host_flavor()
+        let zonda_dir = std.path.join_in(flavor, project_dir, ".zonda")
+        std.sys.Fs.make_dir_all(zonda_dir)?
+        let sym_attach = std.path.join_in(flavor, zonda_dir, CHAT_ATTACHMENTS_DIR_NAME)
+        if try_symlink(outside_dir, sym_attach)? {
+            let escaped = try stage_pasted_image_bytes(project_dir, png.view_of())
+            assert escaped is .Err(.SaveFailed)
+        }
+    }
+}
+
+test "Ctrl+V requests ReadClipboardRich and multi-line text paste preserves newlines and auto-grows composer" {
+    let stage = open_paste_stage(.Some("/projects/PasteStudio"))?
+    // Focus composer input and record single-line height.
+    stage.app.panels.chat.set_draft("single line")
+    stage.scene.invalidate()
+    stage.pass(0.05)
+    let before_h = stage.get("chat-composer-input")?.rect[3]
+
+    // Trigger paste via edit_box -> asks `.ReadClipboard { tag: TAG_PASTE_BOX, rich: true }`.
+    stage.app.errands.clear()
+    stage.app.panels.chat.box_focused = true
+    let out = zonda_ui.Out.new()
+    edit_box(mut stage.app.panels.chat, .Paste, 0.0, mut out)
+    let asked_rich = for one in out.asks {
+        if one.1 is .ReadClipboard { tag, rich: true } && tag == TAG_PASTE_BOX { break true }
+    } else { false }
+    assert asked_rich
+
+    // Deliver multi-line JSON / stack trace with CRLF and LF.
+    let multiline = "\n{\n  \"error\": \"boom\",\r\n  \"trace\": [\n    \"line 1\",\n    \"line 2\",\n    \"line 3\"\n  ]\n}"
+    stage.app.tell(.Some(.Chat), .ClipboardRich {
+        tag: TAG_PASTE_BOX,
+        data: zonda_ui.ClipboardData {
+            offered_types: ["text/plain;charset=utf-8"],
+            text: multiline,
+        },
+    })
+    assert stage.app.panels.chat.composer_input == "single line\n{\n  \"error\": \"boom\",\n  \"trace\": [\n    \"line 1\",\n    \"line 2\",\n    \"line 3\"\n  ]\n}"
+
+    stage.scene.invalidate()
+    stage.pass(0.05)
+    let after_h = stage.get("chat-composer-input")?.rect[3]
+    assert after_h > before_h + 20.0
+    assert stage.tree().warnings == []
+}
+
+test "thumbnail chips render cleanly at 860x560 in ES, skip non-images, remove via X button, and release GPU handles on project switch" {
+    provide {
+        ui.WindowHost, kit.FontFiles, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+    } {
+        let project_dir = paste_tmp_dir("strip-layout")?
+        defer { let _ = try std.sys.Fs.remove_tree(project_dir) }
+        let flavor = std.path.host_flavor()
+
+        let txt_path = std.path.join_in(flavor, project_dir, "notes.txt")
+        std.sys.Fs.write(txt_path, std.bytes.of_str("plain note"))?
+        let img = zonda.picture.RgbaImageBuffer.new(24u32, 16u32, make_test_rgba(24u32, 16u32, 255u8))?
+        let png = zonda.picture.encode_png_bytes(img)?
+
+        let stage = open_paste_stage(.Some(project_dir.clone()), "es", 860.0f32, 560.0f32)?
+        let sh = ui.Window.open(860.0f32, 560.0f32, "StripLayout", .Light, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        stage.app.dress(mut sh)
+        defer {
+            stage.app.panels.chat.release_previews(mut sh)
+            sh.close()
+        }
+
+        // Stage one pasted image and one non-image local file.
+        stage.app.tell(.Some(.Chat), .ClipboardRich {
+            tag: TAG_PASTE_BOX,
+            data: zonda_ui.ClipboardData {
+                offered_types: ["image/png"],
+                image_mime: .Some("image/png"),
+                image_bytes: .Some(move png),
+            },
+        })
+        let _ = drain_chat_io_for_test(mut stage.app.panels.chat, mut sh, stage.app.desk)
+        stage.app.panels.chat.pane.stage_local_files([txt_path])
+
+        stage.scene.invalidate()
+        let kind = stage.scene.step_host(stage.app, mut sh)
+        let _ = sh.present(mut stage.scene, kind, true)
+        let tree = stage.tree()
+        assert tree.warnings == []
+        // Image chip 0 has thumbnail + remove button; text chip 1 has NO thumbnail box.
+        assert tree.find("chat-attachment-thumb-0") is .Some(_)
+        assert tree.find("chat-attachment-remove-0") is .Some(_)
+        assert tree.find("chat-attachment-chip-1") is .Some(_)
+        assert tree.find("chat-attachment-thumb-1") is .None
+
+        // Remove image chip via X button.
+        stage.play("[{\"key\": \"chat-attachment-remove-0\"}]")?
+        assert stage.app.panels.chat.pane.staged_attachments_val.len() == 1u64
+
+        // Switching project retires GPU handles and draining releases them cleanly.
+        stage.app.tell(.Some(.Chat), .ProjectChanged)
+        assert stage.app.panels.chat.attach_thumb_images.is_empty()
+        let _ = drain_chat_io_for_test(mut stage.app.panels.chat, mut sh, stage.app.desk)
+        assert stage.app.panels.chat.attach_thumb_retired.is_empty()
+    }
+}

@@ -1,0 +1,865 @@
+/// Clipboard rich-paste parsing, rich-text guard, URI-list validation, bounded image
+/// downscaling/re-encoding, atomic content-addressed staging into
+/// `<project_dir>/.zonda/chat-attachments/<sha256>.<ext>`, and off-thread attachment
+/// thumbnail decoding for the ACP Chat composer (#170).
+namespace zonda_ui.panels.chat
+
+pub const CHAT_ATTACHMENTS_DIR_NAME: str = "chat-attachments"
+/// Compact thumbnail pixel budget (2x density for `kit.ICON_MAIN` = 18 pt chip previews).
+pub const ATTACH_THUMB_PX: u32 = 40u32
+/// Maximum number of cached attachment thumbnail textures kept in memory.
+pub const MAX_ATTACH_THUMBS: u64 = 64u64
+/// Maximum number of cached attachment thumbnail failure tombstones.
+pub const MAX_ATTACH_THUMB_FAILED: u64 = 64u64
+
+priv const GIF87A_SIG: [u8; 6] = b"GIF87a"
+priv const GIF89A_SIG: [u8; 6] = b"GIF89a"
+priv const RIFF_SIG: [u8; 4] = b"RIFF"
+priv const WEBP_SIG: [u8; 4] = b"WEBP"
+priv const MAX_RESIZE_PASSES: u64 = 10u64
+priv const MIN_RESIZE_SIDE: u32 = 64u32
+
+/// Structured failure for clipboard image validation, resizing, or staging.
+@derive(Copy, Eq, Show)
+pub enum PasteImageError {
+    NoProject
+    Invalid
+    TooLarge
+    SaveFailed
+}
+
+/// Output of validating, optionally resizing, and atomically staging a pasted image.
+@derive(Eq)
+pub struct StagedPastedImage {
+    pub path: str
+    pub ext: str
+    pub sha256: str
+    pub byte_len: u64
+    pub thumb_w: u32
+    pub thumb_h: u32
+    pub thumb_rgba: Vec<u8>
+}
+
+/// Background I/O job for chat composer clipboard image staging, file URI validation, and
+/// attachment thumbnail decoding.
+pub enum IoJob {
+    Thumb { project_dir: str, path: str }
+    StageImage {
+        seq: u64
+        project_dir: str
+        raw_bytes: Vec<u8>
+        fallback_text: str
+    }
+    ValidateFiles {
+        seq: u64
+        project_dir: str
+        candidates: Vec<str>
+        fallback_text: str
+    }
+}
+
+/// Result returned from `work_chat_io` back to the UI thread.
+pub enum IoAnswer {
+    Thumb {
+        project_dir: str
+        path: str
+        width: u32
+        height: u32
+        rgba: Vec<u8>
+        failed: bool
+    }
+    StagedImage {
+        seq: u64
+        project_dir: str
+        result: Result<StagedPastedImage, PasteImageError>
+        fallback_text: str
+    }
+    ValidatedFiles {
+        seq: u64
+        project_dir: str
+        valid_paths: Vec<str>
+        rejected_count: u64
+        fallback_text: str
+    }
+}
+
+/// Rich-text paste guard: returns `true` when plain text is non-empty AND RTF is offered
+/// (`text/rtf`, `application/rtf`, `public.rtf`, or `Rich Text Format`), so Word/Excel/rich-text
+/// copies paste as text rather than attaching a rendered bitmap.
+pub fn is_rich_text_paste(text: str, offered_types: [str], rtf: Option<str> = .None) -> bool {
+    if text.is_empty() { return false }
+    if rtf.is_some() { return true }
+    for raw in offered_types {
+        let t = "${raw.trim()}"
+        if std.text.eq_ignore_ascii_case(t, "text/rtf")
+            || std.text.eq_ignore_ascii_case(t, "application/rtf")
+            || std.text.eq_ignore_ascii_case(t, "public.rtf")
+            || std.text.eq_ignore_ascii_case(t, "Rich Text Format")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the highest-priority file-list MIME type present in `offered_types`, preserving the
+/// exact raw format string advertised by the clipboard source.
+pub fn pick_file_list_mime(offered_types: [str]) -> Option<str> {
+    for want in ["text/uri-list", "x-special/gnome-copied-files"] {
+        for offered in offered_types {
+            if std.text.eq_ignore_ascii_case("${offered.trim()}", want) {
+                return .Some(offered.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the highest-priority image MIME type present in `offered_types`, following the
+/// prioritized alias order: PNG → WebP → JPEG → GIF (plus BMP fallback for Windows DIB).
+pub fn pick_image_mime(offered_types: [str]) -> Option<str> {
+    let priority: [str; 17] = [
+        "image/png", "public.png", "png",
+        "image/webp", "org.webmproject.webp", "webp",
+        "image/jpeg", "image/jpg", "public.jpeg", "jfif",
+        "image/gif", "com.compuserve.gif", "gif",
+        "image/bmp", "bmp", "image/x-bmp", "image/x-ms-bmp",
+    ]
+    for want in priority {
+        for offered in offered_types {
+            if std.text.eq_ignore_ascii_case("${offered.trim()}", want) {
+                return .Some(offered.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Normalizes CRLF and lone CR line endings to LF while preserving every line break intact.
+fn normalize_multiline_paste(text: str) -> str {
+    let bytes: [u8] = text
+    let has_cr = for i in 0u64..bytes.len {
+        if bytes[i] == 13u8 { break true }
+    } else { false }
+    if !has_cr { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] == 13u8 {
+            out.push_byte(10u8)
+            if i + 1u64 < bytes.len && bytes[i + 1u64] == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Strictly parses a single `file://` URI into a local filesystem path, rejecting non-file
+/// schemes, remote authorities, malformed percent-escapes, NUL/control bytes, invalid UTF-8,
+/// and path traversal segments (`..`).
+pub fn parse_file_uri(raw: str) -> Option<str> {
+    let trimmed = "${raw.trim()}"
+    if trimmed.len() < 8u64 { return .None }
+    let prefix = "${trimmed[..7]}"
+    if !std.text.eq_ignore_ascii_case(prefix, "file://") { return .None }
+    let rest = "${trimmed[7..]}"
+    let rest_bytes: [u8] = rest
+    // Find first '/' ending authority.
+    let slash_idx: Option<u64> = .None
+    for i in 0u64..rest_bytes.len {
+        if rest_bytes[i] == '/' {
+            slash_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(slash) = slash_idx else { return .None }
+    let authority = "${rest[..slash]}"
+    if !authority.is_empty() && !std.text.eq_ignore_ascii_case(authority, "localhost") {
+        return .None
+    }
+    let encoded_path = "${rest[slash..]}"
+    let ep_bytes: [u8] = encoded_path
+    if ep_bytes.len == 0u64 { return .None }
+    let decoded_buf = std.bytes.Bytes.with_capacity(ep_bytes.len)
+    let i: u64 = 0u64
+    while i < ep_bytes.len {
+        let b = ep_bytes[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == '?' || b == '#' {
+            return .None
+        }
+        if b == '%' {
+            if i + 2u64 >= ep_bytes.len { return .None }
+            let .Some(hi) = hex_nibble(ep_bytes[i + 1u64]) else { return .None }
+            let .Some(lo) = hex_nibble(ep_bytes[i + 2u64]) else { return .None }
+            let val: u8 = (hi << 4u8) | lo
+            if val < 0x20u8 || val == 0x7Fu8 { return .None }
+            decoded_buf.push_byte(val)
+            i += 3u64
+        } else {
+            decoded_buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    let decoded_res = try std.text.from_utf8(decoded_buf.into_vec())
+    let .Ok(decoded_str) = move decoded_res else { return .None }
+    let path = decoded_str
+    // On Windows, `file:///C:/foo` decodes with a leading `/` before the drive letter.
+    if std.path.host_flavor() is .Windows && path.len() >= 3u64 && path.byte(0) == '/' {
+        let d = path.byte(1)
+        let is_alpha = (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
+        if is_alpha && path.byte(2) == ':' {
+            path = "${path[1..]}"
+        }
+    }
+    if (try zonda.doc.validate_no_traversal_str(path)) is .Err(_) {
+        return .None
+    }
+    .Some(move path)
+}
+
+/// Parses a clipboard `text/uri-list` or `x-special/gnome-copied-files` payload into validated,
+/// deduplicated local file paths (rejecting comments, blank lines, remote hosts, malformed URIs,
+/// and traversal segments).
+pub fn parse_clipboard_uri_list(raw: str, mime: str = "text/uri-list") -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let is_gnome = std.text.eq_ignore_ascii_case("${mime.trim()}", "x-special/gnome-copied-files")
+    let first_non_empty = true
+    for line in raw.split("\n") {
+        let trimmed = "${line.trim()}"
+        if trimmed.is_empty() { continue }
+        if first_non_empty {
+            first_non_empty = false
+            if is_gnome && (std.text.eq_ignore_ascii_case(trimmed, "copy") || std.text.eq_ignore_ascii_case(trimmed, "cut")) {
+                continue
+            }
+        }
+        if trimmed.starts_with("#") { continue }
+        if parse_file_uri(trimmed) is .Some(path) {
+            if seen.insert(path.clone()) {
+                out.push(move path)
+            }
+        }
+    }
+    out
+}
+
+/// Filters candidate local file paths to existing regular non-symlink files with no traversal.
+pub fn filter_valid_local_files(paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let valid: Vec<str> = []
+    for path in paths {
+        if (try zonda.doc.validate_no_traversal_str(path)) is .Err(_) { continue }
+        let st_res = try std.sys.Fs.stat(path)
+        let .Ok(st) = st_res else { continue }
+        if st.kind is .Symlink || !(st.kind is .File) { continue }
+        valid.push(path.clone())
+    }
+    valid
+}
+
+/// Detects the canonical image extension strictly from magic bytes (`png`, `jpg`, `webp`, `gif`,
+/// or `bmp` for Windows DIB clipboard conversion).
+pub fn detect_pasted_image_ext(bytes: [u8]) -> Option<str> {
+    if bytes.len >= 8u64 && std.bytes.eq(bytes[0..8], PNG_SIGNATURE) {
+        return .Some("png")
+    }
+    if bytes.len >= 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 {
+        return .Some("jpg")
+    }
+    if bytes.len >= 12u64
+        && std.bytes.eq(bytes[0..4], RIFF_SIG)
+        && std.bytes.eq(bytes[8..12], WEBP_SIG)
+    {
+        return .Some("webp")
+    }
+    if bytes.len >= 6u64
+        && (std.bytes.eq(bytes[0..6], GIF87A_SIG) || std.bytes.eq(bytes[0..6], GIF89A_SIG))
+    {
+        return .Some("gif")
+    }
+    if bytes.len >= 2u64 && bytes[0] == 'B' && bytes[1] == 'M' {
+        return .Some("bmp")
+    }
+    .None
+}
+
+/// True when `path` has an image extension recognized by the canonical ACP MIME detector.
+pub fn is_image_attachment_path(path: str) -> bool {
+    zonda.acp.detect_mime_type(path).starts_with("image/")
+}
+
+priv fn has_translucent_pixel(img: view zonda.picture.RgbaImageBuffer) -> bool {
+    let pixels = img.pixels.view_of()
+    let i: u64 = 3u64
+    while i < pixels.len {
+        if pixels[i] < 255u8 { return true }
+        i += 4u64
+    }
+    false
+}
+
+priv fn area_span(k: f32, i: u32, count: u64) -> (u64, u64) {
+    let a = std.num.min(std.num.max(k * i.to_f32(), 0.0).to_u64(), count - 1u64)
+    let b = std.num.min(std.num.max(k * (i.to_f32() + 1.0), 0.0).to_u64(), count)
+    (a, std.num.max(b, a + 1u64))
+}
+
+/// Area-averaging downscale preserving alpha weighting (matching `pictures.blood`'s `shrink`).
+pub fn resize_rgba_area(
+    src: view zonda.picture.RgbaImageBuffer,
+    dst_w: u32,
+    dst_h: u32,
+) -> zonda.picture.RgbaImageBuffer {
+    let across = std.num.max(dst_w, 1u32)
+    let down = std.num.max(dst_h, 1u32)
+    if src.width == 0u32 || src.height == 0u32 {
+        return zonda.picture.RgbaImageBuffer { width: 0u32, height: 0u32, pixels: [] }
+    }
+    if src.width == across && src.height == down {
+        return zonda.picture.RgbaImageBuffer {
+            width: src.width,
+            height: src.height,
+            pixels: src.pixels.clone(),
+        }
+    }
+    let pw = src.width.to_u64()
+    let ph = src.height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(across.to_u64() * down.to_u64() * 4u64)
+    let pixels = src.pixels.view_of()
+    let kx = src.width.to_f32() / across.to_f32()
+    let ky = src.height.to_f32() / down.to_f32()
+    for y in 0u32..down {
+        let (y0, y1) = area_span(ky, y, ph)
+        for x in 0u32..across {
+            let (x0, x1) = area_span(kx, x, pw)
+            let (r, g, b, a, n) = (0u64, 0u64, 0u64, 0u64, 0u64)
+            for sy in y0..y1 {
+                let at = (sy * pw + x0) * 4u64
+                for _ in x0..x1 {
+                    let alpha = pixels[at + 3u64].to_u64()
+                    r += pixels[at].to_u64() * alpha
+                    g += pixels[at + 1u64].to_u64() * alpha
+                    b += pixels[at + 2u64].to_u64() * alpha
+                    a += alpha
+                    n += 1u64
+                    at += 4u64
+                }
+            }
+            let seen = std.num.max(a, 1u64)
+            out.push((r / seen).to_u8())
+            out.push((g / seen).to_u8())
+            out.push((b / seen).to_u8())
+            out.push((a / std.num.max(n, 1u64)).to_u8())
+        }
+    }
+    zonda.picture.RgbaImageBuffer { width: across, height: down, pixels: move out }
+}
+
+/// Builds a compact aspect-preserving RGBA8 thumbnail fitting within `ATTACH_THUMB_PX × ATTACH_THUMB_PX`.
+fn attachment_thumb_rgba(decoded: view zonda.picture.RgbaImageBuffer) -> (u32, u32, Vec<u8>) {
+    if decoded.width == 0u32 || decoded.height == 0u32 {
+        return (0u32, 0u32, [])
+    }
+    let (tw_f, th_f) = zonda_ui.fit_in(
+        decoded.width.to_f32(),
+        decoded.height.to_f32(),
+        ATTACH_THUMB_PX.to_f32(),
+        ATTACH_THUMB_PX.to_f32(),
+    )
+    let tw = std.num.clamp(tw_f.to_u32(), 1u32, ATTACH_THUMB_PX)
+    let th = std.num.clamp(th_f.to_u32(), 1u32, ATTACH_THUMB_PX)
+    if decoded.width <= ATTACH_THUMB_PX && decoded.height <= ATTACH_THUMB_PX {
+        return (decoded.width, decoded.height, decoded.pixels.clone())
+    }
+    let small = resize_rgba_area(decoded, tw, th)
+    (small.width, small.height, move small.pixels)
+}
+
+/// Ensures `bytes` fits within `max_bytes` (`MAX_IMAGE_ATTACHMENT_BYTES`), re-encoding and
+/// progressively downscaling when oversized (or converting BMP to PNG).
+pub fn fit_image_within_limit(
+    bytes: [u8],
+    ext: str,
+    decoded: view zonda.picture.RgbaImageBuffer,
+    max_bytes: u64 = zonda.acp.MAX_IMAGE_ATTACHMENT_BYTES,
+) -> (Vec<u8>, str) fails { PasteImageError } {
+    if bytes.len <= max_bytes && ext != "bmp" {
+        let copy: Vec<u8> = Vec.with_capacity(bytes.len)
+        copy.push_bytes(bytes)
+        return (move copy, ext.clone())
+    }
+    let has_alpha = has_translucent_pixel(decoded)
+    // First attempt re-encoding at native resolution.
+    if !has_alpha {
+        if (try zonda.picture.encode_jpg_bytes(decoded, 88u8)) is .Ok(jpg) && jpg.len() <= max_bytes {
+            return (move jpg, "jpg")
+        }
+        if (try zonda.picture.encode_jpg_bytes(decoded, 76u8)) is .Ok(jpg) && jpg.len() <= max_bytes {
+            return (move jpg, "jpg")
+        }
+    } else {
+        if (try zonda.picture.encode_png_bytes(decoded)) is .Ok(png) && png.len() <= max_bytes {
+            return (move png, "png")
+        }
+    }
+    // Progressively downscale until the encoded image fits within `max_bytes`.
+    let cur = zonda.picture.RgbaImageBuffer {
+        width: decoded.width,
+        height: decoded.height,
+        pixels: decoded.pixels.clone(),
+    }
+    let pass: u64 = 0u64
+    while pass < MAX_RESIZE_PASSES && (cur.width > MIN_RESIZE_SIDE || cur.height > MIN_RESIZE_SIDE) {
+        let nw = std.num.max(1u32, (cur.width.to_u64() * 3u64 / 4u64).to_u32())
+        let nh = std.num.max(1u32, (cur.height.to_u64() * 3u64 / 4u64).to_u32())
+        if nw == cur.width && nh == cur.height { break }
+        cur = resize_rgba_area(cur, nw, nh)
+        if !has_alpha {
+            if (try zonda.picture.encode_jpg_bytes(cur, 82u8)) is .Ok(jpg) && jpg.len() <= max_bytes {
+                return (move jpg, "jpg")
+            }
+            if (try zonda.picture.encode_jpg_bytes(cur, 70u8)) is .Ok(jpg) && jpg.len() <= max_bytes {
+                return (move jpg, "jpg")
+            }
+        } else {
+            if (try zonda.picture.encode_png_bytes(cur)) is .Ok(png) && png.len() <= max_bytes {
+                return (move png, "png")
+            }
+        }
+        pass += 1u64
+    }
+    fail PasteImageError.TooLarge
+}
+
+priv fn ensure_safe_child_dir(root: str, child: str) -> str needs { std.sys.Fs } fails { PasteImageError } {
+    let flavor = std.path.host_flavor()
+    let joined = std.path.join_in(flavor, root, child)
+    if (try std.sys.Fs.stat(joined)) is .Ok(pre_st) {
+        if pre_st.kind is .Symlink || !(pre_st.kind is .Dir) {
+            fail PasteImageError.SaveFailed
+        }
+    }
+    let existing = try { zonda.doc.verify_existing_child_within_root(root, child)? } catch {
+        _ => fail PasteImageError.SaveFailed,
+    }
+    let dir_path = match existing {
+        .Some(p) => p,
+        .None => {
+            let created = try std.sys.Fs.create_dir_mode(joined, 493u32)
+            if created is .Err(e) && !(e.kind is .Exists) {
+                fail PasteImageError.SaveFailed
+            }
+            if (try std.sys.Fs.stat(joined)) is .Ok(post_st) {
+                if post_st.kind is .Symlink || !(post_st.kind is .Dir) {
+                    fail PasteImageError.SaveFailed
+                }
+            }
+            let verified = try { zonda.doc.verify_existing_child_within_root(root, child)? } catch {
+                _ => fail PasteImageError.SaveFailed,
+            }
+            let .Some(p) = verified else { fail PasteImageError.SaveFailed }
+            p
+        }
+    }
+    let st = try { std.sys.Fs.stat(dir_path)? } catch {
+        _ => fail PasteImageError.SaveFailed,
+    }
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        fail PasteImageError.SaveFailed
+    }
+    dir_path
+}
+
+/// Safely creates and verifies `<canonical_project_dir>/.zonda/chat-attachments/` without
+/// following symlinks or escaping the project root.
+pub fn ensure_chat_attachments_dir(project_dir: str) -> str needs { std.sys.Fs } fails { PasteImageError } {
+    if zonda.doc.is_blank(project_dir) { fail PasteImageError.NoProject }
+    try { zonda.doc.validate_no_traversal_str(project_dir)? } catch {
+        _ => fail PasteImageError.SaveFailed,
+    }
+    let canonical_project = try { std.sys.Fs.resolve(project_dir)? } catch {
+        _ => fail PasteImageError.SaveFailed,
+    }
+    let proj_st = try { std.sys.Fs.stat(canonical_project)? } catch {
+        _ => fail PasteImageError.SaveFailed,
+    }
+    if !(proj_st.kind is .Dir) {
+        fail PasteImageError.SaveFailed
+    }
+    let zonda_dir = ensure_safe_child_dir(canonical_project, ".zonda")?
+    ensure_safe_child_dir(zonda_dir, CHAT_ATTACHMENTS_DIR_NAME)?
+}
+
+/// Validates image magic bytes, decodes boundedly, downscales/re-encodes to `<= max_bytes`,
+/// and atomically stages the image into `<project_dir>/.zonda/chat-attachments/<sha256>.<ext>`.
+pub fn stage_pasted_image_bytes(
+    project_dir: str,
+    raw_bytes: [u8],
+    max_bytes: u64 = zonda.acp.MAX_IMAGE_ATTACHMENT_BYTES,
+) -> StagedPastedImage needs { std.sys.Fs } fails { PasteImageError } {
+    if zonda.doc.is_blank(project_dir) { fail PasteImageError.NoProject }
+    if raw_bytes.len == 0u64 { fail PasteImageError.Invalid }
+    if raw_bytes.len > zonda.picture.MAX_COPY_IMPORT_BYTES { fail PasteImageError.TooLarge }
+    let .Some(ext) = detect_pasted_image_ext(raw_bytes) else { fail PasteImageError.Invalid }
+    let decoded = try { zonda.picture.decode_image_bytes_bounded(raw_bytes)? } catch {
+        zonda.picture.PictureError.Doc(.AssetTooLarge { .. }) => fail PasteImageError.TooLarge,
+        _ => fail PasteImageError.Invalid,
+    }
+    let (final_bytes, final_ext) = fit_image_within_limit(raw_bytes, ext, decoded, max_bytes)?
+    let sha256 = zonda.doc.sha256_bytes(final_bytes.view_of())
+    let attach_dir = ensure_chat_attachments_dir(project_dir)?
+    let file_name = "${sha256}.${final_ext}"
+    let flavor = std.path.host_flavor()
+    let target_path = std.path.join_in(flavor, attach_dir, file_name)
+
+    // Content-addressed deduplication: reuse existing regular file, reject symlinks/dirs.
+    let existing = try std.sys.Fs.stat(target_path)
+    match existing {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .File) {
+                fail PasteImageError.SaveFailed
+            }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            try { let _ = zonda.doc.write_atomic(attach_dir, file_name, final_bytes.view_of())? } catch {
+                _ => fail PasteImageError.SaveFailed,
+            }
+        }
+        .Err(_) => fail PasteImageError.SaveFailed,
+    }
+
+    let (thumb_w, thumb_h, thumb_rgba) = attachment_thumb_rgba(decoded)
+    StagedPastedImage {
+        path: target_path,
+        ext: final_ext,
+        sha256,
+        byte_len: final_bytes.len(),
+        thumb_w,
+        thumb_h,
+        thumb_rgba: move thumb_rgba,
+    }
+}
+
+/// Decodes a staged local image attachment into a compact RGBA8 thumbnail without following
+/// symlinks and bounded to `MAX_COPY_IMPORT_BYTES`.
+pub fn decode_attachment_thumb_path(path: str) -> Option<(u32, u32, Vec<u8>)> needs { std.sys.Fs } {
+    if (try zonda.doc.validate_no_traversal_str(path)) is .Err(_) { return .None }
+    let bytes_res = try read_bounded_regular_file_nofollow(path, zonda.picture.MAX_COPY_IMPORT_BYTES)
+    let .Ok(bytes) = move bytes_res else { return .None }
+    if detect_pasted_image_ext(bytes.view_of()) is .None { return .None }
+    let dec_res = try zonda.picture.decode_image_bytes_bounded(bytes.view_of())
+    let .Ok(decoded) = move dec_res else { return .None }
+    let (w, h, rgba) = attachment_thumb_rgba(decoded)
+    if w == 0u32 || h == 0u32 { .None } else { .Some((w, h, move rgba)) }
+}
+
+/// Executes one `IoJob` into an `IoAnswer` (shared by the background worker thread and
+/// deterministic headless tests).
+fn run_chat_io_job(move job: IoJob) -> IoAnswer needs { std.sys.Fs } {
+    match move job {
+        .Thumb { project_dir, path } => match decode_attachment_thumb_path(path) {
+            .Some((width, height, rgba)) => IoAnswer.Thumb {
+                project_dir, path, width, height, rgba: move rgba, failed: false,
+            },
+            .None => IoAnswer.Thumb {
+                project_dir, path, width: 0u32, height: 0u32, rgba: [], failed: true,
+            },
+        },
+        .StageImage { seq, project_dir, raw_bytes, fallback_text } => {
+            let result = try stage_pasted_image_bytes(project_dir, raw_bytes.view_of())
+            IoAnswer.StagedImage {
+                seq,
+                project_dir,
+                result: move result,
+                fallback_text,
+            }
+        },
+        .ValidateFiles { seq, project_dir, candidates, fallback_text } => {
+            let total = candidates.len()
+            let valid_paths = filter_valid_local_files(candidates.view_of())
+            let rejected_count = total.saturating_sub(valid_paths.len())
+            IoAnswer.ValidatedFiles {
+                seq,
+                project_dir,
+                valid_paths: move valid_paths,
+                rejected_count,
+                fallback_text,
+            }
+        },
+    }
+}
+
+/// Dedicated background worker thread for chat clipboard image staging and attachment thumbnails.
+pub fn work_chat_io(
+    jobs: std.sync.Channel<IoJob>,
+    answers: std.sync.Channel<IoAnswer>,
+) needs { std.sys.Fs } {
+    loop {
+        let job = jobs.recv() ?? break
+        let answer = run_chat_io_job(move job)
+        if answers.send(move answer) is .Err(_) { break }
+    }
+}
+
+/// Retires all uploaded composer attachment thumbnail GPU handles for release on the next pump.
+fn State.retire_all_attach_thumbs(mut s: State) {
+    let keys: Vec<ChatPreviewKey> = []
+    for k in s.attach_thumb_images.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in move keys {
+        if s.attach_thumb_images.remove(k) is .Some(img_id) && !img_id.is_none() {
+            s.attach_thumb_retired.push(img_id)
+        }
+    }
+    s.attach_thumb_cache.clear_all()
+    s.attach_thumb_dims = Map.new()
+    s.chat_io_queue.clear()
+}
+
+/// Key for a staged local image attachment thumbnail in `attach_thumb_cache`.
+pub fn attach_thumb_key(project_dir: str, path: str) -> ChatPreviewKey {
+    ChatPreviewKey { project_dir: project_dir.clone(), path_key: path.clone(), sha256: .None }
+}
+
+/// Queues off-thread thumbnail decodes for any staged image attachments not yet tracked.
+fn State.enqueue_attachment_thumbs(mut s: State, desk: zonda_ui.Desk) {
+    let project_dir = desk.project_dir() ?? ""
+    for attachment in pane_staged_attachments(s.pane) {
+        if attachment is .LocalFile { path, .. } && is_image_attachment_path(path) {
+            let key = attach_thumb_key(project_dir, path)
+            if !s.attach_thumb_cache.is_tracked(key) {
+                s.attach_thumb_cache.mark_in_flight(key)
+                s.chat_io_queue.push(IoJob.Thumb { project_dir: project_dir.clone(), path: path.clone() })
+            }
+        }
+    }
+}
+
+/// Applies one completed `IoAnswer` (from `work_chat_io` or headless test drain).
+fn State.apply_chat_io_answer(
+    mut s: State,
+    move answer: IoAnswer,
+    desk: zonda_ui.Desk,
+) -> bool {
+    let current_project = desk.project_dir() ?? ""
+    match move answer {
+        .Thumb { project_dir, path, width, height, rgba, failed } => {
+            if project_dir != current_project { return false }
+            let key = attach_thumb_key(project_dir, path)
+            if failed || width == 0u32 || height == 0u32 {
+                s.attach_thumb_cache.insert_failed(key.clone())
+                let _ = s.attach_thumb_dims.remove(key)
+            } else {
+                s.attach_thumb_dims.insert(key.clone(), (width, height))
+                s.attach_thumb_cache.insert_pixel(key, move rgba)
+            }
+            true
+        }
+        .StagedImage { seq: _, project_dir, result, fallback_text } => {
+            if project_dir != current_project { return false }
+            match move result {
+                .Ok(staged) => {
+                    match s.pane.stage_pasted_image(staged.path, staged.ext) {
+                        .Ok(_) => {
+                            s.pane.set_chat_error(.None)
+                            if staged.thumb_w > 0u32 && staged.thumb_h > 0u32 && !staged.thumb_rgba.is_empty() {
+                                let key = attach_thumb_key(project_dir, staged.path)
+                                s.attach_thumb_dims.insert(key.clone(), (staged.thumb_w, staged.thumb_h))
+                                s.attach_thumb_cache.insert_pixel(key, move staged.thumb_rgba)
+                            }
+                        }
+                        .Err(_) => {
+                            s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
+                        }
+                    }
+                    true
+                }
+                .Err(err) => {
+                    if err is .Invalid && !fallback_text.is_empty() {
+                        let normalized = normalize_multiline_paste(fallback_text)
+                        if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
+                        if s.box.replace_selected_text(normalized) { s.composer_input = s.box.text() }
+                        return true
+                    }
+                    let msg_key = match err {
+                        .NoProject => "chat-paste-no-project",
+                        .Invalid => "chat-paste-image-invalid",
+                        .TooLarge => "chat-paste-image-too-large",
+                        .SaveFailed => "chat-paste-image-save-failed",
+                    }
+                    s.pane.set_chat_error(.Some(desk.say(msg_key)))
+                    true
+                }
+            }
+        }
+        .ValidatedFiles { seq: _, project_dir, valid_paths, rejected_count, fallback_text } => {
+            if project_dir != current_project { return false }
+            if valid_paths.is_empty() {
+                if !fallback_text.is_empty() && rejected_count == 0u64 {
+                    let normalized = normalize_multiline_paste(fallback_text)
+                    if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
+                    if s.box.replace_selected_text(normalized) { s.composer_input = s.box.text() }
+                } else {
+                    s.pane.set_chat_error(.Some(desk.say("chat-paste-files-invalid")))
+                }
+                return true
+            }
+            let (_, overflowed) = s.pane.stage_local_files_checked(valid_paths.view_of())
+            if overflowed {
+                s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
+            } else {
+                s.pane.set_chat_error(.None)
+            }
+            true
+        }
+    }
+}
+
+/// Synchronizes retired/evicted/pending attachment thumbnail GPU handles with `sh`.
+fn State.sync_attach_thumb_gpu(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = false
+    let retired = std.mem.replace(mut s.attach_thumb_retired, [])
+    for img_id in move retired {
+        if !img_id.is_none() {
+            sh.release_image(img_id)
+            changed = true
+        }
+    }
+    let stale_keys: Vec<ChatPreviewKey> = []
+    for k in s.attach_thumb_images.keys_view() {
+        if !preview_cache_has_pixel(s.attach_thumb_cache, k) {
+            stale_keys.push(k.clone())
+        }
+    }
+    for k in move stale_keys {
+        if s.attach_thumb_images.remove(k) is .Some(old_id) && !old_id.is_none() {
+            sh.release_image(old_id)
+            changed = true
+        }
+    }
+    let cached_keys: Vec<ChatPreviewKey> = [k.clone() for k in preview_cache_pixel_keys(s.attach_thumb_cache)]
+    for k in move cached_keys {
+        if s.attach_thumb_images.lookup(k) is .Some(existing) && !existing.is_none() { continue }
+        let .Some((w, h)) = s.attach_thumb_dims.lookup(k) else { continue }
+        if w == 0u32 || h == 0u32 { continue }
+        let .Some(rgba_vec) = preview_cache_get_pixel(s.attach_thumb_cache, k) else { continue }
+        if rgba_vec.len() != w.to_u64() * h.to_u64() * 4u64 { continue }
+        let next_id = sh.replace_image(ui.ImageId.none(), rgba_vec.view_of(), w.to_u64(), h.to_u64())
+        if !next_id.is_none() {
+            s.attach_thumb_images.insert(k, next_id)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Non-blockingly dispatches queued `IoJob`s to `work_chat_io`, polls completed answers,
+/// and uploads decoded thumbnail RGBA textures to the window GPU.
+pub fn State.pump_chat_io(
+    mut s: State,
+    jobs: std.sync.Channel<IoJob>,
+    answers: std.sync.Channel<IoAnswer>,
+    mut sh: ui.Window,
+    desk: zonda_ui.Desk,
+) -> bool needs { ui.WindowHost } {
+    s.enqueue_attachment_thumbs(desk)
+    let queued = std.mem.replace(mut s.chat_io_queue, [])
+    for job in move queued {
+        if jobs.send(move job) is .Ok(_) {
+            s.chat_io_in_flight += 1u64
+        }
+    }
+    let changed = false
+    let taken: u64 = 0u64
+    while s.chat_io_in_flight > 0u64 && (desk.headless || taken < 8u64) {
+        let got: Option<IoAnswer> = .None
+        if desk.headless {
+            if answers.recv_timeout(zonda_ui.HEADLESS_ACTION_NS) is .Ok(one) { got = .Some(move one) }
+        } else if answers.try_recv() is .Ok(one) {
+            got = .Some(move one)
+        }
+        let .Some(ans) = move got else { break }
+        s.chat_io_in_flight = s.chat_io_in_flight.saturating_sub(1u64)
+        taken += 1u64
+        changed = s.apply_chat_io_answer(move ans, desk) || changed
+    }
+    // Staging an image or files may have introduced new image attachments needing thumbs.
+    s.enqueue_attachment_thumbs(desk)
+    let gpu_changed = s.sync_attach_thumb_gpu(mut sh)
+    changed || gpu_changed
+}
+
+/// Handles a rich clipboard paste delivered to the Chat composer:
+/// 1. Rich-text guard (`is_rich_text_paste`): pastes plain text instead of attaching an Office bitmap.
+/// 2. Copied files (`text/uri-list` / `x-special/gnome-copied-files`): parses `file://` URIs and queues validation.
+/// 3. Clipboard image bytes: checks open project and `MAX_ATTACHMENTS`, then queues off-thread staging/resizing.
+/// 4. Plain / multi-line text fallback: inserts with preserved newlines.
+fn handle_clipboard_rich(
+    mut s: State,
+    data: zonda_ui.ClipboardData,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    // 1. Rich-text guard: when non-empty plain text + RTF are both offered, paste text.
+    if is_rich_text_paste(data.text, data.offered_types.view_of(), data.rtf) {
+        edit_box(mut s, .Insert(normalize_multiline_paste(data.text)), s.box.scroll, mut out)
+        return
+    }
+    // 2. Copied files (`text/uri-list` / `x-special/gnome-copied-files`).
+    if data.uri_list is .Some(uri_list) && !uri_list.is_empty() {
+        let parsed = parse_clipboard_uri_list(uri_list, data.uri_list_mime)
+        if !parsed.is_empty() {
+            s.paste_io_seq += 1u64
+            s.chat_io_queue.push(IoJob.ValidateFiles {
+                seq: s.paste_io_seq,
+                project_dir: desk.project_dir() ?? "",
+                candidates: move parsed,
+                fallback_text: data.text.clone(),
+            })
+            return
+        }
+        if !data.text.is_empty() {
+            edit_box(mut s, .Insert(normalize_multiline_paste(data.text)), s.box.scroll, mut out)
+        } else {
+            s.pane.set_chat_error(.Some(desk.say("chat-paste-files-invalid")))
+        }
+        return
+    }
+    // 3. Clipboard image bytes.
+    if data.image_bytes is .Some(raw_bytes) {
+        let .Some(dir) = desk.project_dir() else {
+            s.pane.set_chat_error(.Some(desk.say("chat-paste-no-project")))
+            return
+        }
+        if s.pane.staged_attachments_val.len() >= MAX_ATTACHMENTS {
+            s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
+            return
+        }
+        s.paste_io_seq += 1u64
+        s.chat_io_queue.push(IoJob.StageImage {
+            seq: s.paste_io_seq,
+            project_dir: dir,
+            raw_bytes: raw_bytes.clone(),
+            fallback_text: data.text.clone(),
+        })
+        return
+    }
+    // 4. Plain / multi-line text paste.
+    if !data.text.is_empty() {
+        edit_box(mut s, .Insert(normalize_multiline_paste(data.text)), s.box.scroll, mut out)
+    }
+}

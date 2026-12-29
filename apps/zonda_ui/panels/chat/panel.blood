@@ -107,6 +107,20 @@ pub struct State {
     pub preview_retired_images: Vec<ui.ImageId> = []
     /// Monotonic revision bumped whenever GPU preview handles are uploaded or released.
     pub preview_upload_rev: u64 = 0
+    /// Bounded off-thread thumbnail cache for staged image attachments in the composer strip.
+    pub attach_thumb_cache: BoundedPreviewCache<Vec<u8>> = BoundedPreviewCache.new(MAX_ATTACH_THUMBS, MAX_ATTACH_THUMB_FAILED)
+    /// Decoded thumbnail dimensions `(width, height)` keyed alongside `attach_thumb_cache`.
+    pub attach_thumb_dims: Map<ChatPreviewKey, (u32, u32)> = Map.new()
+    /// Uploaded GPU image handles for staged attachment thumbnails.
+    pub attach_thumb_images: Map<ChatPreviewKey, ui.ImageId> = Map.new()
+    /// Retired attachment thumbnail GPU handles waiting for `sh.release_image`.
+    pub attach_thumb_retired: Vec<ui.ImageId> = []
+    /// Pending background I/O jobs (clipboard image staging, file validation, attachment thumbs).
+    pub chat_io_queue: Vec<IoJob> = []
+    /// Number of jobs sent to `work_chat_io` whose answers have not yet arrived.
+    pub chat_io_in_flight: u64 = 0
+    /// Monotonic nonce for clipboard image/file paste operations.
+    pub paste_io_seq: u64 = 0
     /// Thread currently being re-read from the daemon, so at most one refresh runs at a time.
     pub refresh_pending: Option<str> = .None
     /// Live composer text input.
@@ -486,6 +500,21 @@ pub fn State.release_previews(mut s: State, mut sh: ui.Window) needs { ui.Window
     }
     for k in move keys {
         if s.preview_images.remove(k) is .Some(img_id) && !img_id.is_none() {
+            sh.release_image(img_id)
+        }
+    }
+    let retired_thumbs = std.mem.replace(mut s.attach_thumb_retired, [])
+    for img_id in move retired_thumbs {
+        if !img_id.is_none() {
+            sh.release_image(img_id)
+        }
+    }
+    let thumb_keys: Vec<ChatPreviewKey> = []
+    for k in s.attach_thumb_images.keys_view() {
+        thumb_keys.push(k.clone())
+    }
+    for k in move thumb_keys {
+        if s.attach_thumb_images.remove(k) is .Some(img_id) && !img_id.is_none() {
             sh.release_image(img_id)
         }
     }
@@ -930,11 +959,11 @@ fn State.take_back(mut s: State, written: str, skill: Option<PickedSkill>) {
 }
 
 /// What a key, a click or the clipboard does to the text of the message box.
-priv fn edit_box(mut s: State, act: zonda_ui.panels.copy_docs.EditorAct, seen: f32, mut out: zonda_ui.Out) {
+fn edit_box(mut s: State, act: zonda_ui.panels.copy_docs.EditorAct, seen: f32, mut out: zonda_ui.Out) {
     if act is .Focus(on) { s.box_focused = on; s.box.composing = ""; out.ask(.Typing(on)); return }
     if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
     s.box.scroll = seen
-    if act is .Paste { out.ask(.ReadClipboard { tag: TAG_PASTE_BOX }); return }
+    if act is .Paste { out.ask(.ReadClipboard { tag: TAG_PASTE_BOX, rich: true }); return }
     if s.box.act(act, TAG_COPY_BOX, mut out) { s.composer_input = s.box.text() }
 }
 
@@ -1386,6 +1415,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.preview_cache.clear_all()
             s.preview_dims = Map.new()
             s.retire_all_preview_images()
+            s.retire_all_attach_thumbs()
             s.refresh_pending = .None
             s.composer_ui.close_all()
             for one in mut s.sending { one.has_left = true }
@@ -1459,10 +1489,14 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
         .Live { event: ws_ev } => {
             handle_ws_event(mut s, ws_ev, desk, mut out)
         }
-        .Clipboard { tag, text } => if tag == TAG_PASTE_BOX { edit_box(mut s, .Insert(text.clone()), s.box.scroll, mut out) }
+        .Clipboard { tag, text } => if tag == TAG_PASTE_BOX { edit_box(mut s, .Insert(normalize_multiline_paste(text)), s.box.scroll, mut out) }
+        .ClipboardRich { tag, data } => if tag == TAG_PASTE_BOX { handle_clipboard_rich(mut s, data, desk, mut out) }
         .Picked { tag, paths } => {
             if tag == TAG_ATTACH_PICK && !paths.is_empty() {
-                s.pane.stage_local_files(paths.view_of())
+                let (_, overflowed) = s.pane.stage_local_files_checked(paths.view_of())
+                if overflowed {
+                    s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
+                }
             }
         }
         .Answer { tag, result } => {
