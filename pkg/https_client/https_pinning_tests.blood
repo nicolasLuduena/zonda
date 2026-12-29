@@ -1,0 +1,151 @@
+// Regression tests for non-IP-literal domain HTTPS pinning under libcurl `USE_HTTPSRR=ON` (#517).
+namespace zonda.https_client
+
+priv struct RawPinResult {
+    rc: i32
+    status: u16
+    body: str
+    err: str
+}
+
+priv fn run_pinned_https_ffi(
+    host: str,
+    port: u16,
+    pinned_ip: str,
+    path: str,
+    max_response_bytes: u64,
+    ca_pem: str,
+) -> RawPinResult needs { HttpsFfi } {
+    let empty: Vec<u8> = []
+    let host_bytes = std.bytes.of_str(host)
+    let ip_bytes = std.bytes.of_str(pinned_ip)
+    let path_bytes = std.bytes.of_str(path)
+    let ca_bytes = if ca_pem.is_empty() { empty.clone() } else { std.bytes.of_str(ca_pem) }
+    let req_handle: u64 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_CAP)
+
+    let start_rc = HttpsFfi.req_start(
+        1u32,
+        host_bytes.view_of(),
+        port,
+        ip_bytes.view_of(),
+        path_bytes.view_of(),
+        HTTPS_METHOD_GET,
+        empty.view_of(),
+        empty.view_of(),
+        0u32,
+        5000u64,
+        max_response_bytes,
+        ca_bytes.view_of(),
+        mut req_handle,
+        mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
+    )
+    if start_rc != HTTPS_OK {
+        return RawPinResult {
+            rc: start_rc,
+            status: 0u16,
+            body: "",
+            err: c_err_string(err_buf.view_of()),
+        }
+    }
+    defer HttpsFfi.req_destroy(req_handle)
+
+    let done: u32 = 0
+    let poll_rc = HTTPS_OK
+    while done == 0u32 {
+        poll_rc = HttpsFfi.req_poll(
+            req_handle,
+            POLL_SLICE_MS,
+            mut done,
+            mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
+        )
+        if poll_rc != HTTPS_OK {
+            return RawPinResult {
+                rc: poll_rc,
+                status: 0u16,
+                body: "",
+                err: c_err_string(err_buf.view_of()),
+            }
+        }
+    }
+
+    let status = HttpsFfi.req_status(req_handle)
+    let body_len = HttpsFfi.req_body_len(req_handle)
+    let body = if body_len > 0 {
+        let dst = alloc_zero_bytes(body_len)
+        let _ = HttpsFfi.req_copy_body(req_handle, mut dst.items.slice_mut(0, body_len))
+        slice_to_utf8_lossy(dst.view_of(), body_len)
+    } else {
+        ""
+    }
+    RawPinResult { rc: HTTPS_OK, status, body, err: "" }
+}
+
+test "pinned HTTPS with non-IP-literal domain succeeds under USE_HTTPSRR and enforces SAN and bounds" {
+    provide { HttpsFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let (child, h) = start_live_tls_server()?
+        defer {
+            child.abort()
+            cleanup_dir_quiet(h.tmp_dir)
+        }
+
+        // 1. Non-IP-literal, non-localhost domain (`pinned.zonda.test`) pinned to `127.0.0.1`
+        //    must succeed with full TLS SNI + SAN verification without tripping SSRF DNS blocking.
+        let r_ok = run_pinned_https_ffi(
+            "pinned.zonda.test",
+            h.port_valid_v4,
+            "127.0.0.1",
+            "/ok",
+            4096u64,
+            h.ca_pem,
+        )
+        assert r_ok.rc == HTTPS_OK
+        assert r_ok.status == 200u16
+        assert r_ok.body == "{\"ok\":true,\"msg\":\"hello-https\"}"
+
+        // 2. Wrong non-IP-literal domain against the same pinned IP still fails TLS SAN verification.
+        let r_wrong_san = run_pinned_https_ffi(
+            "wrong.zonda.test",
+            h.port_valid_v4,
+            "127.0.0.1",
+            "/ok",
+            4096u64,
+            h.ca_pem,
+        )
+        assert r_wrong_san.rc == HTTPS_ERR_TLS
+
+        // 3. System CA store still rejects the test-CA-signed domain cert.
+        let r_sys_ca = run_pinned_https_ffi(
+            "pinned.zonda.test",
+            h.port_valid_v4,
+            "127.0.0.1",
+            "/ok",
+            4096u64,
+            "",
+        )
+        assert r_sys_ca.rc == HTTPS_ERR_TLS
+
+        // 4. Oversized body on a domain-pinned HTTPS request reports PayloadTooLarge, never SSRF.
+        let r_big = run_pinned_https_ffi(
+            "pinned.zonda.test",
+            h.port_valid_v4,
+            "127.0.0.1",
+            "/oversized",
+            1024u64,
+            h.ca_pem,
+        )
+        assert r_big.rc == HTTPS_ERR_PAYLOAD_TOO_LARGE
+
+        // 5. Mismatched IP-literal host vs pinned IP is rejected immediately as SSRF.
+        let r_mismatch = run_pinned_https_ffi(
+            "127.0.0.2",
+            h.port_valid_v4,
+            "127.0.0.1",
+            "/ok",
+            4096u64,
+            h.ca_pem,
+        )
+        assert r_mismatch.rc == HTTPS_ERR_SSRF_BLOCKED
+        assert r_mismatch.err.contains("does not match")
+    }
+}

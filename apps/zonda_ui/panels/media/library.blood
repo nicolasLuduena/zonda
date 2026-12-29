@@ -54,11 +54,15 @@ pub struct LibraryState {
     /// True once `zondad` has a Library to show: a host, or the files that came with the app (false keeps the section
     /// hidden).
     pub configured: bool = false
+    /// True when a remote Library host is configured (false when only shipped starter items exist).
+    pub remote_configured: bool = true
     /// True while a `GET /v1/library/index` request is currently in flight.
     pub loading_index: bool = false
     pub offline: bool = false
     pub error_code: Option<str> = .None
     pub entries: Vec<LibraryEntry> = []
+    /// IDs of templates whose `template.json` and runtime assets are verified locally (available offline).
+    pub local_template_ids: Set<str> = Set.new()
     /// Map from thumbnail `sha256` -> canonical local file path in the user's cache folder.
     pub thumb_paths: Map<str, str> = Map.new()
     /// Item ids whose thumbnails have been requested in this session.
@@ -81,9 +85,11 @@ pub struct LibraryState {
 @derive(Eq, Show)
 pub struct LibraryIndexReply {
     pub configured: bool
+    pub remote_configured: bool = true
     pub offline: bool
     pub error_code: Option<str> = .None
     pub items: Vec<zonda.doc.LibraryItem> = []
+    pub local_template_ids: Vec<str> = []
     pub cached_thumbs: Map<str, str> = Map.new()
 }
 
@@ -216,10 +222,15 @@ pub fn State.rebuild_filtered(mut s: State, desk: zonda_ui.Desk) {
 /// Applies a decoded `GET /v1/library/index` reply to panel state and refreshes search results.
 pub fn State.apply_library_index(mut s: State, reply: LibraryIndexReply, desk: zonda_ui.Desk) {
     s.library.configured = reply.configured
+    s.library.remote_configured = reply.remote_configured
     s.library.offline = reply.offline
     s.library.error_code = reply.error_code.clone()
     if !reply.items.is_empty() || s.library.entries.is_empty() {
         s.library.entries = build_library_entries(reply.items.view_of())
+    }
+    s.library.local_template_ids.clear()
+    for tid in reply.local_template_ids {
+        let _ = s.library.local_template_ids.insert(tid.clone())
     }
     for sha in zonda.doc.sorted_keys(reply.cached_thumbs) {
         if reply.cached_thumbs.get_cloned(sha) is .Some(path) {
@@ -230,12 +241,57 @@ pub fn State.apply_library_index(mut s: State, reply: LibraryIndexReply, desk: z
     s.list_state += 1
 }
 
+/// Maximum number of template cards shown directly on the first-run "What are you making?" screen.
+pub const MAX_START_SCREEN_TEMPLATES: u64 = 6
+
+/// Templates offered on the first-run "What are you making?" screen.
+/// Online, offers all listed templates (shipped starter templates appear first).
+/// Offline, offers ONLY templates verified available locally so no dead online-only card appears.
+pub fn State.start_screen_templates(s: State) -> Vec<LibraryEntry> {
+    let out: Vec<LibraryEntry> = []
+    let local_only = s.library.offline || !s.library.remote_configured
+    for entry in s.library.entries {
+        if !(entry.item.kind is .Template) { continue }
+        if !zonda.doc.template_features_supported(entry.item.required_features.view_of()) { continue }
+        if local_only && !s.library.local_template_ids.contains(entry.item.id) { continue }
+        out.push(entry.clone())
+        if out.len() >= MAX_START_SCREEN_TEMPLATES { break }
+    }
+    out
+}
+
+/// Thumbnail decode wishes for templates currently offered on the first screen.
+pub fn State.start_screen_thumb_wishes(s: State) -> Vec<zonda_ui.FileWish> {
+    let out: Vec<zonda_ui.FileWish> = []
+    for entry in s.start_screen_templates() {
+        if library_thumb_wish(entry.item, s.library.thumb_paths) is .Some(wish) {
+            out.push(wish)
+        }
+    }
+    out
+}
+
+/// Requests uncached thumbnails for templates offered on the first screen while online.
+pub fn State.request_start_screen_template_thumbs(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() || desk.mirror is .Some(_) || !s.library.configured || s.library.offline { return }
+    if s.library.thumbs_in_flight >= MAX_IN_FLIGHT_THUMBS { return }
+    for entry in s.start_screen_templates() {
+        if s.library.thumbs_in_flight >= MAX_IN_FLIGHT_THUMBS { break }
+        let .Some(thumbnail) = entry.item.thumbnail else { continue }
+        if s.library.thumb_paths.contains(thumbnail.sha256) { continue }
+        if !s.library.thumb_requested.insert(entry.item.id.clone()) { continue }
+        let tag = "${TAG_LIBRARY_THUMB_PREFIX}${entry.item.id}"
+        s.library.thumbs_in_flight += 1
+        out.call(tag, "/v1/library/thumbnail", .Some(library_item_body(entry.item.id)))
+    }
+}
+
 /// Dispatches `GET /v1/library/index` when the Media tab is opened (avoiding duplicate in-flight
 /// requests while allowing `zondad`'s 24-hour cache freshness check on reopen).
-pub fn request_library_index(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+pub fn request_library_index(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, probe_offline: bool = false) {
     if !desk.is_connected() || s.library.loading_index { return }
     s.library.loading_index = true
-    out.call(TAG_LIBRARY_INDEX, "/v1/library/index")
+    out.call(TAG_LIBRARY_INDEX, if probe_offline { "/v1/library/index?probe_offline=1" } else { "/v1/library/index" })
 }
 
 /// Called when the Media tab is opened or becomes visible while connected: asks `zondad` for the
@@ -292,7 +348,11 @@ pub fn build_library_add_body(
     item: zonda.doc.LibraryItem,
     spot: Spot,
 ) -> str {
-    let tx_label = desk.say_about("media-library-tx-add", "name", item.title)
+    let tx_label = if spot.replace is .Some(_) {
+        desk.say_about("timeline-clip-replace-tx", "name", item.title)
+    } else {
+        desk.say_about("media-library-tx-add", "name", item.title)
+    }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("project_dir", project_dir)
@@ -331,6 +391,10 @@ pub fn build_library_add_body(
                     } else if spot.lane is .Some(.Empty) {
                         w.field_bool("lane_empty", true)
                     }
+                    if spot.replace is .Some(target) {
+                        w.field_str("replace_track_id", target.track_id)
+                        w.field_str("replace_clip_id", target.clip_id)
+                    }
                     w.field_str("track_name_video", desk.say("timeline-track-video"))
                     w.field_str("track_name_overlay", desk.say("timeline-track-overlay"))
                     w.field_str("track_name_audio", desk.say("timeline-track-audio"))
@@ -350,9 +414,11 @@ pub fn decode_library_index_reply(body: str) -> LibraryIndexReply fails { zonda.
     let r = zonda.doc.JsonReader.new(body)
     r.begin_object()?
     let configured = false
+    let remote_configured = true
     let offline = false
     let error_code: Option<str> = .None
     let raw_items: Option<str> = .None
+    let local_template_ids: Vec<str> = []
     let schema_version: u32 = zonda.doc.LIBRARY_INDEX_SCHEMA_VERSION
     let cached_thumbs: Map<str, str> = Map.new()
     let first = true
@@ -360,10 +426,19 @@ pub fn decode_library_index_reply(body: str) -> LibraryIndexReply fails { zonda.
         first = false
         match key {
             "configured" => configured = r.read_bool()?
+            "remote_configured" => remote_configured = r.read_bool()?
             "schema_version" => schema_version = r.read_u32()?
             "offline" => offline = r.read_bool()?
             "error_code" => error_code = read_nullable_json_str(mut r)?
             "items" => raw_items = .Some(r.read_raw_value()?)
+            "local_template_ids" => {
+                r.begin_array()?
+                let lf = true
+                while r.next_elem(lf)? {
+                    lf = false
+                    local_template_ids.push(r.read_str()?)
+                }
+            }
             "cached_thumbs" => {
                 r.begin_object()?
                 let tf = true
@@ -383,7 +458,7 @@ pub fn decode_library_index_reply(body: str) -> LibraryIndexReply fails { zonda.
     } else {
         []
     }
-    LibraryIndexReply { configured, offline, error_code, items, cached_thumbs }
+    LibraryIndexReply { configured, remote_configured, offline, error_code, items, local_template_ids, cached_thumbs }
 }
 
 pub fn decode_library_file_reply(body: str) -> LibraryFileReply fails { zonda.doc.DocError } {
@@ -492,11 +567,16 @@ fn drag_library_tile(mut s: State, id: str, ev: ui.DragEvent, desk: zonda_ui.Des
             let .Some(entry) = s.find_library_entry(id) else { return }
             // What can't go anywhere stays where it is.
             if s.library_against(desk, entry.item) is .Some(_) { return }
+            let drop_kind: SpotMediaKind = match entry.item.kind {
+                .Photo => .Image
+                .Clip | .Sticker => .Video
+                _ => .Other
+            }
             s.drag = .Some(MediaDrag {
                 id: id.clone()
                 x: ev.x
                 y: ev.y
-                spot: spot_at_kind(desk, entry.item.kind is .Photo, ev.x, ev.y)
+                spot: spot_at_kind(desk, drop_kind, ev.x, ev.y)
                 library_item: .Some(entry.item)
             })
         }

@@ -1,0 +1,524 @@
+/// Pure, deterministic single-transaction planner for swapping the media of one Template Slot
+/// clip in a reel made from a template (`#265`).
+///
+/// Guarantees:
+/// - Single atomic `Transaction` (one undo restores the exact prior clip(s), media, slot metadata,
+///   movement, transitions, filters, and camera bindings).
+/// - Keeps the place's exact `timeline_in`, total `duration`, `opacity`, `blend_mode`,
+///   `track_matte`, movement (`ext["zonda.motion"]` + continuous `clip_spans` across looped repeats),
+///   transitions & filters (`ext["zonda.shader_effects"]`), clip camera (`ext["zonda.camera"]`),
+///   and `ext["zonda.template_slots"]` slot membership.
+/// - Handles both video-for-photo and photo-for-video cleanly: photos hold the full place duration
+///   at `source_in = 0`, videos shorter than the place repeat contiguously from `source_in = 0`,
+///   and replacement media fills the frame cropped symmetrically around its centre (`cover_transform`).
+namespace zonda.proto
+
+/// Inputs to [[plan_replace_template_slot_clip]].
+pub struct TemplateReplaceClipInput {
+    pub composition_id: str
+    pub track_id: str
+    pub clip_id: str
+    pub picked: TemplatePickedMedia
+    pub tx_label: str = "Replace clip"
+    /// Optional Library licence record persisted under `ext["zonda.library"]` when the replacement
+    /// media came from the ready-made Library and is newly added by this transaction.
+    pub licence: Option<zonda.doc.LibraryLicenceRecord> = .None
+}
+
+/// Planned single-transaction output of [[plan_replace_template_slot_clip]].
+pub struct TemplateReplaceClipPlan {
+    pub transaction: Transaction
+    pub slot_id: str
+    pub clip_ids: Vec<str>
+    pub media_id: str
+}
+
+/// Plans ONE atomic `Transaction` that replaces the media of the template media place containing
+/// `(input.composition_id, input.track_id, input.clip_id)` with `input.picked`.
+pub fn plan_replace_template_slot_clip(
+    project: zonda.doc.Project,
+    input: TemplateReplaceClipInput,
+) -> TemplateReplaceClipPlan fails { ProtoError } {
+    try { input.picked.media.validate()? } catch { e => fail .Doc(e) }
+    if !(input.picked.media.kind is .Image | .Video) {
+        fail .InvalidField {
+            field: "template.replace.picked",
+            reason: "only videos and photos can replace a template clip",
+        }
+    }
+
+    let .Some(comp) = project.compositions.get_view(input.composition_id) else {
+        fail .InvalidField {
+            field: "template.replace.composition_id",
+            reason: "composition `${input.composition_id}` not found",
+        }
+    }
+    let .Timed { timeline } = comp.body else {
+        fail .InvalidField {
+            field: "template.replace.composition_id",
+            reason: "template clip replacement requires a timed composition",
+        }
+    }
+
+    let target_track_opt: Option<zonda.doc.Track> = .None
+    for tr in timeline.tracks {
+        if tr.id == input.track_id {
+            target_track_opt = .Some(tr.clone())
+            break
+        }
+    }
+    let .Some(track) = target_track_opt else {
+        fail .InvalidField {
+            field: "template.replace.track_id",
+            reason: "track `${input.track_id}` not found",
+        }
+    }
+    if !(track.kind is .Video | .Overlay) {
+        fail .InvalidField {
+            field: "template.replace.track_id",
+            reason: "template media places live on visual tracks",
+        }
+    }
+    if track.kind is .Overlay && !(input.picked.media.kind is .Image) {
+        fail .InvalidField {
+            field: "template.replace.track_id",
+            reason: "overlay tracks only accept still images",
+        }
+    }
+
+    let slots_ext = match (try zonda.doc.read_template_slots_ext(project)) {
+        .Ok(.Some(ext)) => ext,
+        .Ok(.None) => fail .InvalidField {
+            field: "template.replace.clip_id",
+            reason: "composition has no template places",
+        },
+        .Err(e) => fail .Doc(e),
+    }
+    let .Some(slot) = slots_ext.media_slot_for_clip(input.composition_id, input.track_id, input.clip_id) else {
+        fail .InvalidField {
+            field: "template.replace.clip_id",
+            reason: "clip `${input.clip_id}` is not a template media place",
+        }
+    }
+
+    // Collect the live clips on `track` that belong to `slot`, sorted by timeline_in.
+    let live_slot_clips: Vec<zonda.doc.Clip> = []
+    let target_clip_opt: Option<zonda.doc.Clip> = .None
+    for c in track.clips {
+        if slot.clip_ids.contains(c.id) {
+            if c.id == input.clip_id {
+                target_clip_opt = .Some(c.clone())
+            }
+            live_slot_clips.push(c.clone())
+        }
+    }
+    let .Some(target_clip) = target_clip_opt else {
+        fail .InvalidField {
+            field: "template.replace.clip_id",
+            reason: "clip `${input.clip_id}` not found on track `${input.track_id}`",
+        }
+    }
+    live_slot_clips.sort_by(|a, b| a.timeline_in.value.cmp(b.timeline_in.value))
+
+    // If all live clips of the slot form a contiguous span (e.g., looped short-video repeats),
+    // replace the whole contiguous place as a unit; otherwise replace only the targeted clip so
+    // non-contiguous manually separated clips are never disturbed.
+    let replaced_clips: Vec<zonda.doc.Clip> = if are_clips_contiguous(live_slot_clips.view_of()) {
+        live_slot_clips
+    } else {
+        [target_clip]
+    }
+
+    let anchor = replaced_clips[0].clone()
+    let last_old = replaced_clips[replaced_clips.len() - 1]
+    let slot_start = anchor.timeline_in
+    let slot_end = try { last_old.timeline_in.checked_add(last_old.duration)? } catch { te => fail .Doc(.Time(te)) }
+    let slot_dur = try { slot_end.checked_sub(slot_start)? } catch { te => fail .Doc(.Time(te)) }
+    let slot_range = try { zonda.time.TimeRange.from_start_duration(slot_start, slot_dur)? } catch { te => fail .Doc(.Time(te)) }
+
+    let replaced_id_set: Set<str> = Set.new()
+    for rc in replaced_clips { let _ = replaced_id_set.insert(rc.id.clone()) }
+
+    // Seed taken clip IDs across the whole composition so any newly minted repeat sub-clip ID is unique.
+    let taken_clips: Set<str> = Set.new()
+    for t in timeline.tracks { for c in t.clips { let _ = taken_clips.insert(c.id.clone()) } }
+    for at in project.audio_tracks_for(input.composition_id) {
+        for ac in at.clips { let _ = taken_clips.insert(ac.id.clone()) }
+    }
+
+    // Clip budget respects both `MAX_TEMPLATE_SLOT_CLIPS` and track clip count limits.
+    let other_slot_clips = slot.clip_ids.len().saturating_sub(replaced_clips.len())
+    let slot_budget = zonda.doc.MAX_TEMPLATE_SLOT_CLIPS.saturating_sub(other_slot_clips)
+    let other_track_clips = track.clips.len().saturating_sub(replaced_clips.len())
+    let track_budget = zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK.saturating_sub(other_track_clips)
+    let clip_budget = std.num.min(slot_budget, track_budget)
+
+    let one_rate = try { zonda.time.Rational.new(1, 1)? } catch { te => fail .Doc(.Time(te)) }
+    let span_template = zonda.doc.Clip {
+        timeline_in: slot_start,
+        duration: slot_dur,
+        ..anchor.clone()
+    }
+    let new_clips = build_slot_clips(
+        input.picked,
+        span_template,
+        anchor.track_matte,
+        timeline.width,
+        timeline.height,
+        one_rate,
+        clip_budget,
+        mut taken_clips,
+        .Some(anchor.id.clone()),
+    )?
+
+    let new_clip_ids: Vec<str> = [c.id.clone() for c in new_clips]
+    let old_clip_ids: Vec<str> = [c.id.clone() for c in replaced_clips]
+    let ids_changed = new_clip_ids != old_clip_ids
+
+    // Assemble the single atomic Transaction.
+    let commands: Vec<Command> = []
+    let adding_media = !input.picked.already_in_project && !project.media.contains(input.picked.media.id)
+    if adding_media {
+        commands.push(.AddSmartMedia { media: input.picked.media.clone() })
+    }
+
+    // 1. Remove extra old sub-clips first (reverse order) so updating `anchor` never overlaps them.
+    let ri = replaced_clips.len()
+    while ri > 1u64 {
+        ri -= 1u64
+        commands.push(.RemoveClip {
+            composition_id: input.composition_id.clone(),
+            track_id: input.track_id.clone(),
+            clip_id: replaced_clips[ri].id.clone(),
+        })
+    }
+
+    // 2. Update `anchor` in place (keeps opacity, blend_mode, track_matte untouched!).
+    let first_new = new_clips[0]
+    commands.push(.UpdateClip {
+        composition_id: input.composition_id.clone(),
+        track_id: input.track_id.clone(),
+        clip_id: anchor.id.clone(),
+        name: .Some(first_new.name.clone()),
+        media_id: .Some(first_new.media_id.clone()),
+        timeline_in: .Some(first_new.timeline_in),
+        duration: .Some(first_new.duration),
+        source_in: .Some(zonda.time.ZERO),
+        playback_rate: .Some(one_rate),
+        opacity: .None,
+        transform: .Some(first_new.transform),
+        blend_mode: .None,
+        track_matte: .None,
+    })
+
+    // 3. Add any new looped repeat sub-clips beyond the first.
+    for ni in 1u64..new_clips.len() {
+        commands.push(.AddClip {
+            composition_id: input.composition_id.clone(),
+            track_id: input.track_id.clone(),
+            clip: new_clips[ni].clone(),
+        })
+    }
+
+    // 4. Update `ext["zonda.template_slots"]` when the slot's clip ID list changed.
+    if ids_changed {
+        let updated_slots = replace_slot_clip_ids(slots_ext.slots(input.composition_id), slot.id, replaced_id_set, new_clip_ids.view_of())
+        slots_ext.set_slots(input.composition_id, move updated_slots)
+        let slots_val = try { slots_ext.to_ext_value()? } catch { e => fail .Doc(e) }
+        commands.push(.SetProjectExt {
+            r#namespace: zonda.doc.TEMPLATE_SLOTS_EXT_NAMESPACE,
+            value: move slots_val,
+        })
+    }
+
+    // 5. Preserve `ext["zonda.motion"]` (including continuous `clip_spans` across looped repeats).
+    if (try zonda.doc.read_motion_ext(project)) is .Ok(.Some(motion_ext)) {
+        let preserved_motion: Option<zonda.doc.ItemMotion> = .None
+        let had_motion = false
+        let had_clip_span = false
+        for rc in replaced_clips {
+            if motion_ext.of(input.composition_id, .clip(rc.id)) is .Some(im) {
+                had_motion = true
+                if preserved_motion is .None { preserved_motion = .Some(im) }
+            }
+            if motion_ext.clip_span(input.composition_id, rc.id) is .Some(_) {
+                had_clip_span = true
+            }
+        }
+        if (had_motion || had_clip_span) && (ids_changed || had_clip_span) {
+            for rc in replaced_clips {
+                motion_ext.set(input.composition_id, .clip(rc.id), .None)
+            }
+            if preserved_motion is .Some(im) {
+                if new_clips.len() == 1u64 {
+                    motion_ext.set(input.composition_id, .clip(new_clips[0].id), .Some(im))
+                } else {
+                    for nc in new_clips {
+                        motion_ext.set(input.composition_id, .clip(nc.id), .Some(im))
+                        motion_ext.set_clip_span(input.composition_id, nc.id, .Some(slot_range))
+                    }
+                }
+            }
+            let motion_val = try { motion_ext.to_ext_value()? } catch { e => fail .Doc(e) }
+            commands.push(.SetProjectExt {
+                r#namespace: zonda.doc.MOTION_EXT_NAMESPACE,
+                value: move motion_val,
+            })
+        }
+    }
+
+    // 6. Preserve transitions and clip filters in `ext["zonda.shader_effects"]` when clip IDs changed.
+    if ids_changed {
+        if (try zonda.doc.read_shader_effects_ext(project)) is .Ok(.Some(effects_ext)) {
+            if remap_shader_effects_for_slot_replace(
+                mut effects_ext,
+                timeline,
+                input.composition_id,
+                input.track_id,
+                old_clip_ids.view_of(),
+                replaced_id_set,
+                anchor.id,
+                new_clips.view_of(),
+            ) {
+                let fx_val = try { effects_ext.to_ext_value()? } catch { e => fail .Doc(e) }
+                commands.push(.SetProjectExt {
+                    r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE,
+                    value: .Some(move fx_val),
+                })
+            }
+        }
+    }
+
+    // 7. Preserve clip camera in `ext["zonda.camera"]` when clip IDs changed.
+    if ids_changed {
+        if (try zonda.doc.read_camera_ext(project)) is .Ok(.Some(cam_ext)) {
+            let preserved_cam: Option<zonda.doc.CameraMotion> = .None
+            let had_cam = false
+            for rc in replaced_clips {
+                if cam_ext.of(input.composition_id, .Some(rc.id.clone())) is .Some(cm) {
+                    had_cam = true
+                    if preserved_cam is .None { preserved_cam = .Some(cm) }
+                }
+            }
+            if had_cam {
+                for rc in replaced_clips {
+                    cam_ext.set(input.composition_id, .Some(rc.id.clone()), .None)
+                }
+                if preserved_cam is .Some(cm) {
+                    for nc in new_clips {
+                        cam_ext.set(input.composition_id, .Some(nc.id.clone()), .Some(cm.clone()))
+                    }
+                }
+                let cam_val = try { cam_ext.to_ext_value()? } catch { e => fail .Doc(e) }
+                commands.push(.SetProjectExt {
+                    r#namespace: zonda.doc.CAMERA_EXT_NAMESPACE,
+                    value: move cam_val,
+                })
+            }
+        }
+    }
+
+    // 8. Record Library licence provenance when adding a new Library item.
+    if adding_media && input.licence is .Some(rec) {
+        let lib_ext = match (try zonda.doc.read_library_ext(project)) {
+            .Ok(.Some(existing)) => existing,
+            _ => zonda.doc.LibraryExt {},
+        }
+        lib_ext = lib_ext.with_record(input.picked.media.id, rec)
+        let lib_val = try { lib_ext.to_ext_value()? } catch { e => fail .Doc(e) }
+        commands.push(.SetProjectExt {
+            r#namespace: zonda.doc.LIBRARY_EXT_NAMESPACE,
+            value: .Some(move lib_val),
+        })
+    }
+
+    let label = if zonda.doc.is_blank(input.tx_label) { "Replace clip" } else { input.tx_label.clone() }
+    let tx = Transaction.new(label, move commands)?
+    TemplateReplaceClipPlan {
+        transaction: move tx,
+        slot_id: slot.id,
+        clip_ids: move new_clip_ids,
+        media_id: input.picked.media.id.clone(),
+    }
+}
+
+priv fn are_clips_contiguous(clips: [zonda.doc.Clip]) -> bool {
+    if clips.len <= 1u64 { return true }
+    for i in 1u64..clips.len {
+        let prev = clips[i - 1u64]
+        let prev_end = prev.timeline_in.value.saturating_add(prev.duration.value)
+        if clips[i].timeline_in.value != prev_end { return false }
+    }
+    true
+}
+
+priv fn replace_slot_clip_ids(
+    slots: Vec<zonda.doc.TemplateSlot>,
+    slot_id: str,
+    replaced: Set<str>,
+    new_ids: [str],
+) -> Vec<zonda.doc.TemplateSlot> {
+    let out: Vec<zonda.doc.TemplateSlot> = []
+    for sl in slots {
+        if sl.id != slot_id || !(sl.kind is .Media) {
+            out.push(sl.clone())
+            continue
+        }
+        let next_ids: Vec<str> = []
+        let inserted = false
+        for cid in sl.clip_ids {
+            if replaced.contains(cid) {
+                if !inserted {
+                    for nid in new_ids { next_ids.push(nid.clone()) }
+                    inserted = true
+                }
+            } else {
+                next_ids.push(cid.clone())
+            }
+        }
+        if !inserted {
+            for nid in new_ids { next_ids.push(nid.clone()) }
+        }
+        let updated = sl.clone()
+        updated.clip_ids = move next_ids
+        out.push(move updated)
+    }
+    out
+}
+
+priv fn find_clip_on_timeline(timeline: zonda.doc.Timeline, track_id: str, clip_id: str) -> Option<zonda.doc.Clip> {
+    for tr in timeline.tracks {
+        if tr.id != track_id { continue }
+        for c in tr.clips {
+            if c.id == clip_id { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn pick_overlapping_new_clip(
+    new_clips: [zonda.doc.Clip],
+    peer: zonda.doc.Clip,
+    prefer_last: bool,
+) -> Option<str> {
+    if prefer_last {
+        let i = new_clips.len
+        while i > 0u64 {
+            i -= 1u64
+            if (try zonda.doc.ClipTransitionBinding.overlap_range(new_clips[i], peer)).is_ok() {
+                return .Some(new_clips[i].id.clone())
+            }
+        }
+    } else {
+        for nc in new_clips {
+            if (try zonda.doc.ClipTransitionBinding.overlap_range(nc, peer)).is_ok() {
+                return .Some(nc.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Remaps transitions and clip filters on `(comp_id, track_id)` when a slot's clip IDs change
+/// (e.g. single clip -> looped sub-clips or looped sub-clips -> single clip). Returns `true` if
+/// `ext` was modified.
+priv fn remap_shader_effects_for_slot_replace(
+    mut ext: zonda.doc.AppliedShaderEffectsExt,
+    timeline: zonda.doc.Timeline,
+    comp_id: str,
+    track_id: str,
+    old_clip_ids: [str],
+    replaced: Set<str>,
+    anchor_id: str,
+    new_clips: [zonda.doc.Clip],
+) -> bool {
+    let changed = false
+
+    // 1. Remap clip_filters for replaced clips.
+    if ext.clip_filters.get_cloned(comp_id) is .Some(comp_tracks) {
+        if comp_tracks.get_cloned(track_id) is .Some(track_filters) {
+            let preserved: Option<Vec<zonda.doc.ShaderFilterBinding>> = track_filters.get_cloned(anchor_id)
+            let had_any = false
+            for cid in old_clip_ids {
+                if track_filters.get_cloned(cid) is .Some(flist) {
+                    had_any = true
+                    if preserved is .None { preserved = .Some(flist) }
+                }
+            }
+            if had_any {
+                for cid in old_clip_ids {
+                    let _ = track_filters.remove(cid)
+                }
+                if preserved is .Some(flist) {
+                    for nc in new_clips {
+                        track_filters.insert(nc.id.clone(), flist.clone())
+                    }
+                }
+                if track_filters.is_empty() {
+                    let _ = comp_tracks.remove(track_id)
+                } else {
+                    comp_tracks.insert(track_id.clone(), move track_filters)
+                }
+                if comp_tracks.is_empty() {
+                    let _ = ext.clip_filters.remove(comp_id)
+                } else {
+                    ext.clip_filters.insert(comp_id.clone(), move comp_tracks)
+                }
+                changed = true
+            }
+        }
+    }
+
+    // 2. Remap transition endpoints referencing any replaced clip ID on `track_id`, dropping
+    //    internal transitions that would collapse into an invalid self-transition.
+    if ext.transitions.get_cloned(comp_id) is .Some(tr_list) {
+        let tr_changed = false
+        let kept: Vec<zonda.doc.ClipTransitionBinding> = []
+        for i in 0u64..tr_list.len() {
+            let tr = tr_list[i].clone()
+            let from_in_slot = tr.from_track_id == track_id && replaced.contains(tr.from_clip_id)
+            let to_in_slot = tr.to_track_id == track_id && replaced.contains(tr.to_clip_id)
+            if from_in_slot && to_in_slot {
+                tr_changed = true
+                continue
+            }
+            if from_in_slot {
+                let target_id = if find_clip_on_timeline(timeline, tr.to_track_id, tr.to_clip_id) is .Some(peer) {
+                    pick_overlapping_new_clip(new_clips, peer, true) ?? new_clips[new_clips.len - 1u64].id.clone()
+                } else {
+                    new_clips[new_clips.len - 1u64].id.clone()
+                }
+                if tr.from_clip_id != target_id {
+                    tr.from_clip_id = target_id
+                    tr_changed = true
+                }
+            }
+            if to_in_slot {
+                let target_id = if find_clip_on_timeline(timeline, tr.from_track_id, tr.from_clip_id) is .Some(peer) {
+                    pick_overlapping_new_clip(new_clips, peer, false) ?? new_clips[0].id.clone()
+                } else {
+                    new_clips[0].id.clone()
+                }
+                if tr.to_clip_id != target_id {
+                    tr.to_clip_id = target_id
+                    tr_changed = true
+                }
+            }
+            if tr.from_track_id == tr.to_track_id && tr.from_clip_id == tr.to_clip_id {
+                tr_changed = true
+                continue
+            }
+            kept.push(move tr)
+        }
+        if tr_changed {
+            if kept.is_empty() {
+                let _ = ext.transitions.remove(comp_id)
+            } else {
+                ext.transitions.insert(comp_id.clone(), move kept)
+            }
+            changed = true
+        }
+    }
+
+    changed
+}

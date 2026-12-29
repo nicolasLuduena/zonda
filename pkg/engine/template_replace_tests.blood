@@ -1,0 +1,404 @@
+/// Engine & undo/redo parity tests for `zonda.proto.plan_replace_template_slot_clip` (`#265`):
+/// photo-for-video, video-for-photo, short-video looping, multi-clip collapse, preservation of
+/// time/length/movement/transitions/compositing, and exact single-step undo restoration.
+namespace zonda.engine
+
+priv fn tr_sha(ch: str) -> str { ch.repeat(64) }
+
+priv fn tr_photo(id: str, w: u32, h: u32, sha: str) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/${id}.png",
+        sha256: sha.clone(),
+        size_bytes: 2048u64,
+        width: w,
+        height: h,
+    }
+}
+
+priv fn tr_video(id: str, w: u32, h: u32, dur_ticks: i64, sha: str) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Video,
+        storage: .CopiedAsset,
+        asset_path: "assets/${id}.mp4",
+        sha256: sha.clone(),
+        size_bytes: 8192u64,
+        width: w,
+        height: h,
+        duration: .Some(zonda.time.Ticks.new(dur_ticks)),
+    }
+}
+
+priv fn make_template_project_for_replace() -> (CommandBus, str, str, str, str) fails { EngineError, zonda.doc.DocError, zonda.time.TimeError } {
+    let fps = zonda.time.FrameRate.new(30, 1)?
+    let one = zonda.time.Rational.new(1, 1)?
+    let sec = zonda.time.TICKS_PER_SECOND
+    let proj = zonda.doc.Project.new("Replace Test", "2026-12-29T00:00:00Z")?
+    let vid_a = tr_video("m-vid-a", 1920u32, 1080u32, 5i64 * sec, tr_sha("a"))
+    let photo_b = tr_photo("m-photo-b", 1080u32, 1920u32, tr_sha("b"))
+    proj.media.insert(vid_a.id.clone(), vid_a.clone())
+    proj.media.insert(photo_b.id.clone(), photo_b.clone())
+
+    let matte_track = zonda.doc.Track {
+        id: "track-matte",
+        name: "Matte",
+        kind: .Overlay,
+        visible: true,
+        clips: [zonda.doc.Clip {
+            id: "clip-matte",
+            name: "Matte",
+            media_id: "m-photo-b",
+            timeline_in: zonda.time.Ticks.new(2i64 * sec),
+            duration: zonda.time.Ticks.new(2i64 * sec),
+            source_in: zonda.time.ZERO,
+            playback_rate: one,
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D.identity(),
+        }],
+    }
+    let video_track = zonda.doc.Track {
+        id: "track-v1",
+        name: "Video",
+        kind: .Video,
+        visible: true,
+        clips: [
+            zonda.doc.Clip {
+                id: "clip-slot-1",
+                name: "Place 1",
+                media_id: "m-vid-a",
+                timeline_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.new(3i64 * sec),
+                source_in: zonda.time.Ticks.new(sec),
+                playback_rate: one,
+                opacity: 0.85f32,
+                transform: zonda.proto.cover_transform(vid_a, 1080u32, 1920u32),
+                blend_mode: .Screen,
+                track_matte: .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "track-matte" }),
+            },
+            zonda.doc.Clip {
+                id: "clip-slot-2",
+                name: "Place 2",
+                media_id: "m-photo-b",
+                timeline_in: zonda.time.Ticks.new(3i64 * sec),
+                duration: zonda.time.Ticks.new(3i64 * sec),
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                opacity: 1.0f32,
+                transform: zonda.proto.cover_transform(photo_b, 1080u32, 1920u32),
+            },
+        ],
+    }
+
+    proj.compositions.insert("comp-1", zonda.doc.Composition {
+        id: "comp-1",
+        name: "Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1080u32,
+                height: 1920u32,
+                background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                frame_rate: fps,
+                duration: zonda.time.Ticks.new(6i64 * sec),
+                tracks: [move video_track, move matte_track],
+            },
+        },
+    })
+    proj.deliverables.insert("deliv-1", zonda.doc.Deliverable {
+        id: "deliv-1",
+        name: "Reel",
+        composition_id: "comp-1",
+        format: .Mp4,
+        width: 1080u32,
+        height: 1920u32,
+    })
+
+    // Record template slots
+    let slots = zonda.doc.TemplateSlotsExt {}
+    slots.set_slots("comp-1", [
+        zonda.doc.TemplateSlot { id: "slot-1", name: "Clip 1", kind: .Media, track_id: "track-v1", clip_ids: ["clip-slot-1"] },
+        zonda.doc.TemplateSlot { id: "slot-2", name: "Clip 2", kind: .Media, track_id: "track-v1", clip_ids: ["clip-slot-2"] },
+    ])
+    zonda.doc.write_template_slots_ext(mut proj, slots)?
+
+    // Record movement on both slots
+    let motion = zonda.doc.AppliedMotionExt {}
+    let m1 = zonda.doc.ItemMotion {
+        enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }),
+        hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.1f32 }),
+    }
+    let m2 = zonda.doc.ItemMotion {
+        hold: .Some(zonda.doc.HoldMotion { kind: .PanRight, strength: 0.08f32 }),
+        leave: .Some(zonda.doc.EdgeMotion { kind: .SlideLeft }),
+    }
+    motion.set("comp-1", .clip("clip-slot-1"), .Some(m1))
+    motion.set("comp-1", .clip("clip-slot-2"), .Some(m2))
+    if motion.to_ext_value()? is .Some(mv) {
+        proj.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), mv)
+    }
+
+    // Record a transition from clip-slot-1 to clip-matte (overlapping [2s, 3s))
+    let fx = zonda.doc.AppliedShaderEffectsExt.default()
+    fx.shaders.insert("sh-dissolve", zonda.doc.ShaderAsset {
+        id: "sh-dissolve",
+        name: "Dissolve",
+        kind: .Transition,
+        source: .Inline { wgsl: "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" },
+    })
+    fx.transitions.insert("comp-1", [zonda.doc.ClipTransitionBinding {
+        id: "tr-1",
+        shader_id: "sh-dissolve",
+        from_track_id: "track-v1",
+        from_clip_id: "clip-slot-1",
+        to_track_id: "track-matte",
+        to_clip_id: "clip-matte",
+        enabled: true,
+    }])
+    zonda.doc.write_shader_effects_ext(mut proj, fx)?
+
+    let bus = CommandBus.new(move proj)?
+    (move bus, "comp-1", "track-v1", "clip-slot-1", "clip-slot-2")
+}
+
+test "replacing a video template clip with a photo keeps time, length, movement, transitions, compositing, and undoes in one step" {
+    let (bus, comp_id, track_id, clip1_id, clip2_id) = make_template_project_for_replace()?
+    let before = bus.project()
+    let rev_before = bus.revision()
+    let new_photo = tr_photo("m-photo-new", 2000u32, 1000u32, tr_sha("c"))
+
+    let plan = zonda.proto.plan_replace_template_slot_clip(before, zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: clip1_id.clone(),
+        picked: zonda.proto.TemplatePickedMedia { media: new_photo.clone(), display_name: "Sunset", already_in_project: false },
+        tx_label: "Replace Place 1 with Sunset",
+    })?
+
+    let _ = bus.commit(plan.transaction, "2026-12-29T00:01:00Z")?
+    assert bus.revision() == rev_before + 1u64
+    let after = bus.project()
+
+    // Photo added and swapped onto clip-slot-1 while clip-slot-2 is completely untouched.
+    assert after.media.contains("m-photo-new")
+    let .Some(comp) = after.compositions.get_view(comp_id) else { assert false; return }
+    let .Timed { timeline } = comp.body else { assert false; return }
+    let clips = timeline.tracks[0].clips
+    assert clips.len() == 2u64
+    assert clips[0].id == clip1_id
+    assert clips[0].media_id == "m-photo-new"
+    assert clips[0].name == "Sunset"
+    assert clips[0].timeline_in == zonda.time.ZERO
+    assert clips[0].duration == zonda.time.Ticks.new(3i64 * zonda.time.TICKS_PER_SECOND)
+    assert clips[0].source_in == zonda.time.ZERO
+    assert clips[0].opacity == 0.85f32
+    assert clips[0].blend_mode == .Screen
+    assert clips[0].track_matte == .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "track-matte" })
+    assert clips[0].transform == zonda.proto.cover_transform(new_photo, 1080u32, 1920u32)
+    assert clips[1].id == clip2_id && clips[1].media_id == "m-photo-b"
+
+    // Movement, transition, and template slots preserved.
+    let .Some(mot) = zonda.doc.read_motion_ext(after)? else { assert false; return }
+    assert mot.of(comp_id, .clip(clip1_id)) is .Some(im) && im.enter is .Some(_) && im.hold is .Some(_)
+    let .Some(fx) = zonda.doc.read_shader_effects_ext(after)? else { assert false; return }
+    assert fx.transitions.get_view(comp_id) is .Some(trs) && trs.len() == 1u64 && trs[0].from_clip_id == clip1_id
+
+    // Single Undo restores exact previous state (including old video, source_in, transform, and removing m-photo-new).
+    let _ = bus.undo()?
+    let undone = bus.project()
+    assert !undone.media.contains("m-photo-new")
+    assert undone.compositions == before.compositions
+    assert undone.ext == before.ext
+}
+
+test "replacing a photo template clip with a short video loops cleanly with continuous motion span, then replacing back with a photo collapses cleanly and undoes in one step" {
+    let (bus, comp_id, track_id, _, clip2_id) = make_template_project_for_replace()?
+    let sec = zonda.time.TICKS_PER_SECOND
+    let before = bus.project()
+    let short_vid = tr_video("m-short-vid", 1080u32, 1920u32, sec * 6i64 / 5i64, tr_sha("d"))
+
+    // 1. Replace 3s photo clip with 1.2s short video -> 3 contiguous repeats [3.0..4.2, 4.2..5.4, 5.4..6.0]
+    let plan1 = zonda.proto.plan_replace_template_slot_clip(before, zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: clip2_id.clone(),
+        picked: zonda.proto.TemplatePickedMedia { media: short_vid.clone(), display_name: "Loop Clip", already_in_project: false },
+        tx_label: "Replace Place 2 with Loop Clip",
+    })?
+    assert plan1.clip_ids.len() == 3u64
+    let _ = bus.commit(plan1.transaction, "2026-12-29T00:01:00Z")?
+    let mid = bus.project()
+
+    // Motion copied onto all 3 sub-clips with continuous clip_span [3s, 6s)
+    let .Some(mot1) = zonda.doc.read_motion_ext(mid)? else { assert false; return }
+    let expected_span = zonda.time.TimeRange.from_start_duration(zonda.time.Ticks.new(3i64 * sec), zonda.time.Ticks.new(3i64 * sec))?
+    for cid in plan1.clip_ids {
+        assert mot1.of(comp_id, .clip(cid)) is .Some(im) && im.hold is .Some(_) && im.leave is .Some(_)
+        assert mot1.clip_span(comp_id, cid) == .Some(expected_span)
+    }
+    let .Some(slots1) = zonda.doc.read_template_slots_ext(mid)? else { assert false; return }
+    let .Some(sl2) = slots1.media_slot_for_clip(comp_id, track_id, plan1.clip_ids[2]) else { assert false; return }
+    assert sl2.clip_ids == plan1.clip_ids
+
+    // 2. Replace ANY sub-clip of the looped place (e.g. the 2nd repeat) with a photo -> collapses back to 1 clip!
+    let photo_c = tr_photo("m-photo-c", 1080u32, 1080u32, tr_sha("e"))
+    let plan2 = zonda.proto.plan_replace_template_slot_clip(mid, zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: plan1.clip_ids[1].clone(),
+        picked: zonda.proto.TemplatePickedMedia { media: photo_c.clone(), display_name: "Back To Photo", already_in_project: false },
+        tx_label: "Replace with photo",
+    })?
+    assert plan2.clip_ids == [clip2_id.clone()]
+    let _ = bus.commit(plan2.transaction, "2026-12-29T00:02:00Z")?
+    let after2 = bus.project()
+    let .Some(mot2) = zonda.doc.read_motion_ext(after2)? else { assert false; return }
+    assert mot2.of(comp_id, .clip(clip2_id)) is .Some(im) && im.hold is .Some(_) && im.leave is .Some(_)
+    assert mot2.clip_span(comp_id, clip2_id) is .None
+    assert mot2.of(comp_id, .clip(plan1.clip_ids[1])) is .None
+
+    // 3. Undo once restores the 3-sub-clip looped video; Undo again restores original photo!
+    let _ = bus.undo()?
+    assert bus.project().compositions == mid.compositions
+    assert bus.project().ext == mid.ext
+    let _ = bus.undo()?
+    assert bus.project().compositions == before.compositions
+    assert bus.project().ext == before.ext
+}
+
+test "replacing a video clip that owns an outgoing transition with a short looped video remaps the transition to the overlapping repeat and undoes cleanly" {
+    let (bus, comp_id, track_id, clip1_id, _) = make_template_project_for_replace()?
+    let before = bus.project()
+    let sec = zonda.time.TICKS_PER_SECOND
+    let short_vid = tr_video("m-short-1", 1080u32, 1920u32, sec * 6i64 / 5i64, tr_sha("f"))
+    let plan = zonda.proto.plan_replace_template_slot_clip(before, zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: clip1_id.clone(),
+        picked: zonda.proto.TemplatePickedMedia { media: short_vid, display_name: "Short", already_in_project: false },
+    })?
+    assert plan.clip_ids.len() == 3u64
+    let _ = bus.commit(plan.transaction, "2026-12-29T00:01:00Z")?
+    let after = bus.project()
+    let .Some(fx) = zonda.doc.read_shader_effects_ext(after)? else { assert false; return }
+    let .Some(trs) = fx.transitions.get_view(comp_id) else { assert false; return }
+    // Last sub-clip covers [2.4s, 3.0s) which overlaps clip-matte [2.0s, 4.0s).
+    assert trs[0].from_clip_id == plan.clip_ids[2]
+    let _ = bus.undo()?
+    assert bus.project().ext == before.ext
+}
+
+test "plan_replace_template_slot_clip rejects non-slot clips and non-visual media" {
+    let (bus, comp_id, track_id, clip1_id, _) = make_template_project_for_replace()?
+    let proj = bus.project()
+    let audio = zonda.doc.SmartMedia {
+        id: "m-aud",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/song.mp3",
+        sha256: tr_sha("9"),
+        size_bytes: 512u64,
+        width: 0u32,
+        height: 0u32,
+        duration: .Some(zonda.time.Ticks.new(zonda.time.TICKS_PER_SECOND)),
+    }
+    assert (try zonda.proto.plan_replace_template_slot_clip(proj, zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: clip1_id.clone(),
+        picked: zonda.proto.TemplatePickedMedia { media: audio, display_name: "Song", already_in_project: false },
+    })).is_err()
+    assert (try zonda.proto.plan_replace_template_slot_clip(proj, zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id,
+        track_id: "track-matte",
+        clip_id: "clip-matte",
+        picked: zonda.proto.TemplatePickedMedia { media: tr_photo("m-ok", 640u32, 480u32, tr_sha("8")), display_name: "Ok", already_in_project: false },
+    })).is_err()
+}
+
+test "collapsing a looped slot with an internal transition drops the internal transition cleanly instead of creating a self-transition" {
+    let (bus, comp_id, track_id, _, clip2_id) = make_template_project_for_replace()?
+    let sec = zonda.time.TICKS_PER_SECOND
+    let short_vid = tr_video("m-short-int", 1080u32, 1920u32, sec * 6i64 / 5i64, tr_sha("7"))
+
+    // 1. Replace slot 2 with a short video so it loops into 3 sub-clips [s2_0, s2_1, s2_2].
+    let plan1 = zonda.proto.plan_replace_template_slot_clip(bus.project(), zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: clip2_id.clone(),
+        picked: zonda.proto.TemplatePickedMedia { media: short_vid, display_name: "Short", already_in_project: false },
+    })?
+    assert plan1.clip_ids.len() == 3u64
+    let _ = bus.commit(plan1.transaction, "2026-12-29T00:01:00Z")?
+
+    // 2. Attach an internal transition between two sub-clips of the same looped slot.
+    let proj_mid = bus.project()
+    let fx = zonda.doc.read_shader_effects_ext(proj_mid)? ?? zonda.doc.AppliedShaderEffectsExt.default()
+    let trs = fx.transitions.get_cloned(comp_id) ?? []
+    trs.push(zonda.doc.ClipTransitionBinding {
+        id: "tr-internal",
+        shader_id: "sh-dissolve",
+        from_track_id: track_id.clone(),
+        from_clip_id: plan1.clip_ids[0].clone(),
+        to_track_id: track_id.clone(),
+        to_clip_id: plan1.clip_ids[1].clone(),
+        enabled: true,
+    })
+    fx.transitions.insert(comp_id.clone(), move trs)
+    let _ = bus.commit(zonda.proto.Transaction.new("Add internal transition", [
+        .SetProjectExt { r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE, value: .Some(fx.to_ext_value()?) },
+    ])?, "2026-12-29T00:02:00Z")?
+    let before_collapse = bus.project()
+
+    // 3. Collapse the looped slot back to 1 photo -> internal transition is dropped, external transition remains valid!
+    let photo = tr_photo("m-collapse-photo", 1080u32, 1920u32, tr_sha("6"))
+    let plan2 = zonda.proto.plan_replace_template_slot_clip(before_collapse, zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: plan1.clip_ids[1].clone(),
+        picked: zonda.proto.TemplatePickedMedia { media: photo, display_name: "Still", already_in_project: false },
+    })?
+    assert plan2.clip_ids.len() == 1u64
+    let _ = bus.commit(plan2.transaction, "2026-12-29T00:03:00Z")?
+
+    let after = bus.project()
+    let .Some(fx_after) = zonda.doc.read_shader_effects_ext(after)? else { assert false; return }
+    let .Some(trs_after) = fx_after.transitions.get_view(comp_id) else { assert false; return }
+    assert !trs_after.any(|t| t.id == "tr-internal")
+    assert trs_after.any(|t| t.id == "tr-1")
+
+    // Single undo restores the looped slot and internal transition identically.
+    let _ = bus.undo()?
+    assert bus.project().ext == before_collapse.ext
+    assert bus.project().compositions == before_collapse.compositions
+}
+
+test "plan_replace_template_slot_clip rejects video media on overlay tracks and avoids no-op motion ext on 1-to-1 swaps" {
+    let (bus, comp_id, track_id, clip1_id, _) = make_template_project_for_replace()?
+    let proj = bus.project()
+
+    // 1. Add an overlay template media slot and try replacing it with a video -> rejected cleanly!
+    let .Some(slots) = zonda.doc.read_template_slots_ext(proj)? else { assert false; return }
+    let list = slots.slots(comp_id)
+    list.push(zonda.doc.TemplateSlot { id: "slot-ov", name: "Overlay Slot", kind: .Media, track_id: "track-matte", clip_ids: ["clip-matte"] })
+    slots.set_slots(comp_id, move list)
+    zonda.doc.write_template_slots_ext(mut proj, slots)?
+    let vid = tr_video("m-ov-vid", 1080u32, 1920u32, 2i64 * zonda.time.TICKS_PER_SECOND, tr_sha("5"))
+    assert (try zonda.proto.plan_replace_template_slot_clip(proj, zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id.clone(),
+        track_id: "track-matte",
+        clip_id: "clip-matte",
+        picked: zonda.proto.TemplatePickedMedia { media: vid, display_name: "Overlay Vid", already_in_project: false },
+    })).is_err()
+
+    // 2. 1-to-1 swap without clip_span avoids redundant SetProjectExt("zonda.motion").
+    let photo = tr_photo("m-noop-mot", 1080u32, 1920u32, tr_sha("4"))
+    let plan = zonda.proto.plan_replace_template_slot_clip(bus.project(), zonda.proto.TemplateReplaceClipInput {
+        composition_id: comp_id,
+        track_id,
+        clip_id: clip1_id,
+        picked: zonda.proto.TemplatePickedMedia { media: photo, display_name: "Photo", already_in_project: false },
+    })?
+    assert !plan.transaction.commands.any(|c| c is .SetProjectExt { r#namespace: ns, .. } && ns == zonda.doc.MOTION_EXT_NAMESPACE)
+}
