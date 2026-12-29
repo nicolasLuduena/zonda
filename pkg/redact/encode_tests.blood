@@ -1,0 +1,127 @@
+/// Attack tests proving encoded secrets (URL-encoded, Base64, Base64URL, JSON-escaped)
+/// and split-boundary / excerpt-cutoff secrets are always redacted.
+namespace zonda.redact
+
+const ENCODE_ATTACK_SECRET: str = "sk-zonda/key+val=99:abc \"end"
+
+priv fn stream_all_chunks(chunks: Vec<str>, secrets: Vec<str>) -> str {
+    let scrubber = StreamScrubber.new(expand_secrets_with_encodings(secrets), true)
+    let out: str = ""
+    for c in chunks {
+        out.push(scrubber.push(c))
+    }
+    out.push(scrubber.finish())
+    out
+}
+
+test "expand_secrets_with_encodings covers literal, JSON-escaped, URL-encoded, and Base64 variants" {
+    let forms = expand_secrets_with_encodings([ENCODE_ATTACK_SECRET])
+    assert forms.contains(ENCODE_ATTACK_SECRET)
+
+    // RFC 3986 percent-encoding (uppercase + lowercase hex) and form `+` space encoding.
+    let url_upper = "sk-zonda%2Fkey%2Bval%3D99%3Aabc%20%22end"
+    let url_lower = "sk-zonda%2fkey%2bval%3d99%3aabc%20%22end"
+    let url_plus = "sk-zonda%2Fkey%2Bval%3D99%3Aabc+%22end"
+    assert forms.contains(url_upper)
+    assert forms.contains(url_lower)
+    assert forms.contains(url_plus)
+
+    // JSON-escaped form.
+    let json_esc = "sk-zonda/key+val=99:abc \\\"end"
+    assert forms.contains(json_esc)
+
+    // Standard Base64 (padded & unpadded) and URL-safe Base64 (padded & unpadded).
+    let b64_variants = base64_encoded_variants(ENCODE_ATTACK_SECRET)
+    assert !b64_variants.is_empty()
+    for v in b64_variants {
+        assert forms.contains(v)
+    }
+
+    // Secrets shorter than MIN_SCRUBBED_SECRET_BYTES do not expand into noisy Base64/URL forms.
+    let tiny = expand_secrets_with_encodings(["abc"])
+    assert tiny == ["abc"]
+}
+
+test "encoded secrets (URL, Base64, Base64URL, JSON-escaped) are scrubbed across every streaming split boundary" {
+    let secrets: Vec<str> = [ENCODE_ATTACK_SECRET]
+    let encoded_samples: Vec<str> = [
+        ENCODE_ATTACK_SECRET,
+        "sk-zonda%2Fkey%2Bval%3D99%3Aabc%20%22end",
+        "sk-zonda%2fkey%2bval%3d99%3aabc%20%22end",
+        "sk-zonda%2Fkey%2Bval%3D99%3Aabc+%22end",
+        "sk-zonda/key+val=99:abc \\\"end",
+    ]
+    for b in base64_encoded_variants(ENCODE_ATTACK_SECRET) {
+        encoded_samples.push(b.clone())
+    }
+
+    for sample in encoded_samples {
+        let full = "prefix=${sample}&suffix=ok"
+        // Exhaustive 2-chunk split at every byte boundary.
+        for split in 0..(full.len() + 1) {
+            let result = stream_all_chunks(["${full[0..split]}", "${full[split..full.len()]}"], secrets)
+            assert !result.contains(sample)
+            assert !result.contains(ENCODE_ATTACK_SECRET)
+            assert result == "prefix=[REDACTED]&suffix=ok"
+        }
+
+        // Single-byte streaming (worst-case N-chunk split).
+        let bytes: Vec<str> = []
+        for i in 0..full.len() {
+            bytes.push("${full[i..i + 1]}")
+        }
+        let byte_by_byte = stream_all_chunks(bytes, secrets)
+        assert !byte_by_byte.contains(sample)
+        assert byte_by_byte == "prefix=[REDACTED]&suffix=ok"
+
+        // Fail-closed raw byte scrubber also catches every encoding.
+        let raw_clean = scrub_raw_bytes_fail_closed(std.bytes.of_str(full).view_of(), secrets)
+        let raw_str = std.text.from_utf8_slice(raw_clean)?
+        assert !raw_str.contains(sample)
+        assert raw_str == "prefix=[REDACTED]&suffix=ok"
+    }
+}
+
+test "drop_partial_secret strips URL-encoded and Base64-encoded prefixes cut at excerpt limits" {
+    let forms = expand_secrets_with_encodings([ENCODE_ATTACK_SECRET])
+    let samples: Vec<str> = [
+        "sk-zonda%2Fkey%2Bval%3D99%3Aabc%20%22end",
+    ]
+    for b in base64_encoded_variants(ENCODE_ATTACK_SECRET) {
+        samples.push(b.clone())
+    }
+    for sample in samples {
+        for cut in 1..sample.len() {
+            let excerpt = std.bytes.Bytes.new()
+            excerpt.push_str("err=")
+            excerpt.push_str(sample[0..cut])
+            drop_partial_secret(mut excerpt, forms)
+            assert excerpt.to_str()? == "err="
+        }
+    }
+}
+
+test "base64_encoded_variants catches HTTP Basic Auth and shifted Base64 alignments" {
+    let secret = "sk-live-998877665544332211"
+    let forms = expand_secrets_with_encodings([secret.clone()])
+    // Alignment 2 (`"user:".len() % 3 == 2`), alignment 1 (`"x".len() % 3 == 1`),
+    // and alignment 0 with suffix (`secret + "x"`).
+    let basic_auth = base64_encode_with(std.bytes.of_str("user:${secret}").view_of(), B64_STD, true)
+    let shifted_1 = base64_encode_with(std.bytes.of_str("x${secret}").view_of(), B64_STD, true)
+    let suffixed = base64_encode_with(std.bytes.of_str("${secret}x").view_of(), B64_STD, true)
+    let basic_url = base64_encode_with(std.bytes.of_str("user:${secret}").view_of(), B64_URL, false)
+
+    for payload in [basic_auth, shifted_1, suffixed, basic_url] {
+        let header = "Authorization: Basic ${payload}"
+        let cleaned = scrub_string(header, forms)
+        assert cleaned.contains(REDACTED_VALUE)
+        assert !cleaned.contains(payload)
+
+        // Streaming split across every byte boundary also redacts the shifted Base64 payload.
+        for split in 0..(header.len() + 1) {
+            let streamed = stream_all_chunks(["${header[0..split]}", "${header[split..header.len()]}"], [secret.clone()])
+            assert streamed.contains(REDACTED_VALUE)
+            assert !streamed.contains(payload)
+        }
+    }
+}

@@ -1,0 +1,249 @@
+/// Release-hardening network, TLS, SSRF, redirect, and encoded-secret redaction attack tests.
+namespace zonda.https_client
+
+priv fn python_redirect_and_encoded_secret_server() -> str {
+    r#"import base64, json, os, shutil, socket, ssl, subprocess, sys, threading, urllib.parse
+d = sys.argv[1]
+ossl = next((p for p in ('/opt/homebrew/opt/openssl@3/bin/openssl', '/usr/local/opt/openssl@3/bin/openssl') if os.path.isfile(p)), None) or shutil.which('openssl') or 'openssl'
+def run(cmd):
+    subprocess.run([ossl] + cmd[1:], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ca_key = os.path.join(d, 'ca.key')
+ca_crt = os.path.join(d, 'ca.crt')
+run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', ca_key])
+run(['openssl', 'req', '-x509', '-new', '-key', ca_key, '-sha256', '-days', '365',
+     '-subj', '/CN=ZondaAttackCA', '-addext', 'basicConstraints=critical,CA:TRUE',
+     '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', ca_crt])
+k = os.path.join(d, 'leaf.key')
+csr = os.path.join(d, 'leaf.csr')
+crt = os.path.join(d, 'leaf.crt')
+ext = os.path.join(d, 'leaf.ext')
+run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', k])
+run(['openssl', 'req', '-new', '-key', k, '-subj', '/CN=localhost', '-out', csr])
+with open(ext, 'w') as f:
+    f.write('basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
+run(['openssl', 'x509', '-req', '-in', csr, '-CA', ca_crt, '-CAkey', ca_key,
+     '-CAcreateserial', '-out', crt, '-days', '30', '-sha256', '-extfile', ext])
+hits_file = os.path.join(d, 'hits.log')
+def handle(conn, raw):
+    try:
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            ch = conn.recv(4096)
+            if not ch:
+                return
+            buf += ch
+        head = buf.split(b'\r\n\r\n', 1)[0].decode('latin-1').split('\r\n')
+        path = head[0].split(' ')[1]
+        hdrs = {}
+        for ln in head[1:]:
+            if ':' in ln:
+                hk, hv = ln.split(':', 1)
+                hdrs[hk.strip().lower()] = hv.strip()
+        with open(hits_file, 'a') as hf:
+            hf.write(path + '\n')
+        redirects = {
+            '/redir-meta': (302, 'http://169.254.169.254/latest/meta-data/'),
+            '/redir-rfc1918': (301, 'https://10.0.0.1/secret'),
+            '/redir-ll-v6': (307, 'https://[fe80::1]/secret'),
+            '/redir-loopback': (308, 'https://127.0.0.1:1/forbidden'),
+            '/redir-cgnat': (303, 'https://100.64.0.1/internal'),
+        }
+        if path in redirects:
+            code, loc = redirects[path]
+            resp = f'HTTP/1.1 {code} Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n'.encode()
+            conn.sendall(resp)
+            conn.unwrap()
+        elif path == '/echo-encoded-secret':
+            tok = hdrs.get('x-api-key', '')
+            url_enc = urllib.parse.quote(tok, safe='')
+            b64_enc = base64.b64encode(tok.encode()).decode()
+            json_enc = json.dumps(tok)[1:-1]
+            body = f'url={url_enc} b64={b64_enc} json={json_enc}'.encode()
+            resp = f'HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body
+            conn.sendall(resp)
+            conn.unwrap()
+        elif path == '/echo-cutoff-secret':
+            tok = hdrs.get('x-api-key', '')
+            b64_enc = base64.b64encode(tok.encode()).decode()
+            pad = 'p' * (512 - 6)
+            body = (pad + b64_enc).encode()
+            resp = f'HTTP/1.1 500 Server Error\r\nContent-Type: text/plain\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body
+            conn.sendall(resp)
+            conn.unwrap()
+        else:
+            conn.sendall(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n')
+            conn.unwrap()
+    except Exception:
+        pass
+    finally:
+        try:
+            raw.close()
+        except Exception:
+            pass
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', 0))
+srv.listen(32)
+port = srv.getsockname()[1]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(crt, k)
+def accept_loop():
+    while True:
+        try:
+            raw, _ = srv.accept()
+        except OSError:
+            return
+        def worker(s):
+            try:
+                tls = ctx.wrap_socket(s, server_side=True)
+                handle(tls, s)
+            except Exception:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        threading.Thread(target=worker, args=(raw,), daemon=True).start()
+threading.Thread(target=accept_loop, daemon=True).start()
+sys.stdout.write(json.dumps({'ca_crt': ca_crt, 'port': str(port), 'hits': hits_file}) + '\n')
+sys.stdout.flush()
+sys.stdin.read()
+"#
+}
+
+test "strict SSRF policy refuses every private, link-local, metadata, CGNAT, ULA, loopback, and IPv4-mapped IPv6 target" {
+    provide { HttpsFfi } {
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+        let forbidden_targets: Vec<str> = [
+            "https://10.0.0.1/v1",
+            "https://10.255.255.254/v1",
+            "https://172.16.0.1/v1",
+            "https://172.31.255.254/v1",
+            "https://192.168.0.1/v1",
+            "https://192.168.1.1/v1",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://169.254.170.2/v2/credentials",
+            "https://100.64.0.1/v1",
+            "https://100.127.255.254/v1",
+            "https://127.0.0.1/v1",
+            "https://127.255.255.254/v1",
+            "https://0.0.0.0/v1",
+            "https://localhost/v1",
+            "https://[::1]/v1",
+            "https://[::]/v1",
+            "https://[fc00::1]/v1",
+            "https://[fd12:3456:789a::1]/v1",
+            "https://[fe80::1]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://[::ffff:10.0.0.1]/v1",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.goog/computeMetadata/v1/",
+        ]
+        for url in forbidden_targets {
+            let res = try send_test_bounded(HttpRequest {
+                url: url.clone(),
+                method: .Get,
+                timeout_ms: 2000,
+                max_response_bytes: 1024,
+                policy: strict,
+            })
+            assert res is .Err(.SsrfBlocked { .. })
+        }
+    }
+}
+
+test "redirects to metadata/private/loopback targets are never followed and encoded secrets in error excerpts are scrubbed" {
+    provide { HttpsFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp_dir = make_temp_dir("attack_https")?
+        let script_path = std.path.join(tmp_dir, "srv.py")
+        std.sys.Fs.write(script_path, std.bytes.of_str(python_redirect_and_encoded_secret_server()))?
+        let cmd = std.sys.command(if std.path.host_flavor() is .Windows { "python" } else { "python3" })
+        cmd.args = [script_path, tmp_dir.clone()]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer {
+            child.abort()
+            cleanup_dir_quiet(tmp_dir)
+        }
+
+        let line = read_line_from_child(mut child, 15_000u64)
+        assert !line.is_empty()
+        let info = parse_bounded_json(std.bytes.of_str(line).view_of())?
+        let ca_pem = std.sys.Fs.read_text(require_json_str(info, "ca_crt")?)?
+        let port = parse_u16_or_zero(require_json_str(info, "port")?)
+        let hits_path = require_json_str(info, "hits")?
+        assert port > 0u16
+
+        let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let tls = TlsConfig.with_custom_ca_pem(ca_pem)
+
+        // 1. Every redirect status (301/302/303/307/308) to metadata/private/link-local/loopback/CGNAT
+        //    is refused immediately without following Location.
+        for (route, expected_status) in [
+            ("/redir-meta", 302u16),
+            ("/redir-rfc1918", 301u16),
+            ("/redir-ll-v6", 307u16),
+            ("/redir-loopback", 308u16),
+            ("/redir-cgnat", 303u16),
+        ] {
+            let res = try send_test_bounded(HttpRequest {
+                url: "https://127.0.0.1:${port}${route}",
+                method: .Get,
+                timeout_ms: 5000,
+                max_response_bytes: 4096,
+                policy: loopback,
+                tls: tls.clone(),
+            })
+            assert res is .Err(.HttpStatus { status, .. }) && status == expected_status
+        }
+        let hits_text = std.sys.Fs.read_text(hits_path)?
+        assert !hits_text.contains("/forbidden")
+
+        // 2. Non-2xx error body echoing URL-encoded, Base64-encoded, and JSON-escaped secret is fully scrubbed.
+        let secret = "sk-net/key+val=77\"end"
+        let res_enc = try send_test_bounded(HttpRequest {
+            url: "https://127.0.0.1:${port}/echo-encoded-secret",
+            method: .Get,
+            headers: [HttpHeader { name: "X-Api-Key", value: secret.clone() }],
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback,
+            tls: tls.clone(),
+            redactions: [],
+        })
+        match res_enc {
+            .Err(.HttpStatus { status: 401u16, message }) => {
+                assert !message.contains(secret)
+                assert !message.contains("sk-net%2Fkey%2Bval%3D77")
+                for b in zonda.redact.base64_encoded_variants(secret) {
+                    assert !message.contains(b)
+                }
+                assert message.contains("[REDACTED]")
+            },
+            _ => assert false,
+        }
+
+        // 3. Base64-encoded secret cut right across the 512-byte HTTP error excerpt boundary is stripped cleanly.
+        let res_cut = try send_test_bounded(HttpRequest {
+            url: "https://127.0.0.1:${port}/echo-cutoff-secret",
+            method: .Get,
+            headers: [HttpHeader { name: "X-Api-Key", value: secret.clone() }],
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback,
+            tls: tls.clone(),
+            redactions: [],
+        })
+        match res_cut {
+            .Err(.HttpStatus { status: 500u16, message }) => {
+                let b64s = zonda.redact.base64_encoded_variants(secret)
+                assert !b64s.is_empty()
+                let prefix6 = "${b64s[0][0..6]}"
+                assert !message.contains(prefix6)
+                assert message.len() == 506u64
+            },
+            _ => assert false,
+        }
+    }
+}

@@ -1,8 +1,9 @@
-/// Agents must not outlive the daemon, not even one that is killed.
+/// Agents and media tools must not outlive the daemon, not even one that is killed.
 /// - On Linux: started by way of this program (`--become-agent`), which sets `PR_SET_PDEATHSIG`
-///   and `exec`s into the agent.
-/// - On macOS: started by way of this program (`--become-agent`), which supervises the agent via
-///   `kqueue` (`EVFILT_PROC` + `NOTE_EXIT`) on the daemon PID.
+///   and `exec`s into the child (terminating direct children on `SIGKILL`; `SIGTERM`, cancel,
+///   timeout, and normal exit abort the entire `-pgid` process group including grandchildren).
+/// - On macOS: started by way of this program (`--become-agent`), which supervises the child via
+///   `kqueue` (`EVFILT_PROC` + `NOTE_EXIT`) on the daemon PID and kills `-pgid` on parent death.
 /// - On Windows: spawned directly and bound into a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Win32 Job
 ///   Object via [[attach_agent_pid]] (covers grandchildren with no wrapper process).
 namespace zondad
@@ -22,6 +23,55 @@ const PR_SET_PDEATHSIG: i32 = 1
 /// First argument of the process that becomes an agent.
 const AGENT_ARG: str = "--become-agent"
 const SIGKILL: i32 = 9
+/// Staging variable carrying a tool's `LD_LIBRARY_PATH` across `zondad --become-agent` on Linux
+/// so `zondad`'s own `ld.so` never loads tool sidecar shared libraries before `exec_replace`.
+const AGENT_LD_LIBRARY_PATH_ENV: str = "ZONDA_AGENT_LD_LIBRARY_PATH"
+
+/// Moves any tool-scoped `LD_LIBRARY_PATH` entry into [[AGENT_LD_LIBRARY_PATH_ENV]] before
+/// launching `zondad --become-agent` on Linux.
+fn stage_guarded_env(env: Vec<str>) -> Vec<str> {
+    let staged: Vec<str> = []
+    let prefix_ld = "LD_LIBRARY_PATH="
+    let prefix_staged = "${AGENT_LD_LIBRARY_PATH_ENV}="
+    for entry in env {
+        if entry.starts_with(prefix_staged) { continue }
+        if entry.starts_with(prefix_ld) {
+            let val = "${entry[prefix_ld.len()..entry.len()]}"
+            staged.push("${prefix_staged}${val}")
+        } else {
+            staged.push(entry.clone())
+        }
+    }
+    staged
+}
+
+/// Restores [[AGENT_LD_LIBRARY_PATH_ENV]] back into `LD_LIBRARY_PATH` (and strips the staging
+/// variable) right before `exec_replace` inside [[become_agent]].
+fn restore_guarded_env(entries: Vec<std.sys.EnvEntryBytes>) -> Vec<std.sys.EnvEntryBytes> {
+    let staged_key = std.bytes.of_str(AGENT_LD_LIBRARY_PATH_ENV)
+    let ld_key = std.bytes.of_str("LD_LIBRARY_PATH")
+    let staged_val: Option<Vec<u8>> = .None
+    for e in entries {
+        if std.bytes.eq(e.key.view_of(), staged_key.view_of()) {
+            staged_val = .Some(e.value.view_of().to_vec())
+            break
+        }
+    }
+    let .Some(val) = staged_val else { return entries.clone() }
+    let out: Vec<std.sys.EnvEntryBytes> = []
+    for e in entries {
+        if std.bytes.eq(e.key.view_of(), staged_key.view_of()) || std.bytes.eq(e.key.view_of(), ld_key.view_of()) {
+            continue
+        }
+        out.push(e.clone())
+    }
+    let k_buf = std.bytes.Bytes.new()
+    k_buf.push_bytes(ld_key.view_of())
+    let v_buf = std.bytes.Bytes.new()
+    v_buf.push_bytes(val.view_of())
+    out.push(std.sys.EnvEntryBytes { key: move k_buf, value: move v_buf })
+    out
+}
 
 /// The profile that starts `profile`'s agent through `guard`, this program's file. An agent that is
 /// not there is started as it is, so that the error is about it. On Windows, agents are bound to
@@ -64,7 +114,7 @@ fn become_agent(args: Vec<str>) -> u8 needs { Parent, std.sys.ProcSys, std.sys.E
         let tied = try { let _ = Parent.prctl(PR_SET_PDEATHSIG, SIGKILL.to_u64(), 0, 0, 0)?; true } catch { std.os.Errno { .. } => false }
         // The daemon may have died before the line above, when nobody would have told us.
         if !tied || args.len() < 2 || "${Parent.getppid()}" != args[0] { return 1 }
-        let env = std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes()) ?? return 1
+        let env = std.sys.EnvMap.from_entries_in(.Exact, restore_guarded_env(std.sys.Env.vars_bytes())) ?? return 1
         std.sys.exec_replace(args[1], args.slice(1, args.len()), env) ?? std.sys.Stdio.eprintln("cannot run ${args[1]}")
         return 1
     }

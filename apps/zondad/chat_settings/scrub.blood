@@ -224,6 +224,47 @@ pub fn scrub_acp_error_secrets(err: zonda.acp.AcpError, secrets: Vec<str>) -> zo
         .AttachmentRejected { reason } => zonda.acp.AcpError.AttachmentRejected {
             reason: zonda.redact.scrub_string(reason, secrets),
         },
+        .Io { path, kind, reason } => zonda.acp.AcpError.Io {
+            path: zonda.redact.scrub_string(path, secrets),
+            kind: kind.clone(),
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .PathTraversal { path } => zonda.acp.AcpError.PathTraversal {
+            path: zonda.redact.scrub_string(path, secrets),
+        },
+        .NotAFile { path } => zonda.acp.AcpError.NotAFile {
+            path: zonda.redact.scrub_string(path, secrets),
+        },
+        .NotADirectory { path } => zonda.acp.AcpError.NotADirectory {
+            path: zonda.redact.scrub_string(path, secrets),
+        },
+        .MalformedJson { class, reason } => zonda.acp.AcpError.MalformedJson {
+            class: class.clone(),
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .InvalidUtf8 { valid_up_to, reason } => zonda.acp.AcpError.InvalidUtf8 {
+            valid_up_to,
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .InvalidProfile { field, reason } => zonda.acp.AcpError.InvalidProfile {
+            field: field.clone(),
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .InvalidExternalMcp { field, reason } => zonda.acp.AcpError.InvalidExternalMcp {
+            field: field.clone(),
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .InvalidContext { field, reason } => zonda.acp.AcpError.InvalidContext {
+            field: field.clone(),
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .InvalidThreadId { thread_id, reason } => zonda.acp.AcpError.InvalidThreadId {
+            thread_id: zonda.redact.scrub_string(thread_id, secrets),
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .RandomFailure { reason } => zonda.acp.AcpError.RandomFailure {
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
         other => other.clone(),
     }
 }
@@ -256,11 +297,16 @@ pub struct ChatStreamRedactor {
     priv pending_tools: Map<str, PendingToolHold>
 }
 
-pub fn ChatStreamRedactor.new(secrets: Vec<str>) -> ChatStreamRedactor {
+pub fn ChatStreamRedactor.new(secrets: Vec<str>, preexpanded: bool = false) -> ChatStreamRedactor {
+    let forms = if preexpanded {
+        zonda.redact.normalize_secret_list(secrets)
+    } else {
+        zonda.redact.expand_secrets_with_encodings(secrets)
+    }
     ChatStreamRedactor {
-        secrets: zonda.redact.normalize_secret_list(secrets),
-        message_scrubber: zonda.redact.StreamScrubber.new(secrets),
-        thought_scrubber: zonda.redact.StreamScrubber.new(secrets),
+        secrets: forms.clone(),
+        message_scrubber: zonda.redact.StreamScrubber.new(forms, true),
+        thought_scrubber: zonda.redact.StreamScrubber.new(forms, true),
         pending_tools: Map.new(),
     }
 }
@@ -389,16 +435,16 @@ pub fn ChatStreamRedactor.flush_pending(mut r: ChatStreamRedactor) -> Vec<zonda.
     out
 }
 
-/// Updates the secret list of an active `ChatStreamRedactor` (unioning old active secrets with
-/// newly resolved secrets so rotated/removed secrets remain scrubbed mid-turn without losing
-/// any buffered partial-secret tails).
-pub fn ChatStreamRedactor.add_secrets(mut r: ChatStreamRedactor, extra: Vec<str>) {
+/// Updates the secret list of an active `ChatStreamRedactor`. When `preexpanded` is `true`,
+/// `extra` is merged as-is without re-expanding encodings.
+pub fn ChatStreamRedactor.add_secrets(mut r: ChatStreamRedactor, extra: Vec<str>, preexpanded: bool = false) {
     if extra.is_empty() { return }
-    let merged = zonda.redact.merge_secret_lists(r.secrets, extra)
+    let forms = if preexpanded { extra.clone() } else { zonda.redact.expand_secrets_with_encodings(extra) }
+    let merged = zonda.redact.merge_secret_lists(r.secrets, forms)
     if merged == r.secrets { return }
     r.secrets = merged
-    r.message_scrubber.add_secrets(extra)
-    r.thought_scrubber.add_secrets(extra)
+    r.message_scrubber.add_secrets(forms, true)
+    r.thought_scrubber.add_secrets(forms, true)
 }
 
 priv fn encode_ws_agent_event(
@@ -549,7 +595,7 @@ priv fn scrub_chat_thread_value(thread_val: std.json.Value, secrets: Vec<str>) -
                 let k = keys[i]
                 let v = values[i]
                 let next_v = match k {
-                    "title" | "prompt_title" | "agent_title" => match v.as_str() {
+                    "title" | "prompt_title" | "agent_title" | "project_dir" => match v.as_str() {
                         .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
                         .None => v.clone(),
                     },
@@ -597,21 +643,21 @@ priv fn scrub_single_str_field_value(val: std.json.Value, field: str, secrets: V
     }
 }
 
-/// Scrubs the JSON body of an answer about chats (`/v1/chats/get`, `/v1/chats/start`, `/v1/chats/list`,
-/// `/v1/chats/rename`, `/v1/chats/config`, `/v1/chats/prompt`, `/v1/chats/permission`,
-/// `/v1/chats/cancel`), good or
-/// bad. Step `text_offset`s stay aligned, a running turn's partial secret is held back, and a body
-/// that is no JSON is scrubbed as text.
-pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8> {
+/// Scrubs the JSON body of an answer about chats. When `preexpanded` is `true`, `secrets` is
+/// used as-is without re-expanding encodings. Step `text_offset`s stay aligned, a running turn's
+/// partial secret is held back, and a body that is not valid JSON falls back to fail-closed raw
+/// byte scrubbing.
+pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>, preexpanded: bool = false) -> Vec<u8> {
     if secrets.is_empty() || body.len == 0 {
         let copy = std.bytes.Bytes.with_capacity(body.len)
         copy.push_bytes(body)
         return std.bytes.Bytes.into_vec(move copy)
     }
+    let expanded = if preexpanded { secrets.clone() } else { zonda.redact.expand_secrets_with_encodings(secrets) }
     let text_res = try std.text.from_utf8_slice(body)
-    let .Ok(text) = text_res else { return zonda.redact.scrub_raw_bytes_fail_closed(body, secrets) }
+    let .Ok(text) = text_res else { return zonda.redact.scrub_raw_bytes_fail_closed_preexpanded(body, expanded) }
     let parsed_res = try std.json.Value.parse(text)
-    let .Ok(val) = parsed_res else { return zonda.redact.scrub_raw_bytes_fail_closed(body, secrets) }
+    let .Ok(val) = parsed_res else { return zonda.redact.scrub_raw_bytes_fail_closed_preexpanded(body, expanded) }
 
     match val {
         .Object { keys, values } => {
@@ -622,10 +668,14 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                     let k = keys[i]
                     let v = values[i]
                     let next_v = match k {
-                        "thread" => scrub_chat_thread_value(v, secrets),
+                        "thread" => scrub_chat_thread_value(v, expanded),
+                        "project_dir" => match v.as_str() {
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, expanded) },
+                            .None => v.clone(),
+                        },
                         "error" => match v.as_str() {
-                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
-                            .None => zonda.redact.scrub_json_value(v, secrets),
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, expanded) },
+                            .None => zonda.redact.scrub_json_value(v, expanded),
                         },
                         _ => v.clone(),
                     }
@@ -643,7 +693,7 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                             .List { items } => {
                                 let next_list: buf<std.json.Value> = std.buf.new()
                                 for j in 0..items.len() {
-                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "title", secrets))
+                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "title", expanded))
                                 }
                                 std.json.Value.List { items: move next_list }
                             },
@@ -653,19 +703,19 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                             .List { items } => {
                                 let next_list: buf<std.json.Value> = std.buf.new()
                                 for j in 0..items.len() {
-                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "reason", secrets))
+                                    std.buf.push(mut next_list, scrub_single_str_field_value(items[j], "reason", expanded))
                                 }
                                 std.json.Value.List { items: move next_list }
                             },
                             _ => v.clone(),
                         },
                         "query" => match v.as_str() {
-                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, expanded) },
                             .None => v.clone(),
                         },
                         "error" => match v.as_str() {
-                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
-                            .None => zonda.redact.scrub_json_value(v, secrets),
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, expanded) },
+                            .None => zonda.redact.scrub_json_value(v, expanded),
                         },
                         _ => v.clone(),
                     }
@@ -675,7 +725,7 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
             } else if (path == zonda.chats.CHAT_RENAME_PATH || path == zonda.chats.CHAT_ARCHIVE_PATH) && val.get_view("thread") is .Some(_) {
                 let obj = std.json.object()
                 let count = if keys.len() < values.len() { keys.len() } else { values.len() }
-                for i in 0..count { obj.push(keys[i], if keys[i] == "thread" { scrub_single_str_field_value(values[i], "title", secrets) } else { values[i].clone() }) }
+                for i in 0..count { obj.push(keys[i], if keys[i] == "thread" { scrub_single_str_field_value(values[i], "title", expanded) } else { values[i].clone() }) }
                 std.bytes.of_str(obj.finish().encode())
             } else if path == "/v1/chats/config" {
                 let obj = std.json.object()
@@ -686,24 +736,24 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                     let next_v = match k {
                         "session_config" => match (try zonda.acp.SessionConfigState.from_json_value(v)) {
                             .Ok(sc) => {
-                                scrub_session_config_secrets(mut sc, secrets)
+                                scrub_session_config_secrets(mut sc, expanded)
                                 match (try std.json.Value.parse(sc.encode_json())) {
                                     .Ok(parsed) => parsed,
-                                    .Err(_) => zonda.redact.scrub_json_value(v, secrets),
+                                    .Err(_) => zonda.redact.scrub_json_value(v, expanded),
                                 }
                             },
-                            .Err(_) => zonda.redact.scrub_json_value(v, secrets),
+                            .Err(_) => zonda.redact.scrub_json_value(v, expanded),
                         },
-                        _ => zonda.redact.scrub_json_value(v, secrets),
+                        _ => zonda.redact.scrub_json_value(v, expanded),
                     }
-                    obj.push(zonda.redact.scrub_string(k, secrets), next_v)
+                    obj.push(zonda.redact.scrub_string(k, expanded), next_v)
                 }
                 std.bytes.of_str(obj.finish().encode())
             } else {
-                std.bytes.of_str(zonda.redact.scrub_json_value(val, secrets).encode())
+                std.bytes.of_str(zonda.redact.scrub_json_value(val, expanded).encode())
             }
         },
-        _ => zonda.redact.scrub_raw_bytes_fail_closed(body, secrets),
+        _ => zonda.redact.scrub_raw_bytes_fail_closed_preexpanded(body, expanded),
     }
 }
 
