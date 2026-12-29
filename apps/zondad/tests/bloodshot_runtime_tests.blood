@@ -1,0 +1,400 @@
+/// Offline hermetic tests for Bloodshot Linux on-demand LGPL FFmpeg 8 sidecar runtime,
+/// scoped `LD_LIBRARY_PATH` execution, adversarial archive rejection, and sanitized
+/// missing shared-library extraction (#512).
+namespace zondad
+
+priv fn bs_valid_ffmpeg8_runtime_entries() -> Vec<BsTestTarEntry> {
+    [
+        BsTestTarEntry { name: "libavutil.so.60", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("ELF-avutil-60") },
+        BsTestTarEntry { name: "libavcodec.so.62", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("ELF-avcodec-62") },
+        BsTestTarEntry { name: "libavformat.so.62", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("ELF-avformat-62") },
+        BsTestTarEntry { name: "libswscale.so.9", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("ELF-swscale-9") },
+        BsTestTarEntry { name: "libswresample.so.6", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("ELF-swresample-6") },
+        BsTestTarEntry { name: "libopenh264.so.7", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("ELF-openh264-7") },
+        BsTestTarEntry { name: "LICENSE.LGPLv2.1", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n") },
+        BsTestTarEntry { name: "LICENSE.OpenH264", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("BSD-2-Clause Cisco OpenH264 License\n") },
+        BsTestTarEntry { name: "FFMPEG-BUILD-INFO.txt", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("FFmpeg version: 8.1.4\nLicense: LGPLv2.1+\n") },
+    ]
+}
+
+priv fn bs_ffmpeg8_requiring_script(version: str, fixture_mp4: str, ld_log: str) -> str {
+    std.text.join([
+        "#!/bin/sh",
+        "found=0",
+        "OLDIFS=\"$$IFS\"; IFS=':'",
+        "for d in $$LD_LIBRARY_PATH; do",
+        "  if [ -n \"$$d\" ] && [ -f \"$$d/libswscale.so.9\" ] && [ -f \"$$d/libavformat.so.62\" ] && [ -f \"$$d/libavcodec.so.62\" ] && [ -f \"$$d/libavutil.so.60\" ]; then",
+        "    found=1",
+        "    break",
+        "  fi",
+        "done",
+        "IFS=\"$$OLDIFS\"",
+        "if [ \"$$found\" -ne 1 ]; then",
+        "  echo '/home/alice/.config/zonda/tools/bloodshot/bloodshot: error while loading shared libraries: libswscale.so.9: cannot open shared object file: No such file or directory' >&2",
+        "  exit 127",
+        "fi",
+        "if [ \"$$1\" = '--version' ]; then",
+        "  echo 'bloodshot $version'",
+        "  exit 0",
+        "fi",
+        "printf '%s\\n' \"$$LD_LIBRARY_PATH\" > '$ld_log'",
+        "cp '$fixture_mp4' \"$$3\"",
+        "",
+    ], "\n")
+}
+
+priv fn bs_count_requests_with(root: str, needle: str) -> u64 needs { std.sys.Fs } {
+    let log_path = std.path.join_in(std.path.host_flavor(), root, "requests.log")
+    let text = std.sys.Fs.read_text(log_path) ?? ""
+    let count: u64 = 0u64
+    for line in text.split("\n") {
+        if line.contains(needle) { count += 1u64 }
+    }
+    count
+}
+
+priv fn bs_stage_signed_release(
+    root: str,
+    seed: [u8; 32],
+    version: str,
+    script: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let arc = bs_make_script_archive(script)
+    let sha = zonda.acp.sha256_hex(arc.view_of())
+    let sig = bs_sign_linux_sha256(seed, sha)
+    let sig_sha = zonda.acp.sha256_hex(sig.view_of())
+    bs_stage_www_file(root, "release/bloodshot/files/$sha/bloodshot-$version-linux-x64.tar.gz", arc.view_of())?
+    bs_stage_www_file(root, "release/bloodshot/files/$sig_sha/bloodshot-$version-linux-x64.tar.gz.sig", sig.view_of())?
+    bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json(version, sha, arc.len(), sig_sha, sha, arc.len())))?
+}
+
+// ---- Unit tests: missing-library sanitization, allowlists, and scoped LD_LIBRARY_PATH ----
+
+test "missing shared library extraction sanitizes basenames and rejects hostile stderr" {
+    // Standard glibc linker messages and multi-part SONAMEs.
+    assert extract_missing_shared_library(
+        "/home/alice/.config/zonda/tools/bloodshot/0.1.1/bloodshot: error while loading shared libraries: libswscale.so.9: cannot open shared object file: No such file or directory"
+    ) == .Some("libswscale.so.9")
+    assert extract_missing_shared_library(
+        "bloodshot: error while loading shared libraries: libGLU.so.1: cannot open shared object file"
+    ) == .Some("libGLU.so.1")
+    assert extract_missing_shared_library(
+        "error while loading shared libraries: libstdc++.so.6.0.33: cannot open shared object file"
+    ) == .Some("libstdc++.so.6.0.33")
+    assert extract_missing_shared_library(
+        "error while loading shared libraries: libfoo_bar-2.so"
+    ) == .Some("libfoo_bar-2.so")
+
+    // Path prefix on library is stripped to basename; surrounding hostile ANSI/bidi text is ignored.
+    assert extract_missing_shared_library(
+        "/home/alice/secret/bloodshot: error while loading shared libraries: /usr/lib/x86_64-linux-gnu/libGLU.so.1: \u{001b}[31m\u{202e}cannot open"
+    ) == .Some("libGLU.so.1")
+
+    // Hostile library tokens carrying ANSI escapes, bidi overrides, traversal, control chars,
+    // overly long names, or non-.so names are strictly rejected.
+    let too_long = "${std.text.repeat("a", 125)}.so.1"
+    for hostile in [
+        "error while loading shared libraries: \u{001b}[31mlibGLU.so.1\u{001b}[0m: cannot open",
+        "error while loading shared libraries: \u{202e}libGLU.so.1: cannot open",
+        "error while loading shared libraries: ../../../libevil.so.1: cannot open",
+        "error while loading shared libraries: .so: cannot open",
+        "error while loading shared libraries: -bad.so.1: cannot open",
+        "error while loading shared libraries: libfoo.so.: cannot open",
+        "error while loading shared libraries: libfoo.so.abc: cannot open",
+        "error while loading shared libraries: libfoo.so..1: cannot open",
+        "error while loading shared libraries: not_a_library: cannot open",
+        "error while loading shared libraries: $too_long: cannot open",
+        "unrelated startup crash without shared library message",
+    ] {
+        assert extract_missing_shared_library(hostile) is .None
+    }
+
+    // FFmpeg 8 SONAME classification and sidecar archive allowlist.
+    for ff in ["libswscale.so.9", "libavformat.so.62", "libavcodec.so.62", "libavutil.so.60", "libswresample.so.6"] {
+        assert is_bloodshot_ffmpeg8_soname(ff)
+        assert is_allowed_ffmpeg8_runtime_entry(ff)
+    }
+    assert !is_bloodshot_ffmpeg8_soname("libGLU.so.1")
+    assert !is_bloodshot_ffmpeg8_soname("libavcodec.so.63")
+    assert is_allowed_ffmpeg8_runtime_entry("libopenh264.so.7")
+    assert is_allowed_ffmpeg8_runtime_entry("LICENSE.LGPLv2.1")
+    assert is_allowed_ffmpeg8_runtime_entry("FFMPEG-BUILD-INFO.txt")
+    for bad_entry in ["libx264.so.164", "libx265.so.209", "evil.so", "libopenh264.so.abc", ".runtime-sha256", "../escape.so", "sub/libavutil.so.60"] {
+        assert !is_allowed_ffmpeg8_runtime_entry(bad_entry)
+    }
+
+    // Scoped LD_LIBRARY_PATH never introduces empty segments, `;` separators, relative/`.`
+    // segments, or `$` dynamic string tokens (e.g. `$ORIGIN`, `$LIB`), and rejects unsafe dirs.
+    let rt = "/tmp/zonda/tools/bloodshot/runtime/ffmpeg8"
+    assert scoped_ld_library_path(rt, .None) == .Some(rt.clone())
+    assert scoped_ld_library_path(rt, .Some("")) == .Some(rt.clone())
+    assert scoped_ld_library_path(rt, .Some("::/opt/a::/opt/b:")) == .Some("$rt:/opt/a:/opt/b")
+    assert scoped_ld_library_path(rt, .Some("$rt:/opt/a:$rt")) == .Some("$rt:/opt/a")
+    assert scoped_ld_library_path(rt, .Some("/opt/lib;")) == .Some("$rt:/opt/lib")
+    assert scoped_ld_library_path(rt, .Some(";/opt/lib")) == .Some("$rt:/opt/lib")
+    assert scoped_ld_library_path(rt, .Some("/opt/a;/opt/b;;;/opt/c")) == .Some("$rt:/opt/a:/opt/b:/opt/c")
+    assert scoped_ld_library_path(rt, .Some(".:/opt/lib:./rel:rel")) == .Some("$rt:/opt/lib")
+    assert scoped_ld_library_path(rt, .Some("$$ORIGIN:/opt/lib:/opt/$$LIB:/opt/$${PLATFORM}")) == .Some("$rt:/opt/lib")
+    assert scoped_ld_library_path("relative/path", .None) is .None
+    assert scoped_ld_library_path("/tmp/a/../b", .None) is .None
+    assert scoped_ld_library_path("/tmp/a:b", .None) is .None
+    assert scoped_ld_library_path("/tmp/a;b", .None) is .None
+    assert scoped_ld_library_path("/tmp/$$ORIGIN", .None) is .None
+    assert scoped_ld_library_path("/tmp/a\nb", .None) is .None
+}
+
+// ---- End-to-end offline tests: native no-op, on-demand sidecar, restart, job isolation, & adversarial archives ----
+
+test "bloodshot Linux FFmpeg 8 sidecar installs on-demand, survives restart, scopes LD_LIBRARY_PATH to managed jobs, and rejects tampered archives" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_bs_rt_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let flavor = std.path.host_flavor()
+        let fixture_mp4 = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+
+        let srv_py = std.path.join_in(flavor, root, "srv.py")
+        std.sys.write_text(srv_py, bs_https_server_script())?
+        let cmd = std.sys.command("python3")
+        cmd.args = [srv_py, root.clone()]
+        let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { std.sys.IoChild.abort(move server) }
+        let (port, ca_pem) = bs_wait_server(root)?
+
+        let seed: [u8; 32] = [88u8; 32]
+        let spki = bs_ed25519_spki_b64(seed)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(ca_pem)
+
+        // Stage a valid LGPL FFmpeg 8 sidecar tarball on the mock HTTPS server (reached via 302 redirect!).
+        let good_rt_tar = bs_tar_gz(bs_valid_ffmpeg8_runtime_entries())
+        let good_rt_sha = zonda.acp.sha256_hex(good_rt_tar.view_of())
+        bs_stage_www_file(root, "runtime/$BLOODSHOT_FFMPEG8_RUNTIME_ASSET", good_rt_tar.view_of())?
+
+        let cfg_with_rt = BloodshotInstallConfig {
+            base_url: "https://127.0.0.1:$port",
+            allow_loopback: true,
+            tls: tls.clone(),
+            linux_spki_b64: spki.clone(),
+            platform: .LinuxX64,
+            ffmpeg8_runtime_url: "https://127.0.0.1:$port/runtime-redirect/$BLOODSHOT_FFMPEG8_RUNTIME_ASSET",
+            ffmpeg8_runtime_sha256: good_rt_sha.clone(),
+        }
+
+        // 1. Native probe passes -> ZERO FFmpeg 8 sidecar download!
+        let cfg_native = std.path.join_in(flavor, root, "cfg-native")
+        std.sys.Fs.create_dir_mode(cfg_native, 0o700u32)?
+        bs_stage_signed_release(root, seed, "0.1.0", "#!/bin/sh\necho bloodshot 0.1.0\n")?
+        let st_native = install_or_update_bloodshot(cfg_native, .None, cfg_with_rt, policy, false, || false)?
+        assert st_native.state == "installed" && st_native.ready && st_native.installed_version == .Some("0.1.0")
+        assert bs_count_requests_with(root, "/runtime") == 0u64
+        assert managed_bloodshot_runtime_dir(cfg_native) is .None
+        assert there(read_bloodshot_metadata(cfg_native))?.runtime_rel_path is .None
+
+        // 2. Native probe fails on missing `libswscale.so.9` with unpinned SHA-256 -> fails closed cleanly
+        // BEFORE making any runtime download request, and surfaces `missing_library: "libswscale.so.9"`.
+        let cfg_sidecar = std.path.join_in(flavor, root, "cfg-sidecar")
+        std.sys.Fs.create_dir_mode(cfg_sidecar, 0o700u32)?
+        let proj_dir = job_project(root, "proj-sidecar")?
+        let ld_log = std.path.join_in(flavor, root, "managed-job.ldpath")
+        bs_stage_signed_release(root, seed, "0.1.1", bs_ffmpeg8_requiring_script("0.1.1", fixture_mp4, ld_log))?
+
+        let unpinned_cfg = BloodshotInstallConfig { ffmpeg8_runtime_sha256: "", ..cfg_with_rt.clone() }
+        let unpinned_res = try install_or_update_bloodshot(cfg_sidecar, .Some(proj_dir.clone()), unpinned_cfg, policy, false, || false)
+        assert unpinned_res is .Err(.MissingPrerequisite { missing_library: .Some("libswscale.so.9"), .. })
+        assert bs_count_requests_with(root, "/runtime") == 0u64
+
+        // 3. Install with pinned LGPL sidecar -> downloads via 302 redirect, verifies SHA-256,
+        // extracts to `runtime/ffmpeg8/`, scoped probe succeeds, preserves LICENSE & build info!
+        let st_sc = install_or_update_bloodshot(cfg_sidecar, .Some(proj_dir.clone()), cfg_with_rt, policy, false, || false)?
+        assert st_sc.state == "installed" && st_sc.source == "managed" && st_sc.ready && st_sc.installed_version == .Some("0.1.1")
+        assert st_sc.missing_library is .None
+        assert bs_count_requests_with(root, "/runtime-redirect/") == 1u64
+        let rt_dir = there(managed_bloodshot_runtime_dir(cfg_sidecar))?
+        assert rt_dir.ends_with("/tools/bloodshot/runtime/ffmpeg8")
+        assert std.sys.Fs.exists(std.path.join_in(flavor, rt_dir, "LICENSE.LGPLv2.1"))?
+        assert std.sys.Fs.exists(std.path.join_in(flavor, rt_dir, "FFMPEG-BUILD-INFO.txt"))?
+        assert (std.sys.Fs.lstat(std.path.join_in(flavor, rt_dir, "libswscale.so.9"))?.mode & 0o111u16) == 0u16
+        assert there(read_bloodshot_metadata(cfg_sidecar))?.runtime_rel_path == .Some("runtime/ffmpeg8")
+
+        // 4. Survives restart: local status, update check, and MCP runtime availability report healthy
+        // WITHOUT re-downloading the sidecar!
+        let before_checks = bs_count_requests_with(root, "/runtime-redirect/")
+        let st_restart = bloodshot_local_status_with_path(cfg_sidecar, .Some(proj_dir.clone()), .LinuxX64, "", policy)
+        assert st_restart.state == "installed" && st_restart.ready && st_restart.installed_version == .Some("0.1.1")
+        let st_check = check_bloodshot_updates(cfg_sidecar, .Some(proj_dir.clone()), cfg_with_rt, policy, || false)
+        assert st_check.state == "installed" && st_check.ready && st_check.installed_version == .Some("0.1.1")
+        let avail_restart = bloodshot_runtime_availability(cfg_sidecar, .Some(proj_dir.clone()), policy)
+        assert avail_restart.available && avail_restart.source == "managed" && avail_restart.installed_version == .Some("0.1.1")
+        assert bs_count_requests_with(root, "/runtime-redirect/") == before_checks
+
+        // 5. Managed Bloodshot job execution passes scoped LD_LIBRARY_PATH and never leaks to other tools,
+        // PATH binaries, or plugin overrides!
+        let managed_bin = there(managed_bloodshot_binary(cfg_sidecar))?
+        assert managed_bloodshot_job_runtime_dir(cfg_sidecar, zonda.tools.BUILTIN_BLOODSHOT_TOOL_ID, false, managed_bin) == .Some(rt_dir.clone())
+        assert managed_bloodshot_job_runtime_dir(cfg_sidecar, zonda.tools.BUILTIN_BLOODSHOT_TOOL_ID, true, managed_bin) is .None
+        assert managed_bloodshot_job_runtime_dir(cfg_sidecar, zonda.tools.BUILTIN_BLOODSHOT_TOOL_ID, false, "/usr/bin/bloodshot") is .None
+        assert managed_bloodshot_job_runtime_dir(cfg_sidecar, "zonda.tool.whisper", false, managed_bin) is .None
+
+        let plan = plan_film(proj_dir, cfg_sidecar, "{\"film\":\"logo\"}")
+        let .Start(spec) = plan else { assert false; return }
+        let ran = try_spec(spec, "200 OK", "{\"revision\":2}", || false)?
+        assert ran.outcome is .Succeeded { .. }
+        let seen_ld = (std.sys.Fs.read_text(ld_log) ?? "").trim()
+        assert seen_ld == rt_dir || seen_ld.starts_with("$rt_dir:")
+        assert !seen_ld.starts_with(":") && !seen_ld.ends_with(":") && !seen_ld.contains("::")
+
+        // Non-Bloodshot tool invoked with the same config_dir must NOT receive `runtime/ffmpeg8` in LD_LIBRARY_PATH!
+        let other_ld_log = std.path.join_in(flavor, root, "other-tool.ldpath")
+        let other_bin = std.path.join_in(flavor, root, "other-tool")
+        write_exec_script(other_bin, "#!/bin/sh\nprintf '%s\\n' \"$$LD_LIBRARY_PATH\" > '$other_ld_log'\ncp '$fixture_mp4' \"$$1\"\n")?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, cfg_sidecar, "plugins"))?
+        let other_manifest = job_tool(.VideoGen, other_bin, ["{output_path}"])
+        other_manifest.id = "own.other"
+        if other_manifest.backend is .Some(.Subprocess(held)) {
+            let sub = held.clone()
+            sub.env = Map.new()
+            sub.output_extension = .Some("mp4")
+            other_manifest.backend = .Some(.Subprocess(sub))
+        }
+        put_text(std.path.join_in(flavor, std.path.join_in(flavor, cfg_sidecar, "plugins"), "other.json"), other_manifest.to_json_str())?
+        let other_plan = plan_start(proj_dir, "own.other", ",\"config_dir\":${std.json.encode(cfg_sidecar)},\"params\":{\"prompt\":\"hi\"}", PluginFolders {})
+        let .Start(other_spec) = other_plan else { assert false; return }
+        let other_ran = try_spec(other_spec, "200 OK", "{\"revision\":3}", || false)?
+        assert other_ran.outcome is .Succeeded { .. }
+        let other_ld = std.sys.Fs.read_text(other_ld_log) ?? ""
+        assert !other_ld.contains("runtime/ffmpeg8")
+
+        // 6. Non-FFmpeg missing library (`libGLU.so.1` + hostile stderr) triggers ZERO sidecar download,
+        // extracts only sanitized `libGLU.so.1`, leaves v0.1.1 intact, and surfaces it in route JSON!
+        let glu_before = bs_count_requests_with(root, "/runtime")
+        let glu_script = "#!/bin/sh\nprintf '/home/alice/secret/bloodshot: error while loading shared libraries: /usr/lib/libGLU.so.1: \\033[31m\u{202e}cannot open\\n' >&2\nexit 127\n"
+        bs_stage_signed_release(root, seed, "0.1.2", glu_script)?
+        let route_glu = answer_bloodshot_install_with_config(cfg_sidecar, .Some(proj_dir.clone()), false, cfg_with_rt, policy, || false)
+        assert !route_glu.changed_tools && route_glu.reply.status == 200u16
+        assert route_glu.reply.body.contains("\"reason\":\"missing_prerequisite\"")
+        assert route_glu.reply.body.contains("\"missing_library\":\"libGLU.so.1\"")
+        assert !route_glu.reply.body.contains("/home/alice") && !route_glu.reply.body.contains("/usr/lib") && !route_glu.reply.body.contains("\u{202e}")
+        assert bs_count_requests_with(root, "/runtime") == glu_before
+        assert managed_bloodshot_binary(cfg_sidecar) == .Some(managed_bin.clone())
+
+        // 7. Adversarial sidecar archives are ALL rejected and leave working v0.1.1 + runtime untouched!
+        bs_stage_signed_release(root, seed, "0.1.3", bs_ffmpeg8_requiring_script("0.1.3", fixture_mp4, ld_log))?
+
+        // 7a. Tampered SHA-256.
+        let tampered_cfg = BloodshotInstallConfig {
+            ffmpeg8_runtime_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            ..cfg_with_rt.clone()
+        }
+        assert (try install_or_update_bloodshot(cfg_sidecar, .Some(proj_dir.clone()), tampered_cfg, policy, true, || false)) is .Err(.ChecksumMismatch { .. })
+
+        // 7b. Oversized compressed AND oversized extracted archives rejected cleanly.
+        let tiny_cap_cfg = BloodshotInstallConfig { ffmpeg8_runtime_max_bytes: 32u64, ..cfg_with_rt.clone() }
+        assert (try install_or_update_bloodshot(cfg_sidecar, .Some(proj_dir.clone()), tiny_cap_cfg, policy, true, || false)) is .Err(.ArchiveInvalid { .. })
+
+        let tiny_ext_cfg = BloodshotInstallConfig { ffmpeg8_runtime_max_extracted_bytes: 32u64, ..cfg_with_rt.clone() }
+        assert (try install_or_update_bloodshot(cfg_sidecar, .Some(proj_dir.clone()), tiny_ext_cfg, policy, true, || false)) is .Err(.ArchiveInvalid { .. })
+
+        // 7c. Corrupt gzip bytes matching pinned SHA-256 are rejected cleanly.
+        let corrupt_gz = std.bytes.of_str("not-a-valid-gzip-stream-payload-1234567890")
+        let corrupt_gz_sha = zonda.acp.sha256_hex(corrupt_gz.view_of())
+        bs_stage_www_file(root, "runtime/corrupt.tar.gz", corrupt_gz.view_of())?
+        let corrupt_gz_cfg = BloodshotInstallConfig {
+            ffmpeg8_runtime_url: "https://127.0.0.1:$port/runtime/corrupt.tar.gz",
+            ffmpeg8_runtime_sha256: corrupt_gz_sha,
+            ..cfg_with_rt.clone()
+        }
+        assert (try install_or_update_bloodshot(cfg_sidecar, .Some(proj_dir.clone()), corrupt_gz_cfg, policy, true, || false)) is .Err(.ArchiveInvalid { .. })
+
+        // 7d. Cancellation (`stopped() == true`) aborts sidecar download cleanly before mutating state.
+        let bs_sidecar_dir = ensure_managed_bloodshot_dir(cfg_sidecar)?
+        assert (try prepare_bloodshot_ffmpeg8_runtime(bs_sidecar_dir, cfg_with_rt, true, "libswscale.so.9", "cancel-test", || true)) is .Err(.Network { .. })
+        let dl_cancel_cfg = AgentDownloadConfig {
+            allowed_hosts: ["127.0.0.1"],
+            allow_loopback: true,
+            tls: tls.clone(),
+            max_redirects: MAX_DOWNLOAD_REDIRECTS,
+        }
+        assert (try download_agent_archive_with_config_until(cfg_with_rt.ffmpeg8_runtime_url, cfg_with_rt.ffmpeg8_runtime_max_bytes, 30_000_000_000u64, dl_cancel_cfg, || true)) is .Err(.DownloadFailed { .. })
+
+        // 7e. Path traversal, symlink escape, hardlink entry, unexpected GPL/evil file,
+        // missing LGPL/OpenH264 license, missing SONAME.
+        let trav_entries = bs_valid_ffmpeg8_runtime_entries()
+        trav_entries.push(BsTestTarEntry { name: "../escape.so", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("x") })
+
+        let sym_entries = bs_valid_ffmpeg8_runtime_entries()
+        sym_entries[0] = BsTestTarEntry { name: "libavutil.so.60", typeflag: 50u8, mode: 0o777u32, linkname: "/etc/passwd", data: [] }
+
+        let hard_entries = bs_valid_ffmpeg8_runtime_entries()
+        hard_entries[0] = BsTestTarEntry { name: "libavutil.so.60", typeflag: 49u8, mode: 0o644u32, linkname: "libavcodec.so.62", data: [] }
+
+        let extra_entries = bs_valid_ffmpeg8_runtime_entries()
+        extra_entries.push(BsTestTarEntry { name: "libx264.so.164", typeflag: 48u8, mode: 0o644u32, linkname: "", data: std.bytes.of_str("GPL") })
+
+        let no_lic_entries = [e.clone() for e in bs_valid_ffmpeg8_runtime_entries() if e.name != "LICENSE.LGPLv2.1"]
+        let no_oh264_lic_entries = [e.clone() for e in bs_valid_ffmpeg8_runtime_entries() if e.name != "LICENSE.OpenH264"]
+        let no_sws_entries = [e.clone() for e in bs_valid_ffmpeg8_runtime_entries() if e.name != "libswscale.so.9"]
+
+        for (tag, bad_entries) in [
+            ("trav", trav_entries),
+            ("sym", sym_entries),
+            ("hard", hard_entries),
+            ("extra", extra_entries),
+            ("nolic", no_lic_entries),
+            ("nooh264lic", no_oh264_lic_entries),
+            ("nosws", no_sws_entries),
+        ] {
+            let bad_tar = bs_tar_gz(bad_entries)
+            let bad_sha = zonda.acp.sha256_hex(bad_tar.view_of())
+            let rel = "runtime/bad-$tag.tar.gz"
+            bs_stage_www_file(root, rel, bad_tar.view_of())?
+            let bad_cfg = BloodshotInstallConfig {
+                ffmpeg8_runtime_url: "https://127.0.0.1:$port/$rel",
+                ffmpeg8_runtime_sha256: bad_sha,
+                ..cfg_with_rt.clone()
+            }
+            assert (try install_or_update_bloodshot(cfg_sidecar, .Some(proj_dir.clone()), bad_cfg, policy, true, || false)) is .Err(.ArchiveInvalid { .. })
+        }
+
+        // Prior working v0.1.1 and its verified FFmpeg 8 sidecar runtime remain completely intact!
+        assert managed_bloodshot_binary(cfg_sidecar) == .Some(managed_bin)
+        assert managed_bloodshot_runtime_dir(cfg_sidecar) == .Some(rt_dir)
+        assert bloodshot_local_status_with_path(cfg_sidecar, .Some(proj_dir.clone()), .LinuxX64, "", policy).ready
+
+        // 8. Broken installed managed binary missing `libGLU.so.1` propagates sanitized `missing_library`
+        // into `bloodshot_runtime_availability` and MCP `plugins_payload_for_kind` JSON!
+        let cfg_broken = std.path.join_in(flavor, root, "cfg-broken-glu")
+        let bs_broken = ensure_managed_bloodshot_dir(cfg_broken)?
+        let broken_rel = std.path.join_in(flavor, bs_broken, "0.1.1")
+        std.sys.Fs.create_dir_mode(broken_rel, 0o700u32)?
+        write_exec_script(
+            std.path.join_in(flavor, broken_rel, "bloodshot"),
+            "#!/bin/sh\necho '/home/alice/secret/bloodshot: error while loading shared libraries: libGLU.so.1: cannot open shared object file' >&2\nexit 127\n",
+        )?
+        write_bloodshot_metadata_atomic(bs_broken, BloodshotMetadata {
+            schema_version: 1u32,
+            installed_version: .Some("0.1.1"),
+            channel: "stable",
+            bin_rel_path: .Some("bloodshot"),
+        })?
+        let broken_avail = bloodshot_runtime_availability(cfg_broken, .None, policy)
+        assert !broken_avail.available
+            && broken_avail.unavailable_reason == .Some("missing_prerequisite")
+            && broken_avail.missing_library == .Some("libGLU.so.1")
+        let reg = zonda.plugins.PluginRegistry.builtin()?
+        let broken_plugins_json = plugins_payload_for_kind(reg, .Some("media_tools"), .Some(broken_avail))?
+        assert broken_plugins_json.contains("\"available\":false")
+            && broken_plugins_json.contains("\"missing_library\":\"libGLU.so.1\"")
+            && !broken_plugins_json.contains("/home/alice")
+
+        // 9. Symlink planted at `<cfg>/tools/bloodshot/runtime` is rejected cleanly.
+        let cfg_sym_rt = std.path.join_in(flavor, root, "cfg-sym-rt")
+        let bs_sym_rt = std.path.join_in(flavor, std.path.join_in(flavor, cfg_sym_rt, "tools"), "bloodshot")
+        std.sys.Fs.make_dir_all(bs_sym_rt)?
+        let outside_rt = std.path.join_in(flavor, root, "outside-rt")
+        std.sys.Fs.make_dir_all(outside_rt)?
+        std.sys.Fs.symlink(outside_rt, std.path.join_in(flavor, bs_sym_rt, "runtime"))?
+        assert (try install_or_update_bloodshot(cfg_sym_rt, .None, cfg_with_rt, policy, false, || false)) is .Err(.SymlinkRejected { .. })
+    }
+}

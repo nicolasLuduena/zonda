@@ -2240,6 +2240,7 @@ service-bloodshot-update-detail = Update available: v{ $current } → v{ $availa
 service-bloodshot-windows = Prebuilt Windows downloads for Bloodshot are not yet published. Put a local bloodshot.exe on your PATH or configure plugins/bloodshot.json.
 service-bloodshot-unsupported = 1-click Bloodshot downloads support Linux x86_64 and macOS arm64. You can still use a local bloodshot on your PATH or plugins/bloodshot.json.
 service-bloodshot-why-prerequisite = Bloodshot could not start because a required system library or runtime is missing. Install the missing dependency, then try again.
+service-bloodshot-why-prerequisite-lib = Bloodshot could not start because the required system library { $library } is missing. Install { $library }, then try again.
 service-bloodshot-why-smoke = Bloodshot did not pass its startup check. Repair or reinstall it, then try again.
 service-bloodshot-why-unreachable = Could not reach the Bloodshot download server. Check your internet connection and try again.
 service-bloodshot-why-signature = The downloaded Bloodshot package failed cryptographic verification and was discarded.
