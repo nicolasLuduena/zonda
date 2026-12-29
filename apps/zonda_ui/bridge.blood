@@ -12,6 +12,7 @@ pub enum Order {
     Redo
     NewProject { name: str, untitled: str }
     OpenProject { path: str }
+    SetProjectArchived { path: str, archived: bool }
     /// Hangs up on the call about an agent that this request made, which ends a sign-in. Nobody is
     /// told how either of the two ended.
     Cancel { id: u64 }
@@ -229,7 +230,7 @@ fn work(
     try {
         w.connect(|| !is_aborted(abort))?
         if !is_aborted(abort) {
-            let first = launch.project ?? (if w.recent.is_empty() { "" } else { w.recent[0].path.clone() })
+            let first = launch.project ?? first_active_path(w.recent)
             // As in Rust the window says nothing when this project can't be opened.
             if first != "" { try { w.open("/v1/projects/open", open_body(first, w.paths), || !is_aborted(abort))? } catch { err => log("$first can't be opened", err) } }
             if !is_aborted(abort) {
@@ -380,6 +381,7 @@ priv struct ListedProject {
     last_opened: str = ""
     pending_approvals: u64 = 0
     primary_color: Option<str> = .None
+    archived: bool = false
 }
 
 @derive(std.Json)
@@ -403,8 +405,13 @@ priv fn Worker.list(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
     let list = try { std.json.decode<ProjectList>(text)? } catch { std.json.Bad { .. } => fail unreadable("list of projects") }
     w.recent = [Recent {
         path: p.path.clone(), title: p.title.clone(), last_opened: p.last_opened.clone()
-        pending_approvals: p.pending_approvals, primary_color: p.primary_color.clone()
+        pending_approvals: p.pending_approvals, primary_color: p.primary_color.clone(), archived: p.archived
     } for p in list.projects]
+}
+
+priv fn first_active_path(recent: Vec<Recent>) -> str {
+    for r in recent { if !r.archived { return r.path.clone() } }
+    ""
 }
 
 /// Reads the list of projects anew. When that fails the last one stays.
@@ -580,7 +587,7 @@ priv fn order_method(order: Order) -> str {
     match order {
         .Call { body, .. } => if body is .None { "GET" } else { "POST" }
         .Patch { .. } => "PATCH"
-        .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .Cancel { .. } => "POST"
+        .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .SetProjectArchived { .. } | .Cancel { .. } => "POST"
     }
 }
 
@@ -592,6 +599,7 @@ fn order_route(order: Order) -> str {
         .Redo => "/v1/projects/redo"
         .NewProject { .. } => "/v1/projects/new"
         .OpenProject { .. } => "/v1/projects/open"
+        .SetProjectArchived { .. } => "/v1/projects/archive"
         .Cancel { .. } => ""
     }
 }
@@ -619,6 +627,7 @@ priv fn banner_key(order: Order) -> str {
         .Redo => "palette-redo-failed"
         .NewProject { .. } => "switcher-create-failed"
         .OpenProject { .. } => "switcher-open-failed"
+        .SetProjectArchived { .. } => "switcher-archive-failed"
     }
 }
 
@@ -631,6 +640,7 @@ priv fn Worker.carry_out(mut w: Worker, r: Request, mut ws: Option<zonda.client.
         .Undo => w.change("/v1/projects/undo", "", true, news, ws is .Some(_), keep_going)?
         .Redo => w.change("/v1/projects/redo", "", true, news, ws is .Some(_), keep_going)?
         .OpenProject { path } => w.switch("/v1/projects/open", open_body(path, w.paths), mut ws, news, keep_going)?
+        .SetProjectArchived { path, archived } => w.set_archived(path, archived, news, keep_going)?
         .NewProject { name, untitled } => {
             let folder = w.projects_folder()
             let called = if name.trim() != "" { "${name.trim()}" } else { w.free_name(untitled, folder) }
@@ -667,6 +677,15 @@ priv fn Worker.free_name(mut w: Worker, base: str, folder: str) -> str needs { s
         let taken = w.recent.any(|p| p.title == name) || (std.sys.Fs.exists(std.path.join(folder, name)) ?? false)
         if !taken || w.untitled > 10_000 { return name }
     }
+}
+
+priv fn Worker.set_archived(mut w: Worker, path: str, archived: bool, news: std.sync.Channel<News>, keep_going: || -> bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
+    let body = "{\"path\":${json_text(path)},\"archived\":$archived,\"config_dir\":${json_text(w.paths.config_dir)}}"
+    let reply = w.the_client()?.call_while(.Post, "/v1/projects/archive", .Some(body), keep_going)?
+    w.list_again()
+    tell(news, News.RecentChanged(w.recent.clone()))
+    reply
 }
 
 priv fn Worker.switch(mut w: Worker, route: str, body: str, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, keep_going: || -> bool) -> str

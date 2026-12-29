@@ -1,0 +1,228 @@
+/// Project card overflow menu (`⋯`) and collapsible Archived section for the top-bar
+/// Project switcher. Uses `Shell.follow`-driven hover/focus state (no `v.is_hovered`).
+namespace zonda_ui.panels.projects
+
+priv const PROJECT_MENU_W: f32 = 168.0
+priv const PROJECT_MORE_W: f32 = kit.CONTROL_SM
+
+/// Open `⋯` overflow menu anchored to a project card/row in the switcher.
+pub struct ProjectOverflowMenu {
+    pub path: str
+    pub title: str
+    pub archived: bool
+    pub anchor: ui.Rect
+    pub on: Option<u64> = .None
+}
+
+/// Archived projects in recency order.
+pub fn switcher_archived_entries(desk: zonda_ui.Desk) -> Vec<zonda_ui.Recent> {
+    desk.archived_recent()
+}
+
+/// Resolves which project path (active or archived) has the pointer or keyboard focus inside
+/// the open top-bar switcher menu, without using `v.is_hovered`.
+pub fn switcher_row_at(desk: zonda_ui.Desk, show_archived: bool, at: ui.Id) -> Option<str> {
+    if at.is_none() { return .None }
+    let panel = switcher_menu_id()
+    let recent_list = panel.child("recent-projects-list")
+    let recents = switcher_recent_entries(desk)
+    for i in 0u64..recents.len() {
+        let row = recent_list.child("recent-project-$i")
+        if at == row || at == row.child("trail").child("btn-recent-project-more-$i") {
+            return .Some(recents[i].path.clone())
+        }
+    }
+    if show_archived {
+        let archived_list = panel.child("archived-projects-scroll").child("archived-projects-list")
+        let archived = switcher_archived_entries(desk)
+        for i in 0u64..archived.len() {
+            let row = archived_list.child("archived-project-$i")
+            if at == row || at == row.child("trail").child("btn-archived-project-more-$i") {
+                return .Some(archived[i].path.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Renders one project row (active or archived) in the top-bar switcher menu with a subtle
+/// trailing `⋯` overflow button whose visibility tracks `Shell.follow` hover/focus without
+/// shifting title, bubble, or metadata layout.
+pub fn view_switcher_project_row(
+    mut v: ui.View<Msg>,
+    s: State,
+    index: u64,
+    entry: zonda_ui.Recent,
+    highlighted: bool,
+    inner_w: f32,
+    desk: zonda_ui.Desk,
+    row_prefix: str,
+    bubble_prefix: str,
+    more_prefix: str,
+) {
+    let t = desk.theme
+    let is_active = desk.is_open(entry.path)
+    let look = kit.row_style(t, is_active)
+    if highlighted && !is_active { look.bg = .Some(t.bg_surface_hover) }
+    look.pad = ui.Insets.xy(kit.SPACE_SM, 0.0)
+
+    let pending = desk.pending_approvals_for(entry.path)
+    let needs_approval = pending > 0u64
+    let meta = if needs_approval { desk.say("switcher-needs-approval") } else { zonda_ui.compact_when(entry.last_opened, desk) }
+    let meta_font = if needs_approval { kit.font_small_medium() } else { kit.font_small() }
+    let meta_w = if meta == "" { 0.0 } else { std.f32.ceil(v.measure_text(meta, meta_font)) + kit.SPACE_XS }
+    let trail_w = meta_w + PROJECT_MORE_W + kit.SPACE_SM
+    let title_room = std.num.max(inner_w - 2.0 * kit.SPACE_SM - BUBBLE_LIST_SIZE - kit.SPACE_SM - trail_w, 40.0)
+    let primary_hex: Option<str> = if is_active {
+        desk.project_primary_hex(entry.path)
+    } else {
+        match desk.project_primary_hex(entry.path) {
+            .Some(h) => .Some(h)
+            .None => entry.primary_color.clone()
+        }
+    }
+
+    let is_menu_target = s.project_menu is .Some(pm) && pm.path == entry.path
+    let show_more = is_active
+        || highlighted
+        || is_menu_target
+        || s.switcher.pointed_path == .Some(entry.path.clone())
+        || s.switcher.focused_path == .Some(entry.path.clone())
+
+    let key = "$row_prefix-$index"
+    let more_key = "$more_prefix-$index"
+    let entry_path = entry.path.clone()
+    let entry_title = entry.title.clone()
+    let entry_archived = entry.archived
+    let fallback_anchor = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: SWITCHER_ROW_H }, gap: kit.SPACE_SM, align: .Center, justify: .SpaceBetween, style: v.style(look) }) { mut v =>
+        v.on_click(Msg.SwitchToProject(entry_path.clone()))
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "menuitem")
+        probe.note(mut v, .Label, entry_title)
+        if meta != "" { probe.note(mut v, .Description, meta) }
+        v.describe(if is_active || highlighted { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+
+        v.row("lead", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
+            project_bubble(mut v, "$bubble_prefix-$index", entry_title, entry_path, primary_hex, BUBBLE_LIST_SIZE, t)
+            let title_font = if is_active { kit.font_ui_medium() } else { kit.font_ui() }
+            let title_ink = if entry_archived && !is_active { t.text_secondary } else { t.text_primary }
+            zonda_ui.line(mut v, "title", entry_title, title_font, title_ink, title_room)
+        }
+        v.row("trail", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+            if meta != "" {
+                let meta_ink = if needs_approval { t.status_warn } else { t.text_muted }
+                let meta_st = v.style(ui.Style { font: meta_font, color: .Some(meta_ink) })
+                zonda_ui.unbroken(mut v, "meta", meta, meta_font, meta_st)
+            }
+            let tip = desk.say("switcher-project-more-tooltip")
+            let more_label = desk.say_about("switcher-project-more", "name", entry_title)
+            let spec = kit.IconButtonSpec { size: .Sm, in_row: true, is_seen: show_more, tooltip: tip }
+            let open_fallback = Msg.OpenProjectMenu {
+                path: entry_path.clone(), title: entry_title.clone(), archived: entry_archived, anchor: fallback_anchor
+            }
+            kit.icon_button_anchored(mut v, more_key, .Dots, more_label, spec, t, open_fallback) { at =>
+                Msg.OpenProjectMenu { path: entry_path.clone(), title: entry_title.clone(), archived: entry_archived, anchor: at }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Right, .. } => .Send(Msg.OpenProjectMenu {
+                path: entry_path.clone(), title: entry_title.clone(), archived: entry_archived,
+                anchor: ui.Rect.new(ev.rect.x + ev.x, ev.rect.y + ev.y, 1.0, 1.0)
+            })
+            _ => .Pass
+        }
+    }
+}
+
+/// Renders the collapsible Archived toggle and (when expanded) scrollable archived projects list
+/// inside the top-bar switcher menu.
+pub fn view_switcher_archived_section(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    archived: Vec<zonda_ui.Recent>,
+    toggle_idx: u64,
+    open_on: Option<u64>,
+    inner_w: f32,
+) {
+    let t = desk.theme
+    let expanded = s.switcher.show_archived
+    let args = zonda.i18n.Args.new()
+    args.number("count", archived.len().cast_signed())
+    let label = desk.say_with("switcher-archived-toggle", args)
+    let tip = desk.say("switcher-archived-toggle-tooltip")
+    let highlighted = open_on == .Some(toggle_idx)
+    let look = kit.row_style(t, false)
+    if highlighted { look.bg = .Some(t.bg_surface_hover) }
+    look.pad = ui.Insets.xy(kit.SPACE_SM, 0.0)
+    let room = std.num.max(inner_w - 2.0 * kit.SPACE_SM - kit.ICON_ARROW - kit.SPACE_SM, 40.0)
+
+    v.row("btn-switcher-archived-toggle", ui.Box { w: .Fill, h: .Fixed { pt: SWITCHER_ROW_H }, gap: kit.SPACE_SM, align: .Center, justify: .SpaceBetween, style: v.style(look) }) { mut v =>
+        v.on_click(Msg.ToggleArchivedSection)
+        probe.name(mut v, "btn-switcher-archived-toggle")
+        probe.note(mut v, .Role, "menuitem")
+        probe.note(mut v, .Label, label)
+        probe.note(mut v, .Help, tip)
+        let flags = if expanded { ui.SELECTABLE | ui.EXPANDED } else { ui.SELECTABLE }
+        v.describe(if highlighted { flags | ui.SELECTED } else { flags }, "")
+        zonda_ui.line(mut v, "label", label, kit.font_small_medium(), t.text_muted, room)
+        kit.icon(mut v, "chevron", if expanded { .Open } else { .Closed }, kit.ICON_ARROW, t.text_muted)
+    }
+
+    if !expanded { return }
+
+    v.scroll("archived-projects-scroll", ui.Box { w: .Fill, h: .Hug, max_h: 4.0 * SWITCHER_ROW_H }) { mut v =>
+        v.col("archived-projects-list", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+            probe.name(mut v, "archived-projects-list")
+            probe.note(mut v, .Role, "group")
+            probe.note(mut v, .Label, desk.say("switcher-archived-heading"))
+            for i in 0u64..archived.len() {
+                let row_idx = toggle_idx + 1u64 + i
+                view_switcher_project_row(
+                    mut v, s, i, archived[i], open_on == .Some(row_idx), inner_w, desk,
+                    "archived-project", "archived-project-bubble", "btn-archived-project-more",
+                )
+            }
+        }
+    }
+}
+
+/// Renders the anchored `⋯` overflow popover menu (`Archive` / `Unarchive`) for a project card.
+pub fn view_project_menu(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(open) = s.project_menu else { return }
+    let item = if open.archived {
+        kit.MenuItem.Action {
+            key: "btn-project-unarchive"
+            label: desk.say("switcher-project-unarchive")
+            disabled: !desk.is_connected()
+        }
+    } else {
+        kit.MenuItem.Action {
+            key: "btn-project-archive"
+            label: desk.say("switcher-project-archive")
+            disabled: !desk.is_connected()
+        }
+    }
+    let spec = kit.PopoverSpec {
+        width: PROJECT_MENU_W
+        anchor: .Some(open.anchor)
+        side: .Bottom
+        align: .End
+        dismiss_on_escape: false
+    }
+    kit.menu(mut v, "project-overflow-menu", true, [item], open.on, spec, desk.theme, Msg.CloseProjectMenu, |i| Msg.PickProjectMenu(.Some(i)))
+    if !desk.typing {
+        v.stack("project-menu-keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+            v.key(.Down, ui.Mods {}, Msg.StepProjectMenu { down: true })
+            v.key(.Up, ui.Mods {}, Msg.StepProjectMenu { down: false })
+            if open.on is .Some(_) {
+                v.key(.Enter, ui.Mods {}, Msg.PickProjectMenu(.None))
+                v.key(.Space, ui.Mods {}, Msg.PickProjectMenu(.None))
+            }
+        }
+    }
+}

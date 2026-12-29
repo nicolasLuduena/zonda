@@ -180,3 +180,133 @@ test "registry load rejects a writerless FIFO at projects.json immediately witho
     }
 }
 
+test "registry archive and unarchive persist atomically, stay non-destructive, preserve state on reopen, and reject invalid paths" {
+    provide { Parent, std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_reg_archive_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let flavor = std.path.host_flavor()
+        let cfg = std.path.join_in(flavor, td.path(), "cfg")
+        let proj_a = std.path.join_in(flavor, td.path(), "proj-a")
+        let proj_b = std.path.join_in(flavor, td.path(), "proj-b")
+        let proj_unreg = std.path.join_in(flavor, td.path(), "proj-unreg")
+
+        // Create two real projects with an extra asset file to verify archive is strictly non-destructive.
+        for (dir, title) in [(proj_a.clone(), "Alpha Cut"), (proj_b.clone(), "Beta Reel"), (proj_unreg.clone(), "Unregistered")] {
+            let doc = zonda.doc.Project.new(title, "2026-12-20T00:00:00Z")?
+            std.sys.Fs.make_dir_all(dir)?
+            let _ = zonda.doc.save_project_dir(dir, doc)?
+        }
+        let sentinel_path = std.path.join_in(flavor, proj_a, "notes.txt")
+        let sentinel_body = "precious user file - must never be deleted"
+        std.sys.write_text(sentinel_path, sentinel_body)?
+        let proj_a_json_before = std.sys.Fs.read_text(std.path.join_in(flavor, proj_a, zonda.doc.PROJECT_FILE_NAME))?
+
+        let canon_a = zonda.doc.canonicalize_existing(proj_a)?
+        let canon_b = zonda.doc.canonicalize_existing(proj_b)?
+        let canon_unreg = zonda.doc.canonicalize_existing(proj_unreg)?
+
+        // 1. Legacy projects.json WITHOUT `archived` field loads identically with archived == false.
+        std.sys.Fs.make_dir_all(cfg)?
+        let legacy_json = "{\"schema_version\":1,\"projects\":[{\"path\":${quoted(canon_b)},\"title\":\"Beta Reel\",\"last_opened\":\"2026-12-20T02:00:00Z\"},{\"path\":${quoted(canon_a)},\"title\":\"Alpha Cut\",\"last_opened\":\"2026-12-20T01:00:00Z\"}]}"
+        std.sys.write_text(std.path.join_in(flavor, cfg, REGISTRY_FILE_NAME), legacy_json)?
+        let loaded_legacy = ProjectRegistry.load(cfg)?
+        assert loaded_legacy.projects.len() == 2u64
+        assert !loaded_legacy.projects[0].archived && !loaded_legacy.projects[1].archived
+
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 100, stopping: false, config_dir: cfg.clone() }
+
+        // 2. Archive proj_a -> persists across reload, broadcasts ProjectsListUpdated, leaves files untouched.
+        let arch_body = "{\"path\":${quoted(canon_a)},\"archived\":true}"
+        let (arch_reply, arch_change) = archive_project_in_registry(std.bytes.of_str(arch_body).view_of(), facts, lock)?
+        assert arch_reply.status == 200
+        let arch_resp = std.json.decode<ArchiveProjectResponse>(arch_reply.body)?
+        assert arch_resp.path == canon_a && arch_resp.archived
+        assert arch_change is .Some(c) && c.everywhere && c.broadcast[0] == PROJECTS_LIST_UPDATED
+
+        // Verify disk files untouched.
+        assert std.sys.Fs.read_text(sentinel_path)? == sentinel_body
+        assert std.sys.Fs.read_text(std.path.join_in(flavor, proj_a, zonda.doc.PROJECT_FILE_NAME))? == proj_a_json_before
+
+        // Verify persisted across ProjectRegistry.load, GET /v1/projects, and GET /v1/commands.
+        let reloaded = ProjectRegistry.load(cfg)?
+        assert reloaded.projects[0].path == canon_b && !reloaded.projects[0].archived
+        assert reloaded.projects[1].path == canon_a && reloaded.projects[1].archived
+
+        let list_reply = answer_no_lock("projects_list", asked(.Get, "/v1/projects"), facts)
+        assert list_reply.status == 200
+        let listed = std.json.decode<ListedProjectsResponse>(list_reply.body)?
+        assert !listed.projects[0].archived && listed.projects[1].archived
+
+        let cmd_reply = answer_no_lock("commands", asked(.Get, "/v1/commands"), facts)
+        assert cmd_reply.status == 200
+        let cmd_val = std.json.Value.parse(cmd_reply.body)?
+        let cmd_projs = cmd_val.get("projects")?
+        assert (cmd_projs.at(0)?.get("archived")?.as_bool() ?? true) == false
+        assert (cmd_projs.at(1)?.get("archived")?.as_bool() ?? false) == true
+
+        // 3. Reopening an archived project preserves archived == true while updating recency.
+        registry_record_opened(mut reloaded, canon_a, "Alpha Cut", "2026-12-20T05:00:00Z")
+        assert reloaded.projects[0].path == canon_a && reloaded.projects[0].archived
+        let _ = registry_save(reloaded, cfg)?
+
+        // 4. Unarchive proj_a -> restores archived == false across reload.
+        let unarch_body = "{\"path\":${quoted(canon_a)},\"archived\":false}"
+        let (unarch_reply, _) = archive_project_in_registry(std.bytes.of_str(unarch_body).view_of(), facts, lock)?
+        assert unarch_reply.status == 200
+        assert !std.json.decode<ArchiveProjectResponse>(unarch_reply.body)?.archived
+        let reloaded2 = ProjectRegistry.load(cfg)?
+        assert !reloaded2.projects[0].archived
+
+        // 5. Reject missing path (404), unregistered project (404), traversal (400), symlink (400), and bad JSON (400).
+        let missing_res = try archive_project_in_registry(
+            std.bytes.of_str("{\"path\":${quoted(std.path.join_in(flavor, td.path(), "does-not-exist"))},\"archived\":true}").view_of(),
+            facts, lock,
+        )
+        assert missing_res is .Err(e) && e.to_reply().status == 404
+
+        let unreg_res = try archive_project_in_registry(
+            std.bytes.of_str("{\"path\":${quoted(canon_unreg)},\"archived\":true}").view_of(),
+            facts, lock,
+        )
+        assert unreg_res is .Err(e) && e.to_reply().status == 404
+
+        let trav_res = try archive_project_in_registry(
+            std.bytes.of_str("{\"path\":\"/tmp/a/../b\",\"archived\":true}").view_of(),
+            facts, lock,
+        )
+        assert trav_res is .Err(e) && e.to_reply().status == 400
+
+        let sym_proj = std.path.join_in(flavor, td.path(), "proj-sym")
+        let linked = try {
+            std.sys.Fs.symlink(proj_a, sym_proj)?
+            true
+        } catch {
+            e => if std.os.target() is .Windows { false } else { fail e }
+        }
+        if linked {
+            let sym_res = try archive_project_in_registry(
+                std.bytes.of_str("{\"path\":${quoted(sym_proj)},\"archived\":true}").view_of(),
+                facts, lock,
+            )
+            assert sym_res is .Err(e) && e.to_reply().status == 400
+        }
+
+        for bad_json in [
+            "{\"path\":${quoted(canon_a)},\"archived\":true,\"extra\":1}",
+            "{\"path\":${quoted(canon_a)}}",
+            "{\"path\":\"\",\"archived\":true}",
+            "{\"path\":${quoted(canon_a)},\"archived\":\"yes\"}",
+            "{\"path\":${quoted(canon_a)},\"archived\":true} trailing",
+        ] {
+            let bad_res = try archive_project_in_registry(std.bytes.of_str(bad_json).view_of(), facts, lock)
+            assert bad_res is .Err(e) && e.to_reply().status == 400
+        }
+
+        // 6. Verify /v1/projects/archive is routed under edits group.
+        let .Some(route_i) = find_route(routes(), "/v1/projects/archive") else { assert false; return }
+        assert routes()[route_i].group.name == "edits"
+    }
+}
+

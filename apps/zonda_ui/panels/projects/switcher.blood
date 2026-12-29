@@ -8,8 +8,8 @@ pub const BUBBLE_BAR_SIZE: f32 = kit.CONTROL_LG
 pub const BUBBLE_LIST_SIZE: f32 = 22.0
 /// Maximum number of recent projects listed directly in the top-bar switcher menu.
 pub const MAX_RECENT_IN_MENU: u64 = 5
-/// Fixed width of the top-bar switcher menu card (fits EN and ES "Needs approval" cleanly).
-pub const SWITCHER_MENU_W: f32 = 320.0
+/// Fixed width of the top-bar switcher menu card (fits EN and ES "Needs approval" plus trailing overflow button).
+pub const SWITCHER_MENU_W: f32 = 340.0
 /// Delay before pointer hover opens the top-bar switcher menu (100 ms).
 pub const HOVER_OPEN_DELAY_NS: u64 = 100_000_000u64
 /// Short delay before pointer leave closes a hover-opened switcher menu (220 ms).
@@ -40,6 +40,12 @@ pub struct SwitcherState {
     pub hover_since_ns: Option<u64> = .None
     /// Prevents immediate hover re-open after explicit dismiss (e.g. Escape) until the pointer leaves the trigger.
     pub dismissed_while_in_trigger: bool = false
+    /// Whether the collapsible Archived projects section inside the switcher is expanded.
+    pub show_archived: bool = false
+    /// Project path currently under the pointer inside the open switcher (set by `Shell.follow`).
+    pub pointed_path: Option<str> = .None
+    /// Project path currently holding keyboard focus inside the open switcher (set by `Shell.follow`).
+    pub focused_path: Option<str> = .None
 }
 
 /// Stable `ui.Id` of the top-bar project switcher trigger button in `frame.blood`.
@@ -209,15 +215,16 @@ pub fn project_bubble<M>(
 
 // ---- Switcher menu logic ----
 
-/// Returns the projects displayed in the top-bar switcher menu (up to 5 most recent).
-/// If `desk.recent` is empty while a project is open, returns that open project so the menu is never blank.
+/// Returns the active (non-archived) projects displayed in the top-bar switcher menu (up to 5 most recent).
+/// If `desk.recent` is completely empty while a project is open, returns that open project so the menu is never blank.
 pub fn switcher_recent_entries(desk: zonda_ui.Desk) -> Vec<zonda_ui.Recent> {
+    let active = desk.active_recent()
     let out: Vec<zonda_ui.Recent> = []
-    let limit = std.num.min<u64>(desk.recent.len(), MAX_RECENT_IN_MENU)
+    let limit = std.num.min<u64>(active.len(), MAX_RECENT_IN_MENU)
     for i in 0u64..limit {
-        out.push(desk.recent[i].clone())
+        out.push(active[i].clone())
     }
-    if out.is_empty() && desk.mirror is .Some(m) {
+    if out.is_empty() && desk.recent.is_empty() && desk.mirror is .Some(m) {
         out.push(zonda_ui.Recent {
             path: m.project_dir.clone(),
             title: m.project.title.clone(),
@@ -229,9 +236,17 @@ pub fn switcher_recent_entries(desk: zonda_ui.Desk) -> Vec<zonda_ui.Recent> {
     out
 }
 
-/// Total selectable rows in the switcher menu: recent projects + All projects… + New project….
-pub fn switcher_total_rows(desk: zonda_ui.Desk) -> u64 {
-    switcher_recent_entries(desk).len() + 2u64
+/// Total selectable rows in the switcher menu: active recent projects + optional Archived toggle/rows + All projects… + New project….
+pub fn switcher_total_rows(s: State, desk: zonda_ui.Desk) -> u64 {
+    let archived = switcher_archived_entries(desk)
+    let archived_rows = if archived.is_empty() {
+        0u64
+    } else if s.switcher.show_archived {
+        1u64 + archived.len()
+    } else {
+        1u64
+    }
+    switcher_recent_entries(desk).len() + archived_rows + 2u64
 }
 
 pub fn State.is_switcher_open(s: State) -> bool { s.switcher.menu is .Some(_) }
@@ -244,11 +259,15 @@ pub fn State.is_switcher_busy(s: State) -> bool {
 
 pub fn State.close_switcher(mut s: State) -> bool {
     s.switcher.hover_since_ns = .None
+    s.switcher.pointed_path = .None
+    s.switcher.focused_path = .None
+    let had_overflow = s.project_menu is .Some(_)
+    s.project_menu = .None
     if s.switcher.menu is .Some(_) {
         s.switcher.menu = .None
         return true
     }
-    false
+    had_overflow
 }
 
 /// Explicitly dismisses the switcher menu (e.g. Escape or backdrop click) and suppresses hover re-open
@@ -318,6 +337,7 @@ pub fn State.follow_switcher(
 
     // Menu is open.
     s.switcher.hover_since_ns = .None
+    if s.project_menu is .Some(_) { return false }
     let .Some(open) = std.mem.replace(mut s.switcher.menu, .None) else { return false }
     let changed = false
     if trigger_rect is .Some(tr) && tr.w > 0.0 && tr.h > 0.0 && tr != open.anchor {
@@ -372,7 +392,7 @@ pub fn toggle_switcher(mut s: State, anchor: ui.Rect, from_key: bool) {
 
 pub fn step_switcher(mut s: State, desk: zonda_ui.Desk, down: bool) {
     let .Some(open) = s.switcher.menu else { return }
-    let n = switcher_total_rows(desk)
+    let n = switcher_total_rows(s, desk)
     if n == 0u64 { return }
     let on = match open.on {
         .None => if down { 0u64 } else { n - 1u64 }
@@ -382,20 +402,39 @@ pub fn step_switcher(mut s: State, desk: zonda_ui.Desk, down: bool) {
 }
 
 pub fn pick_switcher(mut s: State, at: Option<u64>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let .Some(open) = std.mem.take(mut s.switcher.menu) else { return }
-    s.switcher.hover_since_ns = .None
+    let .Some(open) = s.switcher.menu else { return }
     let .Some(i) = (if at is .Some(_) { at } else { open.on }) else { return }
     let recents = switcher_recent_entries(desk)
-    let count = recents.len()
-    if i < count {
+    let archived = switcher_archived_entries(desk)
+    let recent_count = recents.len()
+    if i < recent_count {
+        let _ = s.close_switcher()
         out.ask(.OpenProject { path: recents[i].path.clone() })
         return
     }
-    if i == count {
+    let cursor = recent_count
+    if !archived.is_empty() {
+        if i == cursor {
+            s.project_menu = .None
+            s.switcher.show_archived = !s.switcher.show_archived
+            return
+        }
+        cursor += 1u64
+        if s.switcher.show_archived {
+            if i < cursor + archived.len() {
+                let _ = s.close_switcher()
+                out.ask(.OpenProject { path: archived[i - cursor].path.clone() })
+                return
+            }
+            cursor += archived.len()
+        }
+    }
+    let _ = s.close_switcher()
+    if i == cursor {
         out.ask(.OpenBar(.Projects))
         return
     }
-    if i == count + 1u64 && desk.is_connected() {
+    if i == cursor + 1u64 && desk.is_connected() {
         let name = desk.launch.new_project_name.clone() ?? ""
         out.ask(.NewProject { name, untitled: desk.say("switcher-default-project-name") })
     }
@@ -403,10 +442,17 @@ pub fn pick_switcher(mut s: State, at: Option<u64>, desk: zonda_ui.Desk, mut out
 
 // ---- Switcher menu view ----
 
-priv fn switcher_est_height(recents_count: u64) -> f32 {
-    let rows = recents_count + 2u64
+priv fn switcher_est_height(recents_count: u64, archived_count: u64, show_archived: bool) -> f32 {
+    let archived_rows = if archived_count == 0u64 {
+        0u64
+    } else if show_archived {
+        1u64 + std.num.min<u64>(archived_count, 4u64)
+    } else {
+        1u64
+    }
+    let rows = recents_count + archived_rows + 2u64
     let pad = 2.0 * kit.SPACE_SM
-    let sep = if recents_count > 0u64 { 2.0 * kit.SPACE_XS + kit.HAIRLINE_W } else { 0.0 }
+    let sep = if recents_count > 0u64 || archived_count > 0u64 { 2.0 * kit.SPACE_XS + kit.HAIRLINE_W } else { 0.0 }
     pad + rows.to_f32() * SWITCHER_ROW_H + (if rows > 1u64 { (rows - 1u64).to_f32() * kit.SPACE_HAIR } else { 0.0 }) + sep
 }
 
@@ -415,10 +461,11 @@ pub fn view_switcher_menu(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let .Some(open) = s.switcher.menu else { return }
     let t = desk.theme
     let recents = switcher_recent_entries(desk)
+    let archived = switcher_archived_entries(desk)
     let vw = v.width()
     let vh = v.height()
     let menu_w = std.num.min(SWITCHER_MENU_W, std.num.max(vw - 2.0 * zonda.layout.EDGE_WIDTH, 180.0))
-    let est_h = switcher_est_height(recents.len())
+    let est_h = switcher_est_height(recents.len(), archived.len(), s.switcher.show_archived)
     let (px, py) = kit.resolve_popover_pos(open.anchor, menu_w, est_h, vw, vh, .Bottom, .Start, kit.SPACE_XS, zonda.layout.EDGE_WIDTH)
 
     let blocks_outside = open.by == .Press
@@ -450,26 +497,37 @@ pub fn view_switcher_menu(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                 probe.note_id(mut v, panel_id, .Label, desk.say("switcher-menu-label"))
 
                 let inner_w = menu_w - 2.0 * kit.SPACE_SM - 2.0 * kit.HAIRLINE_W
+                let cursor: u64 = 0u64
                 if !recents.is_empty() {
                     v.col("recent-projects-list", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
                         probe.name(mut v, "recent-projects-list")
                         probe.note(mut v, .Role, "group")
                         for i in 0u64..recents.len() {
-                            switcher_recent_row(mut v, i, recents[i], open.on == .Some(i), inner_w, desk)
+                            view_switcher_project_row(
+                                mut v, s, i, recents[i], open.on == .Some(i), inner_w, desk,
+                                "recent-project", "recent-project-bubble", "btn-recent-project-more",
+                            )
                         }
                     }
+                    cursor = recents.len()
+                }
+                if !archived.is_empty() {
+                    view_switcher_archived_section(mut v, s, desk, archived, cursor, open.on, inner_w)
+                    cursor += 1u64 + if s.switcher.show_archived { archived.len() } else { 0u64 }
+                }
+                if !recents.is_empty() || !archived.is_empty() {
                     v.col("sep", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS) }) }) { mut v =>
                         zonda_ui.hairline(mut v, "line", t)
                     }
                 }
-                let all_idx = recents.len()
-                let new_idx = recents.len() + 1u64
+                let all_idx = cursor
+                let new_idx = cursor + 1u64
                 switcher_action_row(mut v, "btn-all-projects", desk.say("switcher-all-projects"), open.on == .Some(all_idx), false, inner_w, t, Msg.OpenAllProjects)
                 switcher_action_row(mut v, "btn-new-project", desk.say("switcher-new-project-menu"), open.on == .Some(new_idx), !desk.is_connected(), inner_w, t, Msg.CreateNewProject)
             }
         }
     }
-    if !desk.typing {
+    if !desk.typing && s.project_menu is .None {
         v.stack("switcher-keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
             v.key(.Down, ui.Mods {}, Msg.StepSwitcher { down: true })
             v.key(.Up, ui.Mods {}, Msg.StepSwitcher { down: false })
@@ -477,57 +535,6 @@ pub fn view_switcher_menu(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                 v.key(.Enter, ui.Mods {}, Msg.PickSwitcher(.None))
                 v.key(.Space, ui.Mods {}, Msg.PickSwitcher(.None))
             }
-        }
-    }
-}
-
-priv fn switcher_recent_row(
-    mut v: ui.View<Msg>,
-    index: u64,
-    entry: zonda_ui.Recent,
-    highlighted: bool,
-    inner_w: f32,
-    desk: zonda_ui.Desk,
-) {
-    let t = desk.theme
-    let is_active = desk.is_open(entry.path)
-    let look = kit.row_style(t, is_active)
-    if highlighted && !is_active { look.bg = .Some(t.bg_surface_hover) }
-    look.pad = ui.Insets.xy(kit.SPACE_SM, 0.0)
-
-    let pending = desk.pending_approvals_for(entry.path)
-    let needs_approval = pending > 0u64
-    let meta = if needs_approval { desk.say("switcher-needs-approval") } else { zonda_ui.compact_when(entry.last_opened, desk) }
-    let meta_font = if needs_approval { kit.font_small_medium() } else { kit.font_small() }
-    let meta_w = if meta == "" { 0.0 } else { std.f32.ceil(v.measure_text(meta, meta_font)) + kit.SPACE_SM }
-    let title_room = std.num.max(inner_w - 2.0 * kit.SPACE_SM - BUBBLE_LIST_SIZE - kit.SPACE_SM - meta_w, 40.0)
-    let primary_hex: Option<str> = if is_active {
-        desk.project_primary_hex(entry.path)
-    } else {
-        match desk.project_primary_hex(entry.path) {
-            .Some(h) => .Some(h)
-            .None => entry.primary_color.clone()
-        }
-    }
-
-    let key = "recent-project-$index"
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: SWITCHER_ROW_H }, gap: kit.SPACE_SM, align: .Center, justify: .SpaceBetween, style: v.style(look) }) { mut v =>
-        v.on_click(Msg.SwitchToProject(entry.path.clone()))
-        probe.name(mut v, key)
-        probe.note(mut v, .Role, "menuitem")
-        probe.note(mut v, .Label, entry.title)
-        if meta != "" { probe.note(mut v, .Description, meta) }
-        v.describe(if is_active || highlighted { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-
-        v.row("lead", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
-            project_bubble(mut v, "recent-project-bubble-$index", entry.title, entry.path, primary_hex, BUBBLE_LIST_SIZE, t)
-            let title_font = if is_active { kit.font_ui_medium() } else { kit.font_ui() }
-            zonda_ui.line(mut v, "title", entry.title, title_font, t.text_primary, title_room)
-        }
-        if meta != "" {
-            let meta_ink = if needs_approval { t.status_warn } else { t.text_muted }
-            let meta_st = v.style(ui.Style { font: meta_font, color: .Some(meta_ink) })
-            zonda_ui.unbroken(mut v, "meta", meta, meta_font, meta_st)
         }
     }
 }
@@ -595,6 +602,9 @@ pub fn view_switcher_trigger<M: std.Clone>(
         project_bubble(mut v, "project-bubble", title, path, primary_hex, BUBBLE_BAR_SIZE, t)
         v.row("name-and-arrow", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
             zonda_ui.line(mut v, "title", title, name_font, t.text_primary, name_w)
+            if desk.is_active_project_archived() {
+                kit.badge(mut v, "project-archived-badge", desk.say("switcher-project-archived-badge"), .Neutral, t)
+            }
             kit.icon(mut v, "chevron", .Open, kit.ICON_ARROW, t.text_muted)
         }
     }

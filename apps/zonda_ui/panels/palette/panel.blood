@@ -31,31 +31,93 @@ pub struct State {
     pub restore_in_flight: bool = false
     /// Set once live `RecentChanged` updates arrive so `.Projects` prefers `desk.recent` even if empty.
     recent_authoritative: bool = false
+    /// Whether archived projects are expanded inside the All projects (`.Projects`) scope.
+    pub show_archived: bool = false
+    /// Open `⋯` overflow menu anchored to a project row in the palette.
+    pub project_menu: Option<zonda_ui.panels.projects.ProjectOverflowMenu> = .None
+    /// Row id whose project row or `⋯` button currently has the pointer (`Shell.follow`).
+    pointed_more: Option<str> = .None
+    /// Row id whose project row or `⋯` button currently has keyboard focus (`Shell.follow`).
+    focused_more: Option<str> = .None
 }
 
 /// The scope that shows, while the menu is open.
 pub fn State.scope(s: State) -> Option<Scope> { if s.palette.is_open() { s.palette.scope() } else { .None } }
 
+priv fn State.archived_project_count(s: State, desk: zonda_ui.Desk) -> u64 {
+    if !desk.recent.is_empty() || s.recent_authoritative {
+        return desk.archived_recent().len()
+    }
+    let raw_commands = if s.fetched_commands_json != "" {
+        s.fetched_commands_json.clone()
+    } else {
+        desk.commands_json.clone()
+    }
+    let .Some(reg) = parse_command_registry(raw_commands) else { return 0u64 }
+    let n: u64 = 0u64
+    for p in reg.projects { if p.archived { n += 1u64 } }
+    n
+}
+
+priv fn State.trailing(s: State, desk: zonda_ui.Desk, typed: str) -> Vec<PaletteItem> {
+    trailing_items(desk, typed, s.archived_project_count(desk), s.show_archived)
+}
+
 /// Shows only this kind of thing: now if the menu is open, else as soon as it opens.
 fn State.enter(mut s: State, scope: Scope, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if !s.palette.is_open() { s.next_scope = .Some(scope); return }
+    s.project_menu = .None
     s.picked = pick_name(desk)
-    s.palette.open(build_items(s, desk), .Some(scope), trailing_items(desk, ""))
+    s.palette.open(build_items_for_scope(s, desk, .Some(scope)), .Some(scope), s.trailing(desk, ""))
     s.tell_pointed(mut out, true)
 }
 
 /// Makes the rows again from what is so now. What was typed and the chosen row stay.
 fn State.refresh(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if !s.palette.is_open() { return }
+    if s.archived_project_count(desk) == 0u64 { s.show_archived = false }
     s.picked = pick_name(desk)
-    s.palette.set_items(build_items(s, desk), trailing_items(desk, s.palette.query()))
+    s.palette.set_items(build_items(s, desk), s.trailing(desk, s.palette.query()))
     s.tell_pointed(mut out, true)
 }
 
 /// Marks `desk.recent` as authoritative for `.Projects` rows and refreshes the palette if open.
 pub fn State.on_recent_changed(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     s.recent_authoritative = true
+    if s.project_menu is .Some(pm) && !desk.recent.any(|r| r.path == pm.path) {
+        s.project_menu = .None
+    }
     s.refresh(desk, mut out)
+}
+
+/// Tracks which visible project row or its `⋯` button has pointer hover or keyboard focus (`Shell.follow`).
+pub fn State.follow(mut s: State, _desk: zonda_ui.Desk, over: ui.Id, keyboard: ui.Id) -> bool {
+    let (pointed, focused) = if s.palette.is_open() {
+        (palette_project_row_at(s, over), palette_project_row_at(s, keyboard))
+    } else {
+        (Option<str>.None, Option<str>.None)
+    }
+    let news = pointed != s.pointed_more || focused != s.focused_more
+    s.pointed_more = pointed
+    s.focused_more = focused
+    news
+}
+
+priv fn palette_project_row_at(s: State, at: ui.Id) -> Option<str> {
+    if at.is_none() { return .None }
+    let results = results_container_id()
+    let rows = s.palette.filtered()
+    let (top, end) = s.palette.window()
+    for i in top..end {
+        let item = rows[i].item
+        if item.project_meta is .None { continue }
+        let slot = i - top
+        let row = results.child("row:${item.id}")
+        if at == row || at == row.child("trail").child("btn-palette-project-more-$slot") {
+            return .Some(item.id.clone())
+        }
+    }
+    .None
 }
 
 /// Asks for what pointing at the chosen row does, once each time another row is chosen. This is the one
@@ -90,6 +152,10 @@ pub enum Msg {
     /// Clears what was typed, and with nothing typed closes the bar.
     Escape
     Close
+    OpenProjectMenu { path: str, title: str, archived: bool, anchor: ui.Rect }
+    CloseProjectMenu
+    StepProjectMenu { down: bool }
+    PickProjectMenu(Option<u64>)
     Nothing
     /// Extension hook: replace extra palette entries contributed under `source`.
     SetExtraItems { source: str, items: Vec<PaletteItem> }
@@ -124,6 +190,10 @@ pub fn State.clear_extra_items(mut s: State, source: str) {
 /// and all registered sibling-panel extra items: every row but those that say what was typed
 /// (`trailing_items`).
 pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
+    build_items_for_scope(s, desk, s.palette.scope())
+}
+
+priv fn build_items_for_scope(s: State, desk: zonda_ui.Desk, scope: Option<Scope>) -> Vec<PaletteItem> {
     let raw_commands = if s.fetched_commands_json != "" {
         s.fetched_commands_json.clone()
     } else {
@@ -138,6 +208,7 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
 
     let items = leading_items(desk, s.picked)
     let project_source: ProjectListSource = if s.recent_authoritative { .RecentAuthoritative } else { .Auto }
+    let archived_filter: ArchivedProjectsFilter = if s.show_archived && scope == .Some(.Projects) { .IncludeArchived } else { .ActiveOnly }
     let commands = build_palette_items_for_workspace(
         desk.i18n,
         registry,
@@ -147,6 +218,7 @@ pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
         s.has_image_gen_tools,
         extras.view_of(),
         project_source,
+        archived_filter,
     )
     name_recent(mut commands, desk)
     let nothing_shown = desk.mirror is .None || desk.active_composition_id() is .None
@@ -209,8 +281,12 @@ priv fn request_commands(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
 /// search input, and triggers non-blocking `/v1/commands` (and snapshots) refresh from `zondad`.
 pub fn on_open(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     let scope = std.mem.replace(mut s.next_scope, .None)
+    s.show_archived = false
+    s.project_menu = .None
+    s.pointed_more = .None
+    s.focused_more = .None
     s.picked = pick_name(desk)
-    s.palette.open(build_items(s, desk), scope, trailing_items(desk, ""))
+    s.palette.open(build_items_for_scope(s, desk, scope), scope, s.trailing(desk, ""))
     s.wheel = 0.0
     s.pointed = ""
     s.tell_pointed(mut out)
@@ -230,6 +306,9 @@ priv fn once_closed(mut cmds: ui.Cmds<zonda_ui.Msg>, move msg: zonda_ui.Msg) { c
 /// Called by `Shell` when the Command Palette overlay closes.
 pub fn on_close(mut s: State, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     s.palette.close()
+    s.project_menu = .None
+    s.pointed_more = .None
+    s.focused_more = .None
     s.wheel = 0.0
     s.tell_pointed(mut out)
     s.next_scope = .None
@@ -255,23 +334,40 @@ fn State.turn(mut s: State, dy: f32, precise: bool) {
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .QueryChanged(text) => {
+            s.project_menu = .None
             // The rows were made when the bar opened; only what says the typed text is new.
             if !s.palette.is_open() { s.picked = pick_name(desk); s.palette.open(build_items(s, desk)) }
-            s.palette.set_query_typed(text, trailing_items(desk, text))
+            s.palette.set_query_typed(text, s.trailing(desk, text))
         }
         // The keys go back to the field, in case Tab had taken them to a row.
         .MoveUp => { s.palette.move_up(); cmds.focus(input_id()) }
         .MoveDown => { s.palette.move_down(); cmds.focus(input_id()) }
         .Wheel { dy, precise } => s.turn(dy, precise)
         .ConfirmSelected => {
+            if s.palette.selected_item() is .Some(sel) && sel.enabled && sel.action is .ToggleArchivedProjects {
+                s.project_menu = .None
+                s.show_archived = !s.show_archived
+                s.refresh(desk, mut out)
+                cmds.focus(input_id())
+                return
+            }
             if s.palette.confirm_selected() is .Some(action) {
+                s.project_menu = .None
                 out.ask(.Close)
                 if action is .RestoreTimeTravelSnapshot { .. } && can_restore(desk) { s.restore_in_flight = true }
                 execute_action(move action, s.sizes.view_of(), desk, mut out, mut cmds)
             }
         }
         .ClickItem(id) => {
+            if id == "projects.toggle_archived" {
+                s.project_menu = .None
+                s.show_archived = !s.show_archived
+                s.refresh(desk, mut out)
+                cmds.focus(input_id())
+                return
+            }
             if s.palette.confirm(id) is .Some(action) {
+                s.project_menu = .None
                 out.ask(.Close)
                 if action is .RestoreTimeTravelSnapshot { .. } && can_restore(desk) { s.restore_in_flight = true }
                 execute_action(move action, s.sizes.view_of(), desk, mut out, mut cmds)
@@ -279,19 +375,48 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .Point(id) => s.palette.point(id)
         .LeaveToken => {
-            if s.palette.scope() is .Some(_) { s.palette.leave_scope() }
+            s.project_menu = .None
+            if s.palette.scope() is .Some(_) {
+                s.show_archived = false
+                s.palette.leave_scope()
+                s.refresh(desk, mut out)
+            }
             else if s.picked is .Some(_) { out.ask(.LetGo) }
             cmds.focus(input_id())
         }
         .Escape => {
+            if s.project_menu is .Some(_) {
+                s.project_menu = .None
+                cmds.focus(input_id())
+                return
+            }
             if s.palette.query() == "" { s.palette.close(); out.ask(.Close) } else {
-                s.palette.set_query_typed("", trailing_items(desk, ""))
+                s.palette.set_query_typed("", s.trailing(desk, ""))
                 cmds.focus(input_id())
             }
         }
         .Close => {
+            s.project_menu = .None
             s.palette.close()
             out.ask(.Close)
+        }
+        .OpenProjectMenu { path, title, archived, anchor } => {
+            s.project_menu = .Some(zonda_ui.panels.projects.ProjectOverflowMenu { path: path.clone(), title: title.clone(), archived, anchor })
+        }
+        .CloseProjectMenu => {
+            s.project_menu = .None
+            cmds.focus(input_id())
+        }
+        .StepProjectMenu { down: _ } => if s.project_menu is .Some(open) {
+            s.project_menu = .Some(zonda_ui.panels.projects.ProjectOverflowMenu { on: .Some(0u64), ..open.clone() })
+        }
+        .PickProjectMenu(at) => {
+            let .Some(open) = std.mem.take(mut s.project_menu) else { return }
+            let .Some(i) = (if at is .Some(_) { at } else { open.on }) else { return }
+            if i == 0u64 && desk.is_connected() {
+                out.ask(.SetProjectArchived { path: open.path, archived: !open.archived })
+            }
+            cmds.focus(input_id())
         }
         .Nothing => {}
         .SetExtraItems { source, items } => {
@@ -380,6 +505,7 @@ fn execute_action(move action: PaletteAction, sizes: [zonda_ui.panels.presets.Pl
             out.ask(.NewProject { name, untitled: desk.say("switcher-default-project-name") })
         }
         .SwitchProject { path, title: _ } => out.ask(.OpenProject { path })
+        .ToggleArchivedProjects => {}
         .Undo => if !desk.is_restoring { out.ask(.Undo) }
         .Redo => if !desk.is_restoring { out.ask(.Redo) }
         .OpenTimeTravel => out.ask(.Show(.TimeTravel))
