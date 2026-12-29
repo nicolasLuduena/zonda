@@ -1,0 +1,95 @@
+/// Managed Node.js runtime bootstrap route helper (`POST /v1/chats/node-runtime/ensure`).
+/// Ensures Zonda's pinned private Node.js LTS runtime is present (using `zonda.https_client`
+/// with system CA roots, strict host allowlist, SHA-256 verification, and atomic promotion).
+namespace zondad
+
+priv fn validate_empty_json_object_body(body: [u8]) fails { Failure } {
+    let text = std.text.from_utf8_slice(body) ?? fail Failure { message: "invalid UTF-8 in JSON payload" }
+    if text.trim().is_empty() {
+        return ()
+    }
+    let obj = parse_json_object(body)?
+    match obj {
+        .Object { keys, .. } => {
+            if keys.len() > 0u64 {
+                fail Failure { message: "unknown field `${keys[0]}`" }
+            }
+        },
+        _ => fail Failure { message: "expected JSON object" },
+    }
+}
+
+priv fn encode_managed_node_runtime_response(rt: zonda.acp.ManagedNodeRuntime) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ready\",\"version\":")
+    out.push_str(std.json.encode(rt.version))
+    out.push_str(",\"root\":")
+    out.push_str(std.json.encode(rt.root))
+    out.push_str(",\"bin_dir\":")
+    out.push_str(std.json.encode(rt.bin_dir))
+    out.push_str(",\"node_bin\":")
+    out.push_str(std.json.encode(rt.node_bin))
+    out.push_str(",\"npm_bin\":")
+    out.push_str(std.json.encode(rt.npm_bin))
+    if rt.npm_cli_js is .Some(cli_js) {
+        out.push_str(",\"npm_cli_js\":")
+        out.push_str(std.json.encode(cli_js))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Ensures Zonda's managed Node.js runtime is available using production download settings
+/// (`nodejs.org`, system CA roots, strict SSRF policy, pinned SHA-256).
+pub fn chat_ensure_node_runtime(
+    settings: ChatSettingsConfig,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
+    chat_ensure_node_runtime_with_spec(
+        settings,
+        zonda.acp.host_node_runtime_spec(),
+        AgentDownloadConfig.production(),
+    )
+}
+
+/// Testable variant of [[chat_ensure_node_runtime]] accepting explicit runtime spec and
+/// download policy (used by offline loopback-TLS tests).
+pub fn chat_ensure_node_runtime_with_spec(
+    settings: ChatSettingsConfig,
+    node_spec: Option<zonda.acp.NodeRuntimeSpec>,
+    download_cfg: AgentDownloadConfig,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
+    let .Some(agents_dir) = settings.agents_dir else {
+        return Reply.error(500, "this Zonda has no folder to install runtimes into")
+    }
+    let sibling_dir = effective_sibling_dir(settings)
+    let ensured: Result<zonda.acp.ManagedNodeRuntime, zonda.acp.AgentInstallError> = match node_spec {
+        .Some(spec) => try zonda.acp.ensure_managed_node_with_spec(
+            agents_dir,
+            sibling_dir,
+            spec,
+            zonda.acp.AGENT_INSTALL_TIMEOUT_NS,
+            |url, max_bytes, timeout_ns| {
+                try download_agent_archive_with_config(url, max_bytes, timeout_ns, download_cfg)
+            },
+        ),
+        .None => match zonda.acp.find_existing_managed_node(agents_dir, sibling_dir) {
+            .Some(existing) => .Ok(existing),
+            .None => .Err(zonda.acp.AgentInstallError.RuntimeFailed {
+                detail: "no pinned Node.js runtime archive is configured for this platform",
+            }),
+        },
+    }
+    match ensured {
+        .Ok(rt) => Reply { status: 200, body: encode_managed_node_runtime_response(rt) },
+        .Err(err) => {
+            let status: u16 = match err {
+                .TimedOut { .. } => 504u16,
+                .DownloadFailed { .. } => 502u16,
+                _ => 500u16,
+            }
+            let secrets = resolve_user_secrets_for_session(settings.config_dir)
+            let detail = zonda.redact.scrub_string(err.message(), secrets)
+            Reply.error(status, detail)
+        },
+    }
+}

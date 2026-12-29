@@ -31,6 +31,7 @@ jobs:
       apps_ui: ${{ steps.detect.outputs.apps_ui }}
       programs: ${{ steps.detect.outputs.programs }}
       cross_platform_pure: ${{ steps.detect.outputs.cross_platform_pure }}
+      cross_platform_runtime: ${{ steps.detect.outputs.cross_platform_runtime }}
       cross_platform_build: ${{ steps.detect.outputs.cross_platform_build }}
       workflows: ${{ steps.detect.outputs.workflows }}
     steps:
@@ -320,6 +321,7 @@ jobs:
           python3 scripts/test_release_changeset.py
           python3 scripts/test_sign_update_manifest.py
           python3 tools/test_fetch_win_sdks.py
+          python3 packaging/test_verify_installed_bundle.py
           python3 packaging/linux/test_release_hardening.py
           packaging/linux/test-install
 
@@ -515,6 +517,223 @@ jobs:
           path: ~/.cache/zonda/blood-cache/objs
           key: blood-objs-0.0.25-${{ matrix.cache_os }}-pure-${{ github.sha }}
 
+  cross-platform-runtime:
+    name: Runtime tests (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.cross_platform_runtime != 'false' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+            cache_os: macos-arm64
+          - name: Windows x64
+            os: windows-latest
+            cache_os: windows-x86_64
+    steps:
+      - name: Exclude build directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cache\zonda" -ErrorAction SilentlyContinue
+
+      - name: Configure LF line endings on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain, wgpu-native, HarfBuzz, and LGPL FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/zonda/blood-*/release
+            ~/.cache/zonda/wgpu-native-*
+            ~/.cache/zonda/harfbuzz-*
+            ~/.cache/zonda/ffmpeg-macos-*
+          key: xp-deps-macos-arm64-${{ hashFiles('tools/blood.py', 'tools/fetch-harfbuzz.patch', 'tools/build-macos-ffmpeg.sh') }}
+
+      - name: Cache Blood toolchain, wgpu-native, HarfBuzz, and Windows SDKs (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/zonda/blood-*/release
+            ~/.cache/zonda/wgpu-native-*
+            ~/.cache/zonda/harfbuzz-*
+            ~/.cache/zonda/win-sdks
+          key: xp-deps-windows-x86_64-${{ hashFiles('tools/blood.py', 'tools/fetch-harfbuzz.patch', 'tools/fetch-win-sdks.py') }}
+
+      - name: Configure Blood object cache (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/zonda/blood-cache/objs"
+          echo "BLOOD_CACHE_DIR=$HOME/.cache/zonda/blood-cache" >> "$GITHUB_ENV"
+
+      - name: Configure Blood object cache (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheDir = Join-Path $env:USERPROFILE '.cache\zonda\blood-cache'
+          New-Item -ItemType Directory -Force -Path (Join-Path $cacheDir 'objs') | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_CACHE_DIR=$cacheDir"
+
+      - name: Restore Blood object cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-0.0.25-${{ matrix.cache_os }}-${{ github.sha }}
+          restore-keys: |
+            blood-objs-0.0.25-${{ matrix.cache_os }}-
+
+      - name: Provision LLVM and LGPL FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: |
+          set -euo pipefail
+          BREW_PKGS=(llvm openh264 libvpx aom libvorbis opus lame webp)
+          if [ ! -x "$HOME/.cache/zonda/ffmpeg-macos-9.0.2-lgpl/bin/ffmpeg" ]; then
+            BREW_PKGS+=(nasm pkg-config)
+          fi
+          brew install "${BREW_PKGS[@]}"
+          if brew list --formula ffmpeg >/dev/null 2>&1; then
+            brew uninstall --ignore-dependencies ffmpeg
+          fi
+          tools/build-macos-ffmpeg.sh --github-env
+
+      - name: Provision LLVM, MSVC environment, and FFmpeg/libcurl SDKs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmDirs = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+          )
+          foreach ($tool in @('clang.exe', 'lld-link.exe', 'llvm-dlltool.exe', 'llvm-readobj.exe')) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+              foreach ($dir in $llvmDirs) {
+                if (Test-Path (Join-Path $dir $tool)) {
+                  $env:PATH = "$dir;$env:PATH"
+                  Add-Content -Path $env:GITHUB_PATH -Value $dir
+                  break
+                }
+              }
+            }
+          }
+          if (
+            -not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or
+            -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue)
+          ) {
+            choco install llvm -y --no-progress
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ build tools not found" }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          $lines = cmd /c "`"$vcvars`" >nul && set"
+          foreach ($line in $lines) {
+            if ($line -match '^(INCLUDE|LIB|LIBPATH)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+              Add-Content -Path $env:GITHUB_ENV -Value $line
+            }
+          }
+          python tools/fetch-win-sdks.py --github-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build mock ACP and mock media tool test helpers (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools/blood build --dev mock_acp.main -o out/zonda-mock-acp
+          tools/blood build --dev mock_media_tool.main -o out/zonda-mock-media-tool
+
+      - name: Build mock ACP and mock media tool test helpers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tools\blood.cmd build --dev mock_acp.main -o out\zonda-mock-acp.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\blood.cmd build --dev mock_media_tool.main -o out\zonda-mock-media-tool.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test pkg/https_client, pkg/acp, and cross-platform apps/zondad (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          BLOOD_TEST_TIMEOUT_MS: "120000"
+        run: |
+          set -euo pipefail
+          export ZONDA_MOCK_ACP_BIN="$GITHUB_WORKSPACE/out/zonda-mock-acp"
+          export ZONDA_MOCK_MEDIA_TOOL_BIN="$GITHUB_WORKSPACE/out/zonda-mock-media-tool"
+          tools/blood test --slowest 10 pkg/https_client pkg/acp
+          tools/blood test --slowest 10 \
+            apps/zondad/tests/agent_download_tests.blood \
+            apps/zondad/tests/node_runtime_route_tests.blood \
+            apps/zondad/tests/routes_tests.blood \
+            apps/zondad/tests/security_tests.blood \
+            apps/zondad/tests/ring_tests.blood \
+            apps/zondad/tests/chat_sidebar_daemon_tests.blood \
+            apps/zondad/tests/parallel_agents_tests.blood \
+            apps/zondad/tests/recap_tests.blood \
+            apps/zondad/tests/jobs_mcp_tests.blood \
+            apps/zondad/tests/live_turn_tests.blood \
+            apps/zondad/verify_tests.blood
+
+      - name: Test pkg/https_client, pkg/acp, and cross-platform apps/zondad (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BLOOD_TEST_TIMEOUT_MS: "120000"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:ZONDA_FFMPEG_BIN;$env:ZONDA_CURL_BIN;$env:PATH"
+          $env:ZONDA_MOCK_ACP_BIN = Join-Path $env:GITHUB_WORKSPACE 'out\zonda-mock-acp.exe'
+          $env:ZONDA_MOCK_MEDIA_TOOL_BIN = Join-Path $env:GITHUB_WORKSPACE 'out\zonda-mock-media-tool.exe'
+          .\tools\blood.cmd test --slowest 10 pkg/https_client pkg/acp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\blood.cmd test --slowest 10 `
+            apps/zondad/tests/agent_download_tests.blood `
+            apps/zondad/tests/node_runtime_route_tests.blood `
+            apps/zondad/tests/routes_tests.blood `
+            apps/zondad/tests/security_tests.blood `
+            apps/zondad/tests/ring_tests.blood `
+            apps/zondad/tests/chat_sidebar_daemon_tests.blood `
+            apps/zondad/tests/parallel_agents_tests.blood `
+            apps/zondad/tests/recap_tests.blood `
+            apps/zondad/tests/jobs_mcp_tests.blood `
+            apps/zondad/tests/live_turn_tests.blood `
+            apps/zondad/verify_tests.blood
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save Blood object cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zonda/blood-cache/objs
+          key: blood-objs-0.0.25-${{ matrix.cache_os }}-runtime-${{ github.sha }}
+
   cross-platform-build:
     name: Build and stage (${{ matrix.name }})
     needs: changes
@@ -685,26 +904,6 @@ jobs:
           .\tools\blood.cmd build zonda_ui.main -o out\zonda_ui.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Test pkg/https_client against libcurl (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          BLOOD_TEST_TIMEOUT_MS: "120000"
-        run: |
-          set -euo pipefail
-          tools/blood test pkg/https_client
-
-      - name: Test pkg/https_client against bundled libcurl (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          BLOOD_TEST_TIMEOUT_MS: "120000"
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:PATH = "$env:ZONDA_CURL_BIN;$env:PATH"
-          .\tools\blood.cmd test pkg/https_client
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Stage and smoke-check macOS bundle
         if: runner.os == 'macOS'
         shell: bash
@@ -776,6 +975,7 @@ jobs:
       - tools-and-scripts
       - programs
       - cross-platform-pure
+      - cross-platform-runtime
       - cross-platform-build
     steps:
       - name: Verify all required jobs succeeded or were skipped
@@ -793,6 +993,7 @@ jobs:
           TOOLS_AND_SCRIPTS_RESULT: ${{ needs.tools-and-scripts.result }}
           PROGRAMS_RESULT: ${{ needs.programs.result }}
           CROSS_PLATFORM_PURE_RESULT: ${{ needs.cross-platform-pure.result }}
+          CROSS_PLATFORM_RUNTIME_RESULT: ${{ needs.cross-platform-runtime.result }}
           CROSS_PLATFORM_BUILD_RESULT: ${{ needs.cross-platform-build.result }}
         run: |
           set -euo pipefail
@@ -815,6 +1016,7 @@ jobs:
             "tools-and-scripts:$TOOLS_AND_SCRIPTS_RESULT" \
             "programs:$PROGRAMS_RESULT" \
             "cross-platform-pure:$CROSS_PLATFORM_PURE_RESULT" \
+            "cross-platform-runtime:$CROSS_PLATFORM_RUNTIME_RESULT" \
             "cross-platform-build:$CROSS_PLATFORM_BUILD_RESULT"; do
             job="${pair%%:*}"
             res="${pair#*:}"

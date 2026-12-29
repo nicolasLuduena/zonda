@@ -60,6 +60,7 @@ class CiChangesTest(unittest.TestCase):
         self.assertTrue(jobs["apps_ui"])
         self.assertTrue(jobs["programs"])
         self.assertTrue(jobs["cross_platform_build"])
+        self.assertFalse(jobs["cross_platform_runtime"])
         self.assertFalse(jobs["pure"])
         self.assertFalse(jobs["cross_platform_pure"])
         self.assertFalse(jobs["apps_media"])
@@ -117,6 +118,7 @@ class CiChangesTest(unittest.TestCase):
             "apps_kit",
             "apps_daemon_cli",
             "apps_ui",
+            "cross_platform_runtime",
             "cross_platform_build",
             "workflows",
         ):
@@ -311,6 +313,43 @@ class CiChangesTest(unittest.TestCase):
         self.assertTrue((REPO_ROOT / "tools" / "test_ratchet_lint.py").is_file())
         script = TEST_TOOLS_PATH.read_text(encoding="utf-8")
         self.assertIn("test_ratchet_lint.py", script)
+
+    def test_cross_platform_runtime_scoping_and_ci_wiring(self) -> None:
+        for path in (
+            "pkg/https_client/client.blood",
+            "pkg/acp/node_runtime.blood",
+            "apps/zondad/chat_settings/node_runtime.blood",
+            "apps/mock_acp/main.blood",
+            "apps/mock_media_tool/main.blood",
+        ):
+            with self.subTest(path=path):
+                jobs = ci_changes.compute_affected_jobs([path], REPO_ROOT)
+                self.assertTrue(jobs["cross_platform_runtime"], f"{path} must trigger cross_platform_runtime")
+
+        for unrelated in (
+            "apps/zonda_ui/main.blood",
+            "packaging/macos/stage-bundle.sh",
+            "packaging/windows/smoke-installer.ps1",
+            "packaging/verify-installed-bundle.py",
+        ):
+            with self.subTest(unrelated=unrelated):
+                jobs = ci_changes.compute_affected_jobs([unrelated], REPO_ROOT)
+                self.assertFalse(jobs["cross_platform_runtime"], f"{unrelated} should skip cross_platform_runtime")
+
+        workflow = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        m = re.search(r"^  cross-platform-runtime:\n(.*?)(?=^  [a-z0-9_-]+:\n|\Z)", workflow, re.M | re.S)
+        self.assertIsNotNone(m, "missing cross-platform-runtime job in ci.yml")
+        rt_block = m.group(1)
+        self.assertIn("needs.changes.outputs.cross_platform_runtime != 'false'", rt_block)
+        self.assertIn("macos-15", rt_block)
+        self.assertIn("windows-latest", rt_block)
+        self.assertIn("pkg/https_client pkg/acp", rt_block)
+        self.assertIn("apps/zondad/tests/agent_download_tests.blood", rt_block)
+        self.assertIn("apps/zondad/tests/node_runtime_route_tests.blood", rt_block)
+        self.assertIn("apps/zondad/verify_tests.blood", rt_block)
+        self.assertNotIn("nodejs.org", rt_block)
+        self.assertIn("CROSS_PLATFORM_RUNTIME_RESULT: ${{ needs.cross-platform-runtime.result }}", workflow)
+        self.assertIn("python3 packaging/test_verify_installed_bundle.py", workflow)
 
 
 if __name__ == "__main__":

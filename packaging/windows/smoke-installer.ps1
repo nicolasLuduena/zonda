@@ -6,6 +6,7 @@ param(
   # SHA-256 of the vc_redist.x64.exe that the installer must embed.
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$VcRedistSha256,
   [Parameter(Mandatory)][string]$WorkDir,
+  [switch]$RunE2E,
   [int]$UninstallTimeoutSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
@@ -109,6 +110,23 @@ if (Test-Path -LiteralPath $zonda -PathType Leaf) {
     $errors += "Installed zonda.exe did not start: $_"
   } finally {
     $env:PATH = $savedPath
+  }
+}
+
+if ($RunE2E) {
+  $verifyScript = Join-Path (Split-Path $PSScriptRoot -Parent) 'verify-installed-bundle.py'
+  if (-not (Test-Path -LiteralPath $verifyScript -PathType Leaf)) {
+    $errors += "Missing installed-bundle E2E script: $verifyScript"
+  } else {
+    $e2eWorkDir = Join-Path $WorkDir 'zonda-smoke-e2e'
+    if (Test-Path -LiteralPath $e2eWorkDir) { Remove-Item -LiteralPath $e2eWorkDir -Recurse -Force }
+    & python $verifyScript --bin-dir $binDir --expected-version $Version --work-dir $e2eWorkDir --system32-only-path
+    if ($LASTEXITCODE -ne 0) {
+      $errors += "Installed-bundle E2E verification failed under System32-only PATH (exit=$LASTEXITCODE)"
+    }
+    if (Test-Path -LiteralPath $e2eWorkDir) {
+      Remove-Item -LiteralPath $e2eWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 

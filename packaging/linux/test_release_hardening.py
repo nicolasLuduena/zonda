@@ -2671,6 +2671,54 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn('--target "$RC_COMMIT"', pub_run)
         self.assertNotIn("--prerelease", pub_run)
 
+    def test_release_bundle_runs_real_installed_bundle_e2e_on_all_three_oses(self):
+        _, doc = self._load_workflow(RELEASE_WORKFLOW)
+        jobs = doc["jobs"]
+
+        # 1. Shared installed-bundle E2E script and its unit test exist.
+        e2e_script = REPO / "packaging" / "verify-installed-bundle.py"
+        self.assertTrue(e2e_script.is_file(), "missing packaging/verify-installed-bundle.py")
+        self.assertTrue((REPO / "packaging" / "test_verify_installed_bundle.py").is_file())
+
+        # 2. verify-linux runs E2E against extracted tarball binaries with clean LD_LIBRARY_PATH,
+        #    refuses system ffmpeg on PATH, and tests AppImage extract-and-run.
+        linux_run = self._job_run(jobs["verify-linux"])
+        self.assertIn("packaging/verify-installed-bundle.py", linux_run)
+        self.assertIn("--clean-dyld", linux_run)
+        self.assertNotIn("--skip-network-node", linux_run)
+        self.assertNotIn("--skip-ui-smoke", linux_run)
+        self.assertIn("command -v ffmpeg", linux_run)
+        self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", linux_run)
+
+        # 3. verify-macos runs E2E against extracted Zonda.app/Contents/MacOS with clean DYLD_*.
+        macos_run = self._job_run(jobs["verify-macos"])
+        self.assertIn("packaging/verify-installed-bundle.py", macos_run)
+        self.assertIn('$app/Contents/MacOS', macos_run)
+        self.assertIn("--clean-dyld", macos_run)
+        self.assertNotIn("--skip-network-node", macos_run)
+        self.assertNotIn("--skip-ui-smoke", macos_run)
+
+        # 4. verify-windows runs smoke-installer.ps1 WITH -RunE2E (System32-only PATH E2E after
+        #    silent Inno Setup install, before silent uninstall), while ci.yml omits -RunE2E so PR
+        #    CI never depends on live nodejs.org downloads.
+        win_run = self._job_run(jobs["verify-windows"])
+        self.assertIn("-RunE2E", win_run)
+        smoke_ps1 = WIN_SMOKE_INSTALLER.read_text(encoding="utf-8")
+        self.assertIn("verify-installed-bundle.py", smoke_ps1)
+        self.assertIn("--system32-only-path", smoke_ps1)
+
+        import yaml
+
+        ci_doc = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+        ci_win_run = self._job_run(ci_doc["jobs"]["cross-platform-build"])
+        self.assertNotIn("-RunE2E", ci_win_run)
+
+        # 5. publish-rc remains gated on all three verify-* jobs succeeding.
+        pub_if = str(jobs["publish-rc"].get("if", ""))
+        for vjob in ("verify-linux", "verify-macos", "verify-windows"):
+            self.assertIn(vjob, self._needs_set(jobs["publish-rc"]))
+            self.assertIn(f"needs.{vjob}.result == 'success'", pub_if)
+
 
 if __name__ == "__main__":
     unittest.main()
