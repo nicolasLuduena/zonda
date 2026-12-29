@@ -121,6 +121,8 @@ pub struct State {
     pub chat_io_in_flight: u64 = 0
     /// Monotonic nonce for clipboard image/file paste operations.
     pub paste_io_seq: u64 = 0
+    /// Minimum accepted `paste_io_seq`; bumped on project switch, submit, hold, clear, or new thread.
+    pub paste_min_seq: u64 = 0
     /// Thread currently being re-read from the daemon, so at most one refresh runs at a time.
     pub refresh_pending: Option<str> = .None
     /// Live composer text input.
@@ -980,6 +982,8 @@ fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     s.composer_ui.close_all()
     s.close_list(mut out)
     s.pane.clear_staged_attachments()
+    s.invalidate_pending_pastes()
+    s.retire_all_attach_thumbs()
     send_message(mut s, desk, mut out, s.shown_chat(), text, skill, move staged)
 }
 
@@ -1234,6 +1238,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .NewThread => {
             s.close_list(mut out)
             s.naming = .None
+            s.invalidate_pending_pastes()
             cmds.focus(composer_input_id())
             // An empty conversation is a new one already.
             if !s.is_sending() {
@@ -1287,8 +1292,16 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .SetFallbackPolicy(policy) => s.pane.set_fallback_permission_policy(policy)
         .StageLocalFiles(paths) => s.pane.stage_local_files(paths.view_of())
         .StageProjectAsset(asset) => s.pane.stage_project_asset(asset)
-        .RemoveAttachment(idx) => { let _ = s.pane.remove_staged_attachment(idx) }
-        .ClearAttachments => s.pane.clear_staged_attachments()
+        .RemoveAttachment(idx) => {
+            if s.pane.remove_staged_attachment(idx) is .Some(.LocalFile { path, .. }) {
+                s.retire_attach_thumb_for_path(desk.project_dir() ?? "", path)
+            }
+        }
+        .ClearAttachments => {
+            s.pane.clear_staged_attachments()
+            s.invalidate_pending_pastes()
+            s.retire_all_attach_thumbs()
+        }
         .RestorePendingAttachments(pending) => s.pane.restore_pending_attachments(pending.clone())
         .SetDropHovered(hovered) => s.pane.set_drop_hovered(hovered)
         .AnswerPermission { thread_id, request_id, option_id } => {
@@ -1415,6 +1428,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.preview_cache.clear_all()
             s.preview_dims = Map.new()
             s.retire_all_preview_images()
+            s.invalidate_pending_pastes()
             s.retire_all_attach_thumbs()
             s.refresh_pending = .None
             s.composer_ui.close_all()

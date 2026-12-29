@@ -928,6 +928,16 @@ int32_t blood_ui_notify(
 
 #define WIN_CLIP_MIME_MAX ((size_t)(25u * 1024u * 1024u))
 
+static bool win_clip_open_retry(HWND hwnd) {
+    static const DWORD k_delays_ms[] = { 1u, 2u, 4u, 8u, 16u };
+    const size_t retries = sizeof(k_delays_ms) / sizeof(k_delays_ms[0]);
+    for (size_t attempt = 0u; ; attempt++) {
+        if (OpenClipboard(hwnd)) return true;
+        if (attempt >= retries || GetLastError() != ERROR_ACCESS_DENIED) return false;
+        Sleep(k_delays_ms[attempt]);
+    }
+}
+
 static uint64_t win_clip_copy(const uint8_t *src, size_t len, uint8_t *out, uint64_t cap) {
     if (!src || len == 0u || len > WIN_CLIP_MIME_MAX) return 0uLL;
     if (!out || cap == 0uLL) return (uint64_t)len;
@@ -968,7 +978,16 @@ static bool win_clip_append_bytes(uint8_t **buf, size_t *len, size_t *cap, const
     return true;
 }
 
+static bool win_clip_is_local_drive_path(const char *utf8_path, size_t plen) {
+    if (!utf8_path || plen < 3u) return false;
+    uint8_t d = (uint8_t)utf8_path[0];
+    bool is_alpha = (d >= (uint8_t)'a' && d <= (uint8_t)'z') || (d >= (uint8_t)'A' && d <= (uint8_t)'Z');
+    return is_alpha && utf8_path[1] == ':' && (utf8_path[2] == '\\' || utf8_path[2] == '/');
+}
+
 static bool win_clip_append_uri(uint8_t **buf, size_t *len, size_t *cap, const char *utf8_path, size_t plen) {
+    // Reject UNC (`\\server\share`) and verbatim device (`\\?\`, `\\.\`) paths; require `[A-Za-z]:\`.
+    if (!win_clip_is_local_drive_path(utf8_path, plen)) return true;
     static const char hex[] = "0123456789ABCDEF";
     static const char prefix[] = "file:///";
     if (*len > 0u && !win_clip_append_bytes(buf, len, cap, (const uint8_t *)"\r\n", 2u)) return false;
@@ -990,8 +1009,10 @@ static bool win_clip_append_uri(uint8_t **buf, size_t *len, size_t *cap, const c
 }
 
 uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap) {
-    if (host == 0uLL) return 0uLL;
-    if (!OpenClipboard(NULL)) return 0uLL;
+    if (host == 0uLL || !ui_win_shell_alive(host)) return 0uLL;
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    if (!hwnd) return 0uLL;
+    if (!win_clip_open_retry(hwnd)) return 0uLL;
     char buf[1024];
     size_t len = 0u;
     buf[0] = '\0';
@@ -1034,45 +1055,46 @@ static uint64_t win_clip_read_hglobal(UINT fmt, uint8_t *out, uint64_t cap) {
 }
 
 uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64_t mime_len, uint8_t *out, uint64_t cap) {
-    if (host == 0uLL || !mime || mime_len == 0uLL || mime_len >= 128uLL) return 0uLL;
+    if (host == 0uLL || !ui_win_shell_alive(host) || !mime || mime_len == 0uLL || mime_len >= 128uLL) return 0uLL;
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    if (!hwnd) return 0uLL;
     char mime_str[128];
     memcpy(mime_str, mime, (size_t)mime_len);
     mime_str[mime_len] = '\0';
-    if (!OpenClipboard(NULL)) return 0uLL;
+    if (!win_clip_open_retry(hwnd)) return 0uLL;
     uint64_t ret = 0uLL;
     if (strcmp(mime_str, "text/uri-list") == 0) {
         HANDLE h = GetClipboardData(CF_HDROP);
         if (h) {
-            HDROP drop = (HDROP)GlobalLock(h);
-            if (drop) {
-                UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0u);
-                if (count > 64u) count = 64u;
-                uint8_t *uri_buf = NULL;
-                size_t uri_len = 0u, uri_cap = 0u;
-                bool ok = true;
-                for (UINT i = 0u; i < count && ok; i++) {
-                    UINT wlen = DragQueryFileW(drop, i, NULL, 0u);
-                    if (wlen == 0u || wlen > 32768u) continue;
-                    WCHAR *wpath = (WCHAR *)malloc(((size_t)wlen + 1u) * sizeof(WCHAR));
-                    if (!wpath) { ok = false; break; }
-                    if (DragQueryFileW(drop, i, wpath, wlen + 1u) == wlen) {
-                        int u8len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, (int)wlen, NULL, 0, NULL, NULL);
-                        if (u8len > 0) {
-                            char *u8 = (char *)malloc((size_t)u8len + 1u);
-                            if (u8) {
-                                if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, (int)wlen, u8, u8len, NULL, NULL) == u8len) {
-                                    ok = win_clip_append_uri(&uri_buf, &uri_len, &uri_cap, u8, (size_t)u8len);
-                                }
-                                free(u8);
+            // `CF_HDROP` is an HGLOBAL/HDROP handle locked internally by `DragQueryFileW`;
+            // do NOT pass `GlobalLock(h)` as `HDROP`.
+            HDROP drop = (HDROP)h;
+            UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0u);
+            if (count > 64u) count = 64u;
+            uint8_t *uri_buf = NULL;
+            size_t uri_len = 0u, uri_cap = 0u;
+            bool ok = true;
+            for (UINT i = 0u; i < count && ok; i++) {
+                UINT wlen = DragQueryFileW(drop, i, NULL, 0u);
+                if (wlen == 0u || wlen > 32768u) continue;
+                WCHAR *wpath = (WCHAR *)malloc(((size_t)wlen + 1u) * sizeof(WCHAR));
+                if (!wpath) { ok = false; break; }
+                if (DragQueryFileW(drop, i, wpath, wlen + 1u) == wlen) {
+                    int u8len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, (int)wlen, NULL, 0, NULL, NULL);
+                    if (u8len > 0) {
+                        char *u8 = (char *)malloc((size_t)u8len + 1u);
+                        if (u8) {
+                            if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, (int)wlen, u8, u8len, NULL, NULL) == u8len) {
+                                ok = win_clip_append_uri(&uri_buf, &uri_len, &uri_cap, u8, (size_t)u8len);
                             }
+                            free(u8);
                         }
                     }
-                    free(wpath);
                 }
-                GlobalUnlock(h);
-                if (ok && uri_buf && uri_len > 0u) ret = win_clip_copy(uri_buf, uri_len, out, cap);
-                free(uri_buf);
+                free(wpath);
             }
+            if (ok && uri_buf && uri_len > 0u) ret = win_clip_copy(uri_buf, uri_len, out, cap);
+            free(uri_buf);
         }
     } else if (strcmp(mime_str, "image/png") == 0 || strcmp(mime_str, "png") == 0) {
         ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"PNG"), out, cap);
@@ -1122,6 +1144,34 @@ uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64
         }
     } else if (strcmp(mime_str, "text/rtf") == 0 || strcmp(mime_str, "application/rtf") == 0) {
         ret = win_clip_read_hglobal(RegisterClipboardFormatW(L"Rich Text Format"), out, cap);
+    } else if (strcmp(mime_str, "text/plain;charset=utf-8") == 0 || strcmp(mime_str, "text/plain") == 0) {
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            SIZE_T bytes_sz = GlobalSize(h);
+            const WCHAR *ws = (const WCHAR *)GlobalLock(h);
+            if (ws && bytes_sz >= sizeof(WCHAR)) {
+                size_t max_w = (size_t)(bytes_sz / sizeof(WCHAR));
+                size_t wlen = 0u;
+                while (wlen < max_w && ws[wlen] != L'\0') wlen++;
+                if (wlen > 0u && wlen <= (size_t)INT32_MAX) {
+                    int u8len = WideCharToMultiByte(CP_UTF8, 0u, ws, (int)wlen, NULL, 0, NULL, NULL);
+                    if (u8len > 0 && (size_t)u8len <= WIN_CLIP_MIME_MAX) {
+                        if (!out || cap == 0uLL) {
+                            ret = (uint64_t)u8len;
+                        } else if ((uint64_t)u8len <= cap) {
+                            int written = WideCharToMultiByte(CP_UTF8, 0u, ws, (int)wlen, (char *)out, u8len, NULL, NULL);
+                            if (written == u8len) {
+                                if ((uint64_t)written < cap) out[written] = 0u;
+                                ret = (uint64_t)written;
+                            }
+                        }
+                    }
+                }
+                GlobalUnlock(h);
+            } else if (ws) {
+                GlobalUnlock(h);
+            }
+        }
     }
     CloseClipboard();
     return ret;

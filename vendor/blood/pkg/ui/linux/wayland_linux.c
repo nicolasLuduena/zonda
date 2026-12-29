@@ -216,7 +216,7 @@ static bool wl_clip_valid_mime_bytes(const uint8_t *mime, size_t ml) {
     if (!mime || ml == 0u || ml >= WL_CLIP_MIME_CAP) return false;
     for (size_t i = 0u; i < ml; i++) {
         uint8_t b = mime[i];
-        if (b < 0x20u || b == 0x7Fu) return false;
+        if (b < 0x20u || b >= 0x7Fu) return false;
     }
     return true;
 }
