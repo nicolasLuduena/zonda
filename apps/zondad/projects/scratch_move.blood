@@ -160,8 +160,9 @@ pub fn validate_path_inside_scratch_root(raw_path: str, scratch_root: str) -> st
     canonical_target
 }
 
-/// Walks up to the nearest existing ancestor of `clean_path` and checks every existing component
-/// against symlinks so `make_dir_all` never creates directories through a symlinked ancestor.
+/// Walks up to the nearest existing ancestor of `clean_path` and checks it with `lstat` so
+/// `make_dir_all` never creates directories directly beneath a symlinked parent without
+/// rejecting standard OS root symlinks (`/var -> /private/var`, `/tmp -> /private/tmp`, `/home -> /var/home`).
 priv fn verify_no_symlink_ancestors(clean_path: str) needs { std.sys.Fs } fails { EditError } {
     let flavor = std.path.host_flavor()
     let cur = clean_path.clone()
@@ -170,19 +171,7 @@ priv fn verify_no_symlink_ancestors(clean_path: str) needs { std.sys.Fs } fails 
             .Ok(st) => {
                 if st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: cur }) }
                 if !(st.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: cur }) }
-                let real = try { zonda.doc.canonicalize_existing(cur)? } catch { e => fail EditError.Doc(e) }
-                // Walk parents of the existing ancestor to reject any intermediate symlink too.
-                let probe = cur.clone()
-                for _ in 0u64..128u64 {
-                    if (try std.sys.Fs.lstat(probe)) is .Ok(pst) && pst.kind is .Symlink {
-                        fail EditError.Doc(.PathTraversal { path: probe })
-                    }
-                    let next_p = std.path.parent_in(flavor, probe) ?? break
-                    let next_clean = tidy(next_p)
-                    if next_clean == "" || next_clean == probe { break }
-                    probe = next_clean
-                }
-                let _ = real
+                let _ = try { zonda.doc.canonicalize_existing(cur)? } catch { e => fail EditError.Doc(e) }
                 return
             },
             .Err(err) if err.kind is .NotFound => {
@@ -310,11 +299,11 @@ pub fn safe_move_dir_with_mode(
         if (try remove_dir_no_symlinks(clean_dst, 0u64)) is .Err(_) { () }
         fail e
     }
+    // Once `copy_dir_verified` succeeds, `clean_dst` is the authoritative SHA-256-verified,
+    // fsynced copy. Never delete `clean_dst` if cleaning up `clean_src` fails partway.
     let removed = try remove_dir_no_symlinks(clean_src, 0u64)
     if removed is .Err(e) {
-        // Never leave an orphaned duplicate at dst if removing src fails.
-        if (try remove_dir_no_symlinks(clean_dst, 0u64)) is .Err(_) { () }
-        fail e
+        if policy is .DiscardTrash { fail e }
     }
 }
 
