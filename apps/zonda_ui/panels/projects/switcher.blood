@@ -1,0 +1,573 @@
+/// Project bubble (32px in top bar, 22px in lists) and the top-bar project switcher dropdown menu
+/// with 5 most recent Projects, All projects…, and New project… (#189).
+namespace zonda_ui.panels.projects
+
+/// Diameter of the circular project bubble in the top bar (32px = `kit.CONTROL_LG`).
+pub const BUBBLE_BAR_SIZE: f32 = kit.CONTROL_LG
+/// Diameter of the circular project bubble in lists (top-bar menu and All projects).
+pub const BUBBLE_LIST_SIZE: f32 = 22.0
+/// Maximum number of recent projects listed directly in the top-bar switcher menu.
+pub const MAX_RECENT_IN_MENU: u64 = 5
+/// Fixed width of the top-bar switcher menu card (fits EN and ES "Needs approval" cleanly).
+pub const SWITCHER_MENU_W: f32 = 320.0
+/// Delay before pointer hover opens the top-bar switcher menu (100 ms).
+pub const HOVER_OPEN_DELAY_NS: u64 = 100_000_000u64
+/// Short delay before pointer leave closes a hover-opened switcher menu (220 ms).
+pub const HOVER_CLOSE_DELAY_NS: u64 = 220_000_000u64
+
+priv const SWITCHER_ROW_H: f32 = kit.CONTROL_LG
+priv const SWITCHER_BRIDGE_PX: f32 = kit.SPACE_SM
+
+/// How the top-bar switcher menu was opened.
+@derive(Copy, Eq, Show)
+pub enum SwitcherOpenBy { Hover, Press }
+
+/// Active state of the open top-bar switcher menu.
+@derive(Copy, Eq)
+pub struct SwitcherMenu {
+    pub by: SwitcherOpenBy = .Press
+    pub anchor: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// Keyboard-highlighted row index (`0..total_rows`), if navigating via Up/Down.
+    pub on: Option<u64> = .None
+    /// Monotonic timestamp (ns) when the pointer left both trigger and menu.
+    pub left_since_ns: Option<u64> = .None
+}
+
+/// Top-bar project switcher hover/open state owned by `zonda_ui.panels.projects.State`.
+pub struct SwitcherState {
+    pub menu: Option<SwitcherMenu> = .None
+    /// Monotonic timestamp (ns) when the pointer began hovering the closed trigger.
+    pub hover_since_ns: Option<u64> = .None
+}
+
+/// Stable `ui.Id` of the top-bar project switcher trigger button in `frame.blood`.
+pub fn switcher_trigger_id() -> ui.Id {
+    ui.key("window")
+        .child("page")
+        .child("top-chrome-bar")
+        .child("in")
+        .child("top-bar-left")
+        .child("projects-switcher-trigger")
+}
+
+/// Stable `ui.Id` of the open top-bar switcher menu panel in `frame.blood`.
+pub fn switcher_menu_id() -> ui.Id {
+    ui.key("window")
+        .child("project_switcher")
+        .child("projects-switcher-overlay")
+        .child("frame")
+        .child("projects-switcher-panel")
+}
+
+// ---- Project bubble helpers ----
+
+priv fn is_initial_char(cp: u32) -> bool {
+    if cp < 128u32 { return std.text.is_ascii_alnum(cp.to_u8()) }
+    if cp >= 0x00C0u32 && cp <= 0x00FFu32 { return cp != 0x00D7u32 && cp != 0x00F7u32 }
+    if cp >= 0x0100u32 && cp <= 0x02AFu32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052Fu32 { return true }
+    if cp >= 0x0531u32 && cp <= 0x0587u32 { return true }
+    if cp >= 0x05D0u32 && cp <= 0x05EAu32 { return true }
+    if cp >= 0x0620u32 && cp <= 0x06FFu32 { return true }
+    if cp >= 0x0900u32 && cp <= 0x1FFFu32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x30FFu32 { return true }
+    if cp >= 0x3400u32 && cp <= 0x9FFFu32 { return true }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
+    false
+}
+
+priv fn upper_scalar(cp: u32) -> u32 {
+    if cp >= 0x61u32 && cp <= 0x7Au32 { return cp - 32u32 }
+    if (cp >= 0xE0u32 && cp <= 0xF6u32) || (cp >= 0xF8u32 && cp <= 0xFEu32) { return cp - 32u32 }
+    cp
+}
+
+priv fn first_alnum(word: str) -> Option<u32> {
+    for cp in word.chars() {
+        if is_initial_char(cp) { return .Some(upper_scalar(cp)) }
+    }
+    .None
+}
+
+/// Extracts up to two uppercase initials from a Project title:
+/// - `"Zonda launch"` -> `"ZL"`
+/// - `"Mate & Co"` -> `"MC"` (skips punctuation-only words like `&`)
+/// - `"Zonda"` -> `"ZO"`
+/// - `""` / punctuation-only -> `"?"`
+pub fn project_initials(title: str) -> str {
+    let words: Vec<str> = []
+    let cur = std.text.Builder.new()
+    for cp in title.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) {
+            if !cur.is_empty() {
+                words.push(cur.to_str())
+                cur.clear()
+            }
+        } else {
+            let _ = cur.push_scalar(cp)
+        }
+    }
+    if !cur.is_empty() { words.push(cur.finish()) }
+
+    let letters: Vec<u32> = []
+    for w in words {
+        if first_alnum(w) is .Some(ch) {
+            letters.push(ch)
+            if letters.len() == 2u64 { break }
+        }
+    }
+    if letters.len() == 1u64 {
+        // Single alphanumeric word: take its first two alphanumeric characters when available.
+        let taken: Vec<u32> = []
+        for cp in title.chars() {
+            if is_initial_char(cp) {
+                taken.push(upper_scalar(cp))
+                if taken.len() == 2u64 { break }
+            }
+        }
+        letters = move taken
+    }
+    if letters.is_empty() { return "?" }
+    let out = std.text.Builder.new()
+    for cp in letters { let _ = out.push_scalar(cp) }
+    out.finish()
+}
+
+@overflow(wrap)
+priv fn path_hash(path: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let bytes: [u8] = path
+    for i in 0u64..bytes.len {
+        h = (h ^ bytes[i].to_u64()) * 0x1000_0000_01B3u64
+    }
+    h
+}
+
+/// Deterministic fallback bubble background chosen from the theme's accent palette by project path.
+pub fn bubble_fallback_color(path: str, t: kit.Theme) -> ui.Color {
+    let palette: [ui.Color; 6] = [
+        t.accent,
+        t.status_ok,
+        t.status_warn,
+        t.status_error,
+        t.accent_rose,
+        t.accent_blush,
+    ]
+    palette[path_hash(path) % 6u64]
+}
+
+/// Resolves a Project bubble's fill colour: Brand Kit `color.primary` when present and valid,
+/// else a stable theme accent chosen deterministically from `path`.
+pub fn bubble_bg_color(primary_hex: Option<str>, path: str, t: kit.Theme) -> ui.Color {
+    if primary_hex is .Some(hex) {
+        if zonda_ui.panels.brand.parse_hex(hex) is .Some(c) && c.a > 0.0 {
+            return kit.doc_color_to_ui(c.r, c.g, c.b, 1.0)
+        }
+    }
+    bubble_fallback_color(path, t)
+}
+
+/// Picks a readable foreground ink colour for initials on `bg` (guarantees >= 4.5:1 WCAG contrast).
+pub fn bubble_ink_color(bg: ui.Color, t: kit.Theme) -> ui.Color {
+    let dark_ink = if t.look is .Dark { t.accent_ink } else { t.text_primary }
+    let light_ink = if t.look is .Dark { t.text_primary } else { t.accent_ink }
+    let c_dark = kit.contrast(dark_ink, bg)
+    let c_light = kit.contrast(light_ink, bg)
+    let (best, best_ratio) = if c_light >= c_dark { (light_ink, c_light) } else { (dark_ink, c_dark) }
+    if best_ratio >= 4.5 { return best }
+    // For mid-luminance custom Brand Kit primary colours, pure white or black guarantees >= 4.58:1.
+    let white = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    let black = ui.Color.from_rgb(0x000000u32, 1.0)
+    if kit.contrast(white, bg) >= kit.contrast(black, bg) { white } else { black }
+}
+
+/// Renders the round Project bubble (`32px` in the top bar, `22px` in lists).
+/// Deliberate circular exception documented in `docs/design/ui-style.md`.
+pub fn project_bubble<M>(
+    mut v: ui.View<M>,
+    key: str,
+    title: str,
+    path: str,
+    primary_hex: Option<str>,
+    size: f32,
+    t: kit.Theme,
+) {
+    let bg = bubble_bg_color(primary_hex, path, t)
+    let ink = bubble_ink_color(bg, t)
+    let initials = project_initials(title)
+    let font = if size >= BUBBLE_BAR_SIZE { kit.font_small_medium() } else { kit.sans(kit.TYPE_TINY_PT, ui.FACE_SEMIBOLD) }
+    let box_st = v.style(ui.Style { bg: .Some(bg), corners: .Circle, clip_children: true })
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: box_st }) { mut v =>
+        v.decorative()
+        probe.name(mut v, key)
+        let txt_st = v.style(ui.Style { font, color: .Some(ink) })
+        v.text("initials", initials, txt_st)
+    }
+}
+
+// ---- Switcher menu logic ----
+
+/// Returns the projects displayed in the top-bar switcher menu (up to 5 most recent).
+/// If `desk.recent` is empty while a project is open, returns that open project so the menu is never blank.
+pub fn switcher_recent_entries(desk: zonda_ui.Desk) -> Vec<zonda_ui.Recent> {
+    let out: Vec<zonda_ui.Recent> = []
+    let limit = std.num.min<u64>(desk.recent.len(), MAX_RECENT_IN_MENU)
+    for i in 0u64..limit {
+        out.push(desk.recent[i].clone())
+    }
+    if out.is_empty() && desk.mirror is .Some(m) {
+        out.push(zonda_ui.Recent {
+            path: m.project_dir.clone(),
+            title: m.project.title.clone(),
+            last_opened: m.project.updated_at.clone(),
+            pending_approvals: desk.pending_approvals_for(m.project_dir),
+            primary_color: desk.project_primary_hex(m.project_dir),
+        })
+    }
+    out
+}
+
+/// Total selectable rows in the switcher menu: recent projects + All projects… + New project….
+pub fn switcher_total_rows(desk: zonda_ui.Desk) -> u64 {
+    switcher_recent_entries(desk).len() + 2u64
+}
+
+pub fn State.is_switcher_open(s: State) -> bool { s.switcher.menu is .Some(_) }
+
+/// True while a hover-open or pointer-leave-close timer is ticking so the main loop wakes promptly.
+pub fn State.is_switcher_busy(s: State) -> bool {
+    s.switcher.hover_since_ns is .Some(_)
+        || (s.switcher.menu is .Some(m) && m.left_since_ns is .Some(_))
+}
+
+pub fn State.close_switcher(mut s: State) -> bool {
+    s.switcher.hover_since_ns = .None
+    if s.switcher.menu is .Some(_) {
+        s.switcher.menu = .None
+        return true
+    }
+    false
+}
+
+/// Advances hover-open and pointer-leave-close timers for the top-bar project switcher menu.
+/// Returns `true` when the UI needs to redraw.
+pub fn State.follow_switcher(
+    mut s: State,
+    desk: zonda_ui.Desk,
+    over: ui.Id,
+    pointer_x: f32,
+    pointer_y: f32,
+    trigger_rect: Option<ui.Rect>,
+    menu_rect: Option<ui.Rect>,
+    now_ns: u64,
+) -> bool {
+    if desk.mirror is .None || desk.overlay is .Some(_) || s.menu is .Some(_) {
+        return s.close_switcher()
+    }
+    let in_trigger = (!over.is_none() && over == switcher_trigger_id())
+        || (trigger_rect is .Some(tr) && tr.w > 0.0 && tr.h > 0.0 && tr.contains(pointer_x, pointer_y))
+    let in_menu = menu_rect is .Some(mr) && mr.w > 0.0 && mr.h > 0.0 && mr.contains(pointer_x, pointer_y)
+
+    let in_bridge = if trigger_rect is .Some(tr) && menu_rect is .Some(mr) && tr.w > 0.0 && mr.w > 0.0 {
+        let bx0 = std.num.min(tr.x, mr.x)
+        let bx1 = std.num.max(tr.x + tr.w, mr.x + mr.w)
+        let by0 = tr.y + tr.h - 1.0
+        let by1 = std.num.max(mr.y + 1.0, tr.y + tr.h + SWITCHER_BRIDGE_PX)
+        pointer_x >= bx0 && pointer_x <= bx1 && pointer_y >= by0 && pointer_y <= by1
+    } else {
+        false
+    }
+
+    if s.switcher.menu is .None {
+        if !in_trigger {
+            s.switcher.hover_since_ns = .None
+            return false
+        }
+        let since = match s.switcher.hover_since_ns {
+            .Some(t) => t
+            .None => {
+                s.switcher.hover_since_ns = .Some(now_ns)
+                return false
+            }
+        }
+        if now_ns >= since + HOVER_OPEN_DELAY_NS {
+            s.switcher.hover_since_ns = .None
+            let anchor = trigger_rect ?? ui.Rect.new(zonda.layout.EDGE_WIDTH + kit.CONTROL_MD + kit.SPACE_HAIR, kit.SPACE_MD, 160.0, BUBBLE_BAR_SIZE)
+            s.switcher.menu = .Some(SwitcherMenu { by: .Hover, anchor })
+            return true
+        }
+        return false
+    }
+
+    // Menu is open.
+    s.switcher.hover_since_ns = .None
+    let .Some(open) = std.mem.replace(mut s.switcher.menu, .None) else { return false }
+    let changed = false
+    if trigger_rect is .Some(tr) && tr.w > 0.0 && tr.h > 0.0 && tr != open.anchor {
+        open.anchor = tr
+        changed = true
+    }
+    if open.by == .Hover {
+        if in_trigger || in_menu || in_bridge {
+            open.left_since_ns = .None
+            s.switcher.menu = .Some(move open)
+            return changed
+        }
+        let left_at = match open.left_since_ns {
+            .Some(t) => t
+            .None => {
+                open.left_since_ns = .Some(now_ns)
+                s.switcher.menu = .Some(move open)
+                return changed
+            }
+        }
+        if now_ns >= left_at + HOVER_CLOSE_DELAY_NS {
+            // Pointer left for the full delay -> close menu.
+            return true
+        }
+    }
+    s.switcher.menu = .Some(move open)
+    changed
+}
+
+pub fn toggle_switcher(mut s: State, anchor: ui.Rect, from_key: bool) {
+    s.switcher.hover_since_ns = .None
+    match s.switcher.menu {
+        .Some(open) => {
+            if open.by == .Hover && !from_key {
+                // Clicking while hover-open pins it open instead of closing unexpectedly.
+                s.switcher.menu = .Some(SwitcherMenu { by: .Press, anchor, on: open.on, left_since_ns: .None })
+            } else {
+                s.switcher.menu = .None
+            }
+        }
+        .None => {
+            let on: Option<u64> = if from_key { .Some(0u64) } else { .None }
+            s.switcher.menu = .Some(SwitcherMenu { by: .Press, anchor, on, left_since_ns: .None })
+        }
+    }
+}
+
+pub fn step_switcher(mut s: State, desk: zonda_ui.Desk, down: bool) {
+    let .Some(open) = s.switcher.menu else { return }
+    let n = switcher_total_rows(desk)
+    if n == 0u64 { return }
+    let on = match open.on {
+        .None => if down { 0u64 } else { n - 1u64 }
+        .Some(at) => if down { (at + 1u64) % n } else { (at + n - 1u64) % n }
+    }
+    s.switcher.menu = .Some(SwitcherMenu { on: .Some(on), ..open })
+}
+
+pub fn pick_switcher(mut s: State, at: Option<u64>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(open) = std.mem.take(mut s.switcher.menu) else { return }
+    s.switcher.hover_since_ns = .None
+    let .Some(i) = (if at is .Some(_) { at } else { open.on }) else { return }
+    let recents = switcher_recent_entries(desk)
+    let count = recents.len()
+    if i < count {
+        out.ask(.OpenProject { path: recents[i].path.clone() })
+        return
+    }
+    if i == count {
+        out.ask(.OpenBar(.Projects))
+        return
+    }
+    if i == count + 1u64 && desk.is_connected() {
+        let name = desk.launch.new_project_name.clone() ?? ""
+        out.ask(.NewProject { name, untitled: desk.say("switcher-default-project-name") })
+    }
+}
+
+// ---- Switcher menu view ----
+
+priv fn switcher_est_height(recents_count: u64) -> f32 {
+    let rows = recents_count + 2u64
+    let pad = 2.0 * kit.SPACE_SM
+    let sep = if recents_count > 0u64 { 2.0 * kit.SPACE_XS + kit.HAIRLINE_W } else { 0.0 }
+    pad + rows.to_f32() * SWITCHER_ROW_H + (if rows > 1u64 { (rows - 1u64).to_f32() * kit.SPACE_HAIR } else { 0.0 }) + sep
+}
+
+/// Renders the open top-bar project switcher menu anchored below the project bubble trigger.
+pub fn view_switcher_menu(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(open) = s.switcher.menu else { return }
+    let t = desk.theme
+    let recents = switcher_recent_entries(desk)
+    let vw = v.width()
+    let vh = v.height()
+    let menu_w = std.num.min(SWITCHER_MENU_W, std.num.max(vw - 2.0 * zonda.layout.EDGE_WIDTH, 180.0))
+    let est_h = switcher_est_height(recents.len())
+    let (px, py) = kit.resolve_popover_pos(open.anchor, menu_w, est_h, vw, vh, .Bottom, .Start, kit.SPACE_XS, zonda.layout.EDGE_WIDTH)
+
+    let blocks_outside = open.by == .Press
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: blocks_outside })
+    v.stack("projects-switcher-overlay", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
+        if blocks_outside {
+            let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.rect("projects-switcher-backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+            probe.name(mut v, "projects-switcher-backdrop")
+            v.decorative()
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { .. } => .Send(Msg.CloseSwitcher)
+                    _ => .Pass
+                }
+            }
+        }
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: px, top: py } }) }) { mut v =>
+            let card_look = ui.Style {
+                pad: ui.Insets.all(kit.SPACE_SM)
+                blocks_input: true
+                clip_children: true
+                ..kit.float_style(t)
+            }
+            v.col("projects-switcher-panel", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: kit.SPACE_HAIR, style: v.style(card_look) }) { mut v =>
+                let panel_id = v.scope_id()
+                probe.name_id(mut v, panel_id, "projects-switcher-panel")
+                probe.note_id(mut v, panel_id, .Role, "menu")
+                probe.note_id(mut v, panel_id, .Label, desk.say("switcher-menu-label"))
+
+                let inner_w = menu_w - 2.0 * kit.SPACE_SM - 2.0 * kit.HAIRLINE_W
+                if !recents.is_empty() {
+                    v.col("recent-projects-list", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+                        probe.name(mut v, "recent-projects-list")
+                        probe.note(mut v, .Role, "group")
+                        for i in 0u64..recents.len() {
+                            switcher_recent_row(mut v, i, recents[i], open.on == .Some(i), inner_w, desk)
+                        }
+                    }
+                    v.col("sep", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS) }) }) { mut v =>
+                        zonda_ui.hairline(mut v, "line", t)
+                    }
+                }
+                let all_idx = recents.len()
+                let new_idx = recents.len() + 1u64
+                switcher_action_row(mut v, "btn-all-projects", desk.say("switcher-all-projects"), open.on == .Some(all_idx), false, inner_w, t, Msg.OpenAllProjects)
+                switcher_action_row(mut v, "btn-new-project", desk.say("switcher-new-project-menu"), open.on == .Some(new_idx), !desk.is_connected(), inner_w, t, Msg.CreateNewProject)
+            }
+        }
+    }
+    v.stack("switcher-keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Down, ui.Mods {}, Msg.StepSwitcher { down: true })
+        v.key(.Up, ui.Mods {}, Msg.StepSwitcher { down: false })
+        if open.on is .Some(_) {
+            v.key(.Enter, ui.Mods {}, Msg.PickSwitcher(.None))
+            v.key(.Char { ch: 32u32 }, ui.Mods {}, Msg.PickSwitcher(.None))
+        }
+    }
+}
+
+priv fn switcher_recent_row(
+    mut v: ui.View<Msg>,
+    index: u64,
+    entry: zonda_ui.Recent,
+    highlighted: bool,
+    inner_w: f32,
+    desk: zonda_ui.Desk,
+) {
+    let t = desk.theme
+    let is_active = desk.is_open(entry.path)
+    let look = kit.row_style(t, is_active)
+    if highlighted && !is_active { look.bg = .Some(t.bg_surface_hover) }
+    look.pad = ui.Insets.xy(kit.SPACE_SM, 0.0)
+
+    let pending = desk.pending_approvals_for(entry.path)
+    let needs_approval = pending > 0u64
+    let meta = if needs_approval { desk.say("switcher-needs-approval") } else { zonda_ui.compact_when(entry.last_opened, desk) }
+    let meta_font = if needs_approval { kit.font_small_medium() } else { kit.font_small() }
+    let meta_w = if meta == "" { 0.0 } else { std.f32.ceil(v.measure_text(meta, meta_font)) + kit.SPACE_SM }
+    let title_room = std.num.max(inner_w - 2.0 * kit.SPACE_SM - BUBBLE_LIST_SIZE - kit.SPACE_SM - meta_w, 40.0)
+    let primary_hex: Option<str> = match desk.project_primary_hex(entry.path) {
+        .Some(h) => .Some(h)
+        .None => entry.primary_color.clone()
+    }
+
+    let key = "recent-project-$index"
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: SWITCHER_ROW_H }, gap: kit.SPACE_SM, align: .Center, justify: .SpaceBetween, style: v.style(look) }) { mut v =>
+        v.on_click(Msg.SwitchToProject(entry.path.clone()))
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "menuitem")
+        probe.note(mut v, .Label, entry.title)
+        if meta != "" { probe.note(mut v, .Description, meta) }
+        v.describe(if is_active || highlighted { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+
+        v.row("lead", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
+            project_bubble(mut v, "recent-project-bubble-$index", entry.title, entry.path, primary_hex, BUBBLE_LIST_SIZE, t)
+            let title_font = if is_active { kit.font_ui_medium() } else { kit.font_ui() }
+            zonda_ui.line(mut v, "title", entry.title, title_font, t.text_primary, title_room)
+        }
+        if meta != "" {
+            let meta_ink = if needs_approval { t.status_warn } else { t.text_muted }
+            let meta_st = v.style(ui.Style { font: meta_font, color: .Some(meta_ink) })
+            zonda_ui.unbroken(mut v, "meta", meta, meta_font, meta_st)
+        }
+    }
+}
+
+priv fn switcher_action_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    highlighted: bool,
+    disabled: bool,
+    inner_w: f32,
+    t: kit.Theme,
+    move msg: Msg,
+) {
+    let look = kit.row_style(t, false)
+    if disabled {
+        look.hover_bg = .None
+        look.pressed_bg = .None
+        look.pressed_border = .None
+    } else if highlighted {
+        look.bg = .Some(t.bg_surface_hover)
+    }
+    look.pad = ui.Insets.xy(kit.SPACE_SM, 0.0)
+    let room = std.num.max(inner_w - 2.0 * kit.SPACE_SM, 40.0)
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: SWITCHER_ROW_H }, gap: kit.SPACE_SM, align: .Center, style: v.style(look) }) { mut v =>
+        if !disabled { v.on_click(move msg) } else { let _ = move msg }
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "menuitem")
+        probe.note(mut v, .Label, label)
+        if disabled {
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.describe(if highlighted { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+        zonda_ui.line(mut v, "label", label, kit.font_ui(), if disabled { t.text_disabled } else { t.text_primary }, room)
+    }
+}
+
+/// Renders the top-bar project switcher trigger: 32px circular bubble, project name, and chevron.
+pub fn view_switcher_trigger<M: std.Clone>(
+    mut v: ui.View<M>,
+    desk: zonda_ui.Desk,
+    s: State,
+    title: str,
+    name_w: f32,
+    name_font: ui.Font,
+    fallback_anchor: ui.Rect,
+    wrap: fn(move Msg) -> M,
+) {
+    let t = desk.theme
+    let path = desk.project_dir() ?? ""
+    let primary_hex: Option<str> = if path != "" { desk.project_primary_hex(path) } else { .None }
+    let anchor = desk.places.switcher_trigger ?? fallback_anchor
+    let look = kit.button_style(t, .Quiet)
+    look.pad = ui.Insets { left: kit.SPACE_XS, right: kit.SPACE_SM, top: 0.0, bottom: 0.0 }
+    v.row("projects-switcher-trigger", ui.Box { w: .Hug, h: .Fixed { pt: BUBBLE_BAR_SIZE }, gap: kit.SPACE_SM, align: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(wrap(.ToggleSwitcher { anchor, from_key: false }))
+        v.on_key(.Down, ui.Mods {}, wrap(.ToggleSwitcher { anchor, from_key: true }))
+        probe.name(mut v, "projects-switcher-trigger")
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, title)
+        probe.note(mut v, .Help, desk.say("switcher-open-tooltip"))
+        v.describe(if s.is_switcher_open() { ui.EXPANDED } else { 0u8 }, "")
+        project_bubble(mut v, "project-bubble", title, path, primary_hex, BUBBLE_BAR_SIZE, t)
+        v.row("name-and-arrow", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+            zonda_ui.line(mut v, "title", title, name_font, t.text_primary, name_w)
+            kit.icon(mut v, "chevron", .Open, kit.ICON_ARROW, t.text_muted)
+        }
+    }
+}

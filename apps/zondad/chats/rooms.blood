@@ -78,6 +78,8 @@ struct Room {
     has_agent: bool = false,
     unsaved: Option<UnsavedTurn> = .None,
     changes: TurnChanges = TurnChanges {},
+    /// Request IDs of agent permission prompts currently awaiting a user decision in this room.
+    pending_permissions: Vec<str> = [],
 }
 
 /// Wakes the keeper of a room.
@@ -151,6 +153,7 @@ fn Chats.prune(mut c: Chats, i: u64) {
 /// with an idle agent is woken, since nobody can leave it an order any more.
 fn Chats.detach(mut c: Chats, i: u64, with_profile: bool) {
     c.rooms[i].detached = true
+    c.rooms[i].pending_permissions.clear()
     c.revoke(c.rooms[i].id)
     c.ring(c.rooms[i].id)
     let unsaved = std.mem.replace(mut c.rooms[i].unsaved, .None)
@@ -267,7 +270,45 @@ fn Chats.keeper_gone(mut c: Chats, id: u64) {
     let .Some(i) = c.at(id) else { return }
     c.rooms[i].keeper = false
     c.rooms[i].leaving = false
+    c.rooms[i].pending_permissions.clear()
     c.prune(i)
+}
+
+/// Total number of pending agent permission prompts across all active rooms of `project`.
+fn Chats.pending_approvals_for(c: Chats, project: str) -> u64 {
+    let total: u64 = 0
+    for r in c.rooms {
+        if !r.detached && r.project == project { total += r.pending_permissions.len() }
+    }
+    total
+}
+
+/// Records a pending permission prompt in room `id`, returning `(project, new_total)` if added.
+fn Chats.note_permission_asked(mut c: Chats, id: u64, request_id: str) -> Option<(str, u64)> {
+    let .Some(i) = c.at(id) else { return .None }
+    if c.rooms[i].detached || c.rooms[i].pending_permissions.contains(request_id) { return .None }
+    c.rooms[i].pending_permissions.push(request_id.clone())
+    let project = c.rooms[i].project.clone()
+    .Some((project.clone(), c.pending_approvals_for(project)))
+}
+
+/// Clears one pending permission prompt from room `id`, returning `(project, new_total)` if removed.
+fn Chats.note_permission_cleared(mut c: Chats, id: u64, request_id: str) -> Option<(str, u64)> {
+    let .Some(i) = c.at(id) else { return .None }
+    let before = c.rooms[i].pending_permissions.len()
+    c.rooms[i].pending_permissions.retain(|rid| rid != request_id)
+    if c.rooms[i].pending_permissions.len() == before { return .None }
+    let project = c.rooms[i].project.clone()
+    .Some((project.clone(), c.pending_approvals_for(project)))
+}
+
+/// Clears all pending permission prompts in room `id`, returning `(project, new_total)` if any were cleared.
+fn Chats.clear_room_permissions(mut c: Chats, id: u64) -> Option<(str, u64)> {
+    let .Some(i) = c.at(id) else { return .None }
+    if c.rooms[i].pending_permissions.is_empty() { return .None }
+    c.rooms[i].pending_permissions.clear()
+    let project = c.rooms[i].project.clone()
+    .Some((project.clone(), c.pending_approvals_for(project)))
 }
 
 fn Chats.agent_gone(mut c: Chats, id: u64) { if c.at(id) is .Some(i) { c.rooms[i].has_agent = false } }
@@ -444,6 +485,7 @@ fn Chats.finish(mut c: Chats, id: u64, end: TurnEnd, move unsaved: Option<Unsave
     let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { return [] }
     c.rooms[i].begun = false
     c.rooms[i].changes = TurnChanges {}
+    c.rooms[i].pending_permissions.clear()
     if unsaved is .Some(_) {
         // A detached room is not found any more, so the turn goes where the next reader looks.
         let keep = if c.rooms[i].detached { c.room_for(c.rooms[i].project.clone(), c.rooms[i].thread.clone()) } else { i }
@@ -455,6 +497,7 @@ fn Chats.finish(mut c: Chats, id: u64, end: TurnEnd, move unsaved: Option<Unsave
 /// Drops the live turn, which did not start after all. Answers whether it was still there.
 fn Chats.drop_live(mut c: Chats, id: u64) -> bool {
     let .Some(i) = c.at(id) else { return false }
+    c.rooms[i].pending_permissions.clear()
     std.mem.replace(mut c.rooms[i].live, .None) is .Some(_)
 }
 

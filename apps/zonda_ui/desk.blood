@@ -20,7 +20,13 @@ pub enum DaemonStatus {
 }
 
 @derive(Eq, Show)
-pub struct Recent { path: str, title: str }
+pub struct Recent {
+    pub path: str
+    pub title: str
+    pub last_opened: str = ""
+    pub pending_approvals: u64 = 0
+    pub primary_color: Option<str> = .None
+}
 
 /// The open project, as the daemon has it.
 pub struct Mirror {
@@ -86,6 +92,8 @@ pub struct Desk {
     /// The daemon tells us about changes as they happen.
     ws_live: bool = false
     recent: Vec<Recent> = []
+    /// Live count of pending approval prompts per canonical project directory (updated via WS and `/v1/projects`).
+    pending_approvals: Map<str, u64> = Map.new()
     mirror: Option<Mirror> = .None
     /// How often the daemon gave the project: what is worked out from it stays good while this is the same.
     loaded: u64 = 0
@@ -160,6 +168,8 @@ pub struct Places { left: Option<ui.Rect> = .None, canvas: Option<ui.Rect> = .No
     lies: Option<zonda.canvas_math.CanvasViewportTransform> = .None
     /// Which part of the film the ruler shows.
     part: Option<zonda_ui.panels.timeline.Part> = .None
+    /// Where the top-bar project switcher trigger sits, for anchoring its dropdown menu.
+    switcher_trigger: Option<ui.Rect> = .None
 }
 
 pub fn Desk.new(launch: LaunchConfig, headless: bool) -> Desk fails { zonda.i18n.Error } {
@@ -201,6 +211,58 @@ pub fn Desk.is_command_enabled(d: Desk, id: str) -> bool {
 pub fn Desk.project_dir(d: Desk) -> Option<str> { if d.mirror is .Some(m) { .Some(m.project_dir.clone()) } else { .None } }
 
 pub fn Desk.is_open(d: Desk, project_dir: str) -> bool { d.mirror is .Some(m) && m.project_dir == project_dir }
+
+/// Pending approval count for `project_dir` (0 when none).
+pub fn Desk.pending_approvals_for(d: Desk, project_dir: str) -> u64 {
+    d.pending_approvals.get(project_dir) ?? 0u64
+}
+
+/// Updates the pending approval count for `project_dir` across both `pending_approvals` and `recent`.
+pub fn Desk.set_pending_approvals(mut d: Desk, project_dir: str, count: u64) {
+    if count == 0u64 { let _ = d.pending_approvals.remove(project_dir) }
+    else { d.pending_approvals.insert(project_dir.clone(), count) }
+    for i in 0..d.recent.len() {
+        if d.recent[i].path == project_dir {
+            d.recent[i].pending_approvals = count
+        }
+    }
+}
+
+/// Refreshes `pending_approvals` from a newly fetched `recent` project listing (e.g. after reconnect).
+pub fn Desk.sync_recent_approvals(mut d: Desk) {
+    let next: Map<str, u64> = Map.new()
+    for r in d.recent {
+        if r.pending_approvals > 0u64 {
+            next.insert(r.path.clone(), r.pending_approvals)
+        }
+    }
+    d.pending_approvals = move next
+}
+
+/// Brand Kit `color.primary` of the open project, if defined and opaque/visible.
+pub fn Desk.active_primary_color(d: Desk) -> Option<zonda.doc.ColorRgba> {
+    for c in d.facts.colors {
+        if c.id == "color.primary" && c.color.a > 0.0 {
+            return .Some(c.color)
+        }
+    }
+    .None
+}
+
+/// Brand Kit `color.primary` hex string of `project_dir`: reads the live open project first,
+/// falling back to the recent project list metadata from `zondad`.
+pub fn Desk.project_primary_hex(d: Desk, project_dir: str) -> Option<str> {
+    if d.is_open(project_dir) {
+        if d.active_primary_color() is .Some(c) {
+            return .Some(zonda_ui.panels.inspector.format_hex_rgba(c))
+        }
+        return .None
+    }
+    for r in d.recent {
+        if r.path == project_dir { return r.primary_color.clone() }
+    }
+    .None
+}
 
 /// Whether what the daemon says of `project_dir` is for this window. `""` stands for one without a project.
 pub fn Desk.concerns(d: Desk, project_dir: str) -> bool { (d.project_dir() ?? "") == project_dir }

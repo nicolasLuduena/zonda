@@ -1,0 +1,213 @@
+/// Tests for cross-project approval attention broadcasts (`project_attention_updated`),
+/// `pending_approvals` & Brand Kit `primary_color` in `GET /v1/projects` and `GET /v1/commands`,
+/// and strict zero-leak payload guarantees (#189).
+namespace zondad
+
+test "GET /v1/projects and GET /v1/commands include pending_approvals and Brand Kit primary_color safely" {
+    provide { Parent, std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_proj_meta_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let flavor = std.path.host_flavor()
+        let cfg = std.path.join_in(flavor, td.path(), "cfg")
+        let proj_a = std.path.join_in(flavor, td.path(), "proj-a")
+        let proj_b = std.path.join_in(flavor, td.path(), "proj-b")
+        let proj_sym = std.path.join_in(flavor, td.path(), "proj-sym")
+
+        // Project A: has Brand Kit color.primary = #E84A27.
+        let doc_a = zonda.doc.Project.new("Zonda launch", "2026-12-16T00:00:00Z")?
+        doc_a.variables.insert("color.primary", zonda.doc.Variable {
+            id: zonda.doc.VariableId.from_unchecked("color.primary"),
+            name: .Some("Primary"),
+            value: .Color(zonda.doc.ColorRgba.from_u8(232u8, 74u8, 39u8, 255u8)),
+        })
+        std.sys.Fs.make_dir_all(proj_a)?
+        let _ = zonda.doc.save_project_dir(proj_a, doc_a)?
+        let canon_a = zonda.doc.canonicalize_existing(proj_a)?
+
+        // Project B: unbranded (no color.primary).
+        let doc_b = zonda.doc.Project.new("Mate & Co", "2026-12-15T00:00:00Z")?
+        std.sys.Fs.make_dir_all(proj_b)?
+        let _ = zonda.doc.save_project_dir(proj_b, doc_b)?
+        let canon_b = zonda.doc.canonicalize_existing(proj_b)?
+
+        // Project with a symlinked zonda.json escaping its folder -> primary_color must be None, not fail listing.
+        let outside = std.path.join_in(flavor, td.path(), "outside.json")
+        std.sys.write_text(outside, "{\"variables\":{\"color.primary\":{\"value\":{\"type\":\"color\",\"value\":{\"r\":1.0,\"g\":0.0,\"b\":0.0,\"a\":1.0}}}}}")?
+        std.sys.Fs.make_dir_all(proj_sym)?
+        let linked = try {
+            std.sys.Fs.symlink(outside, std.path.join_in(flavor, proj_sym, zonda.doc.PROJECT_FILE_NAME))?
+            true
+        } catch {
+            e => if std.os.target() is .Windows { false } else { fail e }
+        }
+        let canon_sym = zonda.doc.canonicalize_existing(proj_sym)?
+
+        let reg = ProjectRegistry.empty()
+        if linked {
+            registry_record_opened(mut reg, canon_sym, "Escaped Sym", "2026-12-13T00:00:00Z")
+        }
+        registry_record_opened(mut reg, canon_b, "Mate & Co", "2026-12-15T10:00:00Z")
+        registry_record_opened(mut reg, canon_a, "Zonda launch", "2026-12-16T12:00:00Z")
+        let _ = registry_save(reg, cfg)?
+
+        let approvals: Map<str, u64> = Map.new()
+        approvals.insert(canon_b.clone(), 2u64)
+
+        let facts = Facts {
+            pid: 100,
+            stopping: false,
+            config_dir: cfg.clone(),
+            pending_approvals: approvals,
+        }
+
+        // 1. GET /v1/projects carries pending_approvals and primary_color.
+        let list_reply = answer_no_lock("projects_list", asked(.Get, "/v1/projects"), facts)
+        assert list_reply.status == 200
+        let decoded = std.json.decode<ListedProjectsResponse>(list_reply.body)?
+        assert decoded.projects[0].title == "Zonda launch"
+        assert decoded.projects[0].pending_approvals == 0u64
+        assert decoded.projects[0].primary_color == .Some("#E84A27")
+        assert decoded.projects[1].title == "Mate & Co"
+        assert decoded.projects[1].pending_approvals == 2u64
+        assert decoded.projects[1].primary_color is .None
+        if linked {
+            assert decoded.projects[2].title == "Escaped Sym"
+            assert decoded.projects[2].primary_color is .None
+        }
+
+        // 2. GET /v1/commands carries pending_approvals and primary_color on SearchableProject too.
+        let cmd_reply = answer_no_lock("commands", asked_with_query(.Get, "/v1/commands", "project=${canon_a}&config_dir=${cfg}"), facts)
+        assert cmd_reply.status == 200
+        let cmd_val = std.json.Value.parse(cmd_reply.body)?
+        let projs = cmd_val.get("projects")?
+        assert (projs.at(0)?.get("primary_color")?.as_str() ?? "") == "#E84A27"
+        assert (projs.at(0)?.get("pending_approvals")?.as_u64() ?? 99u64) == 0u64
+        assert (projs.at(1)?.get("pending_approvals")?.as_u64() ?? 0u64) == 2u64
+    }
+}
+
+test "project_attention_updated broadcasts across subscribed projects with zero prompt/tool/secret data and clears cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_attn_ws_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let flavor = std.path.host_flavor()
+        let dir = std.path.join_in(flavor, td.path(), "own")
+        connect_all(dir, ["openai"])?
+        let proj_a = std.sys.Fs.resolve(job_project(td.path(), "proj-a")?)?
+        let proj_b = std.sys.Fs.resolve(job_project(td.path(), "proj-b")?)?
+
+        let f = job_front()?
+        // Window client subscribed ONLY to Project A!
+        let ws_a = window_on(mut f, proj_a)?
+        defer { std.sys.Net.close(move ws_a) ?? () }
+
+        // 1. ACP chat permission raised in Project B -> Project A subscriber receives minimal attention update (count=1).
+        let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+        defer { std.sync.Shared.release_atomic<u8>(move cancel) }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+
+        f.finished(.ChatAttention { project: proj_b.clone(), count: 1u64 }, cancel, chats)
+        let frame1 = ws_frame_from(ws_a)?
+        let parsed1 = std.json.Value.parse(frame1)?
+        assert parsed1.get("type")?.as_str() == .Some("project_attention_updated")
+        assert parsed1.get("project_dir")?.as_str() == .Some(proj_b.clone())
+        assert parsed1.get("pending_approvals")?.as_u64() == .Some(1u64)
+        // Strict minimal schema: ONLY type, project_dir, pending_approvals (zero prompt, tool_input, secret).
+        if parsed1 is .Object { keys, .. } {
+            assert keys.len() == 3u64
+        } else {
+            assert false
+        }
+        assert f.facts().pending_approvals.lookup(proj_b) == .Some(1u64)
+
+        // 2. Paid cloud job permission ALSO raised in Project B with secret prompt text ->
+        // Project A subscriber sees ONLY count=2 and ZERO prompt/tool details!
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let _ = chats.with { mut c => c.room_for(proj_b, "t") }
+        chats.with { mut c => c.rooms[0].live = .Some(LiveTurn.new(blank_turn(), 1_000, [])) }
+        let secret_prompt = "TOP_SECRET_PROMPT_LEAK_GUARD_999"
+        let paid_args = "{\"prompt\":\"${secret_prompt}\",\"tool_id\":\"zonda.service.openai.images\"}"
+        call_as_agent(mut f, listener, chats, proj_b, "generate_image", paid_args, settings)?
+
+        let frame2 = ws_frame_from(ws_a)?
+        assert !frame2.contains(secret_prompt) && !frame2.contains("openai") && !frame2.contains("permission_request")
+        let parsed2 = std.json.Value.parse(frame2)?
+        assert parsed2.get("type")?.as_str() == .Some("project_attention_updated")
+        assert parsed2.get("project_dir")?.as_str() == .Some(proj_b.clone())
+        assert parsed2.get("pending_approvals")?.as_u64() == .Some(2u64)
+        assert f.facts().pending_approvals.lookup(proj_b) == .Some(2u64)
+
+        // 3. Answer paid cloud job -> count drops to 1; answer ACP chat permission -> drops to 0 cleanly!
+        let no = paid_answer_in(answer_for(f, PAID_REJECT)) ?? fail Failure { message: "not paid" }
+        say(mut f, listener, chats, no)?
+        let frame3 = ws_frame_from(ws_a)?
+        let parsed3 = std.json.Value.parse(frame3)?
+        assert parsed3.get("pending_approvals")?.as_u64() == .Some(1u64)
+
+        f.finished(.ChatAttention { project: proj_b.clone(), count: 0u64 }, cancel, chats)
+        let frame4 = ws_frame_from(ws_a)?
+        let parsed4 = std.json.Value.parse(frame4)?
+        assert parsed4.get("type")?.as_str() == .Some("project_attention_updated")
+        assert parsed4.get("project_dir")?.as_str() == .Some(proj_b.clone())
+        assert parsed4.get("pending_approvals")?.as_u64() == .Some(0u64)
+        assert f.facts().pending_approvals.lookup(proj_b) is .None
+    }
+}
+
+test "Chats tracks and clears pending room permissions across ask, clear, finish, and detach" {
+    let chats = Chats.new()
+    let i1 = chats.room_for("/p/a", "chat-1")
+    let i2 = chats.room_for("/p/a", "chat-2")
+    let i3 = chats.room_for("/p/b", "chat-1")
+    let r1 = chats.rooms[i1].id
+    let r2 = chats.rooms[i2].id
+    let r3 = chats.rooms[i3].id
+    assert chats.pending_approvals_for("/p/a") == 0u64
+
+    assert chats.note_permission_asked(r1, "req-1") == .Some(("/p/a", 1u64))
+    // Duplicate request_id is idempotent.
+    assert chats.note_permission_asked(r1, "req-1") is .None
+    assert chats.note_permission_asked(r2, "req-2") == .Some(("/p/a", 2u64))
+    assert chats.note_permission_asked(r3, "req-3") == .Some(("/p/b", 1u64))
+    assert chats.pending_approvals_for("/p/a") == 2u64
+    assert chats.pending_approvals_for("/p/b") == 1u64
+
+    assert chats.note_permission_cleared(r1, "req-1") == .Some(("/p/a", 1u64))
+    assert chats.pending_approvals_for("/p/a") == 1u64
+    assert chats.clear_room_permissions(r2) == .Some(("/p/a", 0u64))
+    assert chats.pending_approvals_for("/p/a") == 0u64
+
+    // Detaching a room clears any lingering permissions.
+    assert chats.note_permission_asked(r3, "req-4") == .Some(("/p/b", 2u64))
+    let idx3 = chats.at(r3) ?? 999u64
+    chats.detach(idx3, false)
+    assert chats.pending_approvals_for("/p/b") == 0u64
+    Chats.release(move chats)
+}
+
+/// Reads the next single unmasked server WebSocket text frame from `sock`.
+priv fn ws_frame_from(sock: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    let raw = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    loop {
+        let got = try std.sys.Net.recv_upto(sock, mut raw, 4096)
+        match got {
+            .Ok(n) if n > 0u64 => {
+                match http.ws_decode_frame(raw.view_of(), 65_536) {
+                    .Frame { frame, .. } => return std.text.from_utf8_lossy(frame.payload),
+                    .Incomplete => (),
+                    _ => fail Failure { message: "malformed WS frame" },
+                }
+            },
+            _ => {
+                if std.sys.Clock.now() >= deadline {
+                    fail Failure { message: "timed out waiting for WS frame" }
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+    }
+}
