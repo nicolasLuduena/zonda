@@ -947,12 +947,13 @@ uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64
         pthread_mutex_unlock(&g_mac_clip_mu);
     }
 
+    const char *mime_cstr = mime_str;
     __block NSData *payload = nil;
     mac_run_on_main(^{
         @autoreleasepool {
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
             cur_change = [pb changeCount];
-            if (strcmp(mime_str, "text/uri-list") == 0) {
+            if (strcmp(mime_cstr, "text/uri-list") == 0) {
                 NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
                     options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
                 if (urls && [urls count] > 0) {
@@ -964,20 +965,20 @@ uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64
                     }
                     payload = [[lines componentsJoinedByString:@"\r\n"] dataUsingEncoding:NSUTF8StringEncoding];
                 }
-            } else if (strcmp(mime_str, "image/png") == 0 || strcmp(mime_str, "public.png") == 0) {
+            } else if (strcmp(mime_cstr, "image/png") == 0 || strcmp(mime_cstr, "public.png") == 0) {
                 payload = [pb dataForType:NSPasteboardTypePNG];
                 if (!payload) {
                     payload = mac_clip_tiff_to_png_bounded([pb dataForType:NSPasteboardTypeTIFF]);
                 }
-            } else if (strcmp(mime_str, "image/jpeg") == 0 || strcmp(mime_str, "public.jpeg") == 0) {
+            } else if (strcmp(mime_cstr, "image/jpeg") == 0 || strcmp(mime_cstr, "public.jpeg") == 0) {
                 payload = [pb dataForType:@"public.jpeg"];
-            } else if (strcmp(mime_str, "image/webp") == 0 || strcmp(mime_str, "org.webmproject.webp") == 0) {
+            } else if (strcmp(mime_cstr, "image/webp") == 0 || strcmp(mime_cstr, "org.webmproject.webp") == 0) {
                 payload = [pb dataForType:@"org.webmproject.webp"];
-            } else if (strcmp(mime_str, "image/gif") == 0 || strcmp(mime_str, "com.compuserve.gif") == 0) {
+            } else if (strcmp(mime_cstr, "image/gif") == 0 || strcmp(mime_cstr, "com.compuserve.gif") == 0) {
                 payload = [pb dataForType:@"com.compuserve.gif"];
-            } else if (strcmp(mime_str, "text/rtf") == 0 || strcmp(mime_str, "application/rtf") == 0) {
+            } else if (strcmp(mime_cstr, "text/rtf") == 0 || strcmp(mime_cstr, "application/rtf") == 0) {
                 payload = [pb dataForType:NSPasteboardTypeRTF];
-            } else if (strcmp(mime_str, "text/plain;charset=utf-8") == 0 || strcmp(mime_str, "text/plain") == 0) {
+            } else if (strcmp(mime_cstr, "text/plain;charset=utf-8") == 0 || strcmp(mime_cstr, "text/plain") == 0) {
                 NSString *s = [pb stringForType:NSPasteboardTypeString];
                 if (s) payload = [s dataUsingEncoding:NSUTF8StringEncoding];
             }
