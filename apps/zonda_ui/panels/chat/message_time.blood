@@ -1,0 +1,396 @@
+/// Per-message hover timestamp tracking and non-reflowing overlay pill for Chat turns.
+/// Uses `Shell.follow`-driven pointer tracking (`probe.Under`, zero `v.is_hovered`) and delegates
+/// all local-timezone / DST / Fluent formatting to canonical `apps/zonda_ui/times.blood`.
+namespace zonda_ui.panels.chat
+
+/// Which message within a chat turn is hovered for timestamp display.
+@derive(Copy, Eq, Hash, Show)
+pub enum MessageKind {
+    User
+    Assistant
+}
+
+/// Resolved hover target for a single chat message, carrying its screen-space bounds and clip.
+pub struct PointedMessage {
+    pub thread_id: str
+    pub turn_id: str
+    pub turn_idx: u64
+    pub kind: MessageKind
+    pub over_id: ui.Id
+    pub anchor: ui.Rect
+    pub clip: ui.Rect
+    /// True when `anchor` includes `WORDS_IN` horizontal padding (e.g. `chat-turn-reply-<idx>`).
+    pub text_inset: bool
+}
+
+/// Transient per-message hover timestamp state owned by `chat.State`.
+pub struct MessageHover {
+    pub pointed: Option<PointedMessage> = .None
+    /// Pointer coordinates when hover was dismissed by scrolling; cleared once the pointer moves.
+    pub dismissed_at: Option<(f32, f32)> = .None
+    pub last_x: f32 = -1.0
+    pub last_y: f32 = -1.0
+    pub last_scroll_y: Option<f32> = .None
+}
+
+/// Clears active hover state completely (thread switch, project switch, pane collapse, overlay).
+pub fn MessageHover.clear(mut h: MessageHover) {
+    h.pointed = .None
+    h.dismissed_at = .None
+    h.last_scroll_y = .None
+}
+
+/// Dismisses hover when the chat list scrolls so no stale timestamp lags behind scrolled content.
+pub fn MessageHover.dismiss_on_scroll(mut h: MessageHover) {
+    h.pointed = .None
+    if h.last_x >= 0.0 && h.last_y >= 0.0 {
+        h.dismissed_at = .Some((h.last_x, h.last_y))
+    }
+}
+
+/// Observes the short-thread scroll container's vertical offset; clears hover whenever it changes.
+pub fn MessageHover.note_scroll_y(mut h: MessageHover, y: f32) {
+    if h.last_scroll_y is .Some(prev) && std.f32.abs(y - prev) > 0.5 {
+        h.dismiss_on_scroll()
+    }
+    h.last_scroll_y = .Some(y)
+}
+
+priv fn same_rect(a: ui.Rect, b: ui.Rect) -> bool {
+    std.f32.abs(a.x - b.x) < 0.5
+        && std.f32.abs(a.y - b.y) < 0.5
+        && std.f32.abs(a.w - b.w) < 0.5
+        && std.f32.abs(a.h - b.h) < 0.5
+}
+
+priv fn same_pointed(a: PointedMessage, b: PointedMessage) -> bool {
+    a.thread_id == b.thread_id
+        && a.turn_id == b.turn_id
+        && a.turn_idx == b.turn_idx
+        && a.kind == b.kind
+        && a.over_id == b.over_id
+        && a.text_inset == b.text_inset
+        && same_rect(a.anchor, b.anchor)
+        && same_rect(a.clip, b.clip)
+}
+
+priv fn MessageHover.set_pointed(mut h: MessageHover, move next: Option<PointedMessage>) -> bool {
+    let unchanged = match (h.pointed, next) {
+        (.None, .None) => true
+        (.Some(a), .Some(b)) => same_pointed(a, b)
+        _ => false
+    }
+    if unchanged { return false }
+    h.pointed = move next
+    true
+}
+
+/// Resolves the raw RFC 3339 timestamp string for `kind` in `turn`:
+/// - User message: `turn.started_at`
+/// - Assistant message: `turn.completed_at` when present; for finished legacy turns
+///   (`!(turn.status is .Running)`) without `completed_at`, falls back to `turn.started_at`;
+///   while `turn.status is .Running` and `completed_at` is `.None`, returns `.None`.
+pub fn turn_message_timestamp_raw(turn: zonda.chats.ChatTurn, kind: MessageKind) -> Option<str> {
+    match kind {
+        .User => .Some(turn.started_at.clone())
+        .Assistant => match turn.completed_at {
+            .Some(at) => .Some(at.clone())
+            .None => if turn.status == .Running { .None } else { .Some(turn.started_at.clone()) }
+        }
+    }
+}
+
+/// Formats the local-timezone hover timestamp and exact timestamp for `(turn, kind)`.
+/// Returns `.None` when omitted (running assistant without `completed_at`) or empty/malformed.
+pub fn turn_message_timestamp(
+    turn: zonda.chats.ChatTurn,
+    kind: MessageKind,
+    desk: zonda_ui.Desk,
+) -> Option<(str, str)> {
+    let .Some(raw) = turn_message_timestamp_raw(turn, kind) else { return .None }
+    let .Some(time_text) = zonda_ui.message_time(raw, desk) else { return .None }
+    let .Some(at_s) = zonda_ui.seconds_of(raw) else { return .None }
+    .Some((move time_text, zonda_ui.exact_time(at_s, desk)))
+}
+
+/// Passive hover target attached to message containers (`chat-turn-prompt-<idx>` and
+/// `chat-turn-reply-<idx>`) so hovering bubble padding, attachment-only prompts, or status-only
+/// replies registers in `w.hovered()` without interfering with text selection or scrolling.
+pub fn message_hover_target(mut v: ui.View<Msg>, list_h: Option<f32>) {
+    v.on_input(|move ev| {
+        match ev.kind {
+            .Wheel { dy, .. } => match list_h {
+                .Some(view_h) => .Send(Msg.ScrollTurns { dy, view_h })
+                .None => .Pass
+            }
+            _ => .Pass
+        }
+    })
+}
+
+priv struct MessageHit {
+    thread_id: str
+    turn_id: str
+    turn_idx: u64
+    kind: MessageKind
+    use_parent: bool
+    text_inset: bool
+}
+
+priv fn match_turn_message(
+    thread_id: str,
+    turn: zonda.chats.ChatTurn,
+    turn_idx: u64,
+    turn_root: ui.Id,
+    over: ui.Id,
+) -> Option<MessageHit> {
+    let prompt_box = turn_root.child("chat-turn-header-${turn_idx}").child("chat-turn-prompt-${turn_idx}")
+    if over == prompt_box {
+        return .Some(MessageHit { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone(), turn_idx, kind: .User, use_parent: false, text_inset: false })
+    }
+    if over == prompt_box.child("chat-turn-prompt-text-${turn_idx}") {
+        return .Some(MessageHit { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone(), turn_idx, kind: .User, use_parent: true, text_inset: false })
+    }
+
+    let reply_box = turn_root.child("chat-turn-reply-${turn_idx}")
+    if over == reply_box {
+        return .Some(MessageHit { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone(), turn_idx, kind: .Assistant, use_parent: false, text_inset: true })
+    }
+    if over == reply_box.child("chat-turn-markdown-${turn_idx}")
+        || over == reply_box.child("chat-turn-error-${turn_idx}")
+    {
+        return .Some(MessageHit { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone(), turn_idx, kind: .Assistant, use_parent: true, text_inset: true })
+    }
+    if over == reply_box.child("chat-turn-interrupted-banner-${turn_idx}").child("chat-turn-error-${turn_idx}") {
+        return .Some(MessageHit { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone(), turn_idx, kind: .Assistant, use_parent: true, text_inset: false })
+    }
+
+    let err_box = turn_root.child("error")
+    if over == err_box.child("chat-turn-error-${turn_idx}") {
+        return .Some(MessageHit { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone(), turn_idx, kind: .Assistant, use_parent: false, text_inset: false })
+    }
+    if over == err_box.child("chat-turn-interrupted-banner-${turn_idx}").child("chat-turn-error-${turn_idx}") {
+        return .Some(MessageHit { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone(), turn_idx, kind: .Assistant, use_parent: true, text_inset: false })
+    }
+
+    // Subsequent assistant markdown segments interleaved after tool steps.
+    if !turn.steps.is_empty() {
+        let items = ordered_items(turn)
+        let reply_emitted = false
+        let block_idx: u64 = 0u64
+        let i: u64 = 0u64
+        while i < items.len() {
+            let suffix = if block_idx / 2u64 == 0u64 { "" } else { "-${block_idx / 2u64}" }
+            match items[i] {
+                .Text(_) => {
+                    if !reply_emitted {
+                        reply_emitted = true
+                    } else {
+                        let md_key = "chat-turn-markdown-${turn_idx}${suffix}"
+                        if over == turn_root.child("words$suffix").child(md_key) {
+                            return .Some(MessageHit { thread_id: thread_id.clone(), turn_id: turn.turn_id.clone(), turn_idx, kind: .Assistant, use_parent: false, text_inset: false })
+                        }
+                    }
+                    i += 1u64
+                }
+                .Step(_) => {
+                    while i < items.len() && items[i] is .Step(_) { i += 1u64 }
+                }
+            }
+            block_idx += 1u64
+        }
+    }
+    .None
+}
+
+priv fn message_at(s: State, over: ui.Id) -> Option<MessageHit> {
+    if over.is_none() { return .None }
+    let .Some(thread) = s.pane.active_thread_val else { return .None }
+    if thread.turns.is_empty() { return .None }
+    let msgs = pane_id()
+        .child(s.place())
+        .child("chat")
+        .child("slot-chat-acp-body")
+        .child("chat-thread-messages")
+    if is_long_thread(thread) {
+        let view_h = std.num.max<f32>(s.turn_viewport_h, zonda_ui.WINDOW_H)
+        let at = compute_virtual_turn_window(thread.turns.view_of(), s.pane, s.turn_scroll_y, view_h, 600.0)
+        for turn_idx in at.first..at.end {
+            let root = msgs.child("vturn-${turn_idx}").child("chat-turn-${turn_idx}")
+            if match_turn_message(thread.id, thread.turns[turn_idx], turn_idx, root, over) is .Some(hit) {
+                return .Some(move hit)
+            }
+        }
+        return .None
+    }
+    for turn_idx in 0u64..thread.turns.len() {
+        let root = msgs.child("chat-turn-${turn_idx}")
+        if match_turn_message(thread.id, thread.turns[turn_idx], turn_idx, root, over) is .Some(hit) {
+            return .Some(move hit)
+        }
+    }
+    .None
+}
+
+/// Updates hovered chat message timestamp state from `Shell.follow` (`probe.Under`).
+/// Returns `true` when the overlay needs a redraw.
+pub fn State.follow_message(mut s: State, desk: zonda_ui.Desk, under: probe.Under) -> bool {
+    let moved = std.f32.abs(under.x - s.msg_hover.last_x) >= 0.5
+        || std.f32.abs(under.y - s.msg_hover.last_y) >= 0.5
+    s.msg_hover.last_x = under.x
+    s.msg_hover.last_y = under.y
+    if s.msg_hover.dismissed_at is .Some((dx, dy)) {
+        if std.f32.abs(under.x - dx) >= 0.5 || std.f32.abs(under.y - dy) >= 0.5 {
+            s.msg_hover.dismissed_at = .None
+        }
+    }
+    let allowed = desk.mirror is .Some(_)
+        && desk.layout.is_right_open()
+        && desk.layout.selection.active_chat_tab == .Chat
+        && !s.list_open
+        && desk.overlay is .None
+        && !has_open_popover(s)
+    if !allowed || under.over.is_none() {
+        s.msg_hover.dismissed_at = .None
+        return s.msg_hover.set_pointed(.None)
+    }
+    let .Some(hit) = message_at(s, under.over) else {
+        s.msg_hover.dismissed_at = .None
+        return s.msg_hover.set_pointed(.None)
+    }
+    if s.msg_hover.dismissed_at is .Some(_) {
+        return s.msg_hover.set_pointed(.None)
+    }
+    let anchor_opt = if hit.use_parent { under.over_parent_rect } else { under.over_rect }
+    let clip_opt = if hit.use_parent { under.over_parent_clip } else { under.over_clip }
+    let .Some(anchor) = anchor_opt else { return s.msg_hover.set_pointed(.None) }
+    let .Some(clip) = clip_opt else { return s.msg_hover.set_pointed(.None) }
+    if !moved && s.msg_hover.pointed is .Some(prev)
+        && prev.thread_id == hit.thread_id
+        && prev.turn_idx == hit.turn_idx
+        && prev.kind == hit.kind
+        && prev.over_id == under.over
+        && std.f32.abs(anchor.y - prev.anchor.y) > 0.5
+    {
+        s.msg_hover.dismissed_at = .Some((under.x, under.y))
+        return s.msg_hover.set_pointed(.None)
+    }
+    let next = PointedMessage {
+        thread_id: hit.thread_id,
+        turn_id: hit.turn_id,
+        turn_idx: hit.turn_idx,
+        kind: hit.kind,
+        over_id: under.over,
+        anchor,
+        clip,
+        text_inset: hit.text_inset,
+    }
+    s.msg_hover.set_pointed(.Some(move next))
+}
+
+/// Computes `(x, y)` in viewport coordinates for the floating timestamp chip, clamped inside `clip`.
+priv fn place_message_timestamp(
+    kind: MessageKind,
+    anchor: ui.Rect,
+    clip: ui.Rect,
+    w: f32,
+    h: f32,
+    text_inset: bool,
+) -> Option<(f32, f32)> {
+    let vis_top = std.num.max<f32>(anchor.y, clip.y)
+    let vis_bottom = std.num.min<f32>(anchor.bottom(), clip.bottom())
+    if vis_bottom <= vis_top + 1.0 || clip.w <= 1.0 || clip.h <= 1.0 { return .None }
+    let min_x = clip.x + kit.SPACE_XS
+    let max_x = std.num.max<f32>(min_x, clip.right() - w - kit.SPACE_XS)
+    let min_y = clip.y + kit.SPACE_HAIR
+    let max_y = std.num.max<f32>(min_y, clip.bottom() - h - kit.SPACE_HAIR)
+
+    if kind == .User {
+        let left_x = anchor.x - kit.SPACE_XS - w
+        if left_x >= min_x {
+            let cy = vis_top + (vis_bottom - vis_top - h) * 0.5
+            return .Some((std.f32.round(left_x), std.f32.round(std.num.clamp<f32>(cy, min_y, max_y))))
+        }
+        let x = std.num.clamp<f32>(anchor.right() - w, min_x, max_x)
+        let above = anchor.y - kit.SPACE_HAIR - h
+        let y = if above >= min_y {
+            above
+        } else {
+            std.num.clamp<f32>(anchor.bottom() + kit.SPACE_HAIR, min_y, max_y)
+        }
+        return .Some((std.f32.round(x), std.f32.round(y)))
+    }
+
+    let pref_x = anchor.x + (if text_inset { zonda_ui.WORDS_IN } else { 0.0 })
+    let x = std.num.clamp<f32>(pref_x, min_x, max_x)
+    let below = anchor.bottom() + kit.SPACE_HAIR
+    let y = if below + h <= clip.bottom() - kit.SPACE_HAIR {
+        below
+    } else {
+        std.num.clamp<f32>(anchor.y - kit.SPACE_HAIR - h, min_y, max_y)
+    }
+    .Some((std.f32.round(x), std.f32.round(y)))
+}
+
+/// Renders the non-reflowing hover timestamp chip for the currently pointed chat message.
+/// Drawn in the window's overlay stack with `blocks_input: false` so it causes zero layout shift
+/// and never intercepts text selection, copy, step toggles, or Turn Receipt hover previews.
+pub fn view_message_timestamp<M>(mut v: ui.View<M>, s: State, desk: zonda_ui.Desk) {
+    let .Some(pointed) = s.msg_hover.pointed else { return }
+    if desk.mirror is .None
+        || !desk.layout.is_right_open()
+        || desk.layout.selection.active_chat_tab != .Chat
+        || s.list_open
+        || desk.overlay is .Some(_)
+        || has_open_popover(s)
+    {
+        return
+    }
+    let .Some(thread) = s.pane.active_thread_val else { return }
+    if thread.id != pointed.thread_id || pointed.turn_idx >= thread.turns.len() { return }
+    let turn = thread.turns[pointed.turn_idx]
+    if turn.turn_id != pointed.turn_id { return }
+    let .Some((time_text, exact)) = turn_message_timestamp(turn, pointed.kind, desk) else { return }
+
+    let t = desk.theme
+    let font = kit.numbers(kit.TYPE_TINY_PT)
+    let pad_x = kit.SPACE_SM
+    let raw_w = std.f32.ceil(v.measure_text(time_text, font)) + 2.0 * pad_x
+    let max_w = std.num.max<f32>(pointed.clip.w - 2.0 * kit.SPACE_XS, kit.CONTROL_LG)
+    let w = std.num.min<f32>(raw_w, max_w)
+    let h = kit.CONTROL_SM
+    let .Some((x, y)) = place_message_timestamp(pointed.kind, pointed.anchor, pointed.clip, w, h, pointed.text_inset) else { return }
+
+    let key = match pointed.kind {
+        .User => "chat-turn-prompt-time-${pointed.turn_idx}"
+        .Assistant => "chat-turn-reply-time-${pointed.turn_idx}"
+    }
+    let label = desk.say_about(
+        match pointed.kind { .User => "chat-message-sent-at", .Assistant => "chat-message-replied-at" },
+        "time",
+        time_text,
+    )
+    v.col("chat-message-timestamp-place", ui.Box {
+        w: .Fill, h: .Fill,
+        style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x, top: y } }),
+    }) { mut v =>
+        let chip_st = v.style(ui.Style {
+            bg: .Some(t.bg_surface_raised),
+            border: .Some(t.border_subtle),
+            border_w: kit.HAIRLINE_W,
+            radius: kit.RADIUS_SMALL,
+            pad: ui.Insets.xy(pad_x, 0.0),
+            blocks_input: false,
+        })
+        v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: chip_st }) { mut v =>
+            probe.name(mut v, key)
+            probe.note(mut v, .Role, "status")
+            probe.note(mut v, .Label, label)
+            probe.note(mut v, .Description, exact)
+            let room = std.num.max<f32>(w - 2.0 * pad_x, 0.0)
+            let shown = zonda_ui.cut(mut v, time_text, font, room)
+            let text_st = v.style(ui.Style { font, color: .Some(t.text_secondary), text_align: .Some(.Center) })
+            v.text_box("text", shown, .Fixed { pt: room }, .Hug, text_st)
+        }
+    }
+}
