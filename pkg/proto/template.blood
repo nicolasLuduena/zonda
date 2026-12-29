@@ -40,6 +40,9 @@ pub struct TemplateApplyInput {
     /// Map from template's original `SmartMedia.id` -> project `SmartMedia` for every non-slot
     /// asset returned by `template.runtime_media_ids()`.
     pub runtime_assets: Map<str, TemplateRuntimeAsset> = Map.new()
+    /// Optional user-entered text keyed by template Text `TemplateSlot.id`. Omitted or blank
+    /// entries keep the slot's `example_text` and remain marked `still_example = true`.
+    pub text_overrides: Map<str, str> = Map.new()
     pub output_name: Option<str> = .None
     pub tx_label: str = "Apply template"
     /// Optional Library licence record persisted under `ext["zonda.library"]` for any newly added
@@ -53,8 +56,80 @@ pub struct TemplateApplyPlan {
     pub composition_id: str
     pub deliverable_id: str
     pub media_ids: Vec<str>
-    /// Generated clip IDs for each slot, in slot order.
+    /// Generated clip IDs for each Media slot, in Media-slot order.
     pub slot_clip_ids: Vec<Vec<str>>
+    /// Map from original template Text `TemplateSlot.id` -> freshly minted `TimedTextLayer.id`.
+    pub text_slot_layer_ids: Map<str, str> = Map.new()
+}
+
+/// Resolves a template timed shape's optional Brand Kit fill color variable against `variables`,
+/// returning `(resolved_fill, bound_fill_variable_id)`. Unbound variables clear cleanly so the
+/// template's built-in fill color stays active when no Brand Kit is in use.
+pub fn resolve_template_shape_fill(
+    variables: Map<str, zonda.doc.Variable>,
+    sh: zonda.doc.TimedShapeLayer,
+) -> (zonda.doc.ShapeFill, Option<str>) {
+    if sh.fill_variable is .Some(var_id) {
+        if find_color_variable(variables, var_id) is .Some((matched, color)) {
+            return (.Solid(color), .Some(matched))
+        }
+    }
+    (sh.shape.fill.clone(), .None)
+}
+
+/// Resolves optional Brand Kit font/color variables declared on a template `TimedTextLayer`
+/// against `variables` (applying them where the template allows it and falling back cleanly to
+/// the template's own style when no matching variable is defined).
+pub fn resolve_template_text_variables(
+    variables: Map<str, zonda.doc.Variable>,
+    tt: zonda.doc.TimedTextLayer,
+) -> (zonda.doc.TextStyle, Option<str>, Option<str>) {
+    let style = tt.style.clone()
+    let bound_font: Option<str> = .None
+    if tt.font_variable is .Some(var_id) {
+        if find_font_variable(variables, var_id) is .Some((matched_id, family)) {
+            style.font_family = family
+            bound_font = .Some(matched_id)
+        }
+    }
+    let bound_color: Option<str> = .None
+    if tt.color_variable is .Some(var_id) {
+        if find_color_variable(variables, var_id) is .Some((matched_id, color)) {
+            style.color = color
+            bound_color = .Some(matched_id)
+        }
+    }
+    (style, bound_font, bound_color)
+}
+
+priv fn find_font_variable(
+    variables: Map<str, zonda.doc.Variable>,
+    var_id: str,
+) -> Option<(str, str)> {
+    if variables.get_view(var_id) is .Some(v) && v.value is .Font(family) {
+        return .Some((var_id.clone(), family.clone()))
+    }
+    let alt = if var_id == "font.text" {
+        "font.body"
+    } else if var_id == "font.body" {
+        "font.text"
+    } else {
+        return .None
+    }
+    if variables.get_view(alt) is .Some(v) && v.value is .Font(family) {
+        return .Some((alt.clone(), family.clone()))
+    }
+    .None
+}
+
+priv fn find_color_variable(
+    variables: Map<str, zonda.doc.Variable>,
+    var_id: str,
+) -> Option<(str, zonda.doc.ColorRgba)> {
+    if variables.get_view(var_id) is .Some(v) && v.value is .Color(color) {
+        return .Some((var_id.clone(), color))
+    }
+    .None
 }
 
 /// Computes a `Transform2D` that centres `media` inside `width`x`height` and scales it uniformly
@@ -146,11 +221,39 @@ pub fn plan_apply_template(
         audio_track_id_map.insert(at.id.clone(), tid)
     }
 
-    // Index which clip ID belongs to which slot index (0-based in `tpl.slots`).
-    let clip_to_slot: Map<str, u64> = Map.new()
+    // Index media slots (by ordinal 0..media_slot_count) and text slots (by text_id and slot id).
+    let clip_to_media_slot: Map<str, u64> = Map.new()
+    let text_slot_by_text_id: Map<str, zonda.doc.TemplateSlot> = Map.new()
+    let valid_text_slot_ids: Set<str> = Set.new()
+    let media_slot_count: u64 = 0
     for si in 0u64..tpl.slots.len() {
-        for cid in tpl.slots[si].clip_ids {
-            clip_to_slot.insert(cid.clone(), si)
+        let sl = tpl.slots[si]
+        match sl.kind {
+            .Media => {
+                for cid in sl.clip_ids {
+                    clip_to_media_slot.insert(cid.clone(), media_slot_count)
+                }
+                media_slot_count += 1
+            },
+            .Text => {
+                let _ = valid_text_slot_ids.insert(sl.id.clone())
+                text_slot_by_text_id.insert(sl.text_id.clone(), sl.clone())
+            },
+        }
+    }
+
+    // Validate all caller-supplied text_overrides upfront.
+    for slot_id in zonda.doc.sorted_keys(input.text_overrides) {
+        if !valid_text_slot_ids.contains(slot_id) {
+            fail .InvalidField { field: "template.text_overrides", reason: "unknown text slot id `$slot_id`" }
+        }
+        if input.text_overrides.get_view(slot_id) is .Some(val) {
+            if zonda.doc.contains_nul(val) {
+                fail .InvalidField { field: "template.text_overrides", reason: "text override cannot contain NUL bytes" }
+            }
+            if val.len() > zonda.doc.MAX_TEXT_LAYER_BYTES {
+                fail .Doc(.TextTooLong { actual: val.len(), max: zonda.doc.MAX_TEXT_LAYER_BYTES })
+            }
         }
     }
 
@@ -160,7 +263,9 @@ pub fn plan_apply_template(
     for at in tpl.audio_tracks { for c in at.clips { let _ = taken_clips.insert(c.id.clone()) } }
 
     let slot_generated_clips: Vec<Vec<str>> = []
-    for _ in 0u64..tpl.slots.len() { slot_generated_clips.push([]) }
+    for _ in 0u64..media_slot_count { slot_generated_clips.push([]) }
+    let clip_id_map: Map<str, Vec<str>> = Map.new()
+    let clip_span_map: Map<str, zonda.time.TimeRange> = Map.new()
 
     let one_rate = try { zonda.time.Rational.new(1, 1)? } catch { te => fail .Doc(.Time(te)) }
     let new_tracks: Vec<zonda.doc.Track> = []
@@ -169,6 +274,9 @@ pub fn plan_apply_template(
         let new_tid = track_id_map.lookup(t.id) ?? "tpl-track"
         let new_clips: Vec<zonda.doc.Clip> = []
         for clip in t.clips {
+            if (try zonda.time.TimeRange.from_start_duration(clip.timeline_in, clip.duration)) is .Ok(sp) {
+                clip_span_map.insert(clip.id.clone(), sp)
+            }
             let remapped_matte: Option<zonda.doc.TrackMatte> = match clip.track_matte {
                 .Some(m) => {
                     let src = track_id_map.lookup(m.source_id) ?? m.source_id.clone()
@@ -176,7 +284,7 @@ pub fn plan_apply_template(
                 },
                 .None => .None,
             }
-            if clip_to_slot.lookup(clip.id) is .Some(slot_idx) {
+            if clip_to_media_slot.lookup(clip.id) is .Some(slot_idx) {
                 let slot_remaining = zonda.doc.MAX_TEMPLATE_SLOT_CLIPS.saturating_sub(slot_generated_clips[slot_idx].len())
                 let total_remaining = MAX_TEMPLATE_APPLIED_CLIPS.saturating_sub(total_applied_clips)
                 let clip_budget = std.num.min(slot_remaining, total_remaining)
@@ -192,10 +300,13 @@ pub fn plan_apply_template(
                     mut taken_clips,
                 )?
                 total_applied_clips += built.len()
+                let mapped_ids: Vec<str> = []
                 for c in move built {
+                    mapped_ids.push(c.id.clone())
                     slot_generated_clips[slot_idx].push(c.id.clone())
                     new_clips.push(move c)
                 }
+                clip_id_map.insert(clip.id.clone(), move mapped_ids)
             } else {
                 if total_applied_clips >= MAX_TEMPLATE_APPLIED_CLIPS {
                     fail .InvalidField {
@@ -206,6 +317,7 @@ pub fn plan_apply_template(
                 total_applied_clips += 1
                 let new_cid = free_doc_id("tpl-clip", taken_clips)
                 let _ = taken_clips.insert(new_cid.clone())
+                clip_id_map.insert(clip.id.clone(), [new_cid.clone()])
                 let mapped_media = runtime_media_id_map.lookup(clip.media_id) ?? clip.media_id.clone()
                 new_clips.push(zonda.doc.Clip {
                     id: new_cid,
@@ -276,42 +388,122 @@ pub fn plan_apply_template(
         })
     }
 
-    // Regenerate timed shapes.
+    // Regenerate timed shapes, binding active Brand Kit color variables where the template allows it.
     let taken_shapes: Set<str> = Set.new()
     for sh in tpl.timed_shapes { let _ = taken_shapes.insert(sh.id.clone()) }
     let shape_id_map: Map<str, str> = Map.new()
+    let new_shapes: Vec<zonda.doc.TimedShapeLayer> = []
     for sh in tpl.timed_shapes {
         let new_sid = free_doc_id("tpl-shape", taken_shapes)
         let _ = taken_shapes.insert(new_sid.clone())
-        shape_id_map.insert(sh.id.clone(), move new_sid)
-    }
-    let new_shapes: Vec<zonda.doc.TimedShapeLayer> = []
-    for sh in tpl.timed_shapes {
+        shape_id_map.insert(sh.id.clone(), new_sid.clone())
         let copy = sh.clone()
-        copy.id = shape_id_map.lookup(sh.id) ?? sh.id.clone()
-        if copy.track_matte is .Some(m) {
-            let mapped = track_id_map.lookup(m.source_id) ?? (shape_id_map.lookup(m.source_id) ?? m.source_id.clone())
-            copy.track_matte = .Some(zonda.doc.TrackMatte { mode: m.mode, source_id: move mapped })
+        copy.id = new_sid
+        let (resolved_fill, bound_fill) = resolve_template_shape_fill(project.variables, sh)
+        copy.shape.fill = resolved_fill
+        copy.fill_variable = bound_fill
+        if copy.stroke_variable is .Some(var_id) {
+            if find_color_variable(project.variables, var_id) is .Some((matched, color)) {
+                copy.stroke_variable = .Some(matched)
+                if copy.shape.stroke is .Some(st) {
+                    copy.shape.stroke = .Some(zonda.doc.ShapeStroke { color, width: st.width })
+                }
+            } else {
+                copy.stroke_variable = .None
+            }
         }
         new_shapes.push(move copy)
+    }
+
+    // Regenerate timed texts, applying user overrides, shrink-to-fit font sizing, and Brand Kit
+    // font/color variables where the template allows it.
+    let taken_texts: Set<str> = Set.new()
+    for tt in tpl.timed_texts { let _ = taken_texts.insert(tt.id.clone()) }
+    let text_id_map: Map<str, str> = Map.new()
+    let text_slot_layer_ids: Map<str, str> = Map.new()
+    let text_slot_still_example: Map<str, bool> = Map.new()
+    let new_texts: Vec<zonda.doc.TimedTextLayer> = []
+    for tt in tpl.timed_texts {
+        let new_tid = free_doc_id("tpl-text", taken_texts)
+        let _ = taken_texts.insert(new_tid.clone())
+        text_id_map.insert(tt.id.clone(), new_tid.clone())
+
+        let (resolved_style, bound_font, bound_color) = resolve_template_text_variables(project.variables, tt)
+        let final_text = tt.text.clone()
+        if text_slot_by_text_id.get_cloned(tt.id) is .Some(tslot) {
+            text_slot_layer_ids.insert(tslot.id.clone(), new_tid.clone())
+            let still_ex = true
+            if input.text_overrides.get_cloned(tslot.id) is .Some(override_text) && !zonda.doc.is_blank(override_text) {
+                final_text = override_text.clone()
+                still_ex = final_text == tslot.example_text
+            } else {
+                final_text = tslot.example_text.clone()
+            }
+            let fit = zonda.doc.fit_template_text(resolved_style.font_size, final_text, tslot.max_length)
+            resolved_style.font_size = fit.font_size()
+            text_slot_still_example.insert(tslot.id.clone(), still_ex)
+        }
+
+        let copy = tt.clone()
+        copy.id = new_tid
+        copy.text = move final_text
+        copy.style = move resolved_style
+        copy.text_variable = .None
+        copy.font_variable = bound_font
+        copy.color_variable = bound_color
+        new_texts.push(move copy)
+    }
+
+    // Remap timed shape and timed text track_matte sources after all track, shape, and text IDs are minted.
+    for i in 0u64..new_shapes.len() {
+        if new_shapes[i].track_matte is .Some(m) {
+            let mapped = track_id_map.lookup(m.source_id) ?? (shape_id_map.lookup(m.source_id) ?? (text_id_map.lookup(m.source_id) ?? m.source_id.clone()))
+            new_shapes[i].track_matte = .Some(zonda.doc.TrackMatte { mode: m.mode, source_id: move mapped })
+        }
+    }
+    for i in 0u64..new_texts.len() {
+        if new_texts[i].track_matte is .Some(m) {
+            let mapped = track_id_map.lookup(m.source_id) ?? (shape_id_map.lookup(m.source_id) ?? (text_id_map.lookup(m.source_id) ?? m.source_id.clone()))
+            new_texts[i].track_matte = .Some(zonda.doc.TrackMatte { mode: m.mode, source_id: move mapped })
+        }
     }
 
     // Regenerate Template Slots for `ext["zonda.template_slots"]`.
     let taken_slots: Set<str> = Set.new()
     for sl in tpl.slots { let _ = taken_slots.insert(sl.id.clone()) }
     let new_slots: Vec<zonda.doc.TemplateSlot> = []
+    let media_idx: u64 = 0
     for si in 0u64..tpl.slots.len() {
         let orig = tpl.slots[si]
         let new_slot_id = free_doc_id("tpl-slot", taken_slots)
         let _ = taken_slots.insert(new_slot_id.clone())
-        let new_tid = track_id_map.lookup(orig.track_id) ?? orig.track_id.clone()
-        new_slots.push(zonda.doc.TemplateSlot {
-            id: new_slot_id,
-            name: orig.name.clone(),
-            kind: orig.kind,
-            track_id: new_tid,
-            clip_ids: slot_generated_clips[si].clone(),
-        })
+        match orig.kind {
+            .Media => {
+                let new_tid = track_id_map.lookup(orig.track_id) ?? orig.track_id.clone()
+                new_slots.push(zonda.doc.TemplateSlot {
+                    id: new_slot_id,
+                    name: orig.name.clone(),
+                    kind: .Media,
+                    track_id: new_tid,
+                    clip_ids: slot_generated_clips[media_idx].clone(),
+                })
+                media_idx += 1
+            },
+            .Text => {
+                let new_text_id = text_id_map.lookup(orig.text_id) ?? orig.text_id.clone()
+                let still_example = text_slot_still_example.lookup(orig.id) ?? true
+                new_slots.push(zonda.doc.TemplateSlot {
+                    id: new_slot_id,
+                    name: orig.name.clone(),
+                    kind: .Text,
+                    text_id: new_text_id,
+                    labels: orig.labels.clone(),
+                    example_text: orig.example_text.clone(),
+                    max_length: orig.max_length,
+                    still_example,
+                })
+            },
+        }
     }
 
     // Assemble the single Transaction.
@@ -342,6 +534,9 @@ pub fn plan_apply_template(
     for sh in move new_shapes {
         commands.push(.AddTimedShape { composition_id: new_comp_id.clone(), shape_layer: move sh, index: .None })
     }
+    for tt in move new_texts {
+        commands.push(.AddTimedText { composition_id: new_comp_id.clone(), text_layer: move tt, index: .None })
+    }
     commands.push(.CreateDeliverable {
         deliverable: zonda.doc.Deliverable {
             id: new_deliv_id.clone(),
@@ -365,6 +560,53 @@ pub fn plan_apply_template(
         r#namespace: zonda.doc.TEMPLATE_SLOTS_EXT_NAMESPACE,
         value: move slots_val,
     })
+
+    // Update `ext["zonda.motion"]` with remapped clip, shape, and text movements (preserving existing).
+    if !tpl.motion.is_empty() {
+        let motion_ext = match (try zonda.doc.read_motion_ext(project)) {
+            .Ok(.Some(existing)) => existing,
+            _ => zonda.doc.AppliedMotionExt {},
+        }
+        let added_motion = false
+        for orig_cid in zonda.doc.sorted_keys(tpl.motion.clips) {
+            let .Some(im) = tpl.motion.clips.lookup(orig_cid) else { continue }
+            let .Some(mapped_ids) = clip_id_map.get_view(orig_cid) else { continue }
+            if mapped_ids.len() == 1 {
+                motion_ext.set(new_comp_id, .clip(mapped_ids[0]), .Some(im))
+                added_motion = true
+            } else if mapped_ids.len() >= 2 {
+                // Anchor every looped sub-clip to the slot's continuous timeline span so enter,
+                // hold (zoom/pan), and leave match the preview without resetting at loop seams.
+                let shared_span = clip_span_map.lookup(orig_cid)
+                for i in 0u64..mapped_ids.len() {
+                    motion_ext.set(new_comp_id, .clip(mapped_ids[i]), .Some(im))
+                    motion_ext.set_clip_span(new_comp_id, mapped_ids[i], shared_span)
+                    added_motion = true
+                }
+            }
+        }
+        for orig_sid in zonda.doc.sorted_keys(tpl.motion.shapes) {
+            let .Some(im) = tpl.motion.shapes.lookup(orig_sid) else { continue }
+            if shape_id_map.get_cloned(orig_sid) is .Some(new_sid) {
+                motion_ext.set(new_comp_id, .shape(new_sid), .Some(im))
+                added_motion = true
+            }
+        }
+        for orig_tid in zonda.doc.sorted_keys(tpl.motion.texts) {
+            let .Some(im) = tpl.motion.texts.lookup(orig_tid) else { continue }
+            if text_id_map.get_cloned(orig_tid) is .Some(new_tid) {
+                motion_ext.set(new_comp_id, .text(new_tid), .Some(im))
+                added_motion = true
+            }
+        }
+        if added_motion {
+            let motion_val = try { motion_ext.to_ext_value()? } catch { e => fail .Doc(e) }
+            commands.push(.SetProjectExt {
+                r#namespace: zonda.doc.MOTION_EXT_NAMESPACE,
+                value: move motion_val,
+            })
+        }
+    }
 
     // Update `ext["zonda.sound"]` with the template's beats and song record (preserving existing).
     if tpl.sound is .Some(sound) {
@@ -404,6 +646,7 @@ pub fn plan_apply_template(
         deliverable_id: new_deliv_id,
         media_ids: move media_ids_out,
         slot_clip_ids: move slot_generated_clips,
+        text_slot_layer_ids: move text_slot_layer_ids,
     }
 }
 

@@ -1,6 +1,7 @@
 /// Template Slot metadata per composition, stored under `Project.ext["zonda.template_slots"]`.
-/// Identifies which clips in a timed composition are named media places (`TemplateSlot`) that
-/// were filled from a template (and may later be replaced).
+/// Identifies which clips (media places) and timed texts (text places) in a timed composition
+/// came from a template, including localized labels, example text, fitting length, and whether
+/// a text place still holds its example text.
 namespace zonda.doc
 
 /// Namespaced key under `Project.ext` holding Template Slots by composition id.
@@ -15,39 +16,134 @@ pub const MAX_TEMPLATE_SLOTS_COMPOSITIONS: u64 = 1_024
 /// Maximum number of Template Slots in a single composition.
 pub const MAX_TEMPLATE_SLOTS_PER_COMPOSITION: u64 = 128
 
-/// Maximum number of clips that a single Template Slot may span (for example when a short video
-/// repeats multiple times to fill a longer place).
+/// Maximum number of clips that a single Media Template Slot may span (for example when a short
+/// video repeats multiple times to fill a longer place).
 pub const MAX_TEMPLATE_SLOT_CLIPS: u64 = 2_048
 
 /// Maximum UTF-8 byte length of a Template Slot display label.
 pub const MAX_TEMPLATE_SLOT_LABEL_BYTES: u64 = 256
 
-/// What kind of content a Template Slot holds. Media places only in this version; text places
-/// are deferred to a later schema/feature.
+/// Maximum number of localized label entries (`en`, `es`, ...) on a single Text Template Slot.
+pub const MAX_TEMPLATE_SLOT_LABEL_LANGS: u64 = 16
+
+/// Maximum accepted `max_length` (character count) for a Text Template Slot.
+pub const MAX_TEMPLATE_TEXT_SLOT_LENGTH: u32 = 2_048
+
+/// What kind of content a Template Slot holds.
 @derive(Copy, Eq, Show)
 pub enum TemplateSlotKind {
     Media
+    Text
 }
 
 pub fn TemplateSlotKind.as_str(k: TemplateSlotKind) -> str {
-    match k { .Media => "media" }
+    match k {
+        .Media => "media",
+        .Text => "text",
+    }
 }
 
 pub fn parse_template_slot_kind(s: str) -> TemplateSlotKind fails { DocError } {
     match s {
         "media" => .Media,
+        "text" => .Text,
         _ => fail malformed(.Data, "unknown TemplateSlotKind variant `$s`"),
     }
 }
 
-/// A named placeholder in a timed composition and the clip(s) on a video track that fill it.
+/// Outcome of fitting user text into a Text Template Slot's `max_length`. Text is never truncated;
+/// long text shrinks proportionally down to a readable floor, and overflows warn explicitly.
+@derive(Copy, Eq, Show)
+pub enum TemplateTextFit {
+    Fits { font_size: f32 }
+    Shrunk { font_size: f32, char_len: u32, max_length: u32 }
+    Overflow { font_size: f32, char_len: u32, max_length: u32 }
+}
+
+pub fn TemplateTextFit.font_size(f: TemplateTextFit) -> f32 {
+    match f {
+        .Fits { font_size } | .Shrunk { font_size, .. } | .Overflow { font_size, .. } => font_size,
+    }
+}
+
+pub fn TemplateTextFit.needs_warning(f: TemplateTextFit) -> bool {
+    f is .Overflow { .. }
+}
+
+/// Counts Unicode scalar characters in `text` (ignoring CR bytes) for deterministic slot length checks.
+pub fn template_text_char_len(text: str) -> u32 {
+    let count: u64 = 0
+    for cp in text.chars() {
+        if cp == 0x0Du32 { continue }
+        count += 1
+    }
+    if count > 4_294_967_295u64 { 4_294_967_295u32 } else { count.to_u32() }
+}
+
+/// Computes the fitted font size and fit status for `text` inside a slot with `max_length` chars.
+/// Shrinks proportionally down to 55% of `base_font_size` (never below `MIN_FONT_SIZE`), and
+/// returns `.Overflow` (at the shrunk floor) when the text is still too long so callers warn
+/// explicitly without ever cutting off text silently.
+pub fn fit_template_text(base_font_size: f32, text: str, max_length: u32) -> TemplateTextFit {
+    let base = if is_finite_f32(base_font_size) {
+        std.f32.clamp(base_font_size, MIN_FONT_SIZE, MAX_FONT_SIZE)
+    } else {
+        48.0f32
+    }
+    let char_len = template_text_char_len(text)
+    if max_length == 0u32 || char_len <= max_length {
+        return .Fits { font_size: base }
+    }
+    let floor = std.num.max(MIN_FONT_SIZE, std.num.min(base, base * 0.55f32))
+    let scaled = base * (max_length.to_f32() / char_len.to_f32())
+    if scaled >= floor {
+        let fitted = std.f32.clamp(std.f32.round(scaled * 2.0f32) / 2.0f32, floor, base)
+        return .Shrunk { font_size: fitted, char_len, max_length }
+    }
+    let fitted = std.f32.clamp(std.f32.round(floor * 2.0f32) / 2.0f32, MIN_FONT_SIZE, base)
+    .Overflow { font_size: fitted, char_len, max_length }
+}
+
+/// A named placeholder in a timed composition:
+/// - `Media`: references `track_id` and `clip_ids` on a video track.
+/// - `Text`: references `text_id` (a `TimedTextLayer`), localized `labels` (requiring `en` and `es`),
+///   `example_text`, `max_length`, and `still_example` (true while skipped / unedited).
 @derive(Eq, Show)
 pub struct TemplateSlot {
     pub id: str
     pub name: str
     pub kind: TemplateSlotKind = .Media
-    pub track_id: str
-    pub clip_ids: Vec<str>
+    pub track_id: str = ""
+    pub clip_ids: Vec<str> = []
+    pub text_id: str = ""
+    pub labels: Map<str, str> = Map.new()
+    pub example_text: str = ""
+    pub max_length: u32 = 0u32
+    pub still_example: bool = false
+}
+
+/// Resolves the localized label of `slot` for BCP-47 `locale` (exact match -> primary language ->
+/// `"en"` -> `slot.name`).
+pub fn TemplateSlot.label_for_locale(slot: TemplateSlot, locale: str) -> str {
+    if !slot.labels.is_empty() {
+        let trimmed = locale.trim()
+        if !trimmed.is_empty() {
+            if slot.labels.get_cloned(trimmed) is .Some(exact) { return exact }
+            let lower = std.text.ascii_lower_str(trimmed)
+            if slot.labels.get_cloned(lower) is .Some(exact_l) { return exact_l }
+            let dash = std.bytes.find_byte(lower, 0, lower.len(), '-')
+            if dash < lower.len() && dash > 0 {
+                let primary = "${lower[0..dash]}"
+                if slot.labels.get_cloned(primary) is .Some(found) { return found }
+            }
+        }
+        if slot.labels.get_cloned("en") is .Some(en) { return en }
+    }
+    slot.name.clone()
+}
+
+pub fn TemplateSlot.is_example_text(slot: TemplateSlot) -> bool {
+    slot.kind is .Text && slot.still_example
 }
 
 pub fn TemplateSlot.validate(s: TemplateSlot) fails { DocError } {
@@ -62,19 +158,58 @@ pub fn TemplateSlot.validate(s: TemplateSlot) fails { DocError } {
     if s.name.len() > MAX_TEMPLATE_SLOT_LABEL_BYTES {
         fail .InvalidField { field: "template_slot.name", reason: "slot name exceeds maximum allowed length" }
     }
-    validate_identifier(s.track_id, "template_slot.track_id")?
-    if s.clip_ids.is_empty() {
-        fail .InvalidField { field: "template_slot.clip_ids", reason: "template slot must reference at least one clip" }
-    }
-    if s.clip_ids.len() > MAX_TEMPLATE_SLOT_CLIPS {
-        fail .InvalidField { field: "template_slot.clip_ids", reason: "template slot references too many clips" }
-    }
-    let seen: Set<str> = Set.new()
-    for cid in s.clip_ids {
-        validate_identifier(cid, "template_slot.clip_ids")?
-        if !seen.insert(cid.clone()) {
-            fail .InvalidField { field: "template_slot.clip_ids", reason: "duplicate clip id `$cid` in template slot" }
-        }
+    match s.kind {
+        .Media => {
+            validate_identifier(s.track_id, "template_slot.track_id")?
+            if s.clip_ids.is_empty() {
+                fail .InvalidField { field: "template_slot.clip_ids", reason: "template slot must reference at least one clip" }
+            }
+            if s.clip_ids.len() > MAX_TEMPLATE_SLOT_CLIPS {
+                fail .InvalidField { field: "template_slot.clip_ids", reason: "template slot references too many clips" }
+            }
+            let seen: Set<str> = Set.new()
+            for cid in s.clip_ids {
+                validate_identifier(cid, "template_slot.clip_ids")?
+                if !seen.insert(cid.clone()) {
+                    fail .InvalidField { field: "template_slot.clip_ids", reason: "duplicate clip id `$cid` in template slot" }
+                }
+            }
+            if !s.text_id.is_empty() || !s.labels.is_empty() || !s.example_text.is_empty() || s.max_length != 0u32 || s.still_example {
+                fail .InvalidField { field: "template_slot", reason: "media template slot cannot carry text-slot fields" }
+            }
+        },
+        .Text => {
+            if !s.track_id.is_empty() || !s.clip_ids.is_empty() {
+                fail .InvalidField { field: "template_slot", reason: "text template slot cannot carry media track_id or clip_ids" }
+            }
+            validate_identifier(s.text_id, "template_slot.text_id")?
+            if s.text_id.len() > 128 {
+                fail .InvalidField { field: "template_slot.text_id", reason: "text_id exceeds maximum allowed length" }
+            }
+            if s.labels.len() > MAX_TEMPLATE_SLOT_LABEL_LANGS {
+                fail .InvalidField { field: "template_slot.labels", reason: "too many localized labels on text template slot" }
+            }
+            for lang in sorted_keys(s.labels) {
+                validate_bcp47_language_tag(lang)?
+                let .Some(lbl) = s.labels.get_view(lang) else { continue }
+                validate_label(lbl, "template_slot.labels")?
+                if contains_control(lbl) || lbl.len() > MAX_TEMPLATE_SLOT_LABEL_BYTES {
+                    fail .InvalidField { field: "template_slot.labels", reason: "slot label for `$lang` is invalid or too long" }
+                }
+            }
+            if s.labels.get_view("en") is .None || s.labels.get_view("es") is .None {
+                fail .InvalidField { field: "template_slot.labels", reason: "text template slot must provide labels in both `en` and `es`" }
+            }
+            if is_blank(s.example_text) || contains_nul(s.example_text) {
+                fail .InvalidField { field: "template_slot.example_text", reason: "text template slot requires non-empty example text" }
+            }
+            if s.example_text.len() > MAX_TEXT_LAYER_BYTES {
+                fail .TextTooLong { actual: s.example_text.len(), max: MAX_TEXT_LAYER_BYTES }
+            }
+            if s.max_length == 0u32 || s.max_length > MAX_TEMPLATE_TEXT_SLOT_LENGTH {
+                fail .InvalidField { field: "template_slot.max_length", reason: "text template slot max_length must be within [1, 2048]" }
+            }
+        },
     }
 }
 
@@ -116,7 +251,7 @@ pub fn TemplateSlotsExt.validate(ext: TemplateSlotsExt) fails { DocError } {
 }
 
 /// Validates the ordered Template Slots of a single composition (non-empty, bounded, unique ids,
-/// no clip claimed by more than one slot).
+/// no clip or text layer claimed by more than one slot).
 pub fn validate_composition_slots(slots: [TemplateSlot]) fails { DocError } {
     if slots.is_empty() {
         fail .InvalidField {
@@ -132,6 +267,7 @@ pub fn validate_composition_slots(slots: [TemplateSlot]) fails { DocError } {
     }
     let seen_slot_ids: Set<str> = Set.new()
     let seen_clip_ids: Set<str> = Set.new()
+    let seen_text_ids: Set<str> = Set.new()
     for slot in slots {
         slot.validate()?
         if !seen_slot_ids.insert(slot.id.clone()) {
@@ -140,13 +276,25 @@ pub fn validate_composition_slots(slots: [TemplateSlot]) fails { DocError } {
                 reason: "duplicate template slot id `${slot.id}` within composition",
             }
         }
-        for cid in slot.clip_ids {
-            if !seen_clip_ids.insert(cid.clone()) {
-                fail .InvalidField {
-                    field: "template_slots",
-                    reason: "clip `$cid` cannot belong to more than one template slot",
+        match slot.kind {
+            .Media => {
+                for cid in slot.clip_ids {
+                    if !seen_clip_ids.insert(cid.clone()) {
+                        fail .InvalidField {
+                            field: "template_slots",
+                            reason: "clip `$cid` cannot belong to more than one template slot",
+                        }
+                    }
                 }
-            }
+            },
+            .Text => {
+                if !seen_text_ids.insert(slot.text_id.clone()) {
+                    fail .InvalidField {
+                        field: "template_slots",
+                        reason: "timed text `${slot.text_id}` cannot belong to more than one template slot",
+                    }
+                }
+            },
         }
     }
 }
@@ -155,6 +303,72 @@ pub fn validate_composition_slots(slots: [TemplateSlot]) fails { DocError } {
 pub fn TemplateSlotsExt.slots(ext: TemplateSlotsExt, composition_id: str) -> Vec<TemplateSlot> {
     let .Some(list) = ext.compositions.get_view(composition_id) else { return [] }
     list.to_owned()
+}
+
+/// Returns all Text Template Slots in `composition_id` that still hold their skipped example text.
+pub fn TemplateSlotsExt.example_text_slots(ext: TemplateSlotsExt, composition_id: str) -> Vec<TemplateSlot> {
+    let out: Vec<TemplateSlot> = []
+    let .Some(list) = ext.compositions.get_view(composition_id) else { return out }
+    for slot in list.view_of() {
+        if slot.is_example_text() { out.push(slot.clone()) }
+    }
+    out
+}
+
+/// Returns all still-example Text Template Slots in `ext` for `composition_id` whose
+/// `TimedTextLayer` still exists in `project`.
+pub fn TemplateSlotsExt.live_example_text_slots(ext: TemplateSlotsExt, project: Project, composition_id: str) -> Vec<TemplateSlot> {
+    let texts = project.timed_texts_for(composition_id)
+    let out: Vec<TemplateSlot> = []
+    for slot in ext.example_text_slots(composition_id) {
+        if texts.any(|t| t.id == slot.text_id) {
+            out.push(slot.clone())
+        }
+    }
+    out
+}
+
+/// Returns all still-example Text Template Slots for `composition_id` whose `TimedTextLayer` still
+/// exists in `project`.
+pub fn example_text_slots_for_composition(project: Project, composition_id: str) -> Vec<TemplateSlot> {
+    let .Ok(.Some(ext)) = (try read_template_slots_ext(project)) else { return [] }
+    ext.live_example_text_slots(project, composition_id)
+}
+
+/// Clears `still_example` on the Text Template Slot referencing `(composition_id, text_id)`.
+/// Returns `true` if a slot changed.
+pub fn TemplateSlotsExt.mark_text_edited(mut ext: TemplateSlotsExt, composition_id: str, text_id: str) -> bool {
+    let .Some(list) = ext.compositions.get_cloned(composition_id) else { return false }
+    let changed = false
+    for i in 0u64..list.len() {
+        if list[i].kind is .Text && list[i].text_id == text_id && list[i].still_example {
+            list[i].still_example = false
+            changed = true
+        }
+    }
+    if changed {
+        ext.compositions.insert(composition_id.clone(), move list)
+    }
+    changed
+}
+
+/// Removes any Text Template Slot referencing `(composition_id, text_id)`, dropping the composition
+/// entry if no slots remain. Returns `true` if a slot was removed.
+pub fn TemplateSlotsExt.remove_text_slot(mut ext: TemplateSlotsExt, composition_id: str, text_id: str) -> bool {
+    let .Some(list) = ext.compositions.get_cloned(composition_id) else { return false }
+    let kept: Vec<TemplateSlot> = []
+    let removed = false
+    for slot in move list {
+        if slot.kind is .Text && slot.text_id == text_id {
+            removed = true
+        } else {
+            kept.push(move slot)
+        }
+    }
+    if removed {
+        ext.set_slots(composition_id, move kept)
+    }
+    removed
 }
 
 /// Sets the ordered Template Slots for `composition_id`; an empty list removes the entry.
@@ -219,11 +433,29 @@ pub fn write_template_slot(slot: TemplateSlot, mut w: std.json.Writer) {
     w.field_str("id", slot.id)
     w.field_str("name", slot.name)
     w.field_str("kind", slot.kind.as_str())
-    w.field_str("track_id", slot.track_id)
-    w.key("clip_ids")
-    w.begin_array()
-    for cid in slot.clip_ids { w.str(cid) }
-    w.end_array()
+    match slot.kind {
+        .Media => {
+            w.field_str("track_id", slot.track_id)
+            w.key("clip_ids")
+            w.begin_array()
+            for cid in slot.clip_ids { w.str(cid) }
+            w.end_array()
+        },
+        .Text => {
+            w.field_str("text_id", slot.text_id)
+            w.key("labels")
+            w.begin_object()
+            for lang in sorted_keys(slot.labels) {
+                if slot.labels.get_view(lang) is .Some(lbl) {
+                    w.field_str(lang, lbl)
+                }
+            }
+            w.end_object()
+            w.field_str("example_text", slot.example_text)
+            w.field_u64("max_length", slot.max_length.to_u64())
+            w.field_bool("still_example", slot.still_example)
+        },
+    }
     w.end_object()
 }
 
@@ -240,6 +472,12 @@ pub fn decode_template_slot(mut r: JsonReader) -> TemplateSlot fails { DocError 
     let kind: Option<TemplateSlotKind> = .None
     let track_id: Option<str> = .None
     let clip_ids: Option<Vec<str>> = .None
+    let text_id: Option<str> = .None
+    let labels: Option<Map<str, str>> = .None
+    let example_text: Option<str> = .None
+    let max_length: Option<u32> = .None
+    let seen_still_example = false
+    let still_example = true
     let first = true
     while r.next_key(first)? is .Some(key) {
         first = false
@@ -274,17 +512,83 @@ pub fn decode_template_slot(mut r: JsonReader) -> TemplateSlot fails { DocError 
                 }
                 clip_ids = .Some(move list)
             },
+            "text_id" => {
+                if text_id is .Some(_) { fail malformed(.Data, "duplicate field `text_id`") }
+                text_id = .Some(r.read_str()?)
+            },
+            "labels" => {
+                if labels is .Some(_) { fail malformed(.Data, "duplicate field `labels`") }
+                labels = .Some(decode_template_slot_labels(mut r)?)
+            },
+            "example_text" => {
+                if example_text is .Some(_) { fail malformed(.Data, "duplicate field `example_text`") }
+                example_text = .Some(r.read_str()?)
+            },
+            "max_length" => {
+                if max_length is .Some(_) { fail malformed(.Data, "duplicate field `max_length`") }
+                max_length = .Some(doc_json_read_u32(mut r)?)
+            },
+            "still_example" => {
+                if seen_still_example { fail malformed(.Data, "duplicate field `still_example`") }
+                seen_still_example = true
+                still_example = r.read_bool()?
+            },
             _ => fail malformed(.Data, "unknown field `$key`"),
         }
     }
     let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
-    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
     let .Some(kindv) = kind else { fail malformed(.Data, "missing field `kind`") }
-    let .Some(tidv) = track_id else { fail malformed(.Data, "missing field `track_id`") }
-    let .Some(cidsv) = clip_ids else { fail malformed(.Data, "missing field `clip_ids`") }
-    let slot = TemplateSlot { id: move idv, name: move namev, kind: kindv, track_id: move tidv, clip_ids: move cidsv }
+    let slot = match kindv {
+        .Media => {
+            if text_id is .Some(_) || labels is .Some(_) || example_text is .Some(_) || max_length is .Some(_) || seen_still_example {
+                fail malformed(.Data, "media template slot cannot contain text-slot fields")
+            }
+            let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+            let .Some(tidv) = track_id else { fail malformed(.Data, "missing field `track_id`") }
+            let .Some(cidsv) = clip_ids else { fail malformed(.Data, "missing field `clip_ids`") }
+            TemplateSlot { id: move idv, name: move namev, kind: .Media, track_id: move tidv, clip_ids: move cidsv }
+        },
+        .Text => {
+            if track_id is .Some(_) || clip_ids is .Some(_) {
+                fail malformed(.Data, "text template slot cannot contain media-slot fields")
+            }
+            let .Some(txid) = text_id else { fail malformed(.Data, "missing field `text_id`") }
+            let .Some(lbls) = labels else { fail malformed(.Data, "missing field `labels`") }
+            let .Some(ex) = example_text else { fail malformed(.Data, "missing field `example_text`") }
+            let .Some(ml) = max_length else { fail malformed(.Data, "missing field `max_length`") }
+            let namev = match name {
+                .Some(n) => n,
+                .None => lbls.lookup("en") ?? "",
+            }
+            TemplateSlot {
+                id: move idv,
+                name: move namev,
+                kind: .Text,
+                text_id: move txid,
+                labels: move lbls,
+                example_text: move ex,
+                max_length: ml,
+                still_example,
+            }
+        },
+    }
     slot.validate()?
     slot
+}
+
+priv fn decode_template_slot_labels(mut r: JsonReader) -> Map<str, str> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(lang) {
+        first = false
+        if out.contains(lang) { fail malformed(.Data, "duplicate label language `$lang`") }
+        if out.len() >= MAX_TEMPLATE_SLOT_LABEL_LANGS {
+            fail .InvalidField { field: "template_slot.labels", reason: "too many localized labels on text template slot" }
+        }
+        out.insert(move lang, r.read_str()?)
+    }
+    out
 }
 
 pub fn decode_template_slots(mut r: JsonReader, max_slots: u64 = MAX_TEMPLATE_SLOTS_PER_COMPOSITION) -> Vec<TemplateSlot> fails { DocError } {
