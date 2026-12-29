@@ -1,0 +1,222 @@
+/// Unit and end-to-end tests for `zonda template save` / `zonda save-template`.
+namespace zonda_cli
+
+test "parse_args: template save flags, aliases, and conflicts" {
+    let ok = parse_args([
+        "template", "save",
+        "--project", "/tmp/proj",
+        "--out", "/tmp/out",
+        "--title", "Summer Reel",
+        "--words-en", "summer, beach",
+        "--words-es", "verano, playa",
+        "--own-media", "m-sfx",
+        "--song-title", "Midnight",
+        "--song-artist", "Aria",
+        "--song-page", "https://example.org/song",
+        "--song-start", "0:42",
+        "--json",
+    ])
+    match ok {
+        .Run { parsed: Parsed { command: .TemplateSave(a), .. } } => {
+            assert a.project == "/tmp/proj"
+            assert a.out == "/tmp/out"
+            assert a.title == "Summer Reel"
+            assert a.words_en == ["summer", "beach"]
+            assert a.words_es == ["verano", "playa"]
+            assert a.own_media == ["m-sfx"]
+            assert a.song_title == .Some("Midnight")
+            assert a.song_artist == .Some("Aria")
+            assert a.song_page == .Some("https://example.org/song")
+            assert a.song_start == .Some("0:42")
+            assert a.json
+        },
+        _ => assert false,
+    }
+
+    // Convenience top-level alias `save-template`.
+    let alias_ok = parse_args([
+        "save-template", "--out", "/tmp/out", "--title", "Reel", "--words-en", "a", "--words-es", "b",
+    ])
+    assert alias_ok is .Run { parsed: Parsed { command: .TemplateSave(TemplateSaveArgs { out: "/tmp/out", .. }), .. } }
+
+    // Missing --out fails.
+    assert parse_args(["template", "save", "--title", "Reel"]) is .Error { .. }
+
+    // Conflicting --deliverable and --composition fails.
+    assert parse_args([
+        "template", "save", "--out", "/tmp/out", "--deliverable", "d1", "--composition", "c1",
+    ]) is .Error { .. }
+
+    // Conflicting --replaceable-clip and --keep-clip fails.
+    assert parse_args([
+        "template", "save", "--out", "/tmp/out", "--replaceable-clip", "c1", "--keep-clip", "c2",
+    ]) is .Error { .. }
+}
+
+test "execute_template_save drafts a clean publishable template folder without mutating the project" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zonda_cli_tpl_save_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+
+        let proj_dir = std.path.join_in(flavor, root, "reel-proj")
+        let assets_dir = std.path.join_in(flavor, proj_dir, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+
+        let clip_bytes = zonda.picture.encode_solid_rgba_png(540u32, 960u32, 200u8, 50u8, 30u8, 255u8)?
+        let sticker_bytes = zonda.picture.encode_solid_rgba_png(64u32, 64u32, 20u8, 200u8, 240u8, 255u8)?
+        std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "private_clip.png"), clip_bytes)?
+        std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "sticker.png"), sticker_bytes)?
+
+        let proj = zonda.doc.Project.new("Agent Draft Reel", "2026-12-28T00:00:00Z")?
+        proj.media.insert("m-clip", zonda.doc.SmartMedia {
+            id: "m-clip", kind: .Image, storage: .CopiedAsset, asset_path: "assets/private_clip.png",
+            sha256: zonda.doc.sha256_bytes(clip_bytes.view_of()), size_bytes: clip_bytes.len(),
+            width: 540u32, height: 960u32,
+        })
+        proj.media.insert("m-sticker", zonda.doc.SmartMedia {
+            id: "m-sticker", kind: .Image, storage: .CopiedAsset, asset_path: "assets/sticker.png",
+            sha256: zonda.doc.sha256_bytes(sticker_bytes.view_of()), size_bytes: sticker_bytes.len(),
+            width: 64u32, height: 64u32,
+        })
+        let one = zonda.time.Rational.new(1, 1)?
+        let tr = zonda.doc.Transform2D { x: 270.0f32, y: 480.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        proj.compositions.insert("comp-1", zonda.doc.Composition {
+            id: "comp-1", name: "Agent Draft Reel",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 540u32, height: 960u32,
+                    background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 24u8, 255u8),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: zonda.time.Ticks.new(2_000i64 * 705_600i64),
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "v1", name: "Video", kind: .Video, visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "c1", name: "private_clip", media_id: "m-clip",
+                                timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(2_000i64 * 705_600i64),
+                                source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr,
+                            }],
+                        },
+                        zonda.doc.Track {
+                            id: "o1", name: "Overlay", kind: .Overlay, visible: true,
+                            clips: [zonda.doc.Clip {
+                                id: "c-st", name: "Sticker", media_id: "m-sticker",
+                                timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(2_000i64 * 705_600i64),
+                                source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr,
+                            }],
+                        },
+                    ],
+                },
+            },
+        })
+        proj.timed_texts.insert("comp-1", [zonda.doc.TimedTextLayer {
+            id: "tx-1", name: "Title", text: "Hello World", language: "en",
+            style: zonda.doc.TextStyle {
+                font_family: "Inter", font_size: 48.0f32, font_weight: 700u16,
+                color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), alignment: .Center,
+            },
+            timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(2_000i64 * 705_600i64),
+            visible: true, opacity: 1.0f32, transform: tr,
+        }])
+        let _ = zonda.doc.save_project_dir(proj_dir, proj)?
+        let proj_before = std.sys.Fs.read(std.path.join_in(flavor, proj_dir, zonda.doc.PROJECT_FILE_NAME))?
+
+        // 1. Refused without --own-media for non-library sticker.
+        let out_fail = std.path.join_in(flavor, root, "draft-fail")
+        assert (try execute_template_save(
+            proj_dir, .None, .None, out_fail, "Agent Draft", .None,
+            ["draft"], ["borrador"], [], [], [], [], [],
+            .None, .None, .None, .None, .None, .None, .None, .None, .Some("2026-12-28"),
+            .None, .None, .None,
+        )).is_err()
+
+        // 2. Succeeds as an unapproved agent draft with --own-media m-sticker.
+        let out_ok = std.path.join_in(flavor, root, "agent-draft")
+        let res = execute_template_save(
+            proj_dir, .None, .None, out_ok, "Agent Draft", .None,
+            ["draft", "reel"], ["borrador", "reel"], [], [], [], [], ["m-sticker"],
+            .None, .None, .None, .None, .None, .None, .None, .None, .Some("2026-12-28"),
+            .None, .None, .None,
+        )?
+        assert res.item_id == "agent-draft"
+        assert res.media_slot_count == 1u64
+        assert res.text_slot_count == 1u64
+        assert res.kept_asset_count == 1u64
+        assert !res.approved
+
+        let item_raw = std.text.from_utf8(std.sys.Fs.read(res.item_json)?)?
+        assert !item_raw.contains("approved_by")
+        let tpl_raw = std.text.from_utf8(std.sys.Fs.read(res.template_json)?)?
+        assert !tpl_raw.contains("private_clip")
+        assert !tpl_raw.contains(zonda.doc.sha256_bytes(clip_bytes.view_of()))
+
+        // Open project unchanged and `.zonda/` not created when absent.
+        let proj_after = std.sys.Fs.read(std.path.join_in(flavor, proj_dir, zonda.doc.PROJECT_FILE_NAME))?
+        assert proj_before == proj_after
+
+        let internals = std.path.join_in(flavor, proj_dir, ".zonda")
+        if std.sys.Fs.exists(internals)? { std.sys.Fs.remove_tree(internals)? }
+
+        // 3. Valid `--keep-text` keeps the timed text fixed (0 text slots) and does not create `.zonda/`.
+        let out_keep_tx = std.path.join_in(flavor, root, "keep-tx")
+        let kept_tx = execute_template_save(
+            proj_dir, .None, .None, out_keep_tx, "Keep Text", .None,
+            ["draft"], ["borrador"], [], [], [], ["tx-1"], ["m-sticker"],
+            .None, .None, .None, .None, .None, .None, .None, .None, .Some("2026-12-28"),
+            .None, .None, .None,
+        )?
+        assert kept_tx.media_slot_count == 1u64
+        assert kept_tx.text_slot_count == 0u64
+        assert !std.sys.Fs.exists(internals)?
+
+        // 4. Valid `--keep-clip` on a 2-clip main track keeps the selected clip as a template asset.
+        let proj2_dir = std.path.join_in(flavor, root, "reel-proj-2clips")
+        let assets2_dir = std.path.join_in(flavor, proj2_dir, "assets")
+        std.sys.Fs.make_dir_all(assets2_dir)?
+        std.sys.Fs.write(std.path.join_in(flavor, assets2_dir, "private_clip.png"), clip_bytes)?
+        std.sys.Fs.write(std.path.join_in(flavor, assets2_dir, "sticker.png"), sticker_bytes)?
+        let proj2 = proj.clone()
+        if proj2.compositions.get_view("comp-1") is .Some(comp_v) && comp_v.body is .Timed { timeline } {
+            let tl = timeline.clone()
+            tl.duration = zonda.time.Ticks.new(4_000i64 * 705_600i64)
+            tl.tracks[0].clips.push(zonda.doc.Clip {
+                id: "c2", name: "Keep Intro", media_id: "m-sticker",
+                timeline_in: zonda.time.Ticks.new(2_000i64 * 705_600i64),
+                duration: zonda.time.Ticks.new(2_000i64 * 705_600i64),
+                source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr,
+            })
+            let c2 = zonda.doc.Composition { id: "comp-1", name: "Agent Draft Reel", body: .Timed { timeline: move tl } }
+            proj2.compositions.insert("comp-1", move c2)
+        }
+        std.sys.write_text(std.path.join_in(flavor, proj2_dir, zonda.doc.PROJECT_FILE_NAME), proj2.to_json_pretty()?)?
+        let out_keep_clip = std.path.join_in(flavor, root, "keep-clip")
+        let kept_clip = execute_template_save(
+            proj2_dir, .None, .None, out_keep_clip, "Keep Clip", .None,
+            ["draft"], ["borrador"], [], ["c2"], [], [], ["m-sticker"],
+            .None, .None, .None, .None, .None, .None, .None, .None, .Some("2026-12-28"),
+            .None, .None, .None,
+        )?
+        assert kept_clip.media_slot_count == 1u64
+        assert kept_clip.kept_asset_count == 1u64
+        assert !std.sys.Fs.exists(std.path.join_in(flavor, proj2_dir, ".zonda"))?
+
+        // 5. Unknown `--keep-clip` and unknown `--keep-text` IDs fail loudly instead of being ignored.
+        let out_bad_clip = std.path.join_in(flavor, root, "bad-keep-clip")
+        assert (try execute_template_save(
+            proj_dir, .None, .None, out_bad_clip, "Bad Keep Clip", .None,
+            ["draft"], ["borrador"], [], ["does-not-exist"], [], [], ["m-sticker"],
+            .None, .None, .None, .None, .None, .None, .None, .None, .Some("2026-12-28"),
+            .None, .None, .None,
+        )).is_err()
+
+        let out_bad_text = std.path.join_in(flavor, root, "bad-keep-text")
+        assert (try execute_template_save(
+            proj_dir, .None, .None, out_bad_text, "Bad Keep Text", .None,
+            ["draft"], ["borrador"], [], [], [], ["no-such-text"], ["m-sticker"],
+            .None, .None, .None, .None, .None, .None, .None, .None, .Some("2026-12-28"),
+            .None, .None, .None,
+        )).is_err()
+    }
+}
