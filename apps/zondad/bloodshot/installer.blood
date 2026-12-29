@@ -153,15 +153,23 @@ pub fn check_bloodshot_updates(
         }
         .Ok(manifest) => {
             if existing_managed_bloodshot_dir(config_dir) is .Some(bs_dir) {
-                match (try take_bloodshot_lock(bs_dir)) {
-                    .Ok(lock) => {
-                        defer { std.sys.Fs.close_quiet(move lock) }
-                        let meta = read_bloodshot_metadata(config_dir) ?? BloodshotMetadata {}
+                if try_take_bloodshot_lock(bs_dir) is .Some(lock) {
+                    defer { std.sys.Fs.close_quiet(move lock) }
+                    let meta_opt: Option<BloodshotMetadata> = match read_bloodshot_metadata(config_dir) {
+                        .Some(m) => .Some(m),
+                        .None => {
+                            let meta_path = bs_join(bs_dir, BLOODSHOT_METADATA_FILE)
+                            match (try std.sys.Fs.lstat(meta_path)) {
+                                .Err(e) if e.kind is .NotFound => .Some(BloodshotMetadata {}),
+                                _ => .None,
+                            }
+                        }
+                    }
+                    if meta_opt is .Some(meta) {
                         meta.available_version = .Some(manifest.version.clone())
                         meta.last_checked_at = .Some(zonda.secrets.now_rfc3339())
                         match (try write_bloodshot_metadata_atomic(bs_dir, meta)) { .Ok(_) => (), .Err(_) => () }
                     }
-                    .Err(_) => (),
                 }
             }
             let out = bloodshot_local_status(config_dir, project_dir, config.platform, policy)
@@ -177,7 +185,22 @@ pub fn check_bloodshot_updates(
 
 // ---- Lockfile, macOS codesign, atomic swap & rollback ----
 
-priv fn take_bloodshot_lock(bs_dir: str) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fails { BloodshotError } {
+priv fn try_take_bloodshot_lock(bs_dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let lock_path = bs_join(bs_dir, BLOODSHOT_LOCK_FILE)
+    let fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600u32)) {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+        .Ok(_) => .Some(fd),
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        }
+    }
+}
+
+priv fn take_bloodshot_lock(bs_dir: str, stopped: || -> bool) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fails { BloodshotError } {
     let lock_path = bs_join(bs_dir, BLOODSHOT_LOCK_FILE)
     let fd = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600u32)) {
         .Ok(f) => move f,
@@ -185,14 +208,19 @@ priv fn take_bloodshot_lock(bs_dir: str) -> std.os.Fd needs { std.sys.Clock, std
     }
     let deadline = std.sys.Clock.now().saturating_add(BLOODSHOT_LOCK_TIMEOUT_NS)
     loop {
+        if stopped() {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Network { detail: "cancelled during shutdown" }
+        }
         match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
             .Ok(_) => return fd,
             .Err(e) => {
-                if e.kind is .WouldBlock && std.sys.Clock.now() < deadline {
+                if e.kind is .WouldBlock && std.sys.Clock.now() < deadline && !stopped() {
                     std.sys.Clock.sleep(std.time.millis(50))
                     continue
                 }
                 std.sys.Fs.close_quiet(move fd)
+                if stopped() { fail .Network { detail: "cancelled during shutdown" } }
                 fail bs_io_err(lock_path, e)
             }
         }
@@ -267,7 +295,7 @@ pub fn install_or_update_bloodshot(
     }
 
     let bs_dir = ensure_managed_bloodshot_dir(config_dir)?
-    let lock = take_bloodshot_lock(bs_dir)?
+    let lock = take_bloodshot_lock(bs_dir, stopped)?
     defer { std.sys.Fs.close_quiet(move lock) }
 
     let prev_meta = read_bloodshot_metadata(config_dir)

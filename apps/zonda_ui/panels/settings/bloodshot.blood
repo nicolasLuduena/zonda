@@ -47,6 +47,9 @@ pub struct BloodshotState {
     /// Sequence counter for in-flight `/check` and `/install` actions so `PluginsChanged`
     /// or tab navigation never discards an in-flight action reply.
     pub action_seq: u64 = 0
+    /// Set when `.ProjectChanged` arrives while an action is in flight so the settling action
+    /// does not overwrite the new project's card with the prior project's status.
+    pub refresh_after_action: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -89,7 +92,11 @@ fn BloodshotState.ask_status(mut b: BloodshotState, desk: zonda_ui.Desk, mut out
 fn BloodshotState.invalidate_for_project(mut b: BloodshotState) {
     b.status_seq += 1
     b.status = .None
-    if b.busy is .Idle { b.fault = .None }
+    if b.busy is .Idle {
+        b.fault = .None
+    } else {
+        b.refresh_after_action = true
+    }
 }
 
 priv fn bloodshot_request_body(desk: zonda_ui.Desk, include_repair: bool, repair: bool) -> str fails { zonda.client.ClientError } {
@@ -141,7 +148,7 @@ fn BloodshotState.on(mut b: BloodshotState, msg: BloodshotMsg, desk: zonda_ui.De
     }
 }
 
-fn BloodshotState.hear_answer(mut b: BloodshotState, tag: str, result: Result<str, str>) -> bool {
+fn BloodshotState.hear_answer(mut b: BloodshotState, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
     if tag.starts_with(TAG_BLOODSHOT_STATUS) {
         if tag != b.status_tag() || !(b.busy is .Idle) { return true }
         if result is .Ok(body) && body.len() <= MAX_BLOODSHOT_WIRE_BYTES {
@@ -155,6 +162,13 @@ fn BloodshotState.hear_answer(mut b: BloodshotState, tag: str, result: Result<st
     if tag.starts_with(TAG_BLOODSHOT_CHECK) {
         if tag != b.check_tag() { return true }
         b.busy = .Idle
+        if b.refresh_after_action {
+            b.refresh_after_action = false
+            b.status = .None
+            b.fault = .None
+            if desk.overlay == .Some(.Settings(.Services)) { b.ask_status(desk, mut out) }
+            return true
+        }
         if result is .Ok(body) && body.len() <= MAX_BLOODSHOT_WIRE_BYTES {
             let parsed: Option<BloodshotStatus> = try std.json.decode<BloodshotStatus>(body)
             if move parsed is .Some(st) {
@@ -169,6 +183,21 @@ fn BloodshotState.hear_answer(mut b: BloodshotState, tag: str, result: Result<st
     if tag.starts_with(TAG_BLOODSHOT_INSTALL) {
         if tag != b.install_tag() { return true }
         b.busy = .Idle
+        if b.refresh_after_action {
+            b.refresh_after_action = false
+            b.status = .None
+            if result is .Ok(body) && body.len() <= MAX_BLOODSHOT_WIRE_BYTES {
+                let parsed: Option<BloodshotInstallAnswer> = try std.json.decode<BloodshotInstallAnswer>(body)
+                b.fault = match move parsed {
+                    .Some(ans) => if ans.ok { .None } else { .Some(ans.reason ?? "other") },
+                    .None => .Some("other"),
+                }
+            } else {
+                b.fault = .Some("other")
+            }
+            if desk.overlay == .Some(.Settings(.Services)) { b.ask_status(desk, mut out) }
+            return true
+        }
         if result is .Ok(body) && body.len() <= MAX_BLOODSHOT_WIRE_BYTES {
             let parsed: Option<BloodshotInstallAnswer> = try std.json.decode<BloodshotInstallAnswer>(body)
             if move parsed is .Some(ans) {
@@ -211,8 +240,7 @@ priv fn bloodshot_detail(desk: zonda_ui.Desk, st: BloodshotStatus) -> str {
         let args = zonda.i18n.Args.new()
         args.text("current", st.installed_version ?? "?")
         args.text("available", st.available_version ?? "?")
-        let key = if st.source == "path" { "service-bloodshot-update-path" } else { "service-bloodshot-update-detail" }
-        return desk.say_with(key, args)
+        return desk.say_with("service-bloodshot-update-detail", args)
     }
     if st.state == "installed" {
         if st.source == "path" {
@@ -280,11 +308,11 @@ fn bloodshot_card(mut v: ui.View<zonda_ui.Msg>, b: BloodshotState, desk: zonda_u
                     } else if st.state == "broken" {
                         let label = desk.say(if b.busy is .Installing { "service-bloodshot-installing" } else { "service-bloodshot-repair" })
                         kit.button(mut v, "btn-bloodshot-repair", label, primary, t, send(.Service(.Bloodshot(.Repair))))
+                    } else if st.source == "path" {
+                        let label = desk.say(if b.busy is .Installing { "service-bloodshot-installing" } else { "service-bloodshot-install-managed" })
+                        kit.button(mut v, "btn-bloodshot-install", label, kit.ButtonSpec { in_box: true, disabled: is_busy }, t, send(.Service(.Bloodshot(.Install))))
+                        kit.button(mut v, "btn-bloodshot-recheck", desk.say("service-bloodshot-recheck"), quiet, t, send(.Service(.Bloodshot(.Recheck))))
                     } else {
-                        if st.source == "path" {
-                            let label = desk.say(if b.busy is .Installing { "service-bloodshot-installing" } else { "service-bloodshot-install-managed" })
-                            kit.button(mut v, "btn-bloodshot-install", label, kit.ButtonSpec { in_box: true, disabled: is_busy }, t, send(.Service(.Bloodshot(.Install))))
-                        }
                         let check_label = desk.say(if b.busy is .Checking { "service-bloodshot-checking" } else { "service-bloodshot-check" })
                         kit.button(mut v, "btn-bloodshot-check", check_label, quiet, t, send(.Service(.Bloodshot(.Check))))
                     }

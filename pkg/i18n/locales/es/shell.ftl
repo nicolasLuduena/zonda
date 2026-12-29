@@ -2154,7 +2154,6 @@ service-bloodshot-ready-path-readonly = Instalado en PATH. Es gratis y funciona 
 service-bloodshot-ready-override-version = Usando manifiesto personalizado de Bloodshot · v{ $version }.
 service-bloodshot-ready-override = Usando manifiesto personalizado de Bloodshot.
 service-bloodshot-update-detail = Actualización disponible: v{ $current } → v{ $available }
-service-bloodshot-update-path = Instalado en PATH (v{ $current }). Instala la copia de Zonda para actualizar a v{ $available }.
 service-bloodshot-windows = Las descargas precompiladas de Bloodshot para Windows aún no están publicadas. Coloca un bloodshot.exe local en tu PATH o configura plugins/bloodshot.json.
 service-bloodshot-unsupported = Las descargas de Bloodshot en un clic están disponibles para Linux x86_64 y macOS arm64. Aún puedes usar un bloodshot local en tu PATH o plugins/bloodshot.json.
 service-bloodshot-why-prerequisite = Bloodshot no pudo iniciarse porque falta una librería o entorno del sistema. Instala la dependencia faltante y vuelve a intentarlo.

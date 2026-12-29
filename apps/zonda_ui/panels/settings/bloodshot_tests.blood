@@ -25,7 +25,7 @@ fn answer_bloodshot_install(mut app: zonda_ui.Shell, json: str) {
 priv fn bs_asked_at(mut b: Bench, route: str) -> Vec<str> {
     let out: Vec<str> = []
     for one in b.s.app.errands {
-        if one.ask is .Call { route: at, body, .. } && at == route {
+        if one.ask is .Call { route: at, body, .. } && (at == route || at.starts_with("$route?")) {
             out.push(if body is .Some(text) { text.clone() } else { "" })
         }
     }
@@ -87,10 +87,10 @@ test "Bloodshot card supports install, update, up-to-date, broken repair, PATH, 
         b.rest()
         assert !b.has("service-bloodshot-fault") && b.has("btn-bloodshot-check") && b.label("service-bloodshot-detail").contains("0.2.0")
 
-        // 3. Externally installed on PATH still offers 1-click Zonda managed copy + update check.
-        answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "installed", source: "path", installed_version: .Some("0.1.1"), can_manage: true, ready: true }))
+        // 3. Externally installed on PATH offers 1-click Zonda managed copy + Recheck (hiding no-op update check).
+        answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "installed", source: "path", installed_version: .None, can_manage: true, ready: true }))
         b.rest()
-        assert b.has("btn-bloodshot-install") && b.has("btn-bloodshot-check") && b.label("service-bloodshot-detail").contains("PATH")
+        assert b.has("btn-bloodshot-install") && b.has("btn-bloodshot-recheck") && !b.has("btn-bloodshot-check") && b.label("service-bloodshot-detail").contains("PATH")
 
         // 4. Broken / missing prerequisite offers Repair Bloodshot sending repair:true.
         answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "broken", source: "managed", installed_version: .Some("0.1.0"), can_manage: true, reason: .Some("missing_prerequisite") }))
@@ -181,4 +181,23 @@ test "ProjectChanged invalidates stale Bloodshot status and override/readonly-PA
     b.rest()
     assert b.has("btn-bloodshot-recheck") && !b.has("btn-bloodshot-install")
     assert !b.label("service-bloodshot-detail").contains("1-click updates")
+
+    // Mid-install ProjectChanged does not let the settling prior-project reply overwrite the new project's card,
+    // and triggers a fresh status request once the action settles.
+    answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "not_installed", can_manage: true }))
+    b.rest()
+    b.press("btn-bloodshot-install")?
+    let mid_install_tag = b.s.app.panels.settings.services.bloodshot.install_tag()
+    b.s.app.errands.clear()
+    b.s.app.tell(.None, .ProjectChanged)
+    b.rest()
+    assert b.s.app.panels.settings.services.bloodshot.refresh_after_action
+    assert bs_asked_at(mut b, "/v1/tools/bloodshot/status").is_empty()
+    let prior_proj_installed = bloodshot_status_json(BloodshotStatus { state: "installed", source: "project_override", can_manage: true, ready: true })
+    b.s.app.tell(.Some(.Settings), .Answer { tag: mid_install_tag, result: .Ok("{\"ok\":true,\"reason\":null,\"status\":$prior_proj_installed}") })
+    b.rest()
+    assert b.s.app.panels.settings.services.bloodshot.busy is .Idle
+    assert !b.s.app.panels.settings.services.bloodshot.refresh_after_action
+    assert b.s.app.panels.settings.services.bloodshot.status is .None
+    assert bs_asked_at(mut b, "/v1/tools/bloodshot/status").len() == 1
 }

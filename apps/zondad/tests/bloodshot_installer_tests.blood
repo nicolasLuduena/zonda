@@ -430,13 +430,36 @@ test "managed bloodshot installs, upgrades atomically, rolls back tampered/revok
         assert offline_st.ready && offline_st.installed_version == .Some("0.2.0") && offline_st.reason == .Some("unreachable")
         assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
 
-        // 3g. check_bloodshot_updates locks metadata.json, preserves installed_version,
-        // and never flags a project_override as update_available.
+        // 3g. check_bloodshot_updates uses a non-blocking lock, preserves metadata.json on lock
+        // contention or unreadable metadata, respects shutdown cancellation, and never flags overrides.
         bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.4.0", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len())))?
         let locked_chk = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, || false)
         assert locked_chk.state == "update_available" && locked_chk.installed_version == .Some("0.2.0") && locked_chk.available_version == .Some("0.4.0")
         let meta_after = there(read_bloodshot_metadata(cfg_dir))?
         assert meta_after.installed_version == .Some("0.2.0") && meta_after.available_version == .Some("0.4.0")
+
+        // While `.install.lock` is held, check returns without blocking or mutating metadata, and
+        // install cancels immediately when `stopped()` is true.
+        {
+            let bs_dir_live = std.path.join_in(flavor, std.path.join_in(flavor, cfg_dir, "tools"), "bloodshot")
+            let held_lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join_in(flavor, bs_dir_live, ".install.lock")), .ReadWriteCreateNoFollow, 0o600u32)?
+            defer { std.sys.Fs.close_quiet(move held_lock) }
+            std.sys.Fs.lock(held_lock, .ExclusiveNonBlocking)?
+            bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.5.0", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len())))?
+            let contended_chk = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, || false)
+            assert contended_chk.available_version == .Some("0.5.0")
+            assert there(read_bloodshot_metadata(cfg_dir))?.available_version == .Some("0.4.0")
+            assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false, || true)) is .Err(.Network { .. })
+        }
+
+        // Existing unreadable/corrupt metadata.json is preserved (never overwritten with empty metadata).
+        let cfg_corrupt = std.path.join_in(flavor, root, "config-corrupt")
+        let bs_corrupt = std.path.join_in(flavor, std.path.join_in(flavor, cfg_corrupt, "tools"), "bloodshot")
+        std.sys.Fs.make_dir_all(bs_corrupt)?
+        let corrupt_meta_path = std.path.join_in(flavor, bs_corrupt, "metadata.json")
+        put_text(corrupt_meta_path, "{corrupt")?
+        let _ = check_bloodshot_updates(cfg_corrupt, .None, install_cfg, policy, || false)
+        assert std.text.from_utf8(std.sys.Fs.read(corrupt_meta_path)?)? == "{corrupt"
 
         let ovr_proj = job_project(root, "ovr-proj")?
         std.sys.Fs.make_dir_all(std.path.join_in(flavor, ovr_proj, "plugins"))?
