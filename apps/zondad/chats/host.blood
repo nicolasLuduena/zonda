@@ -12,6 +12,8 @@ enum ChatJob {
     Secrets { secrets: Vec<str>, who: u64, reply: Option<Reply> },
     /// External MCP server settings changed; close idle agents so the next prompt starts fresh.
     InvalidateIdle,
+    /// A paid cloud job approval opened or closed for `(project, thread)`; broadcast live status.
+    PaidApproval { project: str, thread: str, pending: bool },
     /// Close every chat.
     Stop,
 }
@@ -60,7 +62,23 @@ fn host_chats(
                     chats.with { mut c => c.invalidate_idle_sessions() }
                     continue
                 }
-                .Ask { who, .. } => chats.with { mut c => c.asking.push(who) },
+                .PaidApproval { project, thread, pending } => {
+                    chats.with { mut c => c.set_paid_approval(project, thread, pending) }
+                    let desk = ChatDesk { chats, done, waker, port, guard: guard.clone() }
+                    desk.show_live_summary(RoomKey { id: 0, project: project.clone(), thread: thread.clone() })
+                    continue
+                }
+                .Ask { who, request, .. } => {
+                    if request.path == zonda.chats.CHAT_SEARCH_PATH {
+                        let allowed = chats.with { mut c => c.try_begin_search() }
+                        if !allowed {
+                            let _ = done.send(.Answered { who, reply: Reply.error(429, "too many concurrent chat searches") })
+                            waker.wake()
+                            continue
+                        }
+                    }
+                    chats.with { mut c => c.asking.push(who) }
+                },
                 .Stop => (),
             }
             let _ = work.send(move job)
@@ -86,15 +104,16 @@ fn ChatDesk.serve(d: ChatDesk, work: std.sync.Channel<ChatJob>) needs { Parent, 
             at_home.attend(who, request, facts)
         }
         .Stop => d.close_all(),
-        .Left { .. } | .Secrets { .. } | .InvalidateIdle => (),
+        .Left { .. } | .Secrets { .. } | .InvalidateIdle | .PaidApproval { .. } => (),
     }
 }
 
-fn ChatDesk.client_left(d: ChatDesk, who: u64) {
+fn ChatDesk.client_left(d: ChatDesk, who: u64) needs { std.sys.Fs } {
     let dropped = d.chats.with { mut c => c.client_left(who) }
-    if dropped is .Some(project) {
+    if dropped is .Some((project, thread)) {
         d.report(.ChatAttention { project: project.clone() })
-        d.report(.ChatTurn { project, change: -1 })
+        d.report(.ChatTurn { project: project.clone(), change: -1 })
+        d.show_live_summary(RoomKey { id: 0, project, thread })
     }
 }
 

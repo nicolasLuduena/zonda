@@ -4,6 +4,8 @@ namespace zonda_ui.panels.chat
 
 pub const TAG_ARCHIVE: str = "chat-archive"
 pub const TAG_SEARCH: str = "chat-search"
+/// Debounce window (ms) before firing `/v1/chats/search` while typing in the sidebar search box.
+pub const SIDEBAR_SEARCH_DEBOUNCE_MS: i64 = 150
 
 /// Date bucket in the permanent Chats sidebar.
 @derive(Copy, Eq, Hash, Show)
@@ -21,6 +23,8 @@ pub struct SidebarState {
     pub search_typing: bool = false
     /// Monotonic sequence tagging outbound `/v1/chats/search` calls so stale answers are dropped.
     pub search_seq: u64 = 0
+    /// In-flight `/v1/chats/search` call tag so rapid edits cancel the previous daemon request.
+    pub search_inflight_tag: Option<str> = .None
     /// Latest bounded results returned by `/v1/chats/search` for a non-empty query.
     pub search_results: Option<Vec<zonda.chats.ChatThreadSummary>> = .None
     pub search_total: u64 = 0
@@ -36,6 +40,7 @@ pub fn SidebarState.reset_for_project(mut sb: SidebarState) {
     sb.search = ""
     sb.search_typing = false
     sb.search_seq += 1
+    sb.search_inflight_tag = .None
     sb.search_results = .None
     sb.search_total = 0
     sb.search_truncated = false
@@ -94,10 +99,7 @@ pub fn ChatPaneState.upsert_thread_summary(mut s: ChatPaneState, summary: zonda.
         .Some(i) => s.threads_val[i] = summary.clone(),
         .None => s.threads_val.push(summary.clone()),
     }
-    s.threads_val.sort_by(|a: zonda.chats.ChatThreadSummary, b: zonda.chats.ChatThreadSummary| -> std.Ordering {
-        let by_updated = std.text.cmp(b.updated_at, a.updated_at)
-        if by_updated is .Equal { std.text.cmp(a.id, b.id) } else { by_updated }
-    })
+    sort_thread_summaries(mut s.threads_val)
     if s.active_thread_val is .Some(active) && active.id == summary.id {
         let updated = active.clone()
         updated.archived = summary.archived
@@ -141,6 +143,14 @@ pub fn ChatPaneState.set_thread_status(mut s: ChatPaneState, thread_id: str, sta
     }
 }
 
+/// Returns the currently recorded status of `thread_id` in `threads_val`, or `.Idle` if absent.
+pub fn ChatPaneState.thread_status(s: ChatPaneState, thread_id: str) -> zonda.chats.ChatThreadStatus {
+    for one in s.threads_val {
+        if one.id == thread_id { return one.effective_status() }
+    }
+    .Idle
+}
+
 /// Applies a thread summary update into cached sidebar search results too, if active.
 pub fn SidebarState.sync_search_summary(mut sb: SidebarState, summary: zonda.chats.ChatThreadSummary) {
     let .Some(held) = sb.search_results else { return }
@@ -152,6 +162,50 @@ pub fn SidebarState.sync_search_summary(mut sb: SidebarState, summary: zonda.cha
         }
     } else { false }
     if changed { sb.search_results = .Some(move results) }
+}
+
+/// Syncs a title update into cached sidebar search results so active searches never show stale titles.
+pub fn SidebarState.sync_search_title(
+    mut sb: SidebarState,
+    thread_id: str,
+    title: Option<str>,
+    source: Option<zonda.chats.ChatTitleSource>,
+) {
+    let .Some(held) = sb.search_results else { return }
+    let results = held.clone()
+    let changed = for i in 0..results.len() {
+        if results[i].id == thread_id {
+            results[i].title = title.clone()
+            results[i].title_source = source
+            break true
+        }
+    } else { false }
+    if changed { sb.search_results = .Some(move results) }
+}
+
+/// Syncs a live status update into cached sidebar search results.
+pub fn SidebarState.sync_search_status(
+    mut sb: SidebarState,
+    thread_id: str,
+    status: zonda.chats.ChatThreadStatus,
+) {
+    let .Some(held) = sb.search_results else { return }
+    let next: Option<zonda.chats.ChatThreadStatus> = if status is .Idle { .None } else { .Some(status) }
+    let results = held.clone()
+    let changed = for i in 0..results.len() {
+        if results[i].id == thread_id && results[i].status != next {
+            results[i].status = next
+            break true
+        }
+    } else { false }
+    if changed { sb.search_results = .Some(move results) }
+}
+
+/// Cancels any previous in-flight `/v1/chats/search` call.
+priv fn cancel_inflight_sidebar_search(mut s: State, mut out: zonda_ui.Out) {
+    if std.mem.replace(mut s.sidebar.search_inflight_tag, .None) is .Some(prev) {
+        out.ask(.CancelCall { tag: prev })
+    }
 }
 
 /// Sends `POST /v1/chats/archive` to archive or restore `thread_id`.
@@ -175,10 +229,17 @@ fn request_archive_thread(
     out.call_project_edit(desk, TAG_ARCHIVE, zonda.chats.CHAT_ARCHIVE_PATH, .Some(move body))
 }
 
-/// Sends `POST /v1/chats/search` off the UI thread whenever the sidebar search query changes.
-fn request_sidebar_search(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, query: str) {
+/// Schedules a debounced `POST /v1/chats/search` off the UI thread, cancelling any stale in-flight request.
+fn request_sidebar_search(
+    mut s: State,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+    mut cmds: ui.Cmds<zonda_ui.Msg>,
+    query: str,
+) {
     s.sidebar.search = query.clone()
     s.sidebar.search_seq += 1
+    cancel_inflight_sidebar_search(mut s, mut out)
     let trimmed = "${query.trim()}"
     if trimmed.is_empty() {
         s.sidebar.search_results = .None
@@ -186,8 +247,20 @@ fn request_sidebar_search(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.O
         s.sidebar.search_truncated = false
         return
     }
+    if desk.project_dir() is .None { return }
+    let seq = s.sidebar.search_seq
+    cmds.after(std.time.millis(SIDEBAR_SEARCH_DEBOUNCE_MS), zonda_ui.from_chat(.FireSidebarSearch(seq)))
+}
+
+/// Fires the debounced `POST /v1/chats/search` request if `seq` is still the latest query.
+fn fire_sidebar_search(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, seq: u64) {
+    if seq != s.sidebar.search_seq { return }
+    let trimmed = "${s.sidebar.search.trim()}"
+    if trimmed.is_empty() { return }
     let .Some(dir) = desk.project_dir() else { return }
-    let tag = "${TAG_SEARCH}:${s.sidebar.search_seq}"
+    cancel_inflight_sidebar_search(mut s, mut out)
+    let tag = "${TAG_SEARCH}:${seq}"
+    s.sidebar.search_inflight_tag = .Some(tag.clone())
     let body = zonda.chats.chat_search_request_body(dir, trimmed, .Some(zonda.chats.DEFAULT_CHAT_SEARCH_LIMIT))
     out.call_project(desk, tag, zonda.chats.CHAT_SEARCH_PATH, .Some(move body))
 }
@@ -225,6 +298,9 @@ fn handle_sidebar_answer(
         return true
     }
     if search_tag_seq(tag) is .Some(seq) {
+        if s.sidebar.search_inflight_tag == .Some(tag.clone()) {
+            s.sidebar.search_inflight_tag = .None
+        }
         if seq != s.sidebar.search_seq { return true }
         if result is .Ok(body) {
             let decoded = try std.json.decode<zonda.chats.ChatSearchResponse>(body)

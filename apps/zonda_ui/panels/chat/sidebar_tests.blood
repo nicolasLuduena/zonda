@@ -160,19 +160,47 @@ test "live status updates for background chats reflect Working, Needs approval, 
     assert !collect_texts(s.tree()).contains("Working…")
 }
 
-test "sidebar search sends off-UI-thread daemon request and renders bounded results including archived chats" {
+test "sidebar search debounces rapid typing, cancels stale in-flight requests, renders bounded archived results, and syncs live renames/status" {
     let s = sidebar_stage("en")?
+    s.app.errands.clear()
+
+    // Direct rapid keystrokes schedule debounce and fire ZERO requests immediately.
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(zonda_ui.from_chat(.SidebarSearch("l")), mut cmds)
+    s.app.on(zonda_ui.from_chat(.SidebarSearch("la")), mut cmds)
+    assert body_for(s, zonda.chats.CHAT_SEARCH_PATH) is .None
+
+    // Typing all 6 letters of "launch" (10ms apart) coalesces into exactly ONE search request after debounce.
+    s.app.panels.chat.sidebar.search = ""
     s.app.errands.clear()
     tap(mut s, "chat-list-search")?
     write_in(mut s, "launch")?
+    let search_calls: u64 = 0
+    for errand in s.app.errands {
+        if errand.ask is .Call { route, .. } && route == zonda.chats.CHAT_SEARCH_PATH { search_calls += 1 }
+    }
+    assert search_calls == 1u64
     assert body_for(s, zonda.chats.CHAT_SEARCH_PATH) is .Some(qbody) && qbody.contains("launch")
+    let inflight = s.app.panels.chat.sidebar.search_inflight_tag.clone()
+    assert inflight is .Some(_)
+
+    // Typing again while the first request is still in flight cancels the stale call.
+    s.app.errands.clear()
+    write_in(mut s, "2")?
+    let saw_cancel = for errand in s.app.errands {
+        if errand.ask is .CancelCall { tag } && inflight == .Some(tag.clone()) { break true }
+    } else { false }
+    assert saw_cancel
 
     // Simulate bounded daemon search response returning an archived chat + truncation count.
     let seq = s.app.panels.chat.sidebar.search_seq
     let resp = std.json.encode(zonda.chats.ChatSearchResponse {
         project_dir: TEST_PROJECT_DIR,
-        query: "launch",
-        threads: [sidebar_summary("chat-arch-1", .GeminiCli, .Some("Old launch draft"), "2026-11-20T10:00:00Z", true)],
+        query: "launch2",
+        threads: [
+            sidebar_summary("chat-arch-1", .GeminiCli, .Some("Old launch draft"), "2026-11-20T10:00:00Z", true)
+            sidebar_summary("chat-today-2", .Codex, .Some("Cut the reel intro"), "2026-12-16T11:45:00Z", false, .Some(.Working))
+        ],
         total_matches: 4u64,
         truncated: true,
     })
@@ -180,6 +208,25 @@ test "sidebar search sends off-UI-thread daemon request and renders bounded resu
     assert has(mut s, "chat-thread-item-chat-arch-1")
     assert has(mut s, "chat-list-more")
     assert !has(mut s, "chat-thread-item-chat-today-1")
+    // Archived search hit displays the localized "Archived" badge when idle.
+    assert collect_texts(s.tree()).contains(s.app.desk.say("chat-sidebar-archived-badge"))
+
+    // Active search results stay synced on ChatTitleUpdated, rename, and live WS status updates.
+    let _ = told(mut s, .Live { event: .ChatTitleUpdated {
+        project_dir: TEST_PROJECT_DIR,
+        thread_id: "chat-arch-1",
+        title: .Some("Renamed Archive Hit"),
+        title_source: .Some("user"),
+    } })
+    assert s.get("chat-thread-item-chat-arch-1")?.label == .Some("Renamed Archive Hit")
+    let _ = told(mut s, .Live { event: .AgentEvent {
+        project_dir: TEST_PROJECT_DIR,
+        thread_id: "chat-today-2",
+        turn_id: "turn-1",
+        sequence: 1u64,
+        event_json: zonda.acp.AgentEvent.TurnFailed { error: "tool failed" }.encode_json(),
+    } })
+    assert collect_texts(s.tree()).contains("Failed")
 
     // Escape clears search and restores grouped view.
     strike(mut s, "Escape")?
@@ -221,4 +268,160 @@ test "Continue banner appears ONLY on interrupted replies and sends localized co
         // While the resumed turn is running, Continue disappears.
         assert !has(mut s, "chat-turn-continue-btn-0")
     }
+}
+
+test "agent logo tooltips resolve via probe.help_over on sidebar rows and chat header" {
+    let s = sidebar_stage("en")?
+
+    // Hovering a sidebar row's agent logo displays that agent's name tooltip.
+    point(mut s, "chat-row-logo-chat-today-2")?
+    assert probe.help_over(s.scene) is .Some((tip1, _)) && tip1 == zonda_ui.panels.connect.ai_name(s.app.desk, .Codex)
+
+    point(mut s, "chat-row-logo-chat-yest-1")?
+    assert probe.help_over(s.scene) is .Some((tip2, _)) && tip2 == zonda_ui.panels.connect.ai_name(s.app.desk, .GeminiCli)
+
+    // Hovering the Chat header agent logo also displays the active agent's name tooltip.
+    point(mut s, "chat-header-logo")?
+    assert probe.help_over(s.scene) is .Some((tip3, _)) && tip3 == zonda_ui.panels.connect.ai_name(s.app.desk, .ClaudeCode)
+}
+
+test "left-sidebar search typing and inline rename survive right-pane tab switches and collapse, and show_left prevents duplicate keys" {
+    let s = sidebar_stage("en")?
+
+    // 1. Focus left-sidebar search box -> typing_in is .Chat and search_typing is true.
+    tap(mut s, "chat-list-search")?
+    assert s.app.typing_in == .Some(.Chat)
+    assert s.app.panels.chat.sidebar.search_typing
+
+    // Switching right-pane tab to Inspector and collapsing the right pane MUST NOT clear left-sidebar typing!
+    s.app.on(zonda_ui.Msg.Tab(.Inspector), mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+    assert s.app.typing_in == .Some(.Chat)
+    assert s.app.panels.chat.sidebar.search_typing
+
+    s.app.on(zonda_ui.Msg.RightPane { open: false, window_w: 1280.0 }, mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+    assert !s.app.desk.layout.is_right_open()
+    assert s.app.typing_in == .Some(.Chat)
+    assert s.app.panels.chat.sidebar.search_typing
+
+    // Re-open right pane and switch back to Chat.
+    s.app.on(zonda_ui.Msg.RightPane { open: true, window_w: 1280.0 }, mut ui.Cmds.new<zonda_ui.Msg>())
+    s.app.on(zonda_ui.Msg.Tab(.Chat), mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+
+    // 2. Start inline rename inside the left sidebar; switching right tab or collapsing right pane MUST preserve it.
+    point(mut s, "chat-thread-item-chat-yest-1")?
+    tap(mut s, "chat-rename-btn-chat-yest-1")?
+    assert s.app.panels.chat.naming is .Some(n) && n.in_list && n.thread_id == "chat-yest-1"
+
+    s.app.on(zonda_ui.Msg.Tab(.Inspector), mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+    assert s.app.panels.chat.naming is .Some(n) && n.in_list && n.thread_id == "chat-yest-1"
+
+    s.app.on(zonda_ui.Msg.RightPane { open: false, window_w: 1280.0 }, mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+    assert s.app.panels.chat.naming is .Some(n) && n.in_list && n.thread_id == "chat-yest-1"
+    s.app.on(zonda_ui.from_chat(.CancelRename), mut ui.Cmds.new<zonda_ui.Msg>())
+    s.app.on(zonda_ui.Msg.RightPane { open: true, window_w: 1280.0 }, mut ui.Cmds.new<zonda_ui.Msg>())
+    s.app.on(zonda_ui.Msg.Tab(.Chat), mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+
+    // 3. Collapse left pane, open fallback list in right pane, then reopen left pane via show_section (Shell.show_left):
+    // list_open MUST close so zero duplicate widget keys exist.
+    s.app.on(zonda_ui.Msg.LeftPane { open: false, window_w: 1280.0 }, mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+    assert !s.app.desk.layout.is_left_open()
+    tap(mut s, "chat-name-btn")?
+    assert s.app.panels.chat.shows_list()
+
+    s.app.show_section(.Media)
+    redrawn(mut s)
+    assert s.app.desk.layout.is_left_open()
+    assert !s.app.panels.chat.shows_list()
+    assert s.tree().warnings == []
+}
+
+test "PermissionClosed only transitions NeedsApproval threads back to Working, never idle or failed threads" {
+    let s = sidebar_stage("en")?
+
+    // Idle thread (`chat-yest-1`) receives a stale PermissionClosed -> MUST remain Idle (not Working).
+    let _ = told(mut s, .Live { event: .PermissionClosed {
+        project_dir: TEST_PROJECT_DIR,
+        thread_id: "chat-yest-1",
+        request_id: "stale-req-1",
+    } })
+    assert s.app.panels.chat.pane.thread_status("chat-yest-1") == .Idle
+
+    // Failed thread (`chat-old-1`) receives a stale PermissionClosed -> MUST remain Failed.
+    let _ = told(mut s, .Live { event: .PermissionClosed {
+        project_dir: TEST_PROJECT_DIR,
+        thread_id: "chat-old-1",
+        request_id: "stale-req-2",
+    } })
+    assert s.app.panels.chat.pane.thread_status("chat-old-1") == .Failed
+
+    // NeedsApproval thread (`chat-today-3`) receives PermissionClosed -> transitions cleanly to Working.
+    let _ = told(mut s, .Live { event: .PermissionClosed {
+        project_dir: TEST_PROJECT_DIR,
+        thread_id: "chat-today-3",
+        request_id: "active-req-3",
+    } })
+    assert s.app.panels.chat.pane.thread_status("chat-today-3") == .Working
+}
+
+test "keyboard Tab focus onto sidebar rows reveals Rename, Archive, and Restore and activates them via keyboard" {
+    let s = sidebar_stage("en")?
+
+    // Focus the search field, then Tab down to `chat-thread-item-chat-today-2` via keyboard only (no pointer move).
+    tap(mut s, "chat-list-search")?
+    // Move mouse away to top-left corner so hover cannot trigger row actions.
+    s.play("[{\"type\": \"move\", \"x\": 2, \"y\": 2}]")?
+    look(mut s)
+
+    let revealed = false
+    for _ in 0u64..16u64 {
+        strike(mut s, "Tab")?
+        look(mut s)
+        if s.app.panels.chat.sidebar.pointed_row == .Some("chat-today-2") {
+            revealed = true
+            break
+        }
+    }
+    assert revealed
+    assert has(mut s, "chat-rename-btn-chat-today-2")
+    assert has(mut s, "chat-archive-btn-chat-today-2")
+
+    // Tab onto the revealed Archive button and press Enter to archive via keyboard.
+    let archived_by_key = false
+    for _ in 0u64..6u64 {
+        strike(mut s, "Tab")?
+        look(mut s)
+        if s.tree().find("chat-archive-btn-chat-today-2") is .Some(el) && el.focused {
+            s.app.errands.clear()
+            strike(mut s, "Enter")?
+            look(mut s)
+            archived_by_key = body_for(s, zonda.chats.CHAT_ARCHIVE_PATH) is .Some(b) && b.contains("\"chat-today-2\"") && b.contains("\"archived\":true")
+            break
+        }
+    }
+    assert archived_by_key
+
+    // Expand Archived via click, scroll into view, and Tab onto `chat-arch-1` to confirm Restore reveals via keyboard focus.
+    s.play("[{\"type\": \"wheel\", \"key\": \"chat-sidebar-scroll\", \"dy\": -240}]")?
+    look(mut s)
+    tap(mut s, "chat-archived-toggle")?
+    s.play("[{\"type\": \"wheel\", \"key\": \"chat-sidebar-scroll\", \"dy\": -240}]")?
+    s.play("[{\"type\": \"move\", \"x\": 2, \"y\": 2}]")?
+    look(mut s)
+    let restore_revealed = false
+    for _ in 0u64..10u64 {
+        strike(mut s, "Tab")?
+        look(mut s)
+        if has(mut s, "chat-restore-btn-chat-arch-1") {
+            restore_revealed = true
+            break
+        }
+    }
+    assert restore_revealed
 }

@@ -194,6 +194,7 @@ pub enum Msg {
     CloseList
     SearchList(str)
     SidebarSearch(str)
+    FireSidebarSearch(u64)
     SidebarSearchTyping(bool)
     ToggleArchivedGroup
     ArchiveThread { thread_id: str, archived: bool }
@@ -343,7 +344,7 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
 
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let avail_w = chat_body_width(mut v, desk)
-    if s.list_open { view_list(mut v, s, desk, avail_w + 2.0 * zonda_ui.WORDS_IN); return }
+    if s.list_open && !desk.layout.is_left_open() { view_list(mut v, s, desk, avail_w + 2.0 * zonda_ui.WORDS_IN); return }
     let memo_rev = chat_body_memo_rev(s, desk, avail_w, v.height())
     v.col_rev("slot-chat-acp-body", memo_rev, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }) { mut v =>
         probe.name(mut v, "slot-chat-acp-body")
@@ -1170,7 +1171,8 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             // What is found shows from its top, however far the list was scrolled.
             s.places_left += 1
         }
-        .SidebarSearch(text) => request_sidebar_search(mut s, desk, mut out, text)
+        .SidebarSearch(text) => request_sidebar_search(mut s, desk, mut out, mut cmds, text)
+        .FireSidebarSearch(seq) => fire_sidebar_search(mut s, desk, mut out, seq)
         .SidebarSearchTyping(yes) => { s.sidebar.search_typing = yes; out.ask(.Typing(yes)) }
         .ToggleArchivedGroup => s.sidebar.archived_open = !s.sidebar.archived_open
         .ArchiveThread { thread_id, archived } => request_archive_thread(mut s, desk, mut out, thread_id, archived)
@@ -1483,7 +1485,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
                 s.comparing_turn = .None
             }
             if desk.layout.selection.active_chat_tab != .Chat {
-                s.naming = .None
+                if s.is_right_pane_naming() { s.naming = .None }
                 s.composer_ui.close_all()
             }
             apply_follow_running_chat_turn(mut s, desk)
@@ -1565,15 +1567,15 @@ priv fn handle_ws_event(
                 match ev {
                     .TurnFailed { error } => {
                         let st: zonda.chats.ChatThreadStatus = if zonda.chats.is_interrupted_error(error) || zonda.client.is_connection_trouble(error) { .Interrupted } else { .Failed }
-                        s.pane.set_thread_status(thread_id, st)
+                        s.pane.set_thread_status(thread_id, st); s.sidebar.sync_search_status(thread_id, st)
                         s.turn_ended(thread_id, turn_id, .Some(error.clone()), desk, mut out)
                     }
                     .TurnCompleted { .. } => {
-                        s.pane.set_thread_status(thread_id, .Idle)
+                        s.pane.set_thread_status(thread_id, .Idle); s.sidebar.sync_search_status(thread_id, .Idle)
                         s.turn_ended(thread_id, turn_id, .None, desk, mut out)
                     }
                     .MessageChunk { .. } | .ThoughtChunk { .. } | .ToolCall(_) | .ToolCallUpdate(_) => {
-                        if !pane_thread_has_pending_permission(s.pane, thread_id) { s.pane.set_thread_status(thread_id, .Working) }
+                        if !pane_thread_has_pending_permission(s.pane, thread_id) { s.pane.set_thread_status(thread_id, .Working); s.sidebar.sync_search_status(thread_id, .Working) }
                     }
                     _ => {}
                 }
@@ -1587,13 +1589,15 @@ priv fn handle_ws_event(
             let parsed = try decode_permission_request(request_json)
             if parsed is .Ok(req) {
                 let _ = s.pane.push_permission_request(thread_id, turn_id, req)
-                s.pane.set_thread_status(thread_id, .NeedsApproval)
+                s.pane.set_thread_status(thread_id, .NeedsApproval); s.sidebar.sync_search_status(thread_id, .NeedsApproval)
             }
         }
         .PermissionClosed { project_dir, thread_id, request_id } => {
             if desk.is_open(project_dir) {
                 let _ = s.pane.take_permission(thread_id, request_id)
-                if !pane_thread_has_pending_permission(s.pane, thread_id) { s.pane.set_thread_status(thread_id, .Working) }
+                if !pane_thread_has_pending_permission(s.pane, thread_id) && s.pane.thread_status(thread_id) == .NeedsApproval {
+                    s.pane.set_thread_status(thread_id, .Working); s.sidebar.sync_search_status(thread_id, .Working)
+                }
             }
         }
         .ChatSessionConfigUpdated {
@@ -1630,7 +1634,10 @@ priv fn handle_ws_event(
             }
         }
         .ChatTitleUpdated { project_dir, thread_id, title, title_source } => {
-            if desk.is_open(project_dir) { s.pane.set_title(thread_id, title, title_source_of(title_source)) }
+            if desk.is_open(project_dir) {
+                let src = title_source_of(title_source)
+                s.pane.set_title(thread_id, title, src); s.sidebar.sync_search_title(thread_id, title, src)
+            }
         }
         .ChatThreadUpdated { project_dir, thread_json } => {
             if !desk.is_open(project_dir) { return }
@@ -1659,7 +1666,9 @@ priv fn handle_answer(
         match result {
             .Ok(body) => {
                 let decoded = try std.json.decode<zonda.chats.ChatRenameResponse>(body)
-                if decoded is .Ok(resp) && desk.is_open(resp.project_dir) { s.pane.set_title(resp.thread.id, resp.thread.title, resp.thread.title_source) }
+                if decoded is .Ok(resp) && desk.is_open(resp.project_dir) {
+                    s.pane.set_title(resp.thread.id, resp.thread.title, resp.thread.title_source); s.sidebar.sync_search_title(resp.thread.id, resp.thread.title, resp.thread.title_source)
+                }
             }
             .Err(reason) => {
                 s.pane.set_chat_error(.Some(desk.say_about("chat-rename-failed", "reason", reason)))

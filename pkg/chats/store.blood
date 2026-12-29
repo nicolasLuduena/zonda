@@ -274,8 +274,9 @@ pub fn ChatStore.thread_path(s: ChatStore, thread_id: str) -> str needs { std.sy
 }
 
 /// Atomically persists `thread` to `<project>/.zonda/chats/<thread.id>.json`, validating the
-/// thread ID, schema version, turn count, byte limit, and canonical symlink boundaries.
-pub fn ChatStore.save_thread(s: ChatStore, thread: ChatThread) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+/// thread ID, schema version, turn count, byte limit, and canonical symlink boundaries, without
+/// touching `.index.json` (used when callers serialize index updates with scrubbed summaries).
+pub fn ChatStore.save_thread_file(s: ChatStore, thread: ChatThread) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
     let _ = validate_thread_id(thread.id)?
     if thread.schema_version != CHAT_SCHEMA_VERSION {
         fail zonda.acp.AcpError.UnsupportedSchemaVersion {
@@ -317,6 +318,12 @@ pub fn ChatStore.save_thread(s: ChatStore, thread: ChatThread) -> str needs { st
     try { std.sys.Fs.write_durable(target, bytes, std.os.SyncMode.Stable)? } catch {
         e => fail io_error_from(target, e),
     }
+    target
+}
+
+/// Atomically persists `thread` to `<project>/.zonda/chats/<thread.id>.json` and updates `.index.json`.
+pub fn ChatStore.save_thread(s: ChatStore, thread: ChatThread) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let target = s.save_thread_file(thread)?
     s.update_index_for(thread, thread.summary())
     target
 }
@@ -445,19 +452,25 @@ pub fn ChatStore.scan_threads_with(s: ChatStore, entry_of: |ChatThread| -> ChatT
     scan
 }
 
-/// Deletes a persisted chat thread file inside `.zonda/chats/`. Returns `true` if removed,
-/// `false` if not found.
-pub fn ChatStore.delete_thread(s: ChatStore, thread_id: str) -> bool needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+/// Deletes a persisted chat thread file inside `.zonda/chats/` without modifying `.index.json`.
+pub fn ChatStore.delete_thread_file(s: ChatStore, thread_id: str) -> bool needs { std.sys.Fs } fails { zonda.acp.AcpError } {
     let _ = validate_thread_id(thread_id)?
     let path: str = s.thread_path(thread_id)?
     try {
         std.sys.Fs.remove(path)?
-        s.remove_from_index(thread_id)
         true
     } catch {
         std.sys.IoError { kind, .. } if kind is .NotFound => false,
         e => fail io_error_from(path, e),
     }
+}
+
+/// Deletes a persisted chat thread file inside `.zonda/chats/`. Returns `true` if removed,
+/// `false` if not found.
+pub fn ChatStore.delete_thread(s: ChatStore, thread_id: str) -> bool needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let removed = s.delete_thread_file(thread_id)?
+    if removed { s.remove_from_index(thread_id) }
+    removed
 }
 
 priv fn ensure_child_dir_within_root(root_canonical: str, child_name: str) -> str needs { std.sys.Fs } fails { zonda.acp.AcpError } {

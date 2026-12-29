@@ -10,20 +10,29 @@ fn scrub_cached_summary(summary: zonda.chats.ChatThreadSummary, secrets: Vec<str
     out
 }
 
+/// Maximum full chat body files parsed during a single `/v1/chats/search` request.
+const MAX_SEARCH_BODY_READS: u64 = 128
+
+/// Maximum total chat body bytes read during a single `/v1/chats/search` request (16 MiB).
+const MAX_SEARCH_BODY_BYTES: u64 = 16 * 1024 * 1024
+
 /// Live in-memory and on-disk running flags used to resolve a chat summary's effective status.
 @derive(Copy)
 struct LiveStatusFlags {
     has_live_turn: bool = false,
     has_pending_approval: bool = false,
     has_disk_running: bool = false,
+    has_unsaved_failure: bool = false,
 }
 
-/// Applies live in-memory room state (`NeedsApproval` > `Working` > persisted/interrupted) to `entry`.
+/// Applies live in-memory room state (`NeedsApproval` > `Working` > `Failed` unsaved > persisted/interrupted) to `entry`.
 fn apply_live_status_to(mut entry: zonda.chats.ChatThreadSummary, flags: LiveStatusFlags) {
     if flags.has_pending_approval {
         entry.status = .Some(.NeedsApproval)
     } else if flags.has_live_turn {
         entry.status = .Some(.Working)
+    } else if flags.has_unsaved_failure {
+        entry.status = .Some(.Failed)
     } else if flags.has_disk_running || entry.status == .Some(.Working) {
         entry.status = .Some(.Interrupted)
     }
@@ -39,11 +48,12 @@ fn ChatDesk.show_live_summary(d: ChatDesk, key: RoomKey) needs { std.sys.Fs } {
     let loaded = try { zonda.chats.ChatStore.new(key.project)?.load_thread(key.thread)? }
     let .Ok(chat) = loaded else { return }
     let entry = clean_entry(chat, d.secrets())
-    let (has_live, has_approval) = d.chats.with { mut c => c.thread_live_state(key.project, key.thread) }
+    let (has_live, has_approval, has_unsaved) = d.chats.with { mut c => c.thread_live_state(key.project, key.thread) }
     apply_live_status_to(mut entry, LiveStatusFlags {
         has_live_turn: has_live,
         has_pending_approval: has_approval,
         has_disk_running: chat.has_running_turn(),
+        has_unsaved_failure: has_unsaved,
     })
     d.show_thread_updated(key.project, entry)
 }
@@ -70,22 +80,23 @@ fn ChatDesk.set_archived(d: ChatDesk, project: str, thread: str, archived: bool)
     let saved = store.load_thread(thread)?
     let clean = d.clean_chat(project, saved)
     clean.archived = archived
-    if clean != saved { let _ = store.save_thread(clean)? }
+    if clean != saved { let _ = d.save_chat_indexed(store, project, clean)? }
     let entry = clean_entry(clean, d.secrets())
-    let (has_live, has_approval) = d.chats.with { mut c => c.thread_live_state(project, thread) }
+    let (has_live, has_approval, has_unsaved) = d.chats.with { mut c => c.thread_live_state(project, thread) }
     apply_live_status_to(mut entry, LiveStatusFlags {
         has_live_turn: has_live,
         has_pending_approval: has_approval,
         has_disk_running: clean.has_running_turn(),
+        has_unsaved_failure: has_unsaved,
     })
     d.show_thread_updated(project, entry)
     entry
 }
 
-/// Searches chats in `project_dir` off the UI thread with bounded results.
+/// Searches chats in `project_dir` off the UI thread with bounded results and bounded file scans.
 /// Matches titles, prompts, replies, and agent names across both active and archived chats,
 /// scrubbing secrets before matching so secrets can never be probed via search.
-fn ChatDesk.search_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } fails { EditError } {
+fn ChatDesk.search_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let asked = read_chat_body(body, ["project_dir", "query"], ["limit"])?
     let query = text_of(asked, "query")?
     if query.len() > zonda.chats.MAX_CHAT_SEARCH_QUERY_BYTES {
@@ -102,14 +113,9 @@ fn ChatDesk.search_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } 
     let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
     let secrets = d.secrets()
     let store = try { zonda.chats.ChatStore.new(project)? } catch { e => fail EditError.Chat(e) }
-    let indexed = try {
-        store.scan_threads_indexed_with(
-            |chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary { clean_entry(chat, secrets) },
-            |sum: zonda.chats.ChatThreadSummary| -> zonda.chats.ChatThreadSummary { scrub_cached_summary(sum, secrets) },
-        )?
-    } catch { e => fail EditError.Chat(e) }
+    let indexed = try { d.scan_project_indexed(store, project, secrets)? } catch { e => fail EditError.Chat(e) }
 
-    let (working_ids, approval_ids) = d.chats.with { mut c => c.live_thread_states(project) }
+    let (working_ids, approval_ids, unsaved_ids) = d.chats.with { mut c => c.live_thread_states(project) }
     let disk_running: Set<str> = Set.new()
     for id in indexed.disk_running { let _ = disk_running.insert(id.clone()) }
 
@@ -117,19 +123,40 @@ fn ChatDesk.search_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } 
     let matched: Vec<zonda.chats.ChatThreadSummary> = []
     let total_matches: u64 = 0
     let truncated = false
+    let body_reads: u64 = 0
+    let body_bytes: u64 = 0
 
     for raw_entry in indexed.scan.threads {
+        if needle.is_empty() && matched.len() >= limit {
+            total_matches = indexed.scan.threads.len()
+            truncated = true
+            break
+        }
         let entry = raw_entry.clone()
         apply_live_status_to(mut entry, LiveStatusFlags {
             has_live_turn: working_ids.contains(entry.id),
             has_pending_approval: approval_ids.contains(entry.id),
             has_disk_running: disk_running.contains(entry.id),
+            has_unsaved_failure: unsaved_ids.contains(entry.id),
         })
         let is_match = if needle.is_empty() {
             true
         } else if summary_matches_needle(entry, needle) {
             true
         } else {
+            let file_size = match (try store.thread_path(entry.id)) {
+                .Ok(path) => match (try std.sys.Fs.stat(path)) {
+                    .Ok(st) => st.len,
+                    .Err(_) => 0u64,
+                },
+                .Err(_) => 0u64,
+            }
+            if body_reads >= MAX_SEARCH_BODY_READS || body_bytes + file_size > MAX_SEARCH_BODY_BYTES {
+                truncated = true
+                break
+            }
+            body_reads += 1
+            body_bytes += file_size
             thread_body_matches_needle(d, store, project, entry.id, needle)
         }
         if !is_match { continue }
@@ -138,6 +165,7 @@ fn ChatDesk.search_chats(d: ChatDesk, body: [u8]) -> Reply needs { std.sys.Fs } 
             matched.push(move entry)
         } else {
             truncated = true
+            break
         }
     }
 

@@ -146,3 +146,105 @@ test "persisted_status and is_interrupted_turn distinguish idle, working, interr
     assert completed.persisted_status() == .Idle
     assert completed.summary().status is .None
 }
+
+test "unindexed corrupt chat file does not rewrite .index.json on repeated scans" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats-nothrash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = make_project(dir.path(), "nothrash")?
+        let store = ChatStore.new(project)?
+
+        let good = ChatThread.new("chat-good-1", project, .ClaudeCode, .Some("Good"), "2026-12-16T10:00:00Z")?
+        let _ = store.save_thread(good)?
+        write_bytes(chat_file(store, "chat-bad-1"), "{not valid json")?
+
+        // Initial scan builds `.index.json` with the valid chat and reports the corrupt file.
+        let first = store.scan_threads_indexed()?
+        assert first.scan.threads.len() == 1u64
+        assert first.scan.unreadable.len() == 1u64
+        let st_before = std.sys.Fs.stat(store.index_path())?
+
+        // Second scan must NOT rewrite `.index.json` just because the corrupt file is still unreadable.
+        let second = store.scan_threads_indexed()?
+        assert second.scan.threads.len() == 1u64
+        assert second.scan.unreadable.len() == 1u64
+        assert second.stats.cache_hits == 1u64
+        let st_after = std.sys.Fs.stat(store.index_path())?
+        assert st_after.inode == st_before.inode
+        assert st_after.modified.ns == st_before.modified.ns
+    }
+}
+
+test "escaping and dangling .index.json symlinks are rejected and never written through" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats-idx-sym")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = make_project(dir.path(), "sym-proj")?
+        let store = ChatStore.new(project)?
+
+        let t = ChatThread.new("chat-sym-1", project, .ClaudeCode, .Some("Safe"), "2026-12-16T10:00:00Z")?
+        let _ = store.save_thread(t)?
+
+        // Case 1: Escaping symlink pointing to an existing file outside the project root.
+        let outside = std.path.join(dir.path(), "outside-target.json")
+        let sentinel = "DO-NOT-OVERWRITE"
+        write_bytes(outside, sentinel)?
+        if std.sys.Fs.exists(store.index_path())? { std.sys.Fs.remove(store.index_path())? }
+        let sym_ok = match (try std.sys.Fs.symlink(outside, store.index_path())) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if sym_ok {
+            let scanned = store.scan_threads_indexed()?
+            assert scanned.scan.threads.len() == 1u64
+            assert scanned.stats.parsed_files == 1u64
+            // Outside target file must remain completely untouched.
+            assert std.sys.Fs.read_text(outside)? == sentinel
+            let _ = std.sys.Fs.remove(store.index_path())?
+        }
+
+        // Case 2: Dangling symlink pointing to a non-existent file outside the project root.
+        let dangling_target = std.path.join(dir.path(), "dangling-outside.json")
+        let dangle_ok = match (try std.sys.Fs.symlink(dangling_target, store.index_path())) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if dangle_ok {
+            let scanned2 = store.scan_threads_indexed()?
+            assert scanned2.scan.threads.len() == 1u64
+            assert scanned2.stats.parsed_files == 1u64
+            // Dangling target must NOT have been created via symlink write-through.
+            assert !std.sys.Fs.exists(dangling_target)?
+        }
+    }
+}
+
+test "fingerprint_matches rejects zeroed metadata to avoid false cache hits" {
+    let summary = ChatThreadSummary {
+        id: "chat-fp",
+        profile: .ClaudeCode,
+        created_at: "2026-12-16T10:00:00Z",
+        updated_at: "2026-12-16T10:00:00Z",
+        turn_count: 0u64,
+    }
+    let zero_entry = ChatIndexEntry { summary: summary.clone(), file_len: 100u64, modified_ns: 0i64, inode: 0u64 }
+    let zero_stat = std.sys.Stat {
+        kind: .File,
+        len: 100u64,
+        mode: 0o644u16,
+        inode: 0u64,
+        modified: std.time.Timestamp { ns: 0i64 },
+    }
+    assert !fingerprint_matches(zero_entry, zero_stat)
+
+    // Windows-style inode == 0 with real mtime and size matches cleanly.
+    let win_entry = ChatIndexEntry { summary, file_len: 256u64, modified_ns: 1_765_000_000_000_000_000i64, inode: 0u64 }
+    let win_stat = std.sys.Stat {
+        kind: .File,
+        len: 256u64,
+        mode: 0o644u16,
+        inode: 0u64,
+        modified: std.time.Timestamp { ns: 1_765_000_000_000_000_000i64 },
+    }
+    assert fingerprint_matches(win_entry, win_stat)
+}

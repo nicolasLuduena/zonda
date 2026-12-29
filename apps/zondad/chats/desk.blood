@@ -72,6 +72,65 @@ fn ChatDesk.let_go(d: ChatDesk, project: str, thread: str) {
 
 fn file_name(project: str, thread: str) -> str { "${project}\u{0000}${thread}" }
 
+/// Serializes reads and writes of `<project>/.zonda/chats/.index.json` across concurrent threads.
+/// Always acquire after [[ChatDesk.hold_file]] when holding both.
+fn ChatDesk.hold_index(d: ChatDesk, project: str) needs { std.sys.Clock } {
+    d.hold_file(project, zonda.chats.CHAT_INDEX_FILE_NAME)
+}
+
+fn ChatDesk.let_go_index(d: ChatDesk, project: str) {
+    d.let_go(project, zonda.chats.CHAT_INDEX_FILE_NAME)
+}
+
+/// Scrubs `thread`, saves `<thread.id>.json`, and updates `.index.json` under [[ChatDesk.hold_index]]
+/// with a scrubbed summary so raw secrets never persist to `.index.json` and concurrent thread saves
+/// never drop each other's index entries.
+fn ChatDesk.save_chat_indexed(
+    d: ChatDesk,
+    store: zonda.chats.ChatStore,
+    project: str,
+    thread: zonda.chats.ChatThread,
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { zonda.acp.AcpError } {
+    let clean = d.clean_chat(project, thread)
+    let target = store.save_thread_file(clean)?
+    let summary = clean_entry(clean, d.secrets())
+    d.hold_index(project)
+    defer { d.let_go_index(project) }
+    store.update_index_for(clean, summary)
+    target
+}
+
+/// Deletes `<thread_id>.json` and removes its entry from `.index.json` under [[ChatDesk.hold_index]].
+fn ChatDesk.delete_chat_indexed(
+    d: ChatDesk,
+    store: zonda.chats.ChatStore,
+    project: str,
+    thread_id: str,
+) -> bool needs { std.sys.Clock, std.sys.Fs } fails { zonda.acp.AcpError } {
+    let removed = store.delete_thread_file(thread_id)?
+    if removed {
+        d.hold_index(project)
+        defer { d.let_go_index(project) }
+        store.remove_from_index(thread_id)
+    }
+    removed
+}
+
+/// Scans `project`'s chats via `.index.json` under [[ChatDesk.hold_index]] with secret scrubbing.
+fn ChatDesk.scan_project_indexed(
+    d: ChatDesk,
+    store: zonda.chats.ChatStore,
+    project: str,
+    secrets: Vec<str>,
+) -> zonda.chats.IndexedChatScan needs { std.sys.Clock, std.sys.Fs } fails { zonda.acp.AcpError } {
+    d.hold_index(project)
+    defer { d.let_go_index(project) }
+    store.scan_threads_indexed_with(
+        |chat: zonda.chats.ChatThread| -> zonda.chats.ChatThreadSummary { clean_entry(chat, secrets) },
+        |sum: zonda.chats.ChatThreadSummary| -> zonda.chats.ChatThreadSummary { scrub_cached_summary(sum, secrets) },
+    )?
+}
+
 /// Lets the next request into the room, and answers the client that still waits with `error`.
 fn ChatDesk.leave(d: ChatDesk, id: u64) -> u64 { d.chats.with { mut c => c.leave(id) } }
 
@@ -88,18 +147,18 @@ fn ChatDesk.read_chat(d: ChatDesk, project: str, thread: str) -> (zonda.chats.Ch
 
 /// [[ChatDesk.read_chat]] for someone who holds the file. The file and the live turn may be older
 /// than a secret, so both are cleaned here with those known now.
-fn ChatDesk.read_held_chat(d: ChatDesk, store: zonda.chats.ChatStore, project: str, thread: str) -> (zonda.chats.ChatThread, Option<u64>) needs { std.sys.Fs, std.sys.Stdio } fails { zonda.acp.AcpError } {
+fn ChatDesk.read_held_chat(d: ChatDesk, store: zonda.chats.ChatStore, project: str, thread: str) -> (zonda.chats.ChatThread, Option<u64>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { zonda.acp.AcpError } {
     let chat = store.load_thread(thread)?
     let (unsaved, live) = d.chats.with { mut c => c.in_memory(project, thread) }
     if unsaved is .Some(turn) {
-        let still = turn.save_into(store, mut chat)
+        let still = turn.save_into(d, store, project, mut chat)
         d.chats.with { mut c => c.keep_unsaved(project, thread, still.clone()) }
     }
     let running: Option<str> = .None
     if live is .Some((turn, _)) { running = .Some(turn.turn_id.clone()) }
     let ended = end_abandoned_turns(mut chat, running)
     let clean = d.clean_chat(project, chat)
-    if !ended.is_empty() { save_reconciled(store, clean, ended) }
+    if !ended.is_empty() { save_reconciled(d, store, project, clean, ended) }
     if live is .Some((turn, sequence)) {
         upsert_turn(mut clean, clean_turn(turn, d.hidden_in(project, thread), true))
         return (clean, .Some(sequence))

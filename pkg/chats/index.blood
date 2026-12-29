@@ -60,9 +60,30 @@ pub fn ChatStore.index_path(s: ChatStore) -> str {
     join_host_path(s.chats_dir(), CHAT_INDEX_FILE_NAME)
 }
 
+/// Rejects any symlink (including dangling symlinks) or non-regular file at `.index.json`.
+priv fn index_lstat_safe(chats_dir: str) -> bool needs { std.sys.Fs } {
+    let raw = join_host_path(chats_dir, CHAT_INDEX_FILE_NAME)
+    match (try std.sys.Fs.lstat(raw)) {
+        .Ok(st) => st.kind is std.sys.FileKind.File,
+        .Err(std.sys.IoError { kind, .. }) if kind is .NotFound => true,
+        .Err(_) => false,
+    }
+}
+
+/// Returns whether a cached index fingerprint matches `st` without relying on unavailable metadata.
+priv fn fingerprint_matches(hit: ChatIndexEntry, st: std.sys.Stat) -> bool {
+    if st.modified.ns == 0i64 || hit.modified_ns == 0i64 { return false }
+    if st.inode == 0u64 && st.modified.ns == 0i64 { return false }
+    if st.inode == 0u64 && hit.inode == 0u64 {
+        return st.len > 0u64 && hit.file_len == st.len && hit.modified_ns == st.modified.ns
+    }
+    hit.file_len == st.len && hit.modified_ns == st.modified.ns && hit.inode == st.inode
+}
+
 /// Loads `.zonda/chats/.index.json` safely, returning `.None` if missing, symlink-escaping,
-/// oversized, corrupt, or carrying an unknown schema version.
+/// dangling symlink, oversized, corrupt, or carrying an unknown schema version.
 priv fn load_index_map(chats_dir: str) -> Option<Map<str, ChatIndexEntry>> needs { std.sys.Fs } {
+    if !index_lstat_safe(chats_dir) { return .None }
     let checked = try verify_existing_child_within_root(chats_dir, CHAT_INDEX_FILE_NAME)
     let .Ok(.Some(path)) = checked else { return .None }
     if !is_file(path) { return .None }
@@ -85,6 +106,7 @@ priv fn load_index_map(chats_dir: str) -> Option<Map<str, ChatIndexEntry>> needs
 /// Atomically writes `.zonda/chats/.index.json`. Errors are ignored because chat files remain
 /// the authoritative source of truth and a read-only directory must still list cleanly.
 priv fn persist_index_entries(chats_dir: str, entries: Vec<ChatIndexEntry>) needs { std.sys.Fs } {
+    if !index_lstat_safe(chats_dir) { return }
     let checked = try verify_existing_child_within_root(chats_dir, CHAT_INDEX_FILE_NAME)
     match checked {
         .Ok(.Some(existing)) => if !is_file(existing) { return }
@@ -217,17 +239,13 @@ pub fn ChatStore.scan_threads_indexed_with(
             e => {
                 let reason = truncate_chars(e.message(), MAX_UNREADABLE_REASON_CHARS)
                 scan.unreadable.push(UnreadableChat { id: stem.clone(), reason })
-                dirty = true
+                if cached.lookup(stem) is .Some(_) { dirty = true }
                 .None
             }
         }
         let .Some(st) = stat_res else { continue }
 
-        if cached.lookup(stem) is .Some(hit)
-            && hit.file_len == st.len
-            && hit.modified_ns == st.modified.ns
-            && hit.inode == st.inode
-        {
+        if cached.lookup(stem) is .Some(hit) && fingerprint_matches(hit, st) {
             stats.cache_hits += 1
             let cleaned_sum = clean_cached(hit.summary.clone())
             if cleaned_sum != hit.summary { dirty = true }
@@ -243,7 +261,6 @@ pub fn ChatStore.scan_threads_indexed_with(
             continue
         }
 
-        dirty = true
         stats.parsed_files += 1
         let loaded: Option<ChatThread> = try { Option<ChatThread>.Some(s.load_thread(stem)?) } catch {
             zonda.acp.AcpError.ThreadNotFound { .. } => .None,
@@ -254,6 +271,7 @@ pub fn ChatStore.scan_threads_indexed_with(
             },
         }
         if loaded is .Some(thread) {
+            dirty = true
             let running = thread.has_running_turn()
             if running { disk_running.push(stem.clone()) }
             let summary = entry_of(thread)
@@ -265,6 +283,8 @@ pub fn ChatStore.scan_threads_indexed_with(
                 inode: st.inode,
                 has_running_turn: running,
             })
+        } else if cached.lookup(stem) is .Some(_) {
+            dirty = true
         }
     }
 
