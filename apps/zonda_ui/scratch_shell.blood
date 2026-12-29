@@ -1,0 +1,482 @@
+/// Shell state, leave-interception, and "Keep this project?" modal dialog for temporary scratch
+/// projects (#190). Lives in its own file so `shell.blood` and `frame.blood` stay within ratchets.
+namespace zonda_ui
+
+const TAG_SCRATCH_LEAVE_STATUS: str = "scratch-leave-status"
+const TAG_SCRATCH_KEEP_STATUS: str = "scratch-keep-status"
+const TAG_SCRATCH_SILENT_DISCARD: str = "scratch-silent-discard"
+const TAG_SCRATCH_KEEP: str = "scratch-keep"
+const TAG_SCRATCH_DISCARD: str = "scratch-discard"
+
+/// What UI action triggered leaving the active temporary scratch project.
+@derive(Eq, Show)
+pub enum ScratchLeaveTarget {
+    /// Opened directly from the top-bar `Keep project…` button (stay in this project).
+    Stay
+    OpenProject { path: str }
+    NewProject { name: str, untitled: str }
+    NewScratchProject { title: str }
+}
+
+/// Interactive state of the "Keep this project?" / "Keep project" modal dialog.
+@derive(Eq, Show)
+pub struct ScratchModalState {
+    pub project_dir: str = ""
+    pub name_input: str = ""
+    pub target: ScratchLeaveTarget = .Stay
+    pub deliverable_count: u64 = 0
+    pub chat_count: u64 = 0
+    pub media_count: u64 = 0
+    pub copy_doc_count: u64 = 0
+    pub agent_working: bool = false
+    pub busy: bool = false
+    pub error: Option<str> = .None
+}
+
+/// Pending scratch project leave/keep/discard flow owned by `Shell`.
+pub struct ScratchFlowState {
+    pub checking: Option<(str, ScratchLeaveTarget)> = .None
+    pub silent_discarding: Option<ScratchLeaveTarget> = .None
+    pub modal: Option<ScratchModalState> = .None
+    /// Ensures the Chat pane opens ready for an empty chat when a new scratch project finishes opening.
+    pub open_chat_after_new_scratch: bool = false
+}
+
+/// User actions inside the "Keep this project?" modal dialog.
+@derive(Eq, Show)
+pub enum ScratchMsg {
+    NameChanged(str)
+    Typing(bool)
+    ConfirmKeep
+    ConfirmDiscard
+    DecideLater
+    Cancel
+    Nothing
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScratchStatusWire {
+    project_dir: str
+    title: str
+    temporary: bool = false
+    auto_named: bool = false
+    is_untouched: bool = false
+    agent_working: bool = false
+    deliverable_count: u64 = 0
+    chat_count: u64 = 0
+    media_count: u64 = 0
+    copy_doc_count: u64 = 0
+}
+
+/// Focus target of the project name input inside the "Keep this project?" dialog.
+pub fn scratch_keep_input_id() -> ui.Id {
+    ui.key("window")
+        .child("scratch-keep-dialog-overlay")
+        .child("center")
+        .child("middle")
+        .child("panel")
+        .child("scratch-keep-name-box")
+        .child("scratch-keep-name-input")
+}
+
+/// Formats the localized "what it holds" summary sentence (e.g. "This temporary project has 1 deliverable and 2 chats.").
+pub fn format_scratch_holds(
+    desk: Desk,
+    deliverables: u64,
+    chats: u64,
+    media: u64,
+    copy_docs: u64,
+) -> str {
+    let parts: Vec<str> = []
+    if deliverables > 0u64 {
+        let a = zonda.i18n.Args.new()
+        a.number("count", deliverables.cast_signed())
+        parts.push(desk.say_with("scratch-holds-deliverables", a))
+    }
+    if chats > 0u64 {
+        let a = zonda.i18n.Args.new()
+        a.number("count", chats.cast_signed())
+        parts.push(desk.say_with("scratch-holds-chats", a))
+    }
+    if media > 0u64 {
+        let a = zonda.i18n.Args.new()
+        a.number("count", media.cast_signed())
+        parts.push(desk.say_with("scratch-holds-media", a))
+    }
+    if copy_docs > 0u64 {
+        let a = zonda.i18n.Args.new()
+        a.number("count", copy_docs.cast_signed())
+        parts.push(desk.say_with("scratch-holds-copy-docs", a))
+    }
+    let items_text = if parts.is_empty() {
+        desk.say("scratch-holds-other-edits")
+    } else if parts.len() == 1u64 {
+        parts[0].clone()
+    } else if parts.len() == 2u64 {
+        let a = zonda.i18n.Args.new()
+        a.text("a", parts[0])
+        a.text("b", parts[1])
+        desk.say_with("scratch-list-two", a)
+    } else {
+        let acc = parts[0].clone()
+        for i in 1u64..(parts.len() - 1u64) {
+            let a = zonda.i18n.Args.new()
+            a.text("a", acc)
+            a.text("b", parts[i])
+            acc = desk.say_with("scratch-list-pair", a)
+        }
+        let last = zonda.i18n.Args.new()
+        last.text("a", acc)
+        last.text("b", parts[parts.len() - 1u64])
+        desk.say_with("scratch-list-two", last)
+    }
+    desk.say_about("scratch-holds-summary", "items", items_text)
+}
+
+/// Intercepts UI-initiated leave actions (OpenProject, NewProject, NewScratchProject) while a
+/// temporary scratch project is active so untouched ones are silently removed and used ones ask
+/// "Keep this project?". Returns `true` if intercepted.
+fn Shell.maybe_intercept_scratch_leave(mut s: Shell, ask: Ask) -> bool {
+    if !s.desk.is_active_project_temporary() || !s.desk.is_connected() { return false }
+    let .Some(cur_dir) = s.desk.project_dir() else { return false }
+    let target: ScratchLeaveTarget = match ask {
+        .OpenProject { path } => {
+            if path == cur_dir { return false }
+            .OpenProject { path: path.clone() }
+        }
+        .NewProject { name, untitled } => .NewProject { name: name.clone(), untitled: untitled.clone() }
+        .NewScratchProject { title } => .NewScratchProject { title: title.clone() }
+        _ => return false
+    }
+    s.finish_writing()
+    for (whose, one) in move s.out.take() { s.do_ask(whose, move one) }
+    s.scratch.checking = .Some((cur_dir.clone(), target))
+    let body = scratch_status_body(cur_dir, s.desk.config_dir)
+    s.push_errand(.Projects, .Call {
+        tag: TAG_SCRATCH_LEAVE_STATUS
+        route: "/v1/projects/scratch/status"
+        body: .Some(body)
+        project_dir: .Some(cur_dir)
+        edits: false
+    })
+    true
+}
+
+priv fn scratch_status_body(project_dir: str, config_dir: Option<str>) -> str {
+    if config_dir is .Some(cfg) && cfg != "" {
+        "{\"project_dir\":${json_text(project_dir)},\"config_dir\":${json_text(cfg)}}"
+    } else {
+        "{\"project_dir\":${json_text(project_dir)}}"
+    }
+}
+
+/// Opens the "Keep project" dialog directly from the top-bar `Keep project…` button.
+fn Shell.open_keep_scratch_dialog(mut s: Shell) {
+    let .Some(m) = s.desk.mirror else { return }
+    if !s.desk.is_active_project_temporary() { return }
+    let dir = m.project_dir.clone()
+    let chat_count: u64 = 0u64
+    for t in zonda_ui.panels.chat.pane_threads(s.panels.chat.pane) {
+        if t.turn_count > 0u64 { chat_count += 1u64 }
+    }
+    s.scratch.modal = .Some(ScratchModalState {
+        project_dir: dir.clone()
+        name_input: m.project.title.clone()
+        target: .Stay
+        deliverable_count: m.project.deliverables.len()
+        chat_count
+        media_count: m.project.media.len()
+        copy_doc_count: m.copy_docs.len()
+        agent_working: s.desk.ai_works
+    })
+    s.show(.ScratchKeep)
+    if s.desk.is_connected() {
+        let body = scratch_status_body(dir, s.desk.config_dir)
+        s.push_errand(.Projects, .Call {
+            tag: TAG_SCRATCH_KEEP_STATUS
+            route: "/v1/projects/scratch/status"
+            body: .Some(body)
+            project_dir: .Some(dir)
+            edits: false
+        })
+    }
+}
+
+/// Dispatches the deferred leave target bypassing scratch interception.
+priv fn Shell.execute_scratch_leave_target(mut s: Shell, target: ScratchLeaveTarget) {
+    match target {
+        .Stay => ()
+        .OpenProject { path } => s.push_errand(.Projects, .OpenProject { path: path.clone() })
+        .NewProject { name, untitled } => {
+            s.push_errand(.Projects, .NewProject { name: name.clone(), untitled: untitled.clone() })
+        }
+        .NewScratchProject { title } => {
+            s.scratch.open_chat_after_new_scratch = true
+            s.push_errand(.Projects, .NewScratchProject { title: title.clone() })
+        }
+    }
+}
+
+/// Resets any pending scratch leave/keep state (e.g. on disconnect or project switch)
+/// and closes `.ScratchKeep` cleanly if it was open.
+fn Shell.reset_scratch_flow(mut s: Shell) {
+    s.scratch = ScratchFlowState {}
+    if s.desk.overlay == .Some(.ScratchKeep) {
+        s.desk.typing = false
+        s.set_overlay(.None)
+    }
+}
+
+/// Runs when a different project finishes opening: clears stale scratch flow state and opens
+/// the Chat tab when this project was created via "Start without a project".
+fn Shell.on_scratch_project_opened(mut s: Shell, has_project: bool) {
+    let open_chat = std.mem.replace(mut s.scratch.open_chat_after_new_scratch, false)
+    s.reset_scratch_flow()
+    if open_chat && has_project { s.choose_tab(.Chat) }
+}
+
+/// Handles messages from the "Keep this project?" modal dialog.
+fn Shell.on_scratch_msg(mut s: Shell, msg: ScratchMsg) {
+    match msg {
+        .Nothing => ()
+        .Typing(yes) => {
+            if s.desk.overlay == .Some(.ScratchKeep) { s.desk.typing = yes }
+        }
+        .NameChanged(text) => {
+            if s.scratch.modal is .Some(m) && !m.busy {
+                let next = m.clone()
+                next.name_input = text.clone()
+                next.error = .None
+                s.scratch.modal = .Some(move next)
+            }
+        }
+        .Cancel => {
+            if s.scratch.modal is .Some(m) && m.busy { return }
+            s.desk.typing = false
+            s.scratch.modal = .None
+            s.scratch.checking = .None
+            s.set_overlay(.None)
+        }
+        .DecideLater => {
+            let .Some(m) = s.scratch.modal else { return }
+            if m.busy { return }
+            let target = m.target.clone()
+            s.desk.typing = false
+            s.scratch.modal = .None
+            s.set_overlay(.None)
+            s.execute_scratch_leave_target(target)
+        }
+        .ConfirmKeep => {
+            let .Some(m) = s.scratch.modal else { return }
+            if m.busy { return }
+            let trimmed = "${m.name_input.trim()}"
+            if trimmed.is_empty() {
+                let next = m.clone()
+                next.error = .Some(s.desk.say("scratch-err-empty-name"))
+                s.scratch.modal = .Some(move next)
+                return
+            }
+            let project_dir = m.project_dir.clone()
+            let next = m.clone()
+            next.busy = true
+            next.error = .None
+            s.desk.typing = false
+            s.scratch.modal = .Some(move next)
+            s.push_errand(.Projects, .KeepScratchProject { project_dir, name: trimmed })
+        }
+        .ConfirmDiscard => {
+            let .Some(m) = s.scratch.modal else { return }
+            if m.busy { return }
+            let project_dir = m.project_dir.clone()
+            let next = m.clone()
+            next.busy = true
+            next.error = .None
+            s.desk.typing = false
+            s.scratch.modal = .Some(move next)
+            s.push_errand(.Projects, .DiscardScratchProject { project_dir })
+        }
+    }
+}
+
+/// Bridges `Shell.done` outcomes into `handle_scratch_answer` so `shell.blood` stays concise.
+fn Shell.handle_scratch_done(mut s: Shell, tag: str, outcome: Outcome) -> bool {
+    let res: Result<str, str> = match outcome {
+        .Ok(reply) => .Ok(reply.clone())
+        .Err { reason, .. } => .Err(reason.clone())
+        .Refused { .. } => .Err("project changed")
+    }
+    s.handle_scratch_answer(tag, res)
+}
+
+/// Processes daemon answers for scratch status, silent discard, keep, and discard.
+/// Returns `true` when consumed by the scratch flow.
+fn Shell.handle_scratch_answer(mut s: Shell, tag: str, result: Result<str, str>) -> bool {
+    if tag == "new-scratch-project" {
+        if result is .Err(_) { s.scratch.open_chat_after_new_scratch = false }
+        return false
+    }
+    if tag == TAG_SCRATCH_LEAVE_STATUS {
+        let .Some((dir, target)) = std.mem.replace(mut s.scratch.checking, .None) else { return true }
+        if !s.desk.is_open(dir) { return true }
+        match result {
+            .Ok(body) => {
+                if (try std.json.decode<ScratchStatusWire>(body)) is .Ok(st) {
+                    if !st.temporary {
+                        s.execute_scratch_leave_target(target)
+                        return true
+                    }
+                    if st.is_untouched {
+                        s.scratch.silent_discarding = .Some(target)
+                        s.push_errand(.Projects, .DiscardScratchProject { project_dir: dir })
+                        return true
+                    }
+                    s.scratch.modal = .Some(ScratchModalState {
+                        project_dir: dir
+                        name_input: st.title
+                        target
+                        deliverable_count: st.deliverable_count
+                        chat_count: st.chat_count
+                        media_count: st.media_count
+                        copy_doc_count: st.copy_doc_count
+                        agent_working: st.agent_working
+                    })
+                    s.show(.ScratchKeep)
+                    return true
+                }
+            }
+            .Err(_) => ()
+        }
+        // Fallback if status call failed: ask the user rather than risking data loss.
+        let fallback_title = if s.desk.mirror is .Some(m) { m.project.title.clone() } else { s.desk.say("scratch-default-title") }
+        s.scratch.modal = .Some(ScratchModalState {
+            project_dir: dir
+            name_input: fallback_title
+            target
+            agent_working: s.desk.ai_works
+        })
+        s.show(.ScratchKeep)
+        return true
+    }
+    if tag == TAG_SCRATCH_KEEP_STATUS {
+        if result is .Ok(body) && (try std.json.decode<ScratchStatusWire>(body)) is .Ok(st) {
+            if s.scratch.modal is .Some(m) && m.project_dir == st.project_dir {
+                let next = m.clone()
+                next.deliverable_count = st.deliverable_count
+                next.chat_count = st.chat_count
+                next.media_count = st.media_count
+                next.copy_doc_count = st.copy_doc_count
+                next.agent_working = st.agent_working
+                s.scratch.modal = .Some(move next)
+            }
+        }
+        return true
+    }
+    if tag == TAG_SCRATCH_SILENT_DISCARD {
+        let .Some(target) = std.mem.replace(mut s.scratch.silent_discarding, .None) else { return true }
+        // Proceed with the user's leave target even if silent cleanup encountered an error.
+        s.execute_scratch_leave_target(target)
+        return true
+    }
+    if tag == TAG_SCRATCH_KEEP {
+        let .Some(m) = s.scratch.modal else { return true }
+        match result {
+            .Ok(_) => {
+                let target = m.target.clone()
+                s.desk.typing = false
+                s.scratch.modal = .None
+                s.set_overlay(.None)
+                s.execute_scratch_leave_target(target)
+            }
+            .Err(reason) => {
+                let next = m.clone()
+                next.busy = false
+                next.error = .Some(s.desk.say_about("scratch-keep-failed", "reason", reason))
+                s.scratch.modal = .Some(move next)
+            }
+        }
+        return true
+    }
+    if tag == TAG_SCRATCH_DISCARD {
+        let .Some(m) = s.scratch.modal else { return true }
+        match result {
+            .Ok(_) => {
+                let target = m.target.clone()
+                s.desk.typing = false
+                s.scratch.modal = .None
+                s.set_overlay(.None)
+                s.execute_scratch_leave_target(target)
+            }
+            .Err(reason) => {
+                let next = m.clone()
+                next.busy = false
+                next.error = .Some(s.desk.say_about("scratch-discard-failed", "reason", reason))
+                s.scratch.modal = .Some(move next)
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Renders the "Keep this project?" / "Keep project" modal dialog over the window.
+pub fn view_scratch_keep_dialog(mut v: ui.View<Msg>, s: Shell) {
+    let .Some(modal) = s.scratch.modal else { return }
+    let t = s.desk.theme
+    let is_leave = !(modal.target is .Stay)
+    let title = s.desk.say(if is_leave { "scratch-leave-title" } else { "scratch-keep-only-title" })
+    let summary = format_scratch_holds(s.desk, modal.deliverable_count, modal.chat_count, modal.media_count, modal.copy_doc_count)
+
+    kit.dialog(mut v, "scratch-keep-dialog", true, title, kit.DialogSpec { width: 460.0 }, t, Msg.Scratch(.Cancel)) { mut v =>
+        let body_st = v.style(ui.Style { font: kit.font_body(), color: .Some(t.text_secondary) })
+        v.text_box("scratch-keep-summary", summary, .Fill, .Hug, body_st)
+        probe.name(mut v, "scratch-keep-summary")
+
+        if modal.agent_working {
+            let warn_text = s.desk.say(if is_leave { "scratch-agent-working-note" } else { "scratch-agent-working-keep-only-note" })
+            let warn_box = v.style(ui.Style { bg: .Some(t.bg_surface_raised), radius: kit.RADIUS_CONTROL, pad: ui.Insets.all(kit.SPACE_SM) })
+            v.col("scratch-keep-agent-note", ui.Box { w: .Fill, h: .Hug, style: warn_box }) { mut v =>
+                probe.name(mut v, "scratch-keep-agent-note")
+                let warn_st = v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.status_warn) })
+                v.text_box("text", warn_text, .Fill, .Hug, warn_st)
+            }
+        }
+
+        v.col("scratch-keep-name-box", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+            let lbl_st = v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.text_secondary) })
+            v.text("label", s.desk.say("scratch-name-label"), lbl_st)
+            kit.text_field(
+                mut v,
+                "scratch-keep-name-input",
+                s.desk.say("scratch-name-placeholder"),
+                modal.name_input,
+                kit.TextFieldSpec { disabled: modal.busy },
+                t,
+            ) { move txt => Msg.Scratch(.NameChanged(move txt)) }
+            tell_typing(mut v, Msg.Scratch(.Typing(true)), Msg.Scratch(.Typing(false)))
+            v.on_key(.Enter, ui.Mods {}, Msg.Scratch(.ConfirmKeep))
+            keep_undo_keys(mut v, Msg.Scratch(.Nothing))
+        }
+
+        if modal.error is .Some(err) {
+            let err_st = v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.status_error) })
+            v.text_box("scratch-keep-error", err, .Fill, .Hug, err_st)
+            probe.name(mut v, "scratch-keep-error")
+        }
+
+        v.row("scratch-keep-actions", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM }) { mut v =>
+            probe.name(mut v, "scratch-keep-actions")
+            if is_leave {
+                kit.button(mut v, "btn-scratch-discard", s.desk.say("scratch-action-discard"), kit.ButtonSpec { kind: .Danger, size: .Lg, disabled: modal.busy }, t, Msg.Scratch(.ConfirmDiscard))
+                v.row("right-actions", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+                    kit.button(mut v, "btn-scratch-decide-later", s.desk.say("scratch-action-decide-later"), kit.ButtonSpec { kind: .Secondary, size: .Lg, disabled: modal.busy }, t, Msg.Scratch(.DecideLater))
+                    kit.button(mut v, "btn-scratch-keep", s.desk.say("scratch-action-keep"), kit.ButtonSpec { kind: .Primary, size: .Lg, disabled: modal.busy }, t, Msg.Scratch(.ConfirmKeep))
+                }
+            } else {
+                v.spacer("sp", .Fill, .Fixed { pt: 0.0 })
+                kit.button(mut v, "btn-scratch-cancel", s.desk.say("scratch-action-cancel"), kit.ButtonSpec { kind: .Secondary, size: .Lg, disabled: modal.busy }, t, Msg.Scratch(.Cancel))
+                kit.button(mut v, "btn-scratch-keep", s.desk.say("scratch-action-keep"), kit.ButtonSpec { kind: .Primary, size: .Lg, disabled: modal.busy }, t, Msg.Scratch(.ConfirmKeep))
+            }
+        }
+    }
+}

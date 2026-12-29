@@ -1,0 +1,150 @@
+/// Event-loop (`Front`) coordination for temporary scratch project forced discard,
+/// first-chat auto-renaming, and deferred Keep folder moves.
+namespace zondad
+
+/// A validated forced discard waiting for agent processes, exports, and media jobs to stop.
+struct PendingDiscard {
+    who: u64,
+    project: str,
+    request: Request,
+    chats_closed: bool = false,
+}
+
+/// Begins stopping everything for a preflight-validated forced scratch discard.
+fn Front.begin_pending_discard(
+    mut f: Front,
+    who: u64,
+    project: str,
+    move request: Request,
+    export_cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    f.cancel_pending_keep_for(project)
+    f.edits.deleting.push((project.clone(), 0u64))
+    f.cancel_queued_transcripts_for(project)
+    f.cancel_exports_for_project(project, export_cancel)
+    f.cancel_media_jobs_for_project(project)
+    f.dismiss_project_subscribers(project)
+    f.pending_discards.push(PendingDiscard { who, project: project.clone(), request: move request, chats_closed: false })
+    f.chat_jobs.push(.ForceCloseProject { project: project.clone() })
+}
+
+/// Drops any queued (not yet started) transcription jobs for `project` immediately on discard.
+priv fn Front.cancel_queued_transcripts_for(mut f: Front, project: str) needs { std.sys.Net, std.sys.Poll } {
+    let kept: Vec<TranscriptJob> = []
+    let taken = std.mem.take(mut f.transcript_jobs)
+    for job in move taken {
+        if job.project == project {
+            if f.edits.listening.find_index(|p| p == project) is .Some(i) { let _ = f.edits.listening.remove(i) ?? "" }
+            if f.find(job.work.who) is .Some(ci) {
+                f.answer(ci, Reply.error(409, "project was discarded before transcription started"))
+                f.settle(ci)
+            }
+            f.edits.open -= 1
+        } else {
+            kept.push(move job)
+        }
+    }
+    f.transcript_jobs = move kept
+}
+
+/// Marks a project's chats as closed and advances any waiting forced discard.
+fn Front.mark_discard_chats_closed(mut f: Front, project: str) {
+    for i in 0..f.pending_discards.len() {
+        if f.pending_discards[i].project == project {
+            f.pending_discards[i].chats_closed = true
+        }
+    }
+    f.advance_pending_discards()
+}
+
+/// Enqueues the final edit-worker trash move for any forced discard whose chats, exports,
+/// media jobs, and transcriptions have completely stopped.
+fn Front.advance_pending_discards(mut f: Front) {
+    let remaining: Vec<PendingDiscard> = []
+    let taken = std.mem.take(mut f.pending_discards)
+    for item in move taken {
+        let ready = item.chats_closed
+            && !export_has_active_for_project(f.exports, item.project)
+            && !f.media.store.active_in(item.project)
+            && !f.edits.listening.contains(item.project)
+        if !ready {
+            remaining.push(move item)
+            continue
+        }
+        let PendingDiscard { who, project, request, .. } = move item
+        f.edits.turns += 1
+        f.edits.open += 1
+        let turn = f.edits.turns
+        // Replace the sentinel `0` deleting tag with this turn so `Front.edited` clears it on completion.
+        let replaced = false
+        for k in 0..f.edits.deleting.len() {
+            if !replaced && f.edits.deleting[k].0 == project && f.edits.deleting[k].1 == 0u64 {
+                f.edits.deleting[k] = (project.clone(), turn)
+                replaced = true
+            }
+        }
+        if !replaced { f.edits.deleting.push((project.clone(), turn)) }
+        let facts = f.facts()
+        f.edits.add(project, EditWork { who, turn, request: move request, facts })
+    }
+    f.pending_discards = move remaining
+}
+
+/// Enqueues an internal no-undo project auto-rename when a project's first chat gets a title.
+fn Front.enqueue_auto_rename(mut f: Front, project: str, title: str) {
+    if project == "" || f.deleting(project) { return }
+    f.edits.turns += 1
+    f.edits.open += 1
+    let turn = f.edits.turns
+    let facts = f.facts()
+    let dummy = Request { method: .Post, path: "", query: "", socket_key: "", body: std.bytes.Bytes.new(), limit: MAX_BODY }
+    f.edits.add(project, EditWork { who: NO_CLIENT, turn, request: move dummy, facts, auto_rename_title: .Some(title.clone()) })
+}
+
+/// Drops any pending deferred keep move for `project` (for example if discarded before finishing).
+fn Front.cancel_pending_keep_for(mut f: Front, project: str) {
+    f.pending_keep_moves.retain(|p| p.old_path != project)
+}
+
+/// On daemon startup, resumes any scratch project whose deferred Keep was persisted in
+/// `projects.json` before a restart so no kept project is ever stranded in `scratch/`.
+fn Front.recover_pending_keep_moves(mut f: Front) needs { std.sys.Fs } {
+    let .Some(cfg) = f.default_config_dir else { return }
+    if cfg == "" { return }
+    let loaded = try ProjectRegistry.load(cfg)
+    let .Ok(reg) = move loaded else { return }
+    for entry in reg.projects {
+        if entry.temporary && entry.pending_keep_name is .Some(name) {
+            if !(std.sys.Fs.exists(entry.path) ?? false) { continue }
+            let path = entry.path.clone()
+            f.pending_keep_moves.push(PendingKeepMove {
+                old_path: path.clone(),
+                name: name.clone(),
+                projects_dir: entry.pending_keep_dir.clone(),
+                config_dir: .None,
+            })
+            f.advance_pending_keep_moves(path)
+        }
+    }
+}
+
+/// Enqueues deferred Keep folder moves for any project whose active chat turns have all ended.
+fn Front.advance_pending_keep_moves(mut f: Front, project: str) {
+    if (f.chat_turns.get_cloned(project) ?? 0) > 0 { return }
+    if f.deleting(project) { return }
+    let remaining: Vec<PendingKeepMove> = []
+    let taken = std.mem.take(mut f.pending_keep_moves)
+    for pending in move taken {
+        if pending.old_path != project {
+            remaining.push(move pending)
+            continue
+        }
+        f.edits.turns += 1
+        f.edits.open += 1
+        let turn = f.edits.turns
+        let facts = f.facts()
+        let dummy = Request { method: .Post, path: "", query: "", socket_key: "", body: std.bytes.Bytes.new(), limit: MAX_BODY }
+        f.edits.add(project, EditWork { who: NO_CLIENT, turn, request: move dummy, facts, finish_keep_move: .Some(pending) })
+    }
+    f.pending_keep_moves = move remaining
+}

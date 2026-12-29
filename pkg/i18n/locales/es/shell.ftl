@@ -47,6 +47,48 @@ switcher-archive-failed = No se pudo actualizar el estado de archivo del proyect
 palette-archived-toggle-show = Mostrar archivados ({ $count })
 palette-archived-toggle-hide = Ocultar archivados ({ $count })
 
+# Proyectos temporales (#190)
+scratch-start-without-project = Empezar sin proyecto
+scratch-start-without-project-hint = Prueba una idea ahora y decide luego si conservarla
+scratch-temporary-badge = Temporal
+scratch-keep-button = Conservar proyecto…
+scratch-keep-button-tooltip = Pon nombre a este proyecto temporal y muévelo a tu carpeta de proyectos
+scratch-default-title = Sin título
+scratch-leave-title = ¿Conservar este proyecto?
+scratch-keep-only-title = Conservar proyecto
+scratch-holds-summary = Este proyecto temporal tiene { $items }.
+scratch-holds-deliverables = { $count ->
+    [one] 1 entregable
+   *[other] { $count } entregables
+}
+scratch-holds-chats = { $count ->
+    [one] 1 chat
+   *[other] { $count } chats
+}
+scratch-holds-media = { $count ->
+    [one] 1 archivo multimedia
+   *[other] { $count } archivos multimedia
+}
+scratch-holds-copy-docs = { $count ->
+    [one] 1 documento de texto
+   *[other] { $count } documentos de texto
+}
+scratch-holds-other-edits = cambios sin guardar
+scratch-list-two = { $a } y { $b }
+scratch-list-pair = { $a }, { $b }
+scratch-agent-working-note = Un agente está trabajando. Al conservarlo, la carpeta se moverá cuando termine su turno; al descartarlo, se detendrá de inmediato.
+scratch-agent-working-keep-only-note = Un agente está trabajando. El proyecto pasa a ser permanente ahora y su carpeta se moverá cuando termine su turno.
+scratch-name-label = Nombre del proyecto
+scratch-name-placeholder = Nombre del proyecto…
+scratch-action-keep = Conservar
+scratch-action-discard = Descartar
+scratch-action-decide-later = Decidir luego
+scratch-action-cancel = Cancelar
+scratch-err-empty-name = Escribe un nombre para conservar el proyecto.
+scratch-keep-failed = No se pudo conservar el proyecto: { $reason }
+scratch-discard-failed = No se pudo descartar el proyecto: { $reason }
+scratch-create-failed = No se pudo iniciar el proyecto temporal: { $reason }
+
 # Escenario de espacio de trabajo (shell U1)
 stage-project-path-label = RUTA DEL ESPACIO
 stage-mirror-heading = ESPEJO DE SOLO LECTURA

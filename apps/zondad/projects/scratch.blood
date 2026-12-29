@@ -1,0 +1,744 @@
+/// Temporary scratch projects (`#190`): creation under `<scratch_root>/<id>/`, untouched/used
+/// status inspection, first-chat auto-naming without undo steps, safe Keep promotion (immediate
+/// or deferred until active agent turn ends), and hardened UI-only forced discard.
+namespace zondad
+
+pub const SCRATCH_NEW_PATH: str = "/v1/projects/scratch/new"
+pub const SCRATCH_STATUS_PATH: str = "/v1/projects/scratch/status"
+pub const SCRATCH_KEEP_PATH: str = "/v1/projects/scratch/keep"
+pub const SCRATCH_DISCARD_PATH: str = "/v1/projects/scratch/discard"
+
+const DEFAULT_SCRATCH_TITLE: str = "Untitled"
+const MAX_PROJECT_TITLE_CHARS: u64 = 120
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScratchNewRequest {
+    pub title: Option<str> = .None,
+    pub config_dir: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScratchStatusRequest {
+    pub project_dir: str,
+    pub config_dir: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScratchStatusResponse {
+    pub project_dir: str,
+    pub title: str,
+    pub temporary: bool,
+    pub auto_named: bool,
+    pub is_untouched: bool,
+    pub agent_working: bool,
+    pub deliverable_count: u64,
+    pub chat_count: u64,
+    pub media_count: u64,
+    pub copy_doc_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScratchKeepRequest {
+    pub project_dir: str,
+    pub name: str,
+    pub projects_dir: Option<str> = .None,
+    pub config_dir: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScratchKeepResponse {
+    pub project_dir: str,
+    pub old_project_dir: str,
+    pub title: str,
+    pub moved: bool,
+    pub pending_move: bool,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScratchDiscardRequest {
+    pub project_dir: str,
+    pub config_dir: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScratchDiscardResponse {
+    pub project_dir: str,
+    pub title: str,
+    pub trashed_to: str,
+}
+
+/// A Keep whose folder move waits until the project's running agent turn finishes.
+@derive(Eq, Show)
+pub struct PendingKeepMove {
+    pub old_path: str,
+    pub name: str,
+    pub projects_dir: Option<str> = .None,
+    pub config_dir: Option<str> = .None,
+}
+
+pub fn project_moved_event(old_dir: str, new_dir: str) -> str {
+    "{\"type\":\"project_moved\",\"old_project_dir\":${quoted(old_dir)},\"project_dir\":${quoted(new_dir)}}"
+}
+
+pub fn project_move_failed_event(project_dir: str, reason: str) -> str {
+    "{\"type\":\"project_move_failed\",\"project_dir\":${quoted(project_dir)},\"error\":${quoted(reason)}}"
+}
+
+priv fn decode_strict_json<T: std.Json>(body: [u8]) -> T fails { EditError } {
+    let limits = zonda.doc.ParseLimits.default()
+    if body.len > limits.max_bytes {
+        fail EditError.Doc(.FileTooLarge { actual: body.len, max: limits.max_bytes })
+    }
+    try { zonda.doc.validate_json_depth(body, limits.max_depth)? } catch { e => fail EditError.Doc(e) }
+    let text = try { std.text.from_utf8_slice(body)? } catch {
+        std.Malformed { at } => fail EditError.Registry(.InvalidUtf8 { detail: "invalid utf-8 sequence at byte ${at}" }),
+    }
+    let r = zonda.doc.JsonReader.new(text)
+    try {
+        validate_strict_json_value(mut r)?
+        r.expect_eof()?
+    } catch { e => fail EditError.Registry(.MalformedJson { detail: e.message() }) }
+    try { std.json.decode<T>(text)? } catch {
+        e => fail EditError.Registry(.MalformedJson { detail: std.text.show(e) }),
+    }
+}
+
+priv fn generate_scratch_id() -> str needs { std.sys.Random } fails { EditError } {
+    let raw = try { std.sys.Random.bytes(8u64)? } catch {
+        std.os.Errno { .. } => fail EditError.Refused { status: 500, message: "cryptographic random generator failed" },
+    }
+    "scratch-${std.enc.hex_str(raw.view_of())}"
+}
+
+/// Resolves the daemon's own `(config_dir, scratch_root)` for forced discard, rejecting any
+/// caller-supplied `config_dir` that does not match the daemon's own config directory so a
+/// caller can never redirect `scratch_root` or supply a forged `projects.json`.
+pub fn resolve_discard_config_and_scratch(
+    facts: Facts,
+    req_config_dir: Option<str>,
+) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { EditError } {
+    let daemon_cfg = try { resolve_effective_config_dir(facts.config_dir, .None)? } catch { e => fail EditError.Registry(e) }
+    let daemon_cfg_clean = tidy(daemon_cfg)
+    if req_config_dir is .Some(raw) {
+        try { zonda.doc.validate_no_traversal_str(raw)? } catch { e => fail EditError.Doc(e) }
+        let raw_clean = tidy(raw)
+        let canon_daemon = zonda.doc.canonicalize_existing(daemon_cfg_clean) ?? daemon_cfg_clean.clone()
+        let canon_req = zonda.doc.canonicalize_existing(raw_clean) ?? raw_clean.clone()
+        if canon_req != canon_daemon {
+            fail EditError.Refused { status: 403, message: "forced discard rejected: config_dir does not match daemon config_dir" }
+        }
+    }
+    let scratch_root = try { resolve_effective_scratch_dir(facts, .None)? } catch { e => fail EditError.Registry(e) }
+    (daemon_cfg, scratch_root)
+}
+
+/// Hardened preflight security gate for UI-only forced discard.
+/// Rejects any project that is not registered as `temporary: true` or not strictly a direct,
+/// non-symlink child directory inside `scratch_root`.
+pub fn validate_discardable_scratch_project_readonly(
+    raw_path: str,
+    config_dir: str,
+    scratch_root: str,
+) -> (str, RegistryEntry) needs { std.sys.Fs } fails { EditError } {
+    let canonical = validate_path_inside_scratch_root(raw_path, scratch_root)?
+    let registry = load_project_registry(config_dir)?
+    let .Some(entry) = registry_find_by_path(registry, canonical) else {
+        fail EditError.Refused { status: 403, message: "forced discard rejected: project is not registered in ProjectRegistry" }
+    }
+    if !entry.temporary {
+        fail EditError.Refused { status: 403, message: "forced discard rejected: project is not temporary" }
+    }
+    (canonical, entry)
+}
+
+/// Preflight check run on a worker before `Front` stops any agent/export/media job.
+pub fn preflight_scratch_discard(
+    body: [u8],
+    facts: Facts,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { EditError } {
+    let req = decode_strict_json<ScratchDiscardRequest>(body)?
+    let (config, scratch_root) = resolve_discard_config_and_scratch(facts, req.config_dir)?
+    let (canonical, _) = validate_discardable_scratch_project_readonly(req.project_dir, config, scratch_root)?
+    canonical
+}
+
+/// Moves a validated, stopped temporary scratch project into `<config>/trash/...` sharing
+/// `ensure_checked_trash_dir` and `allocate_trash_destination` from `delete_project_tool`,
+/// and removes it from `ProjectRegistry` under `lock`.
+priv fn trash_scratch_project_forced(
+    config: str,
+    scratch_root: str,
+    canonical_target: str,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> (str, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { EditError } {
+    let saved = std.sync.Shared.with_mutex<u8, Result<(str, str), EditError>>(
+        lock,
+        |mut _guard: u8| -> Result<(str, str), EditError> {
+            try {
+                // Re-validate strictly under the registry lock (TOCTOU defense).
+                let checked_target = validate_path_inside_scratch_root(canonical_target, scratch_root)?
+                let registry = load_project_registry(config)?
+                let .Some(entry) = registry_find_by_path(registry, checked_target) else {
+                    fail EditError.Refused { status: 403, message: "forced discard rejected: project is not registered in ProjectRegistry" }
+                }
+                if !entry.temporary {
+                    fail EditError.Refused { status: 403, message: "forced discard rejected: project is not temporary" }
+                }
+                let trash = ensure_checked_trash_dir(config)?
+                if path_within_root(trash, checked_target) || path_within_root(checked_target, trash) {
+                    fail invalid_lifecycle("project directory overlaps daemon trash directory")
+                }
+                let dest = allocate_trash_destination(trash, entry.title)?
+                let kept = registry.clone()
+                let _ = registry_remove_project(mut kept, checked_target)
+                save_project_registry(kept, config)?
+                let moved = try safe_move_dir_for_discard(checked_target, dest)
+                if moved is .Err(e) {
+                    save_project_registry(registry, config)?
+                    fail e
+                }
+                let trashed_to = zonda.doc.canonicalize_existing(dest) ?? dest.clone()
+                (entry.title, trashed_to)
+            }
+        },
+    )
+    match saved {
+        .Ok(pair) => pair,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn list_scratch_opened(
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    config: str,
+    project: str,
+    title: str,
+) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let now = zonda.secrets.now_rfc3339()
+    let saved = std.sync.Shared.with_mutex<u8, Result<str, RegistryError>>(
+        lock,
+        |mut _guard: u8| -> Result<str, RegistryError> {
+            try {
+                let list = ProjectRegistry.load(config)?
+                registry_record_scratch_opened(mut list, project, title, now)
+                registry_save(list, config)?
+            }
+        },
+    )
+    if saved is .Err(e) { fail EditError.Registry(e) }
+}
+
+/// Syncs `ProjectRegistry` title when a user-initiated `SetProjectTitle` transaction commits,
+/// permanently clearing `auto_named` so chat titles never overwrite a user-typed name.
+pub fn sync_registry_title_from_tx(
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    facts: Facts,
+    project_dir: str,
+    tx: zonda.proto.Transaction,
+    is_user_tx: bool,
+) needs { std.sys.Fs } {
+    let new_title: Option<str> = .None
+    for cmd in tx.commands {
+        if cmd is .SetProjectTitle { title } { new_title = .Some(title.clone()) }
+    }
+    let .Some(title) = new_title else { return }
+    let config = resolve_effective_config_dir(facts.config_dir, .None) ?? return
+    let _ = std.sync.Shared.with_mutex<u8, Result<(), RegistryError>>(
+        lock,
+        |mut _guard: u8| -> Result<(), RegistryError> {
+            try {
+                let list = ProjectRegistry.load(config)?
+                if registry_update_title(mut list, project_dir, title, is_user_tx) is .Some(_) {
+                    let _ = registry_save(list, config)?
+                }
+            }
+        },
+    )
+}
+
+/// `POST /v1/projects/scratch/new`: creates a real Project inside `<scratch_root>/<id>/`,
+/// registers it as `temporary: true, auto_named: true`, and returns `ProjectInfoResponse`.
+fn Desk.new_scratch_project(
+    mut d: Desk,
+    body: [u8],
+    facts: Facts,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { EditError } {
+    let req: ScratchNewRequest = if body.len == 0u64 { ScratchNewRequest {} } else { decode_strict_json<ScratchNewRequest>(body)? }
+    let config = try { resolve_effective_config_dir(facts.config_dir, req.config_dir)? } catch { e => fail EditError.Registry(e) }
+    let _ = load_project_registry(config)?
+    let scratch_root = try { resolve_effective_scratch_dir(facts, req.config_dir)? } catch { e => fail EditError.Registry(e) }
+    let real_root = ensure_checked_scratch_root(scratch_root)?
+    let raw_title = req.title ?? DEFAULT_SCRATCH_TITLE
+    let title = zonda.chats.title_line(raw_title, MAX_PROJECT_TITLE_CHARS)
+    if zonda.doc.is_blank(title) { title = DEFAULT_SCRATCH_TITLE }
+
+    let now = zonda.secrets.now_rfc3339()
+    let target = ""
+    let flavor = std.path.host_flavor()
+    for _ in 0u64..16u64 {
+        let id = generate_scratch_id()?
+        let candidate = std.path.join_in(flavor, real_root, id)
+        if !(std.sys.Fs.exists(candidate) ?? true) {
+            target = candidate
+            break
+        }
+    }
+    if target == "" { fail invalid_lifecycle("unable to allocate unique scratch project directory") }
+
+    let made = init_project(target, title, now)?
+    let opened = try {
+        let s = Session.open(made.folder)?
+        list_scratch_opened(lock, config, made.folder, s.store.project().title)?
+        s
+    }
+    let s = match move opened {
+        .Ok(sess) => sess,
+        .Err(e) => {
+            unmake_project(made)
+            fail e
+        },
+    }
+    let reply = info_reply(made.folder, s.store.project(), s.store.revision(), [])?
+    d.project = made.folder.clone()
+    d.session = .Some(move s)
+    (reply, .Some(Change.project_events(made.folder, [PROJECTS_LIST_UPDATED])))
+}
+
+/// `POST /v1/projects/scratch/status`: inspects whether a scratch project is untouched or used
+/// and summarizes what it holds for the "Keep this project?" modal.
+fn Desk.scratch_status(
+    mut d: Desk,
+    body: [u8],
+    facts: Facts,
+    chats: std.sync.Mutex<Chats>,
+) -> Reply needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let req = decode_strict_json<ScratchStatusRequest>(body)?
+    let config = try { resolve_effective_config_dir(facts.config_dir, req.config_dir)? } catch { e => fail EditError.Registry(e) }
+    let canonical = validate_existing_project_dir_no_symlinks(req.project_dir)?
+    d.open(canonical)?
+    let .Some(s) = d.session else { fail not_open() }
+    let project = s.store.project()
+    let copy_docs = s.store.copy_docs()
+    let rev = s.store.revision()
+    let reg = load_project_registry(config)?
+    let entry = registry_find_by_path(reg, d.project)
+    let temporary = if entry is .Some(e) { e.temporary } else { false }
+    let auto_named = if entry is .Some(e) { e.auto_named } else { false }
+
+    let chat_count: u64 = 0u64
+    let chats_clean = false
+    let scan = try { zonda.chats.ChatStore.new(d.project)?.scan_threads()? }
+    if scan is .Ok(found) {
+        for t in found.threads {
+            if t.turn_count > 0u64 { chat_count += 1u64 }
+        }
+        chats_clean = found.unreadable.is_empty() && found.more_unreadable == 0u64
+    }
+    let agent_working = chats.with { c => c.has_active_turn_for(d.project) }
+    if agent_working && chat_count == 0u64 { chat_count = 1u64 }
+
+    let deliverable_count = project.deliverables.len()
+    let media_count = project.media.len()
+    let copy_doc_count = copy_docs.len()
+    let is_untouched = chats_clean
+        && deliverable_count == 0u64
+        && project.compositions.is_empty()
+        && media_count == 0u64
+        && project.transcripts.is_empty()
+        && copy_doc_count == 0u64
+        && project.variables.is_empty()
+        && chat_count == 0u64
+        && !agent_working
+        && !facts.has_export
+        && !facts.has_media_job
+        && rev == 0u64
+        && auto_named
+
+    let resp = ScratchStatusResponse {
+        project_dir: d.project.clone(),
+        title: project.title.clone(),
+        temporary,
+        auto_named,
+        is_untouched,
+        agent_working,
+        deliverable_count,
+        chat_count,
+        media_count,
+        copy_doc_count,
+    }
+    Reply { status: 200, body: std.json.encode(resp) }
+}
+
+/// Automatically renames a temporary `auto_named` scratch project to follow its first chat's title
+/// via `SetProjectTitle` without adding an undo step.
+fn Desk.auto_rename_scratch(
+    mut d: Desk,
+    new_title: str,
+    facts: Facts,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> Option<Change> needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let clean = zonda.chats.title_line(new_title, MAX_PROJECT_TITLE_CHARS)
+    if zonda.doc.is_blank(clean) || zonda.doc.contains_nul(clean) { return .None }
+    let config = try { resolve_effective_config_dir(facts.config_dir, .None)? } catch { e => fail EditError.Registry(e) }
+    let allowed = std.sync.Shared.with_mutex<u8, bool>(lock, |mut _guard: u8| -> bool {
+        let .Ok(reg) = (try ProjectRegistry.load(config)) else { return false }
+        registry_find_by_path(reg, d.project) is .Some(e) && e.temporary && e.auto_named
+    })
+    if !allowed { return .None }
+    d.open(d.project)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let updated = try s.store.set_project_title_without_undo(clean, zonda.secrets.now_rfc3339())
+    let kept = try s.wrote()
+    if kept is .Ok(_) { d.session = .Some(move s) }
+    let diff_opt = match move updated { .Ok(opt) => opt, .Err(e) => fail EditError.Engine(move e) }
+    let .Some(diff) = move diff_opt else { return .None }
+    let _ = std.sync.Shared.with_mutex<u8, Result<(), RegistryError>>(lock, |mut _guard: u8| -> Result<(), RegistryError> {
+        try {
+            let reg = ProjectRegistry.load(config)?
+            if registry_update_title(mut reg, d.project, clean, false) is .Some(_) {
+                let _ = registry_save(reg, config)?
+            }
+        }
+    })
+    let (_, change) = Change.of(d.project, diff)?
+    change.broadcast.push(PROJECTS_LIST_UPDATED.clone())
+    .Some(change)
+}
+
+/// Resolves the target permanent projects folder for Keep (`req.projects_dir` -> preferences -> default).
+priv fn resolve_keep_projects_root(
+    facts: Facts,
+    config: str,
+    req_projects_dir: Option<str>,
+) -> str needs { std.sys.Fs } fails { EditError } {
+    if req_projects_dir is .Some(p) && !zonda.doc.is_blank(p) {
+        try { zonda.doc.validate_no_traversal_str(p)? } catch { e => fail EditError.Doc(e) }
+        return p.clone()
+    }
+    let prefs = preferences_or_default(config)
+    if prefs.default_projects_dir is .Some(p) && !zonda.doc.is_blank(p) {
+        return p.clone()
+    }
+    facts.projects_folder() ?? fail EditError.Registry(.MissingHomeDir)
+}
+
+/// Applies `new_title` to the open session without adding an undo step, returning any diff event.
+priv fn Desk.apply_keep_title(mut d: Desk, new_title: str) -> Option<Change> needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let updated = try s.store.set_project_title_without_undo(new_title, zonda.secrets.now_rfc3339())
+    let kept = try s.wrote()
+    if kept is .Ok(_) { d.session = .Some(move s) }
+    let diff_opt = match move updated { .Ok(opt) => opt, .Err(e) => fail EditError.Engine(move e) }
+    let .Some(diff) = move diff_opt else { return .None }
+    let (_, change) = Change.of(d.project, diff)?
+    .Some(change)
+}
+
+/// Closes any idle (non-working) chat rooms for `project` and waits for their keepers & file locks
+/// to finish before moving the project folder on disk.
+priv fn close_idle_chats_for_move(chats: std.sync.Mutex<Chats>, project: str) needs { std.sys.Clock } {
+    let _ = chats.with { mut c => c.begin_move_idle(project) }
+    loop {
+        let busy = chats.with { c => c.has_active_session_or_turn(project) || c.holds_files_of(project) }
+        if !busy { return }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
+/// Result of `Desk.keep_scratch_project` or `Desk.finish_pending_keep_move`.
+struct KeepOutcome {
+    reply: Reply,
+    change: Option<Change>,
+    moved_to: Option<str> = .None,
+    defer_move: Option<PendingKeepMove> = .None,
+}
+
+/// `POST /v1/projects/scratch/keep`: makes a scratch project permanent and applies `name` at once.
+/// Moves the folder immediately when no agent turn is running, or schedules a deferred move for
+/// when the active turn ends. If moving fails, rolls back temporary state so the scratch project
+/// remains intact and usable.
+fn Desk.keep_scratch_project(
+    mut d: Desk,
+    body: [u8],
+    facts: Facts,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    chats: std.sync.Mutex<Chats>,
+) -> KeepOutcome needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let req = decode_strict_json<ScratchKeepRequest>(body)?
+    let clean_name = zonda.chats.title_line(req.name, MAX_PROJECT_TITLE_CHARS)
+    if zonda.doc.is_blank(clean_name) || zonda.doc.contains_nul(clean_name) {
+        fail invalid_lifecycle("project name cannot be empty")
+    }
+    let config = try { resolve_effective_config_dir(facts.config_dir, req.config_dir)? } catch { e => fail EditError.Registry(e) }
+    let canonical = validate_existing_project_dir_no_symlinks(req.project_dir)?
+    if canonical != d.project { fail EditError.Busy { reason: "the project moved while the request waited" } }
+
+    let reg_before = load_project_registry(config)?
+    let .Some(entry) = registry_find_by_path(reg_before, canonical) else {
+        fail invalid_lifecycle("project `${canonical}` is not registered in ProjectRegistry")
+    }
+    if !entry.temporary {
+        fail invalid_lifecycle("project `${canonical}` is already permanent")
+    }
+    let projects_root = resolve_keep_projects_root(facts, config, req.projects_dir)?
+    d.open(canonical)?
+    let agent_working = chats.with { c => c.has_active_turn_for(canonical) }
+    let now = zonda.secrets.now_rfc3339()
+
+    if agent_working {
+        // Apply name and persist pending-keep intent; keep `temporary: true` until the folder
+        // actually moves so a failure or daemon restart never strands the project in `scratch/`.
+        let title_change = d.apply_keep_title(clean_name)?
+        let saved = std.sync.Shared.with_mutex<u8, Result<(), EditError>>(lock, |mut _guard: u8| -> Result<(), EditError> {
+            try {
+                let reg = load_project_registry(config)?
+                let _ = registry_set_pending_keep(mut reg, canonical, clean_name, req.projects_dir)
+                save_project_registry(reg, config)?
+            }
+        })
+        if saved is .Err(e) { fail e }
+        let change: Change = match move title_change {
+            .Some(ch) => {
+                let out = move ch
+                out.broadcast.push(PROJECTS_LIST_UPDATED.clone())
+                out
+            },
+            .None => Change.project_events(canonical, [PROJECTS_LIST_UPDATED.clone()]),
+        }
+        let resp = ScratchKeepResponse {
+            project_dir: canonical.clone(),
+            old_project_dir: canonical.clone(),
+            title: clean_name.clone(),
+            moved: false,
+            pending_move: true,
+        }
+        return KeepOutcome {
+            reply: Reply { status: 200, body: std.json.encode(resp) },
+            change: .Some(change),
+            defer_move: .Some(PendingKeepMove {
+                old_path: canonical,
+                name: clean_name,
+                projects_dir: req.projects_dir,
+                config_dir: req.config_dir,
+            }),
+        }
+    }
+
+    // Idle: close idle chat keepers, apply title, move folder safely, rewrite paths, update registry.
+    let old_title = if d.session is .Some(s) { s.store.project().title.clone() } else { entry.title.clone() }
+    let _ = d.apply_keep_title(clean_name)?
+    d.session = .None
+    close_idle_chats_for_move(chats, canonical)
+
+    let move_plan = KeepMovePlan {
+        old_path: canonical.clone(),
+        projects_root,
+        name: clean_name.clone(),
+        config,
+        now,
+    }
+    let move_result = try execute_keep_folder_move(move_plan, lock)
+    end_delete(chats, canonical, move_result is .Ok(_))
+    let dest = match move move_result {
+        .Ok(new_path) => new_path,
+        .Err(e) => {
+            // Roll back title if needed so the scratch project stays completely intact and usable.
+            let reopen = try Session.open(canonical)
+            if move reopen is .Ok(sess) {
+                if sess.store.project().title != old_title {
+                    let rb = try sess.store.set_project_title_without_undo(old_title, zonda.secrets.now_rfc3339())
+                    if rb is .Ok(_) {
+                        let wrote = try sess.wrote()
+                        if wrote is .Err(_) { () }
+                    }
+                }
+                d.session = .Some(move sess)
+            }
+            fail e
+        },
+    }
+
+    // Re-open the session at the permanent destination.
+    let new_sess = Session.open(dest)?
+    d.project = dest.clone()
+    d.session = .Some(move new_sess)
+
+    let resp = ScratchKeepResponse {
+        project_dir: dest.clone(),
+        old_project_dir: canonical.clone(),
+        title: clean_name,
+        moved: true,
+        pending_move: false,
+    }
+    let events: Vec<str> = [project_moved_event(canonical, dest), PROJECTS_LIST_UPDATED.clone()]
+    KeepOutcome {
+        reply: Reply { status: 200, body: std.json.encode(resp) },
+        change: .Some(Change.project_deleted(canonical, events)),
+        moved_to: .Some(dest),
+    }
+}
+
+/// Finishes a deferred Keep folder move once the scratch project's running turn has ended.
+/// On failure, clears pending-keep intent while keeping `temporary: true`, reopens the session so
+/// the scratch project stays intact and usable, and broadcasts `project_move_failed`.
+fn Desk.finish_pending_keep_move(
+    mut d: Desk,
+    pending: PendingKeepMove,
+    facts: Facts,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    chats: std.sync.Mutex<Chats>,
+) -> KeepOutcome needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let config = try { resolve_effective_config_dir(facts.config_dir, pending.config_dir)? } catch { e => fail EditError.Registry(e) }
+    if chats.with({ c => c.has_active_turn_for(pending.old_path) }) {
+        return KeepOutcome {
+            reply: Reply { status: 200, body: "" },
+            change: .None,
+            defer_move: .Some(pending.clone()),
+        }
+    }
+    // Honor any title rename made while the turn was still running.
+    let effective_name = pending.name.clone()
+    if d.session is .Some(s) {
+        let cur = zonda.chats.title_line(s.store.project().title, MAX_PROJECT_TITLE_CHARS)
+        if !zonda.doc.is_blank(cur) { effective_name = cur }
+    } else if (try zonda.doc.load_project_dir(pending.old_path)) is .Ok(doc) {
+        let cur = zonda.chats.title_line(doc.title, MAX_PROJECT_TITLE_CHARS)
+        if !zonda.doc.is_blank(cur) { effective_name = cur }
+    }
+
+    let attempt = try {
+        let projects_root = resolve_keep_projects_root(facts, config, pending.projects_dir)?
+        d.session = .None
+        close_idle_chats_for_move(chats, pending.old_path)
+        let now = zonda.secrets.now_rfc3339()
+        let move_plan = KeepMovePlan {
+            old_path: pending.old_path.clone(),
+            projects_root,
+            name: effective_name.clone(),
+            config: config.clone(),
+            now,
+        }
+        let move_result = try execute_keep_folder_move(move_plan, lock)
+        end_delete(chats, pending.old_path, move_result is .Ok(_))
+        let dest = move_result?
+        let new_sess = Session.open(dest)?
+        (dest, new_sess)
+    }
+    match move attempt {
+        .Ok((dest, new_sess)) => {
+            d.project = dest.clone()
+            d.session = .Some(move new_sess)
+            let events: Vec<str> = [project_moved_event(pending.old_path, dest), PROJECTS_LIST_UPDATED.clone()]
+            KeepOutcome {
+                reply: Reply { status: 200, body: "" },
+                change: .Some(Change.project_deleted(pending.old_path, events)),
+                moved_to: .Some(dest),
+            }
+        },
+        .Err(e) => {
+            let _ = std.sync.Shared.with_mutex<u8, Result<(), EditError>>(lock, |mut _guard: u8| -> Result<(), EditError> {
+                try {
+                    let reg = load_project_registry(config)?
+                    let _ = registry_clear_pending_keep(mut reg, pending.old_path)
+                    save_project_registry(reg, config)?
+                }
+            })
+            if d.session is .None {
+                if (try Session.open(pending.old_path)) is .Ok(reopened) {
+                    d.session = .Some(move reopened)
+                }
+            }
+            let events: Vec<str> = [project_move_failed_event(pending.old_path, tool_error(e)), PROJECTS_LIST_UPDATED.clone()]
+            KeepOutcome {
+                reply: e.to_reply(),
+                change: .Some(Change.project_events(pending.old_path, events)),
+            }
+        },
+    }
+}
+
+struct KeepMovePlan {
+    old_path: str,
+    projects_root: str,
+    name: str,
+    config: str,
+    now: str,
+}
+
+priv fn execute_keep_folder_move(
+    plan: KeepMovePlan,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> str needs { std.sys.Fs } fails { EditError } {
+    let moved = std.sync.Shared.with_mutex<u8, Result<str, EditError>>(lock, |mut _guard: u8| -> Result<str, EditError> {
+        try {
+            let reg = load_project_registry(plan.config)?
+            let dest = allocate_kept_project_destination(plan.projects_root, plan.name, reg)?
+            safe_move_dir(plan.old_path, dest)?
+            let real_dest = zonda.doc.canonicalize_existing(dest) ?? dest.clone()
+            let rewrite_res = try rewrite_moved_project_paths(real_dest, plan.old_path)
+            if rewrite_res is .Err(e) {
+                // Best-effort restore back to scratch if post-move path rewrite fails.
+                if (try safe_move_dir(real_dest, plan.old_path)) is .Err(_) { () }
+                fail e
+            }
+            let _ = registry_mark_kept(mut reg, KeepRegistryUpdate {
+                old_path: plan.old_path.clone(),
+                new_path: real_dest.clone(),
+                title: plan.name.clone(),
+                timestamp: plan.now.clone(),
+            })
+            let save_res = try save_project_registry(reg, plan.config)
+            if save_res is .Err(e) {
+                if (try safe_move_dir(real_dest, plan.old_path)).is_ok() {
+                    if (try rewrite_moved_project_paths(plan.old_path, real_dest)) is .Err(_) { () }
+                }
+                fail e
+            }
+            real_dest
+        }
+    })
+    match moved {
+        .Ok(dest) => dest,
+        .Err(e) => fail e,
+    }
+}
+
+/// Final stage of `POST /v1/projects/scratch/discard` executed after `Front` has stopped all
+/// agent turns, exports, media jobs, and WS subscriptions for the scratch project.
+fn Desk.discard_scratch_project(
+    mut d: Desk,
+    body: [u8],
+    facts: Facts,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    chats: std.sync.Mutex<Chats>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { EditError } {
+    let deleting_project = d.project.clone()
+    let moved_ok = false
+    defer { end_delete(chats, deleting_project, moved_ok) }
+
+    let req = decode_strict_json<ScratchDiscardRequest>(body)?
+    let (config, scratch_root) = resolve_discard_config_and_scratch(facts, req.config_dir)?
+    let canonical = validate_path_inside_scratch_root(req.project_dir, scratch_root)?
+    if canonical != d.project { fail EditError.Busy { reason: "the project moved while the request waited" } }
+    // Drop open ProjectStore / SQLite handle before moving the folder.
+    d.session = .None
+    let (title, trashed_to) = trash_scratch_project_forced(config, scratch_root, canonical, lock)?
+    moved_ok = true
+    let resp = ScratchDiscardResponse {
+        project_dir: canonical.clone(),
+        title,
+        trashed_to,
+    }
+    (
+        Reply { status: 200, body: std.json.encode(resp) },
+        .Some(Change.project_deleted(canonical, [PROJECTS_LIST_UPDATED.clone()])),
+    )
+}

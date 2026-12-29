@@ -28,6 +28,10 @@ struct EditWork {
     library_template_apply: Option<PreparedTemplateApply> = .None,
     /// Present when `library_add` or `library_template_apply` originated from an MCP tool call.
     mcp_library: Option<McpLibraryMeta> = .None,
+    /// Internal no-undo project auto-rename from the first chat's title.
+    auto_rename_title: Option<str> = .None,
+    /// Internal deferred Keep folder move triggered once a running agent turn finishes.
+    finish_keep_move: Option<PendingKeepMove> = .None,
 }
 
 /// What comes back, the session too. `folder` is the project that this belongs to: another one than
@@ -38,6 +42,8 @@ struct EditDone {
     project: str, folder: str, session: Option<Session>,
     who: u64, turn: u64, reply: Reply, change: Option<Change>, reread: Option<u64>,
     transcription: Option<TranscriptJob> = .None,
+    moved_to: Option<str> = .None,
+    defer_keep: Option<PendingKeepMove> = .None,
 }
 
 /// One edit worker, doing one job after another.
@@ -85,12 +91,26 @@ fn work_edits(
             waker.wake()
             continue
         }
-        let EditWork { who, turn, request, facts, tool, heard, library_add, library_template_apply, .. } = move work
+        let EditWork { who, turn, request, facts, tool, heard, library_add, library_template_apply, auto_rename_title, finish_keep_move, .. } = move work
         let rooms = ChatDesk { chats, done, waker, port: 0, guard: "", config_dir: facts.config_dir.clone() }
         // A transcription belongs to the turn it was asked for in, which may be over by now.
         let during: Option<str> = match heard { .Some(h) => .Some(h.plan.during.clone()), .None => .None }
         let chat_turn = if room != 0 { rooms.note_before(room, project, during) } else { "" }
-        let answered: (Reply, Option<Change>) = if heard is .Some(h) {
+        let moved_to: Option<str> = .None
+        let defer_keep: Option<PendingKeepMove> = .None
+        let answered: (Reply, Option<Change>) = if auto_rename_title is .Some(title) {
+            let renamed = try desk.auto_rename_scratch(title, facts, registry_lock)
+            (Reply { status: 200, body: "" }, renamed.ok() ?? .None)
+        } else if finish_keep_move is .Some(pending) {
+            match (try desk.finish_pending_keep_move(pending, facts, registry_lock, chats)) {
+                .Ok(out) => {
+                    moved_to = out.moved_to
+                    defer_keep = out.defer_move
+                    (out.reply, out.change)
+                },
+                .Err(e) => (e.to_reply(), .None),
+            }
+        } else if heard is .Some(h) {
             let added = try desk.add_transcript(h)
             transcript_answer(tool, move added)
         } else if library_add is .Some(prepared) {
@@ -125,11 +145,32 @@ fn work_edits(
             match tool {
                 .Some(call) => if late { (transcript_refusal(tool, EditError.Refused { status: 409, message: "the chat ended before its edit was made" }), .None) } else { desk.use_tool(call, facts, registry_lock, plugin_cache, chats) },
                 .None => {
-                    let found: Result<(Reply, Option<Change>), EditError> = try {
-                        if request.path == CLEAR_CACHE_PATH { (desk.clear_cache_alone(request.body.view_of(), facts, chats)?, .None) }
-                        else { desk.answer(request, facts, registry_lock, skills_state_lock, plugin_cache)? }
+                    if request.path == SCRATCH_KEEP_PATH {
+                        match (try desk.keep_scratch_project(request.body.view_of(), facts, registry_lock, chats)) {
+                            .Ok(out) => {
+                                moved_to = out.moved_to
+                                defer_keep = out.defer_move
+                                (out.reply, out.change)
+                            },
+                            .Err(e) => (e.to_reply(), .None),
+                        }
+                    } else if request.path == SCRATCH_DISCARD_PATH {
+                        match (try desk.discard_scratch_project(request.body.view_of(), facts, registry_lock, chats)) {
+                            .Ok(pair) => pair,
+                            .Err(e) => (e.to_reply(), .None),
+                        }
+                    } else if request.path == SCRATCH_STATUS_PATH {
+                        match (try desk.scratch_status(request.body.view_of(), facts, chats)) {
+                            .Ok(reply) => (reply, .None),
+                            .Err(e) => (e.to_reply(), .None),
+                        }
+                    } else {
+                        let found: Result<(Reply, Option<Change>), EditError> = try {
+                            if request.path == CLEAR_CACHE_PATH { (desk.clear_cache_alone(request.body.view_of(), facts, chats)?, .None) }
+                            else { desk.answer(request, facts, registry_lock, skills_state_lock, plugin_cache)? }
+                        }
+                        match move found { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
                     }
-                    match move found { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
                 }
             }
         }
@@ -142,7 +183,7 @@ fn work_edits(
         }
         let (reply, change) = move answered
         let Desk { project: folder, session: kept, reread, .. } = move desk
-        let _ = done.send(Done.Edited { done: EditDone { project, folder, session: move kept, who, turn, reply, change, reread } })
+        let _ = done.send(Done.Edited { done: EditDone { project, folder, session: move kept, who, turn, reply, change, reread, moved_to, defer_keep } })
         waker.wake()
     }
 }
@@ -243,6 +284,7 @@ fn Desk.answer(
     let body = request.body.view_of()
     match request.path {
         "/v1/projects/new" => (d.new_project(body, facts, registry_lock)?, .None),
+        path if path == SCRATCH_NEW_PATH => d.new_scratch_project(body, facts, registry_lock)?,
         "/v1/projects/archive" => archive_project_in_registry(body, facts, registry_lock)?,
         "/v1/projects/open" => {
             let asked = read_edit_body(body, ["path"], ["config_dir"])?
@@ -298,7 +340,16 @@ fn Desk.answer(
             let .Some(tx) = asked.transaction else { fail EditError.Refused { status: 400, message: "malformed JSON payload: missing field `transaction`" } }
             d.open(asked.text("project_dir"))?
             d.check_job(tx, asked.texts)?
-            d.change(.Commit { tx: tx.clone() })?
+            let (reply, change) = d.change(.Commit { tx: tx.clone() })?
+            let has_title = tx.commands.any(|c| c is .SetProjectTitle { .. })
+            if has_title {
+                sync_registry_title_from_tx(registry_lock, facts, d.project, tx, d.job is .None)
+                if std.mem.replace(mut change, .None) is .Some(ch) {
+                    ch.broadcast.push(PROJECTS_LIST_UPDATED.clone())
+                    change = .Some(move ch)
+                }
+            }
+            (reply, change)
         }
         path if path == PREVIEW_PATH => {
             let ask = read_preview_ask(body, request.limit)?

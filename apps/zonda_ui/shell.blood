@@ -57,6 +57,7 @@ pub enum Msg {
     CloseWarningGoBack
     /// Confirms discarding unprotected unsaved Copy Doc drafts and closes the window.
     CloseWarningDiscard
+    Scratch(ScratchMsg)
 }
 
 /// A request that has no answer yet.
@@ -113,6 +114,7 @@ pub struct Shell {
     dev: zonda_ui.dev.State = zonda_ui.dev.State.new()
     /// True once the user confirmed discarding unsaved drafts to close the window.
     closing: bool = false
+    scratch: ScratchFlowState = ScratchFlowState {}
 }
 
 pub fn Shell.new(launch: LaunchConfig, headless: bool) -> Shell fails { zonda.i18n.Error } {
@@ -139,6 +141,7 @@ impl ui.App<Msg> for Shell {
         let was_palette = s.desk.overlay == .Some(.Palette)
         let was_settings = s.desk.overlay is .Some(.Settings(_))
         let was_close_warning = s.desk.overlay == .Some(.CloseWarning)
+        let was_scratch_keep = s.desk.overlay == .Some(.ScratchKeep)
         let pick = s.picked()
         s.tab_chosen = false
         // Nobody did anything: a tip stays while something is waited for.
@@ -193,6 +196,7 @@ impl ui.App<Msg> for Shell {
             .DevCollapseHud => s.dev.hud_collapsed = !s.dev.hud_collapsed
             .CloseWarningGoBack => s.go_back_to_unsaved_draft(mut cmds)
             .CloseWarningDiscard => s.discard_and_close(mut cmds)
+            .Scratch(m) => s.on_scratch_msg(m)
         }
         s.settle()
         s.follow_pick(pick)
@@ -215,10 +219,8 @@ impl ui.App<Msg> for Shell {
         }
         // After the command bar, which lets go of the keyboard when it closes.
         if !was_settings && s.desk.overlay is .Some(.Settings(_)) { cmds.focus(zonda_ui.panels.settings.search_id()) }
-        if !was_close_warning && s.desk.overlay == .Some(.CloseWarning) {
-            s.desk.typing = false
-            cmds.focus(close_warning_go_back_id())
-        }
+        if !was_close_warning && s.desk.overlay == .Some(.CloseWarning) { s.desk.typing = false; cmds.focus(close_warning_go_back_id()) }
+        if !was_scratch_keep && s.desk.overlay == .Some(.ScratchKeep) { s.desk.typing = false; cmds.focus(scratch_keep_input_id()) }
         s.mind_selection()
     }
 }
@@ -355,7 +357,7 @@ fn Shell.set_locale(mut s: Shell, tag: str) {
     if set is .Ok(_) { s.desk.text.selection = .None; s.tell(.None, .LocaleChanged) }
 }
 
-priv fn Shell.set_overlay(mut s: Shell, now: Option<Overlay>) {
+fn Shell.set_overlay(mut s: Shell, now: Option<Overlay>) {
     let was = s.desk.overlay
     if was == now { return }
     if now is .Some(_) { s.end_all_drags() }
@@ -384,7 +386,7 @@ priv fn Shell.open_settings(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
 
 /// The command bar with the versions, the projects or the messages in it.
 priv fn Shell.open_bar(mut s: Shell, scope: zonda_ui.panels.palette.Scope) {
-    if s.desk.overlay == .Some(.CloseWarning) { return }
+    if s.desk.overlay is .Some(.CloseWarning | .ScratchKeep) { return }
     if s.desk.overlay == .Some(.Palette) && s.panels.palette.scope() == .Some(scope) { s.set_overlay(.None); return }
     s.out.speak_for(.Palette)
     s.panels.palette.enter(scope, s.desk, mut s.out)
@@ -459,6 +461,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
             .Settings(_) => .Settings(.Close)
             .ImageGen | .VideoGen => .Generate(.Close)
             .CloseWarning => { s.go_back_to_unsaved_draft(mut cmds); return }
+            .ScratchKeep => { s.on_scratch_msg(.Cancel); return }
         }
         s.say_to(move close_msg, mut cmds)
         return
@@ -586,7 +589,7 @@ fn Shell.cover(mut s: Shell, now: Option<OverCanvas>) {
 fn Shell.uncover(mut s: Shell, one: OverCanvas) { if s.desk.over_canvas == .Some(one) { s.cover(.None) } }
 
 /// Leaves this for the next `pump`. What changes the project ends a comparison at once.
-priv fn Shell.push_errand(mut s: Shell, from: PanelId, move ask: Ask) {
+fn Shell.push_errand(mut s: Shell, from: PanelId, move ask: Ask) {
     if zonda_ui.panels.compare.ends_compare(ask) { s.uncover(.Compare) }
     if ends_preview(ask) { s.end_preview_for(from, ask) }
     s.errands.push(Errand { from, ask: move ask })
@@ -624,7 +627,7 @@ fn Shell.reconcile_inpaint_mask_overlay(mut s: Shell) {
 
 /// Undo and Redo: not under an open drawer or close warning, and only when the daemon offers them.
 fn Shell.edit_history(mut s: Shell, command: str, move ask: Ask) {
-    if !s.desk.has_open_drawer() && s.desk.overlay != .Some(.CloseWarning) && s.desk.is_command_enabled(command) { s.push_errand(.Projects, move ask) }
+    if !s.desk.has_open_drawer() && !(s.desk.overlay is .Some(.CloseWarning | .ScratchKeep)) && s.desk.is_command_enabled(command) { s.push_errand(.Projects, move ask) }
 }
 
 fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32) {
@@ -671,9 +674,7 @@ fn Shell.settle(mut s: Shell) {
     s.tell_bar_of_versions()
     s.keep_preview()
     s.tend_kept()
-    if s.desk.overlay == .Some(.CloseWarning) && s.panels.copy_docs.editor.unsaved_drafts_summary().count == 0u64 {
-        s.set_overlay(.None)
-    }
+    if s.desk.overlay == .Some(.CloseWarning) && s.panels.copy_docs.editor.unsaved_drafts_summary().count == 0u64 { s.set_overlay(.None) }
 }
 
 /// A skill that is switched off doesn't go with the message.
@@ -826,13 +827,16 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         .ToggleDevMode => s.toggle_dev_mode()
         .MarkBugInTrace => s.request_bookmark()
         .CopyTracePath => s.dev.pending_copy_trace = true
-        .Call { .. } | .Patch { .. } | .CancelCall { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .SetProjectArchived { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } | .OpenToolsFolder { .. } | .OpenPage { .. } => {
+        .OpenKeepScratchDialog => s.open_keep_scratch_dialog()
+        .Call { .. } | .Patch { .. } | .CancelCall { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .NewScratchProject { .. } | .KeepScratchProject { .. } | .DiscardScratchProject { .. } | .OpenProject { .. } | .SetProjectArchived { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } | .OpenToolsFolder { .. } | .OpenPage { .. } => {
             if ask is .Call { route, body: .Some(body), .. } {
                 let secrets = secrets_in(zonda_ui.dev.strip_query(route), body)
                 if !secrets.is_empty() { s.dev.add_secrets(secrets) }
             }
+            if s.maybe_intercept_scratch_leave(ask) { return }
+            if ask is .NewScratchProject { .. } { s.scratch.open_chat_after_new_scratch = true }
             // What was written goes into the project that it was written for.
-            if ask is .OpenProject { .. } | .NewProject { .. } {
+            if ask is .OpenProject { .. } | .NewProject { .. } | .NewScratchProject { .. } {
                 s.finish_writing()
                 for (whose, one) in move s.out.take() { s.do_ask(whose, move one) }
             }
@@ -1224,6 +1228,9 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
         .Undo => if open is .Some(_) { s.order(orders, from, "undo", open, true, .Undo) }
         .Redo => if open is .Some(_) { s.order(orders, from, "redo", open, true, .Redo) }
         .NewProject { name, untitled } => s.order(orders, from, "new-project", .None, true, .NewProject { name: name.clone(), untitled: untitled.clone() })
+        .NewScratchProject { title } => s.order(orders, from, "new-scratch-project", .None, true, .NewScratchProject { title: title.clone() })
+        .KeepScratchProject { project_dir, name } => s.order(orders, from, TAG_SCRATCH_KEEP, .None, true, .KeepScratchProject { project_dir: project_dir.clone(), name: name.clone() })
+        .DiscardScratchProject { project_dir } => s.order(orders, from, if s.scratch.silent_discarding is .Some(_) { TAG_SCRATCH_SILENT_DISCARD } else { TAG_SCRATCH_DISCARD }, .None, true, .DiscardScratchProject { project_dir: project_dir.clone() })
         .OpenProject { path } => s.order(orders, from, "open-project", .None, true, .OpenProject { path: path.clone() })
         .SetProjectArchived { path, archived } => s.order(orders, from, "project-archive", .None, false, .SetProjectArchived { path: path.clone(), archived })
         .PickFolder { tag, title } => return s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), can_choose_files: false, can_choose_directories: true })
@@ -1365,6 +1372,7 @@ fn Shell.take_in(mut s: Shell, move news: News) {
             s.desk.commands_json = ""
             s.desk.enabled_commands.clear()
             s.desk.pending_approvals.clear()
+            s.reset_scratch_flow()
             for i in 0..s.desk.recent.len() { s.desk.recent[i].pending_approvals = 0u64 }
             if s.desk.overlay == .Some(.Palette) {
                 s.out.speak_for(.Palette)
@@ -1393,6 +1401,7 @@ fn Shell.take_in(mut s: Shell, move news: News) {
         }
         .Live(event) => {
             if event is .FileWatchLimited { project_dir } && s.desk.concerns(project_dir) { s.desk.notice = .Some(Notice { text: s.desk.say("file-watch-limited") }) }
+            if event is .ProjectMoveFailed { project_dir, error } && s.desk.concerns(project_dir) { s.desk.notice = .Some(Notice { text: notice_words(s.desk.say_about("scratch-keep-failed", "reason", error)) }) }
             if event is .PluginsChanged { project_dir } && s.desk.concerns(project_dir) { s.tell(.None, .PluginsChanged) } else { s.tell(.None, .Live { event: move event }) }
         }
         .Missed => s.tell(.None, .EventsMissed)
@@ -1453,6 +1462,7 @@ priv fn Shell.opened(mut s: Shell, move picture: Picture) {
     s.tab_back = .None
     s.panels.mask.cancel_overlay()
     s.tell(.None, .ProjectChanged)
+    s.on_scratch_project_opened(now is .Some(_))
 }
 
 priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
@@ -1460,6 +1470,7 @@ priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
     while at < s.awaited.len() && s.awaited[at].id != id { at += 1 }
     let .Some(asked) = s.awaited.try_remove(at) else { return }
     if asked.edits { s.kept_answered(asked.from, asked.tag, outcome is .Ok(_)) }
+    if s.handle_scratch_done(asked.tag, outcome) { return }
     match move outcome {
         .Ok(reply) => {
             if asked.tag == "settings-storage-clear" {
@@ -1610,6 +1621,7 @@ priv fn shell_msg_name(msg: Msg) -> str {
         .DevCollapseHud => "DevCollapseHud"
         .CloseWarningGoBack => "CloseWarningGoBack"
         .CloseWarningDiscard => "CloseWarningDiscard"
+        .Scratch(_) => "Scratch"
         .Text(_) => "Text"
     }
 }
@@ -1638,6 +1650,7 @@ priv fn ask_variant(ask: Ask) -> str {
         .Undo => "Undo"
         .Redo => "Redo"
         .NewProject { .. } => "NewProject"
+        .NewScratchProject { .. } | .OpenKeepScratchDialog | .KeepScratchProject { .. } | .DiscardScratchProject { .. } => "ScratchProject"
         .OpenProject { .. } => "OpenProject"
         .SetProjectArchived { .. } => "SetProjectArchived"
         .OpenTemplate(_) => "OpenTemplate"

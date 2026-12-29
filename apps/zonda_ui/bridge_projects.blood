@@ -1,0 +1,110 @@
+/// Scratch project Keep/Discard, Archive, and folder-resolution helpers on the daemon bridge worker.
+/// Kept separate from `bridge.blood` so every unratcheted file stays within the 800-line cap.
+namespace zonda_ui
+
+/// Where a new project goes: the folder that this window was started with, else the one that the daemon says:
+/// chosen in the settings, or its own. Without its word it is the usual one.
+fn Worker.projects_folder(w: Worker) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !w.has_own_projects_dir && w.client is .Some(client) {
+        let said = try client.call("/v1/settings/preferences", .None)
+        if said is .Ok(body) && zonda_ui.panels.settings.chosen_projects_folder(body) is .Some(dir) { return dir }
+    }
+    w.paths.projects_dir.clone()
+}
+
+fn Worker.preferences(w: Worker) -> Option<zonda_ui.panels.settings.Preferences> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(client) = w.client else { return .None }
+    let said = try client.call("/v1/settings/preferences", .None)
+    if said is .Ok(body) { zonda_ui.panels.settings.preferences_in(.Ok(body)) } else { .None }
+}
+
+/// `base`, or `base 2` and so on: the first that no recent project and no folder has. The count
+/// never goes back, so a deleted project's name isn't used again.
+fn Worker.free_name(mut w: Worker, base: str, folder: str) -> str needs { std.sys.Fs } {
+    loop {
+        let name = if w.untitled == 1 { base.clone() } else { "$base ${w.untitled}" }
+        w.untitled += 1
+        let taken = w.recent.any(|p| p.title == name) || (std.sys.Fs.exists(std.path.join(folder, name)) ?? false)
+        if !taken || w.untitled > 10_000 { return name }
+    }
+}
+
+fn Worker.keep_scratch(
+    mut w: Worker,
+    project_dir: str,
+    name: str,
+    mut ws: Option<zonda.client.WsStream>,
+    news: std.sync.Channel<News>,
+    keep_going: || -> bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { zonda.client.ClientError } {
+    let folder = w.projects_folder()
+    let body = "{\"project_dir\":${json_text(project_dir)},\"name\":${json_text(name)},\"projects_dir\":${json_text(folder)},\"config_dir\":${json_text(w.paths.config_dir)}}"
+    let reply = w.the_client()?.call_while(.Post, "/v1/projects/scratch/keep", .Some(body), keep_going)?
+    let dest = ""
+    let moved = false
+    let parsed = try {
+        let cur = std.json.Cursor.new(reply)
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("project_dir") { dest = f.value.as_str()? }
+            else if f.key_eq("moved") { moved = f.value.as_bool()? }
+        }
+    }
+    let _ = parsed
+    w.list_again()
+    if moved && dest != "" && w.has_open(project_dir) {
+        let client = w.the_client()?
+        if (try zonda.client.ReadOnlyMirror.baseline(client, dest)) is .Ok(fresh) {
+            w.mirror = .Some(move fresh)
+            w.effects = .Built_in
+            let _ = w.look_for_shaders()
+            swap_stream(mut ws, w.stream())
+            tell(news, News.Opened(w.picture(ws is .Some(_))))
+            return reply
+        }
+    }
+    if w.has_open(project_dir) {
+        w.refresh()
+        tell(news, News.Synced { ours: true, picture: w.picture(ws is .Some(_)) })
+    } else {
+        tell(news, News.RecentChanged(w.recent.clone()))
+    }
+    reply
+}
+
+fn Worker.discard_scratch(
+    mut w: Worker,
+    project_dir: str,
+    mut ws: Option<zonda.client.WsStream>,
+    news: std.sync.Channel<News>,
+    keep_going: || -> bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { zonda.client.ClientError } {
+    let was_open = w.has_open(project_dir)
+    if was_open { swap_stream(mut ws, .None) }
+    let body = "{\"project_dir\":${json_text(project_dir)},\"config_dir\":${json_text(w.paths.config_dir)}}"
+    let called = try w.the_client()?.call_while(.Post, "/v1/projects/scratch/discard", .Some(body), keep_going)
+    let reply = match called {
+        .Ok(r) => r
+        .Err(e) => {
+            if was_open { swap_stream(mut ws, w.stream()) }
+            fail e
+        }
+    }
+    if was_open { w.mirror = .None }
+    w.list_again()
+    tell(news, News.RecentChanged(w.recent.clone()))
+    reply
+}
+
+fn Worker.set_archived(
+    mut w: Worker,
+    path: str,
+    archived: bool,
+    news: std.sync.Channel<News>,
+    keep_going: || -> bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
+    let body = "{\"path\":${json_text(path)},\"archived\":$archived,\"config_dir\":${json_text(w.paths.config_dir)}}"
+    let reply = w.the_client()?.call_while(.Post, "/v1/projects/archive", .Some(body), keep_going)?
+    w.list_again()
+    tell(news, News.RecentChanged(w.recent.clone()))
+    reply
+}

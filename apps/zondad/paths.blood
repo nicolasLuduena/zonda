@@ -95,41 +95,41 @@ pub fn config_folder(config_dir: str) -> Option<str> needs { std.sys.Env } {
     .Some(dir)
 }
 
-/// Resolves the folder Zonda installs agents into.
-/// Explicit `--config-dir` / `ZONDA_CONFIG_DIR` keeps agents under `<config_dir>/agents`;
-/// otherwise Linux `$XDG_DATA_HOME/zonda/agents` -> `~/.local/share/zonda/agents`,
-/// macOS `$XDG_DATA_HOME/zonda/agents` -> `~/Library/Application Support/Zonda/agents`,
-/// Windows `%LOCALAPPDATA%\Zonda\agents` -> `%USERPROFILE%\.local\share\zonda\agents`.
-pub fn agents_folder(config_dir: str) -> Option<str> needs { std.sys.Env } {
+/// Resolves a Zonda data subdirectory (`agents`, `scratch`, etc.).
+/// Explicit `--config-dir` / `ZONDA_CONFIG_DIR` keeps it under `<config_dir>/<subdir>`;
+/// otherwise Linux `$XDG_DATA_HOME/zonda/<subdir>` -> `~/.local/share/zonda/<subdir>`,
+/// macOS `$XDG_DATA_HOME/zonda/<subdir>` -> `~/Library/Application Support/Zonda/<subdir>`,
+/// Windows `%LOCALAPPDATA%\Zonda\<subdir>` -> `%USERPROFILE%\.local\share\zonda\<subdir>`.
+priv fn data_subdir_folder(config_dir: str, subdir: str) -> Option<str> needs { std.sys.Env } {
     let flavor = std.path.host_flavor()
     if config_dir != "" {
         if climbs(config_dir) { return .None }
-        return .Some(std.path.join_in(flavor, config_dir, "agents"))
+        return .Some(std.path.join_in(flavor, config_dir, subdir))
     }
     let dir = match std.os.target() {
         .Windows => {
             if variable("LOCALAPPDATA") is .Some(local) {
-                std.path.join_in(flavor, std.path.join_in(flavor, local, "Zonda"), "agents")
+                std.path.join_in(flavor, std.path.join_in(flavor, local, "Zonda"), subdir)
             } else if home_dir_env() is .Some(home) {
-                std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, home, ".local"), "share"), std.path.join_in(flavor, "zonda", "agents"))
+                std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, home, ".local"), "share"), std.path.join_in(flavor, "zonda", subdir))
             } else {
                 return .None
             }
         },
         .MacOs => {
             if variable("XDG_DATA_HOME") is .Some(xdg) {
-                std.path.join_in(flavor, std.path.join_in(flavor, xdg, "zonda"), "agents")
+                std.path.join_in(flavor, std.path.join_in(flavor, xdg, "zonda"), subdir)
             } else if home_dir_env() is .Some(home) {
-                std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, home, "Library"), "Application Support"), std.path.join_in(flavor, "Zonda", "agents"))
+                std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, home, "Library"), "Application Support"), std.path.join_in(flavor, "Zonda", subdir))
             } else {
                 return .None
             }
         },
         _ => {
             if variable("XDG_DATA_HOME") is .Some(xdg) {
-                std.path.join_in(flavor, std.path.join_in(flavor, xdg, "zonda"), "agents")
+                std.path.join_in(flavor, std.path.join_in(flavor, xdg, "zonda"), subdir)
             } else if home_dir_env() is .Some(home) {
-                std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, home, ".local"), "share"), std.path.join_in(flavor, "zonda", "agents"))
+                std.path.join_in(flavor, std.path.join_in(flavor, std.path.join_in(flavor, home, ".local"), "share"), std.path.join_in(flavor, "zonda", subdir))
             } else {
                 return .None
             }
@@ -137,6 +137,17 @@ pub fn agents_folder(config_dir: str) -> Option<str> needs { std.sys.Env } {
     }
     if climbs(dir) { return .None }
     .Some(dir)
+}
+
+/// Resolves the folder Zonda installs agents into.
+pub fn agents_folder(config_dir: str) -> Option<str> needs { std.sys.Env } {
+    data_subdir_folder(config_dir, "agents")
+}
+
+/// Resolves the root folder for temporary scratch projects (`$XDG_DATA_HOME/zonda/scratch` ->
+/// `~/.local/share/zonda/scratch`, or `<config_dir>/scratch` under an explicit config-dir override).
+pub fn scratch_folder(config_dir: str) -> Option<str> needs { std.sys.Env } {
+    data_subdir_folder(config_dir, "scratch")
 }
 
 /// The default configuration folder (`--config-dir` / `ZONDA_CONFIG_DIR` -> OS default),
@@ -172,6 +183,34 @@ pub fn resolve_effective_config_dir(
         return default_config_dir.clone()
     }
     fail .MissingHomeDir
+}
+
+/// Resolves the effective scratch projects root matching `agents_folder` and explicit
+/// per-request `config_dir` overrides.
+pub fn resolve_effective_scratch_dir(
+    facts: Facts,
+    req_config_override: Option<str>,
+) -> str needs { std.sys.Env } fails { RegistryError } {
+    if req_config_override is .Some(raw) {
+        try { zonda.doc.validate_no_traversal_str(raw)? } catch { e => fail .Doc(e) }
+        if facts.config_dir != ""
+            && trim_trailing_slashes(raw) == trim_trailing_slashes(facts.config_dir)
+            && facts.scratch_dir is .Some(sd)
+        {
+            try { zonda.doc.validate_no_traversal_str(sd)? } catch { e => fail .Doc(e) }
+            return sd.clone()
+        }
+        return scratch_folder(raw) ?? fail .MissingHomeDir
+    }
+    if facts.scratch_dir is .Some(sd) {
+        try { zonda.doc.validate_no_traversal_str(sd)? } catch { e => fail .Doc(e) }
+        return sd.clone()
+    }
+    if facts.config_dir != "" {
+        try { zonda.doc.validate_no_traversal_str(facts.config_dir)? } catch { e => fail .Doc(e) }
+        return scratch_folder(facts.config_dir) ?? fail .MissingHomeDir
+    }
+    scratch_folder("") ?? fail .MissingHomeDir
 }
 
 /// Strips trailing directory separators while preserving roots (`"/"`, `"C:\\"`, etc.) so `lstat`
