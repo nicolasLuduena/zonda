@@ -1,0 +1,539 @@
+/// Safe, TOCTOU-hardened, symlink-safe, cancellation-aware template folder writer and
+/// `item.json` encoder for `pkg/doc/template_export.blood`.
+namespace zonda.doc
+
+/// Outcome of writing a template folder to disk via [[write_template_export_folder]].
+@derive(Eq, Show)
+pub struct TemplateExportResult {
+    pub out_dir: str
+    pub item_id: str
+    pub title: str
+    pub template_json_path: str
+    pub item_json_path: str
+    pub media_slot_count: u64
+    pub text_slot_count: u64
+    pub kept_asset_count: u64
+    pub has_song: bool
+    pub has_preview: bool
+    pub approved: bool
+}
+
+struct TemplateItemMeta {
+    id: str
+    title: str
+    kw_en: Vec<str>
+    kw_es: Vec<str>
+    author: str
+    source_page: str
+    licence: str
+    licence_page: str
+    date_checked: str
+    approved_by: Option<str>
+    approved_on: Option<str>
+}
+
+/// Formats a Unix timestamp in seconds as a UTC `YYYY-MM-DD` ISO date string.
+pub fn utc_iso_date_from_unix_secs(unix_secs: i64) -> str {
+    let days = if unix_secs >= 0i64 { unix_secs / 86_400i64 } else { (unix_secs - 86_399i64) / 86_400i64 }
+    let dt: std.time.Date = std.time.civil_from_days(days)
+    let y = dt.year.to_i64()
+    let m = dt.month.to_i64()
+    let d = dt.day.to_i64()
+    let y_str = if y >= 1000i64 { "$y" } else if y >= 100i64 { "0$y" } else if y >= 10i64 { "00$y" } else { "000$y" }
+    let m_str = if m < 10i64 { "0$m" } else { "$m" }
+    let d_str = if d < 10i64 { "0$d" } else { "$d" }
+    "$y_str-$m_str-$d_str"
+}
+
+/// Derives a valid Library item slug (`[a-z0-9-]`, <= 64 bytes) from `title`, or `""` if none.
+pub fn template_slug_from_title(title: str) -> str {
+    let out = ""
+    let prev_dash = true
+    for i in 0u64..title.len() {
+        let b = title.byte(i)
+        if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' {
+            if out.len() >= 64u64 { break }
+            out.push_byte(b)
+            prev_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            if out.len() >= 64u64 { break }
+            out.push_byte(b + 32u8)
+            prev_dash = false
+        } else if !prev_dash && out.len() < 63u64 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    while out.ends_with("-") { out = "${out[0..out.len() - 1u64]}" }
+    out
+}
+
+/// Splits comma-separated template search words, trimming whitespace and dropping blanks.
+pub fn split_template_keywords(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let trimmed = "${part.trim()}"
+        if !is_blank(trimmed) { out.push(move trimmed) }
+    }
+    out
+}
+
+fn validate_export_item_meta(spec: TemplateExportSpec) -> TemplateItemMeta fails { DocError } {
+    let title = "${spec.title.trim()}"
+    if is_blank(title) { fail .InvalidField { field: "template.title", reason: "add a title before saving the template" } }
+    validate_library_text(title, "template.title")?
+
+    let item_id = match spec.id {
+        .Some(raw) if !is_blank(raw) => "${raw.trim()}",
+        _ => template_slug_from_title(title),
+    }
+    if is_blank(item_id) { fail .InvalidField { field: "template.id", reason: "provide a template id using lowercase letters and numbers" } }
+    validate_identifier(item_id, "template.id")?
+    if item_id.len() > 128u64 { fail .InvalidField { field: "template.id", reason: "template id exceeds maximum allowed length" } }
+
+    let kw_en = normalize_keywords(spec.keywords_en, "en")?
+    let kw_es = normalize_keywords(spec.keywords_es, "es")?
+
+    let author = match spec.author { .Some(a) if !is_blank(a) => "${a.trim()}", _ => DEFAULT_TEMPLATE_AUTHOR.clone() }
+    validate_library_text(author, "template.author")?
+
+    let licence = match spec.licence { .Some(l) if !is_blank(l) => "${l.trim()}", _ => DEFAULT_TEMPLATE_LICENCE.clone() }
+    if !is_accepted_library_licence(licence) {
+        fail .InvalidField { field: "template.licence", reason: "template licence must be `CC0-1.0` or `Public domain`" }
+    }
+    let source_page = match spec.source_page { .Some(u) if !is_blank(u) => "${u.trim()}", _ => "https://zonda.app/templates/$item_id" }
+    validate_library_https_url(source_page, "template.source_page")?
+
+    let licence_page = match spec.licence_page {
+        .Some(u) if !is_blank(u) => "${u.trim()}",
+        _ => if licence == "Public domain" { PUBLIC_DOMAIN_LICENCE_PAGE.clone() } else { DEFAULT_TEMPLATE_LICENCE_PAGE.clone() },
+    }
+    validate_library_https_url(licence_page, "template.licence_page")?
+
+    let date_checked = "${spec.date_checked.trim()}"
+    validate_iso_date(date_checked, "template.date_checked")?
+
+    let approved_by: Option<str> = match spec.approved_by {
+        .Some(a) if !is_blank(a) => {
+            let trimmed = "${a.trim()}"
+            validate_library_text(trimmed, "template.approved_by")?
+            .Some(trimmed)
+        },
+        _ => .None,
+    }
+    let approved_on: Option<str> = match spec.approved_on {
+        .Some(d) if !is_blank(d) => {
+            if approved_by is .None { fail .InvalidField { field: "template.approved_on", reason: "`approved_on` requires `approved_by`" } }
+            let trimmed = "${d.trim()}"
+            validate_iso_date(trimmed, "template.approved_on")?
+            .Some(trimmed)
+        },
+        _ => if approved_by is .Some(_) { .Some(date_checked.clone()) } else { .None },
+    }
+    TemplateItemMeta { id: move item_id, title: move title, kw_en, kw_es, author, source_page, licence, licence_page, date_checked, approved_by, approved_on }
+}
+
+priv fn normalize_keywords(words: Vec<str>, lang: str) -> Vec<str> fails { DocError } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in words {
+        let trimmed = "${raw.trim()}"
+        if is_blank(trimmed) { continue }
+        validate_library_text(trimmed, "template.keywords.$lang")?
+        if out.len() >= MAX_LIBRARY_KEYWORDS_PER_LANG {
+            fail .InvalidField { field: "template.keywords.$lang", reason: "too many search words for `$lang`" }
+        }
+        let lower = std.text.ascii_lower_str(trimmed)
+        if seen.insert(lower) { out.push(move trimmed) }
+    }
+    if out.is_empty() { fail .InvalidField { field: "template.keywords.$lang", reason: "add search words in `$lang` before saving the template" } }
+    out
+}
+
+fn encode_template_item_json(meta: TemplateItemMeta) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", meta.id)
+    w.field_str("kind", "template")
+    w.field_str("title", meta.title)
+    w.key("keywords")
+    w.begin_object()
+    w.key("en")
+    w.begin_array()
+    for word in meta.kw_en { w.str(word) }
+    w.end_array()
+    w.key("es")
+    w.begin_array()
+    for word in meta.kw_es { w.str(word) }
+    w.end_array()
+    w.end_object()
+    w.field_str("author", meta.author)
+    w.field_str("source_page", meta.source_page)
+    w.field_str("licence", meta.licence)
+    w.field_str("licence_page", meta.licence_page)
+    w.field_str("date_checked", meta.date_checked)
+    if meta.approved_by is .Some(ab) { w.field_str("approved_by", ab) }
+    if meta.approved_on is .Some(ao) { w.field_str("approved_on", ao) }
+    w.end_object()
+    w.finish()
+}
+
+/// Strips trailing directory separators and trailing `/.` (or `\.` on Windows) components while
+/// preserving filesystem roots so `lstat` never dereferences a symlinked output path.
+priv fn normalize_dir_for_lstat(raw: str) -> str {
+    let flavor = std.path.host_flavor()
+    let is_win = flavor is .Windows
+    let cur = std.path.trim_dir_in(flavor, raw)
+    loop {
+        let next = std.path.trim_dir_in(flavor, cur)
+        if next.ends_with("/.") && next.len() > 2u64 {
+            cur = std.path.trim_dir_in(flavor, "${next[0..next.len() - 2u64]}")
+            continue
+        }
+        if is_win && next.ends_with("\\.") && next.len() > 2u64 {
+            cur = std.path.trim_dir_in(flavor, "${next[0..next.len() - 2u64]}")
+            continue
+        }
+        return next
+    }
+}
+
+/// Anchors a normalized output directory against `base_dir` (usually canonical `"."`) when relative.
+fn anchor_output_dir(clean_out: str, base_dir: str) -> str {
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, clean_out) {
+        return clean_out.clone()
+    }
+    if clean_out == "." {
+        return normalize_dir_for_lstat(base_dir)
+    }
+    normalize_dir_for_lstat(std.path.join_in(flavor, base_dir, clean_out))
+}
+
+/// Walks ancestors of `clean_out` upward to find the deepest existing directory, rejecting any
+/// symlink at `clean_out` or in any existing ancestor component. Relative paths are anchored at
+/// canonical `"."` so non-existent single- or multi-segment relative paths (e.g. `my-template`,
+/// `sub/my-template`) work cleanly while still rejecting any relative symlink component.
+/// Returns `(existing_base, missing_tail_segments)` in top-down order.
+fn check_ancestors_no_symlink(clean_out: str, orig_out: str) -> (str, Vec<str>) needs { std.sys.Fs } fails { DocError } {
+    let flavor = std.path.host_flavor()
+    let anchored = if std.path.is_abs_in(flavor, clean_out) {
+        clean_out.clone()
+    } else {
+        let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail io_error(".", e) }
+        anchor_output_dir(clean_out, cwd)
+    }
+    let missing_rev: Vec<str> = []
+    let cur = anchored
+    let existing_root = ""
+
+    loop {
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind is .Symlink { fail .PathTraversal { path: orig_out.clone() } }
+                if !(st.kind is .Dir) { fail .NotADirectory { path: cur.clone() } }
+                existing_root = cur.clone()
+                break
+            },
+            .Err(err) => {
+                if !(err.kind is .NotFound) { fail io_error(cur, err) }
+                let seg = try { std.path.file_name_in(flavor, cur)? } catch { _ => fail .PathTraversal { path: orig_out.clone() } }
+                if seg.is_empty() || seg == "." || seg == ".." { fail .PathTraversal { path: orig_out.clone() } }
+                missing_rev.push(seg)
+                let next_parent = match (try std.path.parent_in(flavor, cur)) {
+                    .Ok(p) => normalize_dir_for_lstat(p),
+                    .Err(_) => "",
+                }
+                if next_parent.is_empty() && !std.path.is_abs_in(flavor, cur) && cur != "." {
+                    cur = "."
+                    continue
+                }
+                if next_parent == cur || next_parent.is_empty() { fail io_error(cur, err) }
+                cur = next_parent
+            },
+        }
+    }
+
+    // Also verify every ancestor above `existing_root` has no symlink component (rejects
+    // `/tmp/link-parent/real-sub/new-out` as well as `/tmp/link-parent/new-out`).
+    let check_anc = existing_root.clone()
+    loop {
+        let parent = match (try std.path.parent_in(flavor, check_anc)) {
+            .Ok(p) => p,
+            .Err(_) => break,
+        }
+        let next = normalize_dir_for_lstat(parent)
+        if next == check_anc || next.is_empty() { break }
+        match try std.sys.Fs.lstat(next) {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    // On macOS, top-level `/tmp`, `/var`, `/etc` are OS-managed symlinks into `/private`.
+                    let is_macos_sys = (std.os.target() is .MacOs) && (next == "/tmp" || next == "/var" || next == "/etc")
+                    if !is_macos_sys { fail .PathTraversal { path: orig_out.clone() } }
+                }
+            },
+            .Err(err) => fail io_error(next, err),
+        }
+        check_anc = next
+    }
+
+    let missing: Vec<str> = []
+    let idx = missing_rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        missing.push(missing_rev[idx].clone())
+    }
+    (existing_root, move missing)
+}
+
+/// Safely writes a planned template folder (`item.json`, `template.json`, `assets/placeholder.png`,
+/// kept non-replaceable assets, and optional `preview.mp4`) to `out_dir`, without mutating
+/// `project_dir`. Rejects symlinks (including trailing `/` / `/.` and parent symlinks), creates
+/// missing directories and files exclusively (`CreateNew` / `create_dir_mode`), and rolls back
+/// every created file and directory on failure.
+pub fn write_template_export_folder(
+    project_dir: str,
+    out_dir: str,
+    plan: TemplateExportPlan,
+    placeholder_png: [u8],
+    preview_path: Option<str> = .None,
+) -> TemplateExportResult needs { std.sys.Fs } fails { DocError } {
+    write_template_export_folder_cancellable(project_dir, out_dir, plan, placeholder_png, preview_path, || false)?
+}
+
+/// Cancellable variant of `write_template_export_folder`: aborts and rolls back immediately when
+/// `stopped()` returns `true`.
+pub fn write_template_export_folder_cancellable(
+    project_dir: str,
+    out_dir: str,
+    plan: TemplateExportPlan,
+    placeholder_png: [u8],
+    preview_path: Option<str>,
+    stopped: || -> bool,
+) -> TemplateExportResult needs { std.sys.Fs } fails { DocError } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail io_error(".", e) }
+    write_template_export_folder_from(cwd, project_dir, out_dir, plan, placeholder_png, preview_path, stopped)?
+}
+
+/// Package-internal base-directory entry point so relative non-existent `--out` paths can also be
+/// verified end-to-end against an isolated temp directory without mutating process CWD.
+fn write_template_export_folder_from(
+    base_dir: str,
+    project_dir: str,
+    out_dir: str,
+    plan: TemplateExportPlan,
+    placeholder_png: [u8],
+    preview_path: Option<str>,
+    stopped: || -> bool,
+) -> TemplateExportResult needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    validate_no_traversal_str(out_dir)?
+    if is_blank(out_dir) || contains_nul(out_dir) {
+        fail .InvalidField { field: "template.out_dir", reason: "output folder path cannot be empty" }
+    }
+    if stopped() { fail cancelled_error(out_dir) }
+
+    let canon_proj = canonicalize_existing(project_dir)?
+    if !path_is_dir(canon_proj) { fail .NotADirectory { path: canon_proj.clone() } }
+
+    let flavor = std.path.host_flavor()
+    let raw_clean = normalize_dir_for_lstat(out_dir)
+    if raw_clean.is_empty() {
+        fail .InvalidField { field: "template.out_dir", reason: "output folder path cannot be empty" }
+    }
+    let clean_out = anchor_output_dir(raw_clean, base_dir)
+
+    let (existing_root, missing_segs) = check_ancestors_no_symlink(clean_out, out_dir)?
+    let created_dirs: Vec<str> = []
+    let created_files: Vec<str> = []
+
+    if missing_segs.is_empty() {
+        // Existing directory must be empty before we touch it.
+        let existing = try { std.sys.Fs.list(existing_root)? } catch { e => fail io_error(existing_root, e) }
+        if !existing.is_empty() {
+            fail .InvalidField { field: "template.out_dir", reason: "output folder must be empty so existing files are never overwritten" }
+        }
+    } else {
+        // Create each missing segment exclusively via `create_dir_mode` (no `make_dir_all` symlink follow).
+        let step = existing_root.clone()
+        for seg in missing_segs {
+            if stopped() { rollback_created(created_files, created_dirs); fail cancelled_error(out_dir) }
+            step = std.path.join_in(flavor, step, seg)
+            match try std.sys.Fs.create_dir_mode(step, 0o755u32) {
+                .Ok(_) => created_dirs.push(step.clone()),
+                .Err(e) => {
+                    rollback_created(created_files, created_dirs)
+                    fail io_error(step, e)
+                },
+            }
+        }
+    }
+
+    let canon_out = match (try canonicalize_existing(clean_out)) {
+        .Ok(p) => p,
+        .Err(e) => { rollback_created(created_files, created_dirs); fail e },
+    }
+
+    // Never allow saving a template inside the open project directory (or vice versa).
+    if path_starts_with(canon_out, canon_proj) || path_starts_with(canon_proj, canon_out) {
+        rollback_created(created_files, created_dirs)
+        fail .InvalidField { field: "template.out_dir", reason: "save the template outside the open project folder" }
+    }
+
+    let assets_dir = std.path.join_in(flavor, canon_out, ASSETS_DIR_NAME)
+    let write_res: Result<bool, DocError> = try {
+        if stopped() { fail cancelled_error(canon_out) }
+        // Exclusively create `assets/` (refusing any pre-existing file/dir/symlink race).
+        try { std.sys.Fs.create_dir_mode(assets_dir, 0o755u32)? } catch { e => fail io_error(assets_dir, e) }
+        created_dirs.push(assets_dir.clone())
+
+        // Re-verify `assets/` is a real child directory inside `canon_out`.
+        let .Some(verified_assets) = verify_existing_child_within_root(canon_out, ASSETS_DIR_NAME)? else {
+            fail .PathTraversal { path: assets_dir.clone() }
+        }
+        if !path_is_dir(verified_assets) { fail .NotADirectory { path: verified_assets } }
+
+        // 1. Write synthetic placeholder PNG exclusively (`CreateNew`).
+        let (pw, ph, plen, psha) = probe_image_bytes(placeholder_png, placeholder_png.len, plan.placeholder_rel_path)?
+        if pw != plan.placeholder_width || ph != plan.placeholder_height {
+            fail .InvalidField { field: "template.placeholder", reason: "placeholder image dimensions do not match plan" }
+        }
+        let .Some(ph_media) = plan.template.media.get_view("ph-1") else {
+            fail .InvalidField { field: "template.placeholder", reason: "missing placeholder media in plan" }
+        }
+        if plen != ph_media.size_bytes || psha != ph_media.sha256 {
+            fail .InvalidField { field: "template.placeholder", reason: "placeholder bytes do not match template.json" }
+        }
+        let ph_name = file_name_after_assets(plan.placeholder_rel_path)?
+        created_files.push(write_new_file_exclusive(verified_assets, ph_name, placeholder_png)?)
+
+        // 2. Copy ONLY non-replaceable kept media assets (with O_NOFOLLOW + size + sha256 + format verification).
+        for copy in plan.files_to_copy {
+            if stopped() { fail cancelled_error(canon_out) }
+            let src_abs = resolve_smart_media_path(canon_proj, copy.source_media)?
+            let bytes = read_regular_file_bounded(src_abs, MAX_TEMPLATE_ASSET_BYTES)?
+            if bytes.len() != copy.source_media.size_bytes {
+                fail .InvalidField { field: "template.media", reason: "kept media `${copy.source_media_id}` size changed on disk" }
+            }
+            if sha256_bytes(bytes.view_of()) != copy.source_media.sha256 {
+                fail .InvalidField { field: "template.media", reason: "kept media `${copy.source_media_id}` checksum does not match project" }
+            }
+            verify_kept_asset_format(copy.source_media.kind, bytes.view_of(), copy.source_media_id)?
+            let dest_name = file_name_after_assets(copy.dest_rel_path)?
+            created_files.push(write_new_file_exclusive(verified_assets, dest_name, bytes.view_of())?)
+        }
+
+        // 3. Copy optional preview.mp4 exclusively (the sole explicit exception for replaceable footage).
+        let has_preview = false
+        if preview_path is .Some(raw_preview) && !is_blank(raw_preview) {
+            if stopped() { fail cancelled_error(canon_out) }
+            validate_no_traversal_str(raw_preview)?
+            let preview_bytes = read_regular_file_bounded(raw_preview, MAX_LIBRARY_PREVIEW_BYTES)?
+            if library_file_type(.Clip, preview_bytes.view_of()) is .None {
+                fail .InvalidField { field: "template.preview", reason: "preview file must be an MP4 video" }
+            }
+            created_files.push(write_new_file_exclusive(canon_out, "preview.mp4", preview_bytes.view_of())?)
+            has_preview = true
+        }
+
+        // 4. Write template.json and item.json exclusively.
+        if stopped() { fail cancelled_error(canon_out) }
+        created_files.push(write_new_file_exclusive(canon_out, TEMPLATE_FILE_NAME, plan.template_json)?)
+        if stopped() { fail cancelled_error(canon_out) }
+        created_files.push(write_new_file_exclusive(canon_out, "item.json", plan.item_json)?)
+        has_preview
+    }
+
+    match write_res {
+        .Ok(has_preview) => TemplateExportResult {
+            out_dir: canon_out.clone(), item_id: plan.item_id.clone(), title: plan.title.clone(),
+            template_json_path: std.path.join_in(flavor, canon_out, TEMPLATE_FILE_NAME),
+            item_json_path: std.path.join_in(flavor, canon_out, "item.json"),
+            media_slot_count: plan.media_slot_count, text_slot_count: plan.text_slot_count,
+            kept_asset_count: plan.files_to_copy.len(), has_song: plan.has_song,
+            has_preview, approved: plan.approved,
+        },
+        .Err(err) => {
+            rollback_created(created_files, created_dirs)
+            fail err
+        },
+    }
+}
+
+/// Creates a brand-new regular file exclusively (`O_CREAT | O_EXCL` / `CreateNew`), refusing any
+/// pre-existing file or symlink at the target path, writes `bytes`, and fsyncs before closing.
+priv fn write_new_file_exclusive(dir: str, file_name: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { DocError } {
+    let target_path = std.path.join_in(std.path.host_flavor(), dir, file_name)
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target_path), .CreateNew, 0o644u32)?
+    } catch { err => fail io_error(target_path, err) }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if write_res is .Err(err) {
+        std.sys.Fs.close_quiet(move fd)
+        remove_path_quiet(target_path)
+        fail io_error(target_path, err)
+    }
+    match try std.sys.Fs.close(move fd) {
+        .Ok(_) => target_path,
+        .Err(err) => { remove_path_quiet(target_path); fail io_error(target_path, err) },
+    }
+}
+
+priv fn rollback_created(files: Vec<str>, dirs: Vec<str>) needs { std.sys.Fs } {
+    let fi = files.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        remove_path_quiet(files[fi])
+    }
+    let di = dirs.len()
+    while di > 0u64 {
+        di -= 1u64
+        remove_path_quiet(dirs[di])
+    }
+}
+
+priv fn cancelled_error(path: str) -> DocError {
+    DocError.Io { path: path.clone(), kind: "Interrupted", detail: "template save cancelled" }
+}
+
+priv fn file_name_after_assets(rel_path: str) -> str fails { DocError } {
+    validate_relative_asset_path(rel_path)?
+    let prefix = "$ASSETS_DIR_NAME/"
+    if !rel_path.starts_with(prefix) { fail .InvalidField { field: "template.media", reason: "template asset path must live under assets/" } }
+    let rest = "${rel_path[prefix.len()..rel_path.len()]}"
+    if rest.is_empty() || rest.contains("/") || rest.contains("\\") {
+        fail .InvalidField { field: "template.media", reason: "template asset file name must be a single path segment" }
+    }
+    rest
+}
+
+priv fn read_regular_file_bounded(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
+    let opened = open_regular_file(path)?
+    let .Some((fd, stat)) = move opened else {
+        fail .InvalidField { field: "template.media", reason: "file is missing or not an ordinary file" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if stat.len > max_bytes { fail .AssetTooLarge { actual: stat.len, max: max_bytes } }
+    let bytes = read_fd_at_most(fd, max_bytes + 1u64, path)?
+    if bytes.len() > max_bytes { fail .AssetTooLarge { actual: bytes.len(), max: max_bytes } }
+    bytes
+}
+
+priv fn verify_kept_asset_format(kind: MediaKind, bytes: [u8], media_id: str) fails { DocError } {
+    let ok = match kind {
+        .Image => library_file_type(.Photo, bytes) is .Some(_),
+        .Video => library_file_type(.Clip, bytes) is .Some(_),
+        .Audio => library_file_type(.Sound, bytes) is .Some(_),
+        .Font => false,
+    }
+    if !ok {
+        fail .InvalidField { field: "template.media", reason: "kept media `$media_id` is in a format that Library templates do not support" }
+    }
+}
+
+priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) { .Ok(_) | .Err(_) => {} }
+}

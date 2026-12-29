@@ -1,0 +1,719 @@
+/// "Save as template" dialog triggered from the Command Bar: lets the maintainer tick which clips
+/// and texts people can replace, confirm author's-own-work provenance for non-Library kept media,
+/// fill missing title/search-words/song details, see the privacy/preview notice, and save a clean
+/// publishable folder via `POST /v1/library/template/save` without mutating the open project.
+namespace zonda_ui.panels.media
+
+pub const TAG_SAVE_TEMPLATE_DIR: str = "media-save-template-dir"
+pub const TAG_SAVE_TEMPLATE_CALL_PREFIX: str = "media-save-template-call-"
+
+priv const SAVE_TEMPLATE_SHEET_MAX_W: f32 = 430.0
+
+/// Sub-messages owned by the "Save as template" sheet.
+pub enum SaveTemplateMsg {
+    Open
+    Close
+    TitleChanged(str)
+    WordsEnChanged(str)
+    WordsEsChanged(str)
+    ApprovedByChanged(str)
+    ToggleItem(str)
+    ToggleOwnWork(str)
+    SongTitleChanged(str)
+    SongArtistChanged(str)
+    SongPageChanged(str)
+    SongStartChanged(str)
+    Typing(bool)
+    Submit
+}
+
+/// Returns `true` when any Library sheet ("About this item", "Add your clips", or "Save as template") is open.
+pub fn State.has_library_sheet(s: State) -> bool {
+    s.library.about is .Some(_) || s.library.template_prompt is .Some(_) || s.library.save_template is .Some(_)
+}
+
+/// Clears all open Library sheets (used on project switch / reset).
+fn State.clear_library_sheets(mut s: State) {
+    s.library.about = .None
+    s.library.template_prompt = .None
+    s.library.save_template = .None
+}
+
+/// Renders all active Library sheets ("About this item", "Add your clips", and "Save as template").
+pub fn view_library_sheets(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    view_about(mut v, s, desk)
+    view_template_dialog(mut v, s, desk)
+    view_save_template_dialog(mut v, s, desk)
+}
+
+/// One item in the "Save as template" checklist.
+@derive(Eq, Show)
+pub struct SaveTemplateItem {
+    pub id: str
+    pub kind: zonda.doc.TemplateExportCandidateKind
+    pub label: str
+    pub media_id: Option<str> = .None
+    pub replaceable: bool = false
+    pub can_replace: bool = false
+    pub from_library: bool = false
+}
+
+/// Active state of the "Save as template" sheet.
+pub struct SaveTemplatePrompt {
+    pub project_dir: str
+    pub composition_id: str
+    pub title: str = ""
+    pub words_en: str = ""
+    pub words_es: str = ""
+    /// Optional maintainer name for immediate Library approval; blank saves an unapproved draft.
+    pub approved_by: str = ""
+    pub items: Vec<SaveTemplateItem> = []
+    /// Non-library `SmartMedia.id`s confirmed by the user as their own work.
+    pub author_own_media_ids: Set<str> = Set.new()
+    pub has_guide_track: bool = false
+    pub has_beats: bool = false
+    pub song_title: str = ""
+    pub song_artist: str = ""
+    pub song_page: str = ""
+    pub song_start: str = ""
+    /// Whether any text field inside the sheet currently holds keyboard focus.
+    pub typing: bool = false
+    /// Tag of the in-flight `POST /v1/library/template/save` request, if currently saving.
+    pub saving_tag: Option<str> = .None
+    /// Plain-sentence inline validation or daemon error message.
+    pub error: Option<str> = .None
+}
+
+/// Decoded wire response of `POST /v1/library/template/save`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SaveTemplateReply {
+    pub out_dir: str
+    pub item_id: str
+    pub title: str
+    pub template_json: str
+    pub item_json: str
+    pub media_slot_count: u64
+    pub text_slot_count: u64
+    pub kept_asset_count: u64
+    pub has_song: bool
+    pub has_preview: bool
+    pub approved: bool
+}
+
+/// Splits comma-separated search words, trimming whitespace and dropping blanks.
+pub fn parse_save_template_words(raw: str) -> Vec<str> {
+    zonda.doc.split_template_keywords(raw)
+}
+
+/// Returns the deduplicated `(media_id, display_label)` list of non-Library media currently kept
+/// in the template (unticked clips, overlays, non-guide sounds) that require author confirmation.
+pub fn SaveTemplatePrompt.non_library_kept_media(p: SaveTemplatePrompt) -> Vec<(str, str)> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<(str, str)> = []
+    for item in p.items {
+        if item.replaceable || item.from_library { continue }
+        let .Some(mid) = item.media_id else { continue }
+        if seen.insert(mid.clone()) {
+            out.push((mid.clone(), item.label.clone()))
+        }
+    }
+    out
+}
+
+/// Whether song details are required before saving (guide track, beats, or any song field typed).
+pub fn SaveTemplatePrompt.requires_song(p: SaveTemplatePrompt) -> bool {
+    p.has_guide_track
+        || p.has_beats
+        || !zonda.doc.is_blank(p.song_title)
+        || !zonda.doc.is_blank(p.song_artist)
+        || !zonda.doc.is_blank(p.song_page)
+        || !zonda.doc.is_blank(p.song_start)
+}
+
+/// Validates all required fields in `p` before opening the folder picker or calling `zondad`.
+/// Returns `.None` when ready to save, or `.Some(localized_error)` explaining what is missing.
+pub fn validate_save_template_prompt(p: SaveTemplatePrompt, desk: zonda_ui.Desk) -> Option<str> {
+    if zonda.doc.is_blank(p.title) {
+        return .Some(desk.say("save-template-err-title"))
+    }
+    if zonda.doc.is_blank(zonda.doc.template_slug_from_title(p.title)) {
+        return .Some(desk.say("save-template-err-title-slug"))
+    }
+    let en = parse_save_template_words(p.words_en)
+    let es = parse_save_template_words(p.words_es)
+    if en.is_empty() || es.is_empty() {
+        return .Some(desk.say("save-template-err-words"))
+    }
+    let has_replaceable_clip = for item in p.items {
+        if item.replaceable && (item.kind is .MainClip | .VideoClip) { break true }
+    } else {
+        false
+    }
+    if !has_replaceable_clip {
+        return .Some(desk.say("save-template-err-no-clips"))
+    }
+    for (mid, _) in p.non_library_kept_media() {
+        if !p.author_own_media_ids.contains(mid) {
+            return .Some(desk.say("save-template-err-own-work"))
+        }
+    }
+    if p.requires_song() {
+        let title_ok = !zonda.doc.is_blank(p.song_title)
+        let artist_ok = !zonda.doc.is_blank(p.song_artist)
+        let page = "${p.song_page.trim()}"
+        let page_ok = !zonda.doc.is_blank(page) && zonda.doc.is_plain_page(page)
+        let start_ok = zonda.doc.parse_song_time(p.song_start) is .Some(_)
+        if !title_ok || !artist_ok || !page_ok || !start_ok {
+            return .Some(desk.say("save-template-err-song"))
+        }
+    }
+    .None
+}
+
+/// Builds the strict JSON payload for `POST /v1/library/template/save`.
+pub fn build_save_template_body(p: SaveTemplatePrompt, out_dir: str) -> str {
+    let en = parse_save_template_words(p.words_en)
+    let es = parse_save_template_words(p.words_es)
+    let rep_clips: Vec<str> = []
+    let rep_texts: Vec<str> = []
+    for item in p.items {
+        if !item.replaceable { continue }
+        if item.kind is .MainClip | .VideoClip { rep_clips.push(item.id.clone()) }
+        else if item.kind is .TimedText { rep_texts.push(item.id.clone()) }
+    }
+    let own_ids: Vec<str> = []
+    for (mid, _) in p.non_library_kept_media() {
+        if p.author_own_media_ids.contains(mid) { own_ids.push(mid.clone()) }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", p.project_dir)
+    w.field_str("composition_id", p.composition_id)
+    w.field_str("out_dir", out_dir)
+    w.field_str("title", "${p.title.trim()}")
+    w.key("keywords_en")
+    w.begin_array()
+    for word in en { w.str(word) }
+    w.end_array()
+    w.key("keywords_es")
+    w.begin_array()
+    for word in es { w.str(word) }
+    w.end_array()
+    w.key("replaceable_clip_ids")
+    w.begin_array()
+    for cid in rep_clips { w.str(cid) }
+    w.end_array()
+    w.key("replaceable_text_ids")
+    w.begin_array()
+    for tid in rep_texts { w.str(tid) }
+    w.end_array()
+    if !own_ids.is_empty() {
+        w.key("author_own_media_ids")
+        w.begin_array()
+        for mid in own_ids { w.str(mid) }
+        w.end_array()
+    }
+    if p.requires_song() {
+        w.field_str("song_title", "${p.song_title.trim()}")
+        w.field_str("song_artist", "${p.song_artist.trim()}")
+        w.field_str("song_page", "${p.song_page.trim()}")
+        if zonda.doc.parse_song_time(p.song_start) is .Some(ticks) {
+            w.key("song_start_ticks")
+            w.i64(ticks.value)
+        }
+    }
+    if !zonda.doc.is_blank(p.approved_by) {
+        w.field_str("approved_by", "${p.approved_by.trim()}")
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Computes the target item folder inside a user-picked parent directory (`<picked>/<slug>`).
+pub fn save_template_target_dir(picked_dir: str, title: str) -> str {
+    let slug = zonda.doc.template_slug_from_title(title)
+    let folder = if zonda.doc.is_blank(slug) { "template" } else { slug }
+    std.path.join_in(std.path.host_flavor(), picked_dir, folder)
+}
+
+/// Opens the "Save as template" dialog for the active timed composition, populating default
+/// checkboxes and pre-filled song metadata from canonical `zonda.doc.inspect_template_export`.
+fn open_save_template_prompt(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let _ = s.dismiss_hover()
+    s.menu = .None
+    s.library.about = .None
+    cancel_template_prompt(mut s, mut out)
+    let .Some(m) = desk.mirror else { return }
+    let .Some(comp_id) = desk.active_composition_id() else {
+        out.ask(.Say(desk.say("save-template-err-not-video")))
+        return
+    }
+    let insp = match (try zonda.doc.inspect_template_export(m.project, comp_id)) {
+        .Ok(i) => i,
+        .Err(_) => {
+            out.ask(.Say(desk.say("save-template-err-not-video")))
+            return
+        },
+    }
+
+    let items: Vec<SaveTemplateItem> = []
+    for cand in insp.items {
+        items.push(SaveTemplateItem {
+            id: cand.id.clone(),
+            kind: cand.kind,
+            label: cand.label.clone(),
+            media_id: cand.media_id.clone(),
+            replaceable: cand.default_replaceable,
+            can_replace: cand.can_replace,
+            from_library: cand.from_library,
+        })
+    }
+
+    let start_str = match insp.song.start {
+        .Some(at) => zonda.doc.song_time(at),
+        .None => "",
+    }
+    s.library.save_template = .Some(SaveTemplatePrompt {
+        project_dir: m.project_dir.clone(),
+        composition_id: comp_id,
+        title: insp.composition_name,
+        items: move items,
+        has_guide_track: insp.has_guide_track,
+        has_beats: !insp.beats.is_empty(),
+        song_title: insp.song.title,
+        song_artist: insp.song.artist,
+        song_page: insp.song.page,
+        song_start: start_str,
+    })
+}
+
+/// Closes the "Save as template" dialog cleanly, cancelling any in-flight save call and
+/// releasing keyboard typing state.
+fn close_save_template_prompt(mut s: State, mut out: zonda_ui.Out) {
+    let was_typing = false
+    if s.library.save_template is .Some(p) {
+        was_typing = p.typing
+        if p.saving_tag is .Some(tag) { out.ask(.CancelCall { tag: tag.clone() }) }
+    }
+    s.library.save_template = .None
+    if was_typing { out.ask(.Typing(s.typing || s.search_typing)) }
+}
+
+/// Starts `POST /v1/library/template/save` into `<picked_dir>/<slug>` without mutating the project.
+pub fn start_save_template(mut s: State, picked_dir: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if zonda.doc.is_blank(picked_dir) { return }
+    let .Some(held) = s.library.save_template.clone() else { return }
+    if held.saving_tag is .Some(_) { return }
+    if !desk.is_open(held.project_dir) { return }
+    if validate_save_template_prompt(held, desk) is .Some(err) {
+        let p = held
+        p.error = .Some(err)
+        s.library.save_template = .Some(move p)
+        return
+    }
+    let out_dir = save_template_target_dir(picked_dir, held.title)
+    let body = build_save_template_body(held, out_dir)
+    let tag = next_tag(mut s, "media-save-template-call")
+    let p = held
+    p.saving_tag = .Some(tag.clone())
+    p.error = .None
+    s.library.save_template = .Some(move p)
+    out.call_project(desk, tag, "/v1/library/template/save", .Some(body))
+}
+
+/// Handles `POST /v1/library/template/save` daemon reply (project mirror is never touched).
+fn handle_save_template_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(held) = s.library.save_template.clone() else { return }
+    if held.saving_tag != .Some(tag.clone()) { return }
+    match result {
+        .Ok(body) => {
+            match (try std.json.decode<SaveTemplateReply>(body)) {
+                .Ok(r) => {
+                    if held.typing { out.ask(.Typing(s.typing || s.search_typing)) }
+                    s.library.save_template = .None
+                    out.ask(.Say(desk.say_about("save-template-saved", "path", r.out_dir)))
+                },
+                .Err(_) => {
+                    let p = held
+                    p.saving_tag = .None
+                    p.error = .Some(desk.say_about("save-template-err-failed", "reason", desk.say("save-template-err-bad-reply")))
+                    s.library.save_template = .Some(move p)
+                },
+            }
+        },
+        .Err(reason) => {
+            let p = held
+            p.saving_tag = .None
+            p.error = .Some(desk.say_about("save-template-err-failed", "reason", reason))
+            s.library.save_template = .Some(move p)
+        },
+    }
+}
+
+fn handle_save_template_pick_error(mut s: State, reason: str, desk: zonda_ui.Desk) {
+    if s.library.save_template is .Some(held) {
+        let p = held.clone()
+        p.error = .Some(desk.say_about("save-template-err-failed", "reason", reason))
+        s.library.save_template = .Some(move p)
+    }
+}
+
+fn clear_save_template_saving(mut s: State, tag: str, desk: zonda_ui.Desk) {
+    if s.library.save_template is .Some(held) && held.saving_tag == .Some(tag.clone()) {
+        let p = held.clone()
+        p.saving_tag = .None
+        p.error = .Some(desk.say_about("save-template-err-failed", "reason", desk.say("save-template-err-refused")))
+        s.library.save_template = .Some(move p)
+    }
+}
+
+fn handle_template_picked(mut s: State, tag: str, paths: Vec<str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if paths.is_empty() { return }
+    if tag == TAG_TEMPLATE_PICK { start_template_apply(mut s, paths, desk, mut out) }
+    else if tag == TAG_SAVE_TEMPLATE_DIR { start_save_template(mut s, paths[0], desk, mut out) }
+}
+
+fn handle_template_refused(mut s: State, tag: str, desk: zonda_ui.Desk) -> bool {
+    if tag.starts_with(TAG_TEMPLATE_INSPECT_PREFIX) { handle_template_inspect_answer(mut s, tag, .Err("")); return true }
+    if tag.starts_with(TAG_SAVE_TEMPLATE_CALL_PREFIX) { clear_save_template_saving(mut s, tag, desk); return true }
+    false
+}
+
+fn handle_template_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
+    if tag.starts_with(TAG_TEMPLATE_INSPECT_PREFIX) { handle_template_inspect_answer(mut s, tag, result); return true }
+    if tag.starts_with(TAG_SAVE_TEMPLATE_CALL_PREFIX) { handle_save_template_answer(mut s, tag, result, desk, mut out); return true }
+    false
+}
+
+/// Dispatches Save-as-template sub-messages.
+fn on_save_template_msg(mut s: State, msg: SaveTemplateMsg, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match msg {
+        .Open => open_save_template_prompt(mut s, desk, mut out)
+        .Close => close_save_template_prompt(mut s, mut out)
+        .TitleChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.title = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .WordsEnChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.words_en = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .WordsEsChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.words_es = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .ApprovedByChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.approved_by = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .ToggleItem(item_id) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                for i in 0u64..p.items.len() {
+                    if p.items[i].id == item_id && p.items[i].can_replace {
+                        p.items[i].replaceable = !p.items[i].replaceable
+                        break
+                    }
+                }
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .ToggleOwnWork(media_id) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                if p.author_own_media_ids.contains(media_id) {
+                    let _ = p.author_own_media_ids.remove(media_id)
+                } else {
+                    let _ = p.author_own_media_ids.insert(media_id.clone())
+                }
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .SongTitleChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.song_title = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .SongArtistChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.song_artist = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .SongPageChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.song_page = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .SongStartChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.song_start = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .Typing(on) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.typing = on
+                s.library.save_template = .Some(move p)
+            }
+            out.ask(.Typing(s.typing || s.search_typing || on))
+        }
+        .Submit => {
+            let .Some(held) = s.library.save_template.clone() else { return }
+            if held.saving_tag is .Some(_) { return }
+            if validate_save_template_prompt(held, desk) is .Some(err) {
+                let p = held
+                p.error = .Some(err)
+                s.library.save_template = .Some(move p)
+                return
+            }
+            out.ask(.PickFolder {
+                tag: TAG_SAVE_TEMPLATE_DIR,
+                title: desk.say("save-template-pick-folder"),
+            })
+        }
+    }
+}
+
+/// Renders the right-anchored "Save as template" sheet.
+pub fn view_save_template_dialog(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(prompt) = s.library.save_template else { return }
+    let t = desk.theme
+    let saving = prompt.saving_tag is .Some(_)
+    let title = desk.say("save-template-title")
+    let sheet_w = std.num.min(SAVE_TEMPLATE_SHEET_MAX_W, std.num.max(v.width() - 2.0 * kit.SPACE_GAP, 280.0))
+    let room = sheet_w - 2.0 * kit.SPACE_MD
+
+    v.stack("save-template-backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        let hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("save-template-scrim-hit", ui.Box { w: .Fill, h: .Fill, style: hit_st })
+        v.decorative()
+        if !saving {
+            v.on_input(|move ev| match ev.kind {
+                .Down { button: .Left, clicks: _ } => .Send(Msg.SaveTemplate(.Close)),
+                _ => .Pass,
+            })
+        }
+
+        v.row("save-template-align", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(kit.SPACE_GAP) }) { mut v =>
+            let panel_st = v.style(ui.Style { clip_children: true, ..kit.float_style(t) })
+            v.col("save-template-dialog", ui.Box { w: .Fixed { pt: sheet_w }, h: .Fill, style: panel_st }) { mut v =>
+                probe.name(mut v, "save-template-dialog")
+                probe.note(mut v, .Role, "dialog")
+                probe.note(mut v, .Label, title)
+                v.on_input(|move ev| match ev.kind {
+                    .Down { .. } => .Take,
+                    _ => .Pass,
+                })
+
+                // Header
+                let close_lbl = desk.say("save-template-close")
+                v.stack("save-template-header", ui.Box { w: .Fill, h: .Fixed { pt: zonda_ui.DRAWER_HEAD_H } }) { mut v =>
+                    v.col("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                        zonda_ui.hairline(mut v, "line", t)
+                    }
+                    v.row("in", ui.Box {
+                        w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM,
+                        style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }),
+                    }) { mut v =>
+                        zonda_ui.line(mut v, "title", title, kit.font_name(), t.text_primary, room - kit.SPACE_SM - kit.button_width(mut v, close_lbl, zonda_ui.QUIET))
+                        if !saving {
+                            kit.button(mut v, "btn-save-template-close", close_lbl, zonda_ui.QUIET, t, Msg.SaveTemplate(.Close))
+                        }
+                    }
+                }
+
+                // Scrollable body
+                v.scroll("save-template-scroll", ui.Box {
+                    w: .Fill, h: .Fill, gap: kit.SPACE_MD,
+                    style: v.style(ui.Style { pad: ui.Insets.all(kit.SPACE_MD) }),
+                }) { mut v =>
+                    v.col("save-template-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }) { mut v =>
+                        probe.name(mut v, "save-template-body")
+
+                        v.text_box("save-template-subtitle", desk.say("save-template-subtitle"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+
+                        // Privacy & preview exception notice.
+                        zonda_ui.banner(mut v, "save-template-privacy-note", .Info, desk.say("save-template-privacy-note"), room, desk, text_msg)
+
+                        if prompt.has_guide_track {
+                            zonda_ui.banner(mut v, "save-template-guide-note", .Info, desk.say("save-template-guide-note"), room, desk, text_msg)
+                        }
+
+                        // Title + bilingual search words.
+                        v.col("save-template-meta-fields", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+                            save_template_field(mut v, SaveField { key: "save-template-title-input", label: desk.say("save-template-name-label"), hint: desk.say("save-template-name-hint"), value: prompt.title.clone() }, saving, t) { move val => Msg.SaveTemplate(.TitleChanged(move val)) }
+                            save_template_field(mut v, SaveField { key: "save-template-words-en-input", label: desk.say("save-template-words-en-label"), hint: desk.say("save-template-words-en-hint"), value: prompt.words_en.clone() }, saving, t) { move val => Msg.SaveTemplate(.WordsEnChanged(move val)) }
+                            save_template_field(mut v, SaveField { key: "save-template-words-es-input", label: desk.say("save-template-words-es-label"), hint: desk.say("save-template-words-es-hint"), value: prompt.words_es.clone() }, saving, t) { move val => Msg.SaveTemplate(.WordsEsChanged(move val)) }
+                            save_template_field(mut v, SaveField { key: "save-template-approved-by-input", label: desk.say("save-template-approved-by-label"), hint: desk.say("save-template-approved-by-hint"), value: prompt.approved_by.clone() }, saving, t) { move val => Msg.SaveTemplate(.ApprovedByChanged(move val)) }
+                        }
+
+                        // Checklist of clips, texts, stickers, shapes, and non-guide sounds.
+                        v.col("save-template-items", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+                            probe.name(mut v, "save-template-items")
+                            kit.section_heading(mut v, "save-template-items-heading", desk.say("save-template-items-heading"), "${prompt.items.len()}", t) { mut _v => }
+
+                            let used_segs: Map<str, bool> = Map.new()
+                            for item in prompt.items {
+                                let seg = allocate_unique_media_segment(mut used_segs, item.id)
+                                let item_id = item.id.clone()
+                                let row_st = v.style(ui.Style {
+                                    bg: .Some(t.bg_surface_raised),
+                                    radius: kit.RADIUS_CONTROL,
+                                    pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS),
+                                })
+                                v.row("save-template-item-$seg", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM, style: row_st }) { mut v =>
+                                    probe.name(mut v, "save-template-item-$seg")
+                                    v.col("info", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+                                        v.text_box("label", item.label, .Fill, .Hug, v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.text_primary) }))
+                                        let status_lbl = if item.replaceable {
+                                            desk.say("save-template-replaceable")
+                                        } else if item.from_library && item.media_id is .Some(_) {
+                                            "${desk.say("save-template-part-of-template")} · ${desk.say("save-template-from-library")}"
+                                        } else {
+                                            desk.say("save-template-part-of-template")
+                                        }
+                                        v.text_box("status", status_lbl, .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+                                    }
+                                    zonda_ui.switch(
+                                        mut v,
+                                        "save-template-toggle-$seg",
+                                        item.label,
+                                        zonda_ui.SwitchSpec {
+                                            checked: item.replaceable,
+                                            disabled: saving || !item.can_replace,
+                                            in_box: true,
+                                        },
+                                        t,
+                                        Msg.SaveTemplate(.ToggleItem(item_id)),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Author's-own-work confirmation for any kept non-Library media.
+                        let own_needed = prompt.non_library_kept_media()
+                        if !own_needed.is_empty() {
+                            v.col("save-template-own-work", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+                                probe.name(mut v, "save-template-own-work")
+                                kit.section_heading(mut v, "save-template-own-work-heading", desk.say("save-template-own-work-heading"), "${own_needed.len()}", t) { mut _v => }
+                                v.text_box("hint", desk.say("save-template-own-work-hint"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                                let used_own: Map<str, bool> = Map.new()
+                                for (mid, lbl) in own_needed {
+                                    let own_mid = mid.clone()
+                                    let seg = allocate_unique_media_segment(mut used_own, own_mid)
+                                    let checked = prompt.author_own_media_ids.contains(own_mid)
+                                    let card_st = v.style(ui.Style {
+                                        bg: .Some(t.bg_surface_raised),
+                                        radius: kit.RADIUS_CONTROL,
+                                        pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_XS),
+                                    })
+                                    v.row("save-template-own-row-$seg", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM, style: card_st }) { mut v =>
+                                        probe.name(mut v, "save-template-own-row-$seg")
+                                        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+                                            v.text_box("name", lbl, .Fill, .Hug, v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.text_primary) }))
+                                            v.text_box("check-lbl", desk.say("save-template-own-work-check"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted) }))
+                                        }
+                                        zonda_ui.switch(
+                                            mut v,
+                                            "save-template-own-toggle-$seg",
+                                            desk.say("save-template-own-work-check"),
+                                            zonda_ui.SwitchSpec {
+                                                checked,
+                                                disabled: saving,
+                                                in_box: true,
+                                            },
+                                            t,
+                                            Msg.SaveTemplate(.ToggleOwnWork(own_mid)),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Song details (pre-filled from sound ext / guide track).
+                        v.col("save-template-song-section", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
+                            probe.name(mut v, "save-template-song-section")
+                            kit.section_heading(mut v, "save-template-song-heading", desk.say("save-template-song-heading"), "", t) { mut _v => }
+                            save_template_field(mut v, SaveField { key: "save-template-song-title-input", label: desk.say("save-template-song-title-label"), hint: desk.say("save-template-song-title-hint"), value: prompt.song_title.clone() }, saving, t) { move val => Msg.SaveTemplate(.SongTitleChanged(move val)) }
+                            save_template_field(mut v, SaveField { key: "save-template-song-artist-input", label: desk.say("save-template-song-artist-label"), hint: desk.say("save-template-song-artist-hint"), value: prompt.song_artist.clone() }, saving, t) { move val => Msg.SaveTemplate(.SongArtistChanged(move val)) }
+                            save_template_field(mut v, SaveField { key: "save-template-song-page-input", label: desk.say("save-template-song-page-label"), hint: desk.say("save-template-song-page-hint"), value: prompt.song_page.clone() }, saving, t) { move val => Msg.SaveTemplate(.SongPageChanged(move val)) }
+                            save_template_field(mut v, SaveField { key: "save-template-song-start-input", label: desk.say("save-template-song-start-label"), hint: desk.say("save-template-song-start-hint"), value: prompt.song_start.clone() }, saving, t) { move val => Msg.SaveTemplate(.SongStartChanged(move val)) }
+                        }
+
+                        if prompt.error is .Some(err) {
+                            zonda_ui.banner(mut v, "save-template-error", .Error, err, room, desk, text_msg)
+                        }
+
+                        // Primary Save button.
+                        v.row("save-template-actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
+                            if saving {
+                                v.text_box("save-template-working", desk.say("save-template-saving"), .Fill, .Hug, v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_secondary) }))
+                                probe.name(mut v, "save-template-working")
+                            } else {
+                                v.col("save-wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                    kit.button(mut v, "btn-save-template-submit", desk.say("save-template-save-button"), kit.ButtonSpec { kind: .Primary, fill: true }, t, Msg.SaveTemplate(.Submit))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct SaveField {
+    key: str
+    label: str
+    hint: str
+    value: str
+}
+
+@inline
+priv fn save_template_field(
+    mut v: ui.View<Msg>,
+    f: SaveField,
+    disabled: bool,
+    t: kit.Theme,
+    on_change: |move str| -> Msg,
+) {
+    v.col("${f.key}-wrap", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+        v.text_box("${f.key}-label", f.label, .Fill, .Hug, v.style(ui.Style { font: kit.font_small_medium(), color: .Some(t.text_primary) }))
+        kit.text_field(mut v, f.key, f.hint, f.value, kit.TextFieldSpec { disabled }, t) { move text => on_change(move text) }
+        probe.note(mut v, .Label, f.label)
+        zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+        zonda_ui.tell_typing(mut v, Msg.SaveTemplate(.Typing(true)), Msg.SaveTemplate(.Typing(false)))
+    }
+}
