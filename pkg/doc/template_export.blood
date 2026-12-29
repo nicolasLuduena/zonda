@@ -1,0 +1,1443 @@
+/// Canonical pure planner, inspector, and safe folder writer for turning a timed composition
+/// into a publishable Library template folder (`item.json`, `template.json`, `assets/`).
+///
+/// Guarantees:
+/// - Defaults: every clip on the main video track (first `.Video` track) and every timed text
+///   starts replaceable; stickers/overlays, shapes, and non-guide sounds start part of the template.
+/// - Privacy: replaceable media is NEVER read or copied (only a synthetic placeholder image is
+///   saved); the guide audio track is NEVER saved (only song title, artist, page, start time, and
+///   beats); NO personal/absolute paths, NO other outputs/compositions, NO transcripts/captions,
+///   NO custom shaders/ext/secrets leak into the folder.
+/// - Provenance: every non-replaceable media asset kept in the template must come from the Library
+///   (`ext["zonda.library"]`) or be explicitly marked as the author's own work.
+/// - Non-destructive: the open project folder is strictly read-only and never mutated.
+namespace zonda.doc
+
+/// Canonical default licence for templates created in Zonda.
+pub const DEFAULT_TEMPLATE_LICENCE: str = "CC0-1.0"
+
+/// Canonical default licence page for CC0-1.0 templates.
+pub const DEFAULT_TEMPLATE_LICENCE_PAGE: str = "https://creativecommons.org/publicdomain/zero/1.0/"
+
+/// Canonical default licence page for Public domain templates.
+pub const PUBLIC_DOMAIN_LICENCE_PAGE: str = "https://creativecommons.org/publicdomain/mark/1.0/"
+
+/// Canonical default author name when none is supplied.
+pub const DEFAULT_TEMPLATE_AUTHOR: str = "Zonda"
+
+/// Canonical placeholder asset path inside a saved template folder.
+pub const TEMPLATE_PLACEHOLDER_ASSET_PATH: str = "assets/placeholder.png"
+
+/// Neutral dark-slate placeholder color (`#242A36FF`) for synthetic media slot placeholders.
+pub const TEMPLATE_PLACEHOLDER_RGBA: (u8, u8, u8, u8) = (36u8, 42u8, 54u8, 255u8)
+
+/// Maximum longest side (in pixels) of the synthetic media-slot placeholder PNG.
+pub const TEMPLATE_PLACEHOLDER_MAX_SIDE: u32 = 64u32
+
+/// Computes deterministic aspect-preserving dimensions for the synthetic media-slot placeholder PNG.
+pub fn template_placeholder_dimensions(canvas_w: u32, canvas_h: u32) -> (u32, u32) {
+    let w = std.num.max(canvas_w, 1u32).to_u64()
+    let h = std.num.max(canvas_h, 1u32).to_u64()
+    let max_side = TEMPLATE_PLACEHOLDER_MAX_SIDE.to_u64()
+    if w <= max_side && h <= max_side {
+        return (w.to_u32(), h.to_u32())
+    }
+    if w >= h {
+        let nh = std.num.max((h * max_side + w / 2u64) / w, 1u64)
+        (max_side.to_u32(), nh.to_u32())
+    } else {
+        let nw = std.num.max((w * max_side + h / 2u64) / h, 1u64)
+        (nw.to_u32(), max_side.to_u32())
+    }
+}
+
+/// Formats a Unix timestamp in seconds as a UTC `YYYY-MM-DD` ISO date string.
+pub fn utc_iso_date_from_unix_secs(unix_secs: i64) -> str {
+    let days = if unix_secs >= 0i64 {
+        unix_secs / 86_400i64
+    } else {
+        (unix_secs - 86_399i64) / 86_400i64
+    }
+    let dt: std.time.Date = std.time.civil_from_days(days)
+    let y = dt.year.to_i64()
+    let m = dt.month.to_i64()
+    let d = dt.day.to_i64()
+    let y_str = if y >= 1000i64 {
+        "$y"
+    } else if y >= 100i64 {
+        "0$y"
+    } else if y >= 10i64 {
+        "00$y"
+    } else {
+        "000$y"
+    }
+    let m_str = if m < 10i64 { "0$m" } else { "$m" }
+    let d_str = if d < 10i64 { "0$d" } else { "$d" }
+    "$y_str-$m_str-$d_str"
+}
+
+/// Derives a valid Library item slug identifier from a display title (lowercase ASCII `[a-z0-9-]`,
+/// collapsed hyphens, bounded to 64 bytes). Returns empty string when `title` has no ASCII
+/// alphanumeric characters.
+pub fn template_slug_from_title(title: str) -> str {
+    let out = ""
+    let prev_dash = true
+    for i in 0u64..title.len() {
+        let b = title.byte(i)
+        if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' {
+            if out.len() >= 64u64 { break }
+            out.push_byte(b)
+            prev_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            if out.len() >= 64u64 { break }
+            out.push_byte(b + 32u8)
+            prev_dash = false
+        } else if !prev_dash && out.len() < 63u64 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    while out.ends_with("-") {
+        out = "${out[0..out.len() - 1u64]}"
+    }
+    out
+}
+
+/// Category of an item shown in the "Save as template" checklist.
+@derive(Copy, Eq, Show)
+pub enum TemplateExportCandidateKind {
+    MainClip
+    VideoClip
+    OverlayClip
+    AudioClip
+    TimedShape
+    TimedText
+}
+
+/// One element of a timed composition inspected for template export.
+@derive(Eq, Show)
+pub struct TemplateExportCandidate {
+    pub id: str
+    pub kind: TemplateExportCandidateKind
+    pub label: str
+    pub track_id: str = ""
+    pub media_id: Option<str> = .None
+    pub default_replaceable: bool = false
+    pub can_replace: bool = false
+    pub from_library: bool = false
+}
+
+/// Summary of a timed composition prepared for the "Save as template" dialog or CLI.
+@derive(Eq, Show)
+pub struct TemplateExportInspection {
+    pub composition_id: str
+    pub composition_name: str
+    pub width: u32
+    pub height: u32
+    pub duration: zonda.time.Ticks
+    pub items: Vec<TemplateExportCandidate> = []
+    pub has_guide_track: bool = false
+    pub beats: Vec<zonda.time.Ticks> = []
+    pub song: Song = Song {}
+    pub requires_song_details: bool = false
+}
+
+/// Optional per-text-slot overrides supplied when saving a template.
+@derive(Eq, Show)
+pub struct TemplateExportTextMeta {
+    pub label_en: str = ""
+    pub label_es: str = ""
+    pub max_length: Option<u32> = .None
+}
+
+/// Full input specification for [[plan_export_template]].
+@derive(Eq, Show)
+pub struct TemplateExportSpec {
+    pub title: str
+    pub id: Option<str> = .None
+    pub keywords_en: Vec<str> = []
+    pub keywords_es: Vec<str> = []
+    /// Clip IDs to mark as replaceable media slots. `.None` uses the default: every clip on the
+    /// main video track (first `.Video` track).
+    pub replaceable_clip_ids: Option<Vec<str>> = .None
+    /// Timed text IDs to mark as replaceable text slots. `.None` uses the default: every timed text.
+    pub replaceable_text_ids: Option<Vec<str>> = .None
+    /// Non-library `SmartMedia.id`s explicitly confirmed as the author's own work.
+    pub author_own_media_ids: Vec<str> = []
+    /// Optional song overrides (merged with `ext["zonda.sound"]` and guide-clip start time).
+    pub song_title: Option<str> = .None
+    pub song_artist: Option<str> = .None
+    pub song_page: Option<str> = .None
+    pub song_start: Option<zonda.time.Ticks> = .None
+    pub author: Option<str> = .None
+    pub source_page: Option<str> = .None
+    pub licence: Option<str> = .None
+    pub licence_page: Option<str> = .None
+    pub date_checked: str = ""
+    pub approved_by: Option<str> = .None
+    pub approved_on: Option<str> = .None
+    pub text_meta: Map<str, TemplateExportTextMeta> = Map.new()
+}
+
+/// One non-replaceable media file to copy from the open project into the saved template folder.
+@derive(Eq, Show)
+pub struct TemplateExportCopyFile {
+    pub source_media_id: str
+    pub source_media: SmartMedia
+    pub dest_rel_path: str
+}
+
+/// Pure planned output of [[plan_export_template]], ready for [[write_template_export_folder]].
+@derive(Eq, Show)
+pub struct TemplateExportPlan {
+    pub item_id: str
+    pub title: str
+    pub item_json: str
+    pub template: TemplateDocument
+    pub template_json: str
+    pub placeholder_rel_path: str
+    pub placeholder_width: u32
+    pub placeholder_height: u32
+    pub files_to_copy: Vec<TemplateExportCopyFile> = []
+    pub media_slot_count: u64 = 0u64
+    pub text_slot_count: u64 = 0u64
+    pub has_song: bool = false
+    pub approved: bool = false
+}
+
+/// Outcome of writing a template folder to disk via [[write_template_export_folder]].
+@derive(Eq, Show)
+pub struct TemplateExportResult {
+    pub out_dir: str
+    pub item_id: str
+    pub title: str
+    pub template_json_path: str
+    pub item_json_path: str
+    pub media_slot_count: u64
+    pub text_slot_count: u64
+    pub kept_asset_count: u64
+    pub has_song: bool
+    pub has_preview: bool
+    pub approved: bool
+}
+
+/// Resolves the target timed composition ID for template export from optional `deliverable_id`
+/// and `composition_id` arguments, falling back to the sole timed composition/deliverable if
+/// unambiguous.
+pub fn resolve_template_export_composition(
+    project: Project,
+    deliverable_id: Option<str>,
+    composition_id: Option<str>,
+) -> str fails { DocError } {
+    if deliverable_id is .Some(_) && composition_id is .Some(_) {
+        fail .InvalidField {
+            field: "template_export.target",
+            reason: "specify either a deliverable or a composition, not both",
+        }
+    }
+    if deliverable_id is .Some(did) {
+        let .Some(deliv) = project.deliverables.get_view(did) else {
+            fail .MissingReference { kind: "deliverable", id: did.clone() }
+        }
+        let cid = deliv.composition_id.clone()
+        ensure_timed_composition(project, cid)?
+        return cid
+    }
+    if composition_id is .Some(cid) {
+        ensure_timed_composition(project, cid)?
+        return cid.clone()
+    }
+    let timed_ids: Vec<str> = []
+    for cid in sorted_keys(project.compositions) {
+        if project.compositions.get_view(cid) is .Some(c) && (c.body is .Timed { .. }) {
+            timed_ids.push(cid.clone())
+        }
+    }
+    if timed_ids.is_empty() {
+        fail .InvalidField {
+            field: "template_export.composition",
+            reason: "this project has no video composition to save as a template",
+        }
+    }
+    if timed_ids.len() > 1u64 {
+        fail .InvalidField {
+            field: "template_export.composition",
+            reason: "this project has multiple video compositions; specify `--composition` or `--deliverable`",
+        }
+    }
+    timed_ids[0].clone()
+}
+
+priv fn ensure_timed_composition(project: Project, composition_id: str) -> Timeline fails { DocError } {
+    let .Some(comp) = project.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    match comp.body {
+        .Timed { timeline } => timeline.clone(),
+        .Static { .. } => fail .InvalidField {
+            field: "template_export.composition",
+            reason: "only a video composition can be saved as a template",
+        },
+    }
+}
+
+/// Inspects a timed composition and returns every candidate element, its default replaceable
+/// state, Library provenance, and pre-filled song/beats metadata.
+pub fn inspect_template_export(
+    project: Project,
+    composition_id: str,
+) -> TemplateExportInspection fails { DocError } {
+    let timeline = ensure_timed_composition(project, composition_id)?
+    let comp_name = match project.compositions.get_view(composition_id) {
+        .Some(c) => c.name.clone(),
+        .None => "",
+    }
+    let lib_ext = read_library_ext(project)? ?? LibraryExt {}
+    let sound_ext = read_sound_ext(project)? ?? SoundExt {}
+    let guide_id = sound_ext.guide_track(composition_id)
+    let beats = sound_ext.beats(composition_id)
+    let song = resolved_project_song(sound_ext, project, composition_id)
+
+    let items: Vec<TemplateExportCandidate> = []
+    let seen_main_video = false
+    for track in timeline.tracks {
+        match track.kind {
+            .Video => {
+                let is_main = !seen_main_video
+                seen_main_video = true
+                for clip in track.clips {
+                    let from_lib = lib_ext.media.contains(clip.media_id)
+                    items.push(TemplateExportCandidate {
+                        id: clip.id.clone(),
+                        kind: if is_main { .MainClip } else { .VideoClip },
+                        label: candidate_label(clip.name, clip.id),
+                        track_id: track.id.clone(),
+                        media_id: .Some(clip.media_id.clone()),
+                        default_replaceable: is_main,
+                        can_replace: true,
+                        from_library: from_lib,
+                    })
+                }
+            },
+            .Overlay => {
+                for clip in track.clips {
+                    let from_lib = lib_ext.media.contains(clip.media_id)
+                    items.push(TemplateExportCandidate {
+                        id: clip.id.clone(),
+                        kind: .OverlayClip,
+                        label: candidate_label(clip.name, clip.id),
+                        track_id: track.id.clone(),
+                        media_id: .Some(clip.media_id.clone()),
+                        default_replaceable: false,
+                        can_replace: false,
+                        from_library: from_lib,
+                    })
+                }
+            },
+            .Caption => {},
+        }
+    }
+
+    for tt in project.timed_texts_for(composition_id) {
+        let lbl = if !is_blank(tt.name) {
+            tt.name.clone()
+        } else if !is_blank(tt.text) {
+            tt.text.clone()
+        } else {
+            tt.id.clone()
+        }
+        items.push(TemplateExportCandidate {
+            id: tt.id.clone(),
+            kind: .TimedText,
+            label: lbl,
+            default_replaceable: true,
+            can_replace: true,
+            from_library: true,
+        })
+    }
+
+    for sh in project.timed_shapes_for(composition_id) {
+        items.push(TemplateExportCandidate {
+            id: sh.id.clone(),
+            kind: .TimedShape,
+            label: candidate_label(sh.name, sh.id),
+            default_replaceable: false,
+            can_replace: false,
+            from_library: true,
+        })
+    }
+
+    for atrack in project.audio_tracks_for(composition_id) {
+        if guide_id == .Some(atrack.id.clone()) { continue }
+        for aclip in atrack.clips {
+            let from_lib = lib_ext.media.contains(aclip.media_id)
+            items.push(TemplateExportCandidate {
+                id: aclip.id.clone(),
+                kind: .AudioClip,
+                label: candidate_label(aclip.name, aclip.id),
+                track_id: atrack.id.clone(),
+                media_id: .Some(aclip.media_id.clone()),
+                default_replaceable: false,
+                can_replace: false,
+                from_library: from_lib,
+            })
+        }
+    }
+
+    let has_guide = guide_id is .Some(_)
+    let requires_song = has_guide || !beats.is_empty() || !song.is_empty()
+    TemplateExportInspection {
+        composition_id: composition_id.clone(),
+        composition_name: comp_name,
+        width: timeline.width,
+        height: timeline.height,
+        duration: timeline.duration,
+        items: move items,
+        has_guide_track: has_guide,
+        beats: move beats,
+        song: move song,
+        requires_song_details: requires_song,
+    }
+}
+
+/// Plans a clean, publishable template folder (`TemplateDocument` + `item.json` + kept asset copy
+/// plan) from `project`'s `composition_id` without mutating `project`.
+pub fn plan_export_template(
+    project: Project,
+    composition_id: str,
+    spec: TemplateExportSpec,
+    placeholder_png: [u8],
+) -> TemplateExportPlan fails { DocError } {
+    let timeline = ensure_timed_composition(project, composition_id)?
+
+    // 1. Validate required title, item id, and bilingual search words.
+    let title = "${spec.title.trim()}"
+    if is_blank(title) {
+        fail .InvalidField { field: "template.title", reason: "add a title before saving the template" }
+    }
+    validate_library_text(title, "template.title")?
+
+    let item_id = match spec.id {
+        .Some(raw) if !is_blank(raw) => "${raw.trim()}",
+        _ => template_slug_from_title(title),
+    }
+    if is_blank(item_id) {
+        fail .InvalidField { field: "template.id", reason: "provide a template id using lowercase letters and numbers" }
+    }
+    validate_identifier(item_id, "template.id")?
+    if item_id.len() > 128u64 {
+        fail .InvalidField { field: "template.id", reason: "template id exceeds maximum allowed length" }
+    }
+
+    let kw_en = normalize_keywords(spec.keywords_en, "en")?
+    let kw_es = normalize_keywords(spec.keywords_es, "es")?
+
+    // 2. Validate Library item.json metadata (author, licence, URLs, date, optional approval).
+    let author = match spec.author {
+        .Some(a) if !is_blank(a) => "${a.trim()}",
+        _ => DEFAULT_TEMPLATE_AUTHOR.clone(),
+    }
+    validate_library_text(author, "template.author")?
+
+    let licence = match spec.licence {
+        .Some(l) if !is_blank(l) => "${l.trim()}",
+        _ => DEFAULT_TEMPLATE_LICENCE.clone(),
+    }
+    if !is_accepted_library_licence(licence) {
+        fail .InvalidField {
+            field: "template.licence",
+            reason: "template licence must be `CC0-1.0` or `Public domain`",
+        }
+    }
+
+    let source_page = match spec.source_page {
+        .Some(u) if !is_blank(u) => "${u.trim()}",
+        _ => "https://zonda.app/templates/$item_id",
+    }
+    validate_library_https_url(source_page, "template.source_page")?
+
+    let licence_page = match spec.licence_page {
+        .Some(u) if !is_blank(u) => "${u.trim()}",
+        _ => if licence == "Public domain" {
+            PUBLIC_DOMAIN_LICENCE_PAGE.clone()
+        } else {
+            DEFAULT_TEMPLATE_LICENCE_PAGE.clone()
+        },
+    }
+    validate_library_https_url(licence_page, "template.licence_page")?
+
+    let date_checked = "${spec.date_checked.trim()}"
+    validate_iso_date(date_checked, "template.date_checked")?
+
+    let approved_by: Option<str> = match spec.approved_by {
+        .Some(a) if !is_blank(a) => {
+            let trimmed = "${a.trim()}"
+            validate_library_text(trimmed, "template.approved_by")?
+            .Some(trimmed)
+        },
+        _ => .None,
+    }
+    let approved_on: Option<str> = match spec.approved_on {
+        .Some(d) if !is_blank(d) => {
+            if approved_by is .None {
+                fail .InvalidField {
+                    field: "template.approved_on",
+                    reason: "`approved_on` requires `approved_by`",
+                }
+            }
+            let trimmed = "${d.trim()}"
+            validate_iso_date(trimmed, "template.approved_on")?
+            .Some(trimmed)
+        },
+        _ => if approved_by is .Some(_) { .Some(date_checked.clone()) } else { .None },
+    }
+
+    // 3. Validate placeholder PNG matches expected deterministic dimensions.
+    let (ph_w, ph_h) = template_placeholder_dimensions(timeline.width, timeline.height)
+    let (probed_w, probed_h, probed_len, ph_sha) = probe_image_bytes(
+        placeholder_png,
+        placeholder_png.len,
+        TEMPLATE_PLACEHOLDER_ASSET_PATH,
+    )?
+    if probed_w != ph_w || probed_h != ph_h {
+        fail .InvalidField {
+            field: "template.placeholder",
+            reason: "placeholder dimensions (${probed_w}x${probed_h}) do not match expected (${ph_w}x${ph_h})",
+        }
+    }
+    let placeholder_media = SmartMedia {
+        id: "ph-1",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: TEMPLATE_PLACEHOLDER_ASSET_PATH.clone(),
+        sha256: ph_sha,
+        size_bytes: probed_len,
+        width: ph_w,
+        height: ph_h,
+    }
+
+    // 4. Resolve guide track, beats, and required song details (guide track is NEVER saved).
+    let sound_ext = read_sound_ext(project)? ?? SoundExt {}
+    let guide_id = sound_ext.guide_track(composition_id)
+    let beats = sound_ext.beats(composition_id)
+    let base_song = resolved_project_song(sound_ext, project, composition_id)
+    let merged_song = Song {
+        title: song_text(match spec.song_title {
+            .Some(s) => s,
+            .None => base_song.title,
+        }),
+        artist: song_text(match spec.song_artist {
+            .Some(s) => s,
+            .None => base_song.artist,
+        }),
+        page: match spec.song_page {
+            .Some(s) => "${s.trim()}",
+            .None => base_song.page.clone(),
+        },
+        start: match spec.song_start {
+            .Some(at) => .Some(at),
+            .None => base_song.start,
+        },
+    }
+    let needs_song = guide_id is .Some(_) || !beats.is_empty() || !merged_song.is_empty()
+    let template_sound: Option<CompositionSound> = if needs_song {
+        validate_required_template_song(merged_song)?
+        .Some(CompositionSound {
+            guide_track_id: .None,
+            beats: beats.clone(),
+            song: merged_song.clone(),
+        })
+    } else {
+        .None
+    }
+
+    // 5. Resolve replaceable clip and text selections (defaulting to main-track clips + all texts).
+    let video_clip_ids: Set<str> = Set.new()
+    let default_clip_ids: Set<str> = Set.new()
+    let seen_main_video = false
+    for track in timeline.tracks {
+        if track.kind is .Video {
+            let is_main = !seen_main_video
+            seen_main_video = true
+            for clip in track.clips {
+                let _ = video_clip_ids.insert(clip.id.clone())
+                if is_main { let _ = default_clip_ids.insert(clip.id.clone()) }
+            }
+        }
+    }
+
+    let replaceable_clips: Set<str> = match spec.replaceable_clip_ids {
+        .None => default_clip_ids,
+        .Some(ids) => {
+            let picked: Set<str> = Set.new()
+            for cid in ids {
+                if !video_clip_ids.contains(cid) {
+                    fail .InvalidField {
+                        field: "template.replaceable_clip_ids",
+                        reason: "clip `$cid` is not a clip on a video track in this composition",
+                    }
+                }
+                let _ = picked.insert(cid.clone())
+            }
+            picked
+        },
+    }
+    if replaceable_clips.is_empty() {
+        fail .InvalidField {
+            field: "template.slots",
+            reason: "select at least one clip that people can replace",
+        }
+    }
+
+    let timed_texts = project.timed_texts_for(composition_id)
+    let all_text_ids: Set<str> = Set.new()
+    for tt in timed_texts { let _ = all_text_ids.insert(tt.id.clone()) }
+    let replaceable_texts: Set<str> = match spec.replaceable_text_ids {
+        .None => all_text_ids.clone(),
+        .Some(ids) => {
+            let picked: Set<str> = Set.new()
+            for tid in ids {
+                if !all_text_ids.contains(tid) {
+                    fail .InvalidField {
+                        field: "template.replaceable_text_ids",
+                        reason: "text `$tid` does not exist in this composition",
+                    }
+                }
+                let _ = picked.insert(tid.clone())
+            }
+            picked
+        },
+    }
+
+    // 6. Check provenance of EVERY media asset that stays in the template (non-replaceable visual
+    //    clips + non-guide audio clips). Must come from Library (`ext["zonda.library"]`) or be
+    //    explicitly marked as the author's own work.
+    let lib_ext = read_library_ext(project)? ?? LibraryExt {}
+    let author_own: Set<str> = Set.new()
+    for mid in spec.author_own_media_ids { let _ = author_own.insert(mid.clone()) }
+
+    let kept_orig_media_ids: Set<str> = Set.new()
+    for track in timeline.tracks {
+        if track.kind is .Caption { continue }
+        for clip in track.clips {
+            if !replaceable_clips.contains(clip.id) {
+                let _ = kept_orig_media_ids.insert(clip.media_id.clone())
+            }
+        }
+    }
+    let non_guide_audio_tracks: Vec<AudioTrack> = []
+    for atrack in project.audio_tracks_for(composition_id) {
+        if guide_id == .Some(atrack.id.clone()) { continue }
+        for aclip in atrack.clips {
+            let _ = kept_orig_media_ids.insert(aclip.media_id.clone())
+        }
+        non_guide_audio_tracks.push(atrack.clone())
+    }
+
+    // Sort kept media IDs deterministically and enforce provenance + format bounds.
+    let kept_sorted: Vec<str> = []
+    for mid in sorted_keys(project.media) {
+        if kept_orig_media_ids.contains(mid) { kept_sorted.push(mid.clone()) }
+    }
+    for mid in kept_orig_media_ids.items_view() {
+        if project.media.get_view(mid) is .None {
+            fail .MissingReference { kind: "media", id: mid.clone() }
+        }
+    }
+
+    let template_media: Map<str, SmartMedia> = Map.new()
+    template_media.insert(placeholder_media.id.clone(), placeholder_media.clone())
+
+    let orig_to_tpl_media: Map<str, str> = Map.new()
+    let files_to_copy: Vec<TemplateExportCopyFile> = []
+    let asset_seq: u64 = 0u64
+    for orig_mid in kept_sorted {
+        let .Some(orig_m) = project.media.get_view(orig_mid) else { continue }
+        if !lib_ext.media.contains(orig_mid) && !author_own.contains(orig_mid) {
+            fail .InvalidField {
+                field: "template.media",
+                reason: "kept media `$orig_mid` must come from the Library or be marked as the author's own work",
+            }
+        }
+        if orig_m.kind is .Font {
+            fail .InvalidField {
+                field: "template.media",
+                reason: "font media `$orig_mid` cannot be bundled inside a template",
+            }
+        }
+        if orig_m.size_bytes > MAX_TEMPLATE_ASSET_BYTES {
+            fail .AssetTooLarge { actual: orig_m.size_bytes, max: MAX_TEMPLATE_ASSET_BYTES }
+        }
+        asset_seq += 1u64
+        let tpl_mid = "asset-$asset_seq"
+        let ext = sanitized_asset_extension(orig_m.asset_path, orig_m.kind)
+        let rel_path = "assets/$tpl_mid.$ext"
+        let clean_media = SmartMedia {
+            id: tpl_mid.clone(),
+            kind: orig_m.kind,
+            storage: .CopiedAsset,
+            asset_path: rel_path.clone(),
+            sha256: orig_m.sha256.clone(),
+            size_bytes: orig_m.size_bytes,
+            width: orig_m.width,
+            height: orig_m.height,
+            duration: orig_m.duration,
+        }
+        template_media.insert(tpl_mid.clone(), clean_media)
+        orig_to_tpl_media.insert(orig_mid.clone(), tpl_mid)
+        files_to_copy.push(TemplateExportCopyFile {
+            source_media_id: orig_mid.clone(),
+            source_media: orig_m.to_owned(),
+            dest_rel_path: rel_path,
+        })
+    }
+
+    // 7. Remap visual tracks & clips (dropping Caption tracks; replacing slot clips with placeholder).
+    let track_id_map: Map<str, str> = Map.new()
+    let v_seq: u64 = 0u64
+    let o_seq: u64 = 0u64
+    for track in timeline.tracks {
+        match track.kind {
+            .Video => {
+                v_seq += 1u64
+                track_id_map.insert(track.id.clone(), "v$v_seq")
+            },
+            .Overlay => {
+                o_seq += 1u64
+                track_id_map.insert(track.id.clone(), "o$o_seq")
+            },
+            .Caption => {},
+        }
+    }
+
+    // Order replaceable clips chronologically across video tracks so slot numbers match playback.
+    let slot_order_entries: Vec<(i64, u64, u64, str)> = []
+    for ti in 0u64..timeline.tracks.len() {
+        let track = timeline.tracks[ti]
+        if !(track.kind is .Video) { continue }
+        for ci in 0u64..track.clips.len() {
+            let clip = track.clips[ci]
+            if replaceable_clips.contains(clip.id) {
+                slot_order_entries.push((clip.timeline_in.value, ti, ci, clip.id.clone()))
+            }
+        }
+    }
+    slot_order_entries.sort_by(|a, b| {
+        if a.0 != b.0 { a.0.cmp(b.0) }
+        else if a.1 != b.1 { a.1.cmp(b.1) }
+        else { a.2.cmp(b.2) }
+    })
+    let clip_slot_ordinal: Map<str, u64> = Map.new()
+    for idx in 0u64..slot_order_entries.len() {
+        clip_slot_ordinal.insert(slot_order_entries[idx].3.clone(), idx + 1u64)
+    }
+
+    let one_rate = try { zonda.time.Rational.new(1, 1)? } catch { te => fail .Time(te) }
+    let ph_transform = placeholder_cover_transform(ph_w, ph_h, timeline.width, timeline.height)
+
+    let orig_to_tpl_clip: Map<str, str> = Map.new()
+    let media_slots_by_ord: Map<u64, TemplateSlot> = Map.new()
+    let new_tracks: Vec<Track> = []
+    let clip_seq: u64 = 0u64
+    let kept_clip_seq: u64 = 0u64
+
+    for track in timeline.tracks {
+        if track.kind is .Caption { continue }
+        let new_tid = track_id_map.lookup(track.id) ?? "v1"
+        let new_tname = match track.kind {
+            .Video => "Video",
+            .Overlay => "Overlay",
+            .Caption => "Video",
+        }
+        let new_clips: Vec<Clip> = []
+        for clip in track.clips {
+            clip_seq += 1u64
+            let new_cid = "c$clip_seq"
+            orig_to_tpl_clip.insert(clip.id.clone(), new_cid.clone())
+            let remapped_matte: Option<TrackMatte> = match clip.track_matte {
+                .Some(m) => {
+                    let .Some(mapped_src) = track_id_map.lookup(m.source_id) else {
+                        fail .InvalidField {
+                            field: "template.composition.tracks",
+                            reason: "clip track matte references a track that cannot be saved in a template",
+                        }
+                    }
+                    .Some(TrackMatte { mode: m.mode, source_id: mapped_src })
+                },
+                .None => .None,
+            }
+            if clip_slot_ordinal.lookup(clip.id) is .Some(ord) {
+                let slot_name = "Clip $ord"
+                new_clips.push(Clip {
+                    id: new_cid.clone(),
+                    name: slot_name.clone(),
+                    media_id: placeholder_media.id.clone(),
+                    timeline_in: clip.timeline_in,
+                    duration: clip.duration,
+                    source_in: zonda.time.ZERO,
+                    playback_rate: one_rate,
+                    opacity: clip.opacity,
+                    transform: ph_transform,
+                    blend_mode: clip.blend_mode,
+                    track_matte: remapped_matte,
+                })
+                media_slots_by_ord.insert(ord, TemplateSlot {
+                    id: "slot-media-$ord",
+                    name: slot_name,
+                    kind: .Media,
+                    track_id: new_tid.clone(),
+                    clip_ids: [new_cid],
+                })
+            } else {
+                kept_clip_seq += 1u64
+                let mapped_mid = orig_to_tpl_media.lookup(clip.media_id) ?? clip.media_id.clone()
+                let clean_name = sanitize_kept_name(clip.name, "Overlay $kept_clip_seq")
+                new_clips.push(Clip {
+                    id: new_cid,
+                    name: clean_name,
+                    media_id: mapped_mid,
+                    timeline_in: clip.timeline_in,
+                    duration: clip.duration,
+                    source_in: clip.source_in,
+                    playback_rate: clip.playback_rate,
+                    opacity: clip.opacity,
+                    transform: clip.transform,
+                    blend_mode: clip.blend_mode,
+                    track_matte: remapped_matte,
+                })
+            }
+        }
+        new_tracks.push(Track {
+            id: new_tid,
+            name: new_tname,
+            kind: track.kind,
+            visible: track.visible,
+            clips: move new_clips,
+        })
+    }
+
+    // 8. Remap non-guide audio tracks (guide track was already excluded).
+    let new_audio_tracks: Vec<AudioTrack> = []
+    let at_seq: u64 = 0u64
+    let ac_seq: u64 = 0u64
+    for atrack in non_guide_audio_tracks {
+        at_seq += 1u64
+        let new_aclips: Vec<AudioClip> = []
+        for ac in atrack.clips {
+            ac_seq += 1u64
+            let mapped_mid = orig_to_tpl_media.lookup(ac.media_id) ?? ac.media_id.clone()
+            new_aclips.push(AudioClip {
+                id: "ac$ac_seq",
+                name: sanitize_kept_name(ac.name, "Sound $ac_seq"),
+                media_id: mapped_mid,
+                timeline_in: ac.timeline_in,
+                duration: ac.duration,
+                source_in: ac.source_in,
+                playback_rate: ac.playback_rate,
+                gain: ac.gain,
+                muted: ac.muted,
+            })
+        }
+        new_audio_tracks.push(AudioTrack {
+            id: "a$at_seq",
+            name: "Audio $at_seq",
+            gain: atrack.gain,
+            muted: atrack.muted,
+            clips: move new_aclips,
+        })
+    }
+
+    // 9. Remap timed shapes.
+    let orig_to_tpl_shape: Map<str, str> = Map.new()
+    let new_shapes: Vec<TimedShapeLayer> = []
+    let sh_seq: u64 = 0u64
+    for sh in project.timed_shapes_for(composition_id) {
+        sh_seq += 1u64
+        let new_sid = "shape-$sh_seq"
+        orig_to_tpl_shape.insert(sh.id.clone(), new_sid.clone())
+        let copy = sh.clone()
+        copy.id = new_sid
+        copy.name = sanitize_kept_name(sh.name, "Shape $sh_seq")
+        new_shapes.push(move copy)
+    }
+
+    // 10. Remap timed texts and build Text Template Slots (reusing existing slot metadata when present).
+    let existing_text_slots: Map<str, TemplateSlot> = Map.new()
+    if read_template_slots_ext(project)? is .Some(existing_ext) {
+        for sl in existing_ext.slots(composition_id) {
+            if sl.kind is .Text {
+                existing_text_slots.insert(sl.text_id.clone(), sl.clone())
+            }
+        }
+    }
+
+    let orig_to_tpl_text: Map<str, str> = Map.new()
+    let new_texts: Vec<TimedTextLayer> = []
+    let text_slots: Vec<TemplateSlot> = []
+    let tx_seq: u64 = 0u64
+    let tx_slot_seq: u64 = 0u64
+    for tt in timed_texts {
+        tx_seq += 1u64
+        let new_tid = "text-$tx_seq"
+        orig_to_tpl_text.insert(tt.id.clone(), new_tid.clone())
+        let copy = tt.clone()
+        copy.id = new_tid.clone()
+        copy.name = sanitize_kept_name(tt.name, "Text $tx_seq")
+        copy.text_variable = .None
+        new_texts.push(move copy)
+
+        if replaceable_texts.contains(tt.id) {
+            if is_blank(tt.text) {
+                fail .InvalidField {
+                    field: "template.timed_texts",
+                    reason: "replaceable text `${tt.id}` cannot be blank",
+                }
+            }
+            tx_slot_seq += 1u64
+            let existing = existing_text_slots.get_view(tt.id)
+            let override_meta = spec.text_meta.get_view(tt.id)
+            let labels: Map<str, str> = Map.new()
+            let en_lbl = if override_meta is .Some(om) && !is_blank(om.label_en) {
+                "${om.label_en.trim()}"
+            } else if existing is .Some(ex) && ex.labels.get_cloned("en") is .Some(el) {
+                el
+            } else {
+                "Text $tx_slot_seq"
+            }
+            let es_lbl = if override_meta is .Some(om) && !is_blank(om.label_es) {
+                "${om.label_es.trim()}"
+            } else if existing is .Some(ex) && ex.labels.get_cloned("es") is .Some(sl) {
+                sl
+            } else {
+                "Texto $tx_slot_seq"
+            }
+            labels.insert("en", en_lbl.clone())
+            labels.insert("es", es_lbl)
+
+            let char_len = template_text_char_len(tt.text)
+            let default_max = std.num.clamp(char_len + 12u32, 24u32, MAX_TEMPLATE_TEXT_SLOT_LENGTH)
+            let max_len = if override_meta is .Some(om) && om.max_length is .Some(ml) {
+                ml
+            } else if existing is .Some(ex) {
+                std.num.clamp(std.num.max(ex.max_length, char_len), 1u32, MAX_TEMPLATE_TEXT_SLOT_LENGTH)
+            } else {
+                default_max
+            }
+            text_slots.push(TemplateSlot {
+                id: "slot-text-$tx_slot_seq",
+                name: en_lbl,
+                kind: .Text,
+                text_id: new_tid,
+                labels: move labels,
+                example_text: tt.text.clone(),
+                max_length: max_len,
+                still_example: true,
+            })
+        }
+    }
+
+    // Combine media slots (in chronological order) followed by text slots.
+    let all_slots: Vec<TemplateSlot> = []
+    let media_slot_count = slot_order_entries.len()
+    for ord in 1u64..(media_slot_count + 1u64) {
+        if media_slots_by_ord.get_cloned(ord) is .Some(sl) {
+            all_slots.push(move sl)
+        }
+    }
+    let text_slot_count = text_slots.len()
+    for tsl in move text_slots { all_slots.push(move tsl) }
+
+    // 11. Remap `ext["zonda.motion"]` entries belonging to this composition.
+    let tpl_motion = TemplateMotions {}
+    if read_motion_ext(project)? is .Some(mext) {
+        if mext.clips.get_view(composition_id) is .Some(cm) {
+            for orig_cid in sorted_keys(cm) {
+                if cm.lookup(orig_cid) is .Some(im) && orig_to_tpl_clip.lookup(orig_cid) is .Some(new_cid) {
+                    tpl_motion.clips.insert(new_cid, im)
+                }
+            }
+        }
+        if mext.shapes.get_view(composition_id) is .Some(sm) {
+            for orig_sid in sorted_keys(sm) {
+                if sm.lookup(orig_sid) is .Some(im) && orig_to_tpl_shape.lookup(orig_sid) is .Some(new_sid) {
+                    tpl_motion.shapes.insert(new_sid, im)
+                }
+            }
+        }
+        if mext.texts.get_view(composition_id) is .Some(tm) {
+            for orig_tid in sorted_keys(tm) {
+                if tm.lookup(orig_tid) is .Some(im) && orig_to_tpl_text.lookup(orig_tid) is .Some(new_tid) {
+                    tpl_motion.texts.insert(new_tid, im)
+                }
+            }
+        }
+    }
+
+    // 12. Compute required capability flags automatically.
+    let required_features: Vec<str> = ["media_slots"]
+    if !new_texts.is_empty() || text_slot_count > 0u64 {
+        required_features.push("text_slots")
+    }
+    if !tpl_motion.is_empty() {
+        required_features.push("motion")
+    }
+
+    let tpl = TemplateDocument {
+        schema_version: TEMPLATE_SCHEMA_VERSION,
+        required_features: move required_features,
+        name: title.clone(),
+        composition: Composition {
+            id: "comp-1",
+            name: title.clone(),
+            body: .Timed {
+                timeline: Timeline {
+                    width: timeline.width,
+                    height: timeline.height,
+                    background: timeline.background,
+                    frame_rate: timeline.frame_rate,
+                    duration: timeline.duration,
+                    tracks: move new_tracks,
+                },
+            },
+        },
+        media: move template_media,
+        audio_tracks: move new_audio_tracks,
+        timed_shapes: move new_shapes,
+        timed_texts: move new_texts,
+        slots: move all_slots,
+        motion: move tpl_motion,
+        sound: move template_sound,
+    }
+    tpl.validate()?
+    let template_json = tpl.to_json_str()?
+
+    let item_json = encode_template_item_json(TemplateItemMeta {
+        id: item_id.clone(),
+        title: title.clone(),
+        kw_en,
+        kw_es,
+        author,
+        source_page,
+        licence,
+        licence_page,
+        date_checked,
+        approved_by: approved_by.clone(),
+        approved_on,
+    })
+
+    TemplateExportPlan {
+        item_id: move item_id,
+        title: move title,
+        item_json: move item_json,
+        template: move tpl,
+        template_json: move template_json,
+        placeholder_rel_path: TEMPLATE_PLACEHOLDER_ASSET_PATH.clone(),
+        placeholder_width: ph_w,
+        placeholder_height: ph_h,
+        files_to_copy: move files_to_copy,
+        media_slot_count,
+        text_slot_count,
+        has_song: needs_song,
+        approved: approved_by is .Some(_),
+    }
+}
+
+/// Safely writes a planned template folder (`item.json`, `template.json`, `assets/placeholder.png`,
+/// kept non-replaceable assets, and optional `preview.mp4`) to `out_dir`, without mutating
+/// `project_dir`. Rolls back every created file on failure.
+pub fn write_template_export_folder(
+    project_dir: str,
+    out_dir: str,
+    plan: TemplateExportPlan,
+    placeholder_png: [u8],
+    preview_path: Option<str> = .None,
+) -> TemplateExportResult needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    validate_no_traversal_str(out_dir)?
+    if is_blank(out_dir) || contains_nul(out_dir) {
+        fail .InvalidField { field: "template.out_dir", reason: "output folder path cannot be empty" }
+    }
+    let canon_proj = canonicalize_existing(project_dir)?
+    if !path_is_dir(canon_proj) {
+        fail .NotADirectory { path: canon_proj.clone() }
+    }
+
+    // Refuse symlinked output targets and non-empty existing directories.
+    let flavor = std.path.host_flavor()
+    let created_out_dir = false
+    match try std.sys.Fs.lstat(out_dir) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail .PathTraversal { path: out_dir.clone() }
+            }
+            if !(st.kind is .Dir) {
+                fail .NotADirectory { path: out_dir.clone() }
+            }
+            let existing = try { std.sys.Fs.list(out_dir)? } catch { e => fail io_error(out_dir, e) }
+            if !existing.is_empty() {
+                fail .InvalidField {
+                    field: "template.out_dir",
+                    reason: "output folder must be empty so existing files are never overwritten",
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind is .NotFound {
+                try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => fail io_error(out_dir, e) }
+                created_out_dir = true
+            } else {
+                fail io_error(out_dir, err)
+            }
+        },
+    }
+
+    let canon_out = match (try canonicalize_existing(out_dir)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if created_out_dir { remove_path_quiet(out_dir) }
+            fail e
+        },
+    }
+
+    // Never allow saving a template inside the open project directory (or vice versa).
+    if path_starts_with(canon_out, canon_proj) || path_starts_with(canon_proj, canon_out) {
+        if created_out_dir { remove_path_quiet(canon_out) }
+        fail .InvalidField {
+            field: "template.out_dir",
+            reason: "save the template outside the open project folder",
+        }
+    }
+
+    let assets_dir = std.path.join_in(flavor, canon_out, ASSETS_DIR_NAME)
+    let created_files: Vec<str> = []
+    let created_assets_dir = false
+
+    let write_res: Result<bool, DocError> = try {
+        try { std.sys.Fs.make_dir_all(assets_dir)? } catch { e => fail io_error(assets_dir, e) }
+        created_assets_dir = true
+
+        // 1. Write synthetic placeholder image (verifying it matches plan hash & dimensions).
+        let (pw, ph, plen, psha) = probe_image_bytes(
+            placeholder_png,
+            placeholder_png.len,
+            plan.placeholder_rel_path,
+        )?
+        if pw != plan.placeholder_width || ph != plan.placeholder_height {
+            fail .InvalidField { field: "template.placeholder", reason: "placeholder image dimensions do not match plan" }
+        }
+        let .Some(ph_media) = plan.template.media.get_view("ph-1") else {
+            fail .InvalidField { field: "template.placeholder", reason: "missing placeholder media in plan" }
+        }
+        if plen != ph_media.size_bytes || psha != ph_media.sha256 {
+            fail .InvalidField { field: "template.placeholder", reason: "placeholder bytes do not match template.json" }
+        }
+        let ph_name = file_name_after_assets(plan.placeholder_rel_path)?
+        let ph_written = write_atomic(assets_dir, ph_name, placeholder_png)?
+        created_files.push(ph_written)
+
+        // 2. Copy ONLY non-replaceable kept media assets (with O_NOFOLLOW + size + sha256 + format verification).
+        for copy in plan.files_to_copy {
+            let src_abs = resolve_smart_media_path(canon_proj, copy.source_media)?
+            let bytes = read_regular_file_bounded(src_abs, MAX_TEMPLATE_ASSET_BYTES)?
+            if bytes.len() != copy.source_media.size_bytes {
+                fail .InvalidField {
+                    field: "template.media",
+                    reason: "kept media `${copy.source_media_id}` size changed on disk",
+                }
+            }
+            if sha256_bytes(bytes.view_of()) != copy.source_media.sha256 {
+                fail .InvalidField {
+                    field: "template.media",
+                    reason: "kept media `${copy.source_media_id}` checksum does not match project",
+                }
+            }
+            verify_kept_asset_format(copy.source_media.kind, bytes.view_of(), copy.source_media_id)?
+            let dest_name = file_name_after_assets(copy.dest_rel_path)?
+            let written = write_atomic(assets_dir, dest_name, bytes.view_of())?
+            created_files.push(written)
+        }
+
+        // 3. Copy optional preview.mp4 (the sole explicit exception for replaceable footage).
+        let has_preview = false
+        if preview_path is .Some(raw_preview) && !is_blank(raw_preview) {
+            validate_no_traversal_str(raw_preview)?
+            let preview_bytes = read_regular_file_bounded(raw_preview, MAX_LIBRARY_PREVIEW_BYTES)?
+            if library_file_type(.Clip, preview_bytes.view_of()) is .None {
+                fail .InvalidField {
+                    field: "template.preview",
+                    reason: "preview file must be an MP4 video",
+                }
+            }
+            let pv_written = write_atomic(canon_out, "preview.mp4", preview_bytes.view_of())?
+            created_files.push(pv_written)
+            has_preview = true
+        }
+
+        // 4. Write template.json and item.json atomically.
+        let tpl_written = write_atomic(canon_out, TEMPLATE_FILE_NAME, plan.template_json)?
+        created_files.push(tpl_written)
+        let item_written = write_atomic(canon_out, "item.json", plan.item_json)?
+        created_files.push(item_written)
+        has_preview
+    }
+
+    match write_res {
+        .Ok(has_preview) => TemplateExportResult {
+            out_dir: canon_out.clone(),
+            item_id: plan.item_id.clone(),
+            title: plan.title.clone(),
+            template_json_path: std.path.join_in(flavor, canon_out, TEMPLATE_FILE_NAME),
+            item_json_path: std.path.join_in(flavor, canon_out, "item.json"),
+            media_slot_count: plan.media_slot_count,
+            text_slot_count: plan.text_slot_count,
+            kept_asset_count: plan.files_to_copy.len(),
+            has_song: plan.has_song,
+            has_preview,
+            approved: plan.approved,
+        },
+        .Err(err) => {
+            for p in created_files { remove_path_quiet(p) }
+            if created_assets_dir { remove_path_quiet(assets_dir) }
+            if created_out_dir { remove_path_quiet(canon_out) }
+            fail err
+        },
+    }
+}
+
+priv fn resolved_project_song(sound_ext: SoundExt, project: Project, composition_id: str) -> Song {
+    let base = sound_ext.song(composition_id)
+    let start: Option<zonda.time.Ticks> = match base.start {
+        .Some(at) => .Some(at),
+        .None => match sound_ext.first_guide_clip(project, composition_id) {
+            .Some(clip) => .Some(clip.source_in),
+            .None => .None,
+        },
+    }
+    Song {
+        title: song_text(base.title),
+        artist: song_text(base.artist),
+        page: base.page.clone(),
+        start,
+    }
+}
+
+priv fn validate_required_template_song(song: Song) fails { DocError } {
+    if is_blank(song.title) {
+        fail .InvalidField {
+            field: "template.song.title",
+            reason: "add the song title before saving this template",
+        }
+    }
+    if is_blank(song.artist) {
+        fail .InvalidField {
+            field: "template.song.artist",
+            reason: "add the song artist before saving this template",
+        }
+    }
+    if is_blank(song.page) || !is_plain_page(song.page) {
+        fail .InvalidField {
+            field: "template.song.page",
+            reason: "add a plain https:// link to the song page before saving this template",
+        }
+    }
+    let .Some(at) = song.start else {
+        fail .InvalidField {
+            field: "template.song.start",
+            reason: "add where the song starts (for example 0:42) before saving this template",
+        }
+    }
+    if at < zonda.time.ZERO {
+        fail .InvalidField {
+            field: "template.song.start",
+            reason: "song start time cannot be negative",
+        }
+    }
+    song.validate()?
+}
+
+priv fn normalize_keywords(words: Vec<str>, lang: str) -> Vec<str> fails { DocError } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in words {
+        let trimmed = "${raw.trim()}"
+        if is_blank(trimmed) { continue }
+        validate_library_text(trimmed, "template.keywords.$lang")?
+        if out.len() >= MAX_LIBRARY_KEYWORDS_PER_LANG {
+            fail .InvalidField {
+                field: "template.keywords.$lang",
+                reason: "too many search words for `$lang`",
+            }
+        }
+        let lower = std.text.ascii_lower_str(trimmed)
+        if seen.insert(lower) {
+            out.push(move trimmed)
+        }
+    }
+    if out.is_empty() {
+        fail .InvalidField {
+            field: "template.keywords.$lang",
+            reason: "add search words in `$lang` before saving the template",
+        }
+    }
+    out
+}
+
+priv fn candidate_label(name: str, fallback_id: str) -> str {
+    if !is_blank(name) { name.clone() } else { fallback_id.clone() }
+}
+
+priv fn sanitize_kept_name(raw: str, fallback: str) -> str {
+    let trimmed = "${raw.trim()}"
+    if is_blank(trimmed)
+        || contains_control(trimmed)
+        || trimmed.contains("/")
+        || trimmed.contains("\\")
+        || trimmed.contains(":")
+        || trimmed.len() > 128u64
+    {
+        return fallback.clone()
+    }
+    trimmed
+}
+
+priv fn sanitized_asset_extension(path: str, kind: MediaKind) -> str {
+    let dot: Option<u64> = .None
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { dot = .None }
+        else if b == '.' { dot = .Some(i) }
+    }
+    let raw = match dot {
+        .Some(pos) if pos + 1u64 < path.len() => std.text.ascii_lower_str("${path[pos + 1u64..path.len()]}"),
+        _ => "",
+    }
+    match kind {
+        .Image => match raw {
+            "png" => "png",
+            "jpg" | "jpeg" => "jpg",
+            "webp" => "webp",
+            _ => "png",
+        },
+        .Video => "mp4",
+        .Audio => match raw {
+            "mp3" => "mp3",
+            "m4a" => "m4a",
+            "wav" => "wav",
+            "ogg" => "ogg",
+            "flac" => "flac",
+            _ => "mp3",
+        },
+        .Font => "bin",
+    }
+}
+
+priv fn placeholder_cover_transform(ph_w: u32, ph_h: u32, canvas_w: u32, canvas_h: u32) -> Transform2D {
+    let cw = std.num.max(canvas_w, 1u32).to_f32()
+    let ch = std.num.max(canvas_h, 1u32).to_f32()
+    let mw = std.num.max(ph_w, 1u32).to_f32()
+    let mh = std.num.max(ph_h, 1u32).to_f32()
+    let scale = std.num.max(cw / mw, ch / mh)
+    Transform2D {
+        x: cw / 2.0f32,
+        y: ch / 2.0f32,
+        scale_x: scale,
+        scale_y: scale,
+        rotation_deg: 0.0f32,
+    }
+}
+
+priv fn file_name_after_assets(rel_path: str) -> str fails { DocError } {
+    validate_relative_asset_path(rel_path)?
+    let prefix = "$ASSETS_DIR_NAME/"
+    if !rel_path.starts_with(prefix) {
+        fail .InvalidField { field: "template.media", reason: "template asset path must live under assets/" }
+    }
+    let rest = "${rel_path[prefix.len()..rel_path.len()]}"
+    if rest.is_empty() || rest.contains("/") || rest.contains("\\") {
+        fail .InvalidField { field: "template.media", reason: "template asset file name must be a single path segment" }
+    }
+    rest
+}
+
+priv fn read_regular_file_bounded(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
+    let opened = open_regular_file(path)?
+    let .Some((fd, stat)) = move opened else {
+        fail .InvalidField { field: "template.media", reason: "file is missing or not an ordinary file" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if stat.len > max_bytes {
+        fail .AssetTooLarge { actual: stat.len, max: max_bytes }
+    }
+    let bytes = read_fd_at_most(fd, max_bytes + 1u64, path)?
+    if bytes.len() > max_bytes {
+        fail .AssetTooLarge { actual: bytes.len(), max: max_bytes }
+    }
+    bytes
+}
+
+priv fn verify_kept_asset_format(kind: MediaKind, bytes: [u8], media_id: str) fails { DocError } {
+    let ok = match kind {
+        .Image => library_file_type(.Photo, bytes) is .Some(_),
+        .Video => library_file_type(.Clip, bytes) is .Some(_),
+        .Audio => library_file_type(.Sound, bytes) is .Some(_),
+        .Font => false,
+    }
+    if !ok {
+        fail .InvalidField {
+            field: "template.media",
+            reason: "kept media `$media_id` is in a format that Library templates do not support",
+        }
+    }
+}
+
+priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) | .Err(_) => {},
+    }
+}
+
+priv struct TemplateItemMeta {
+    id: str
+    title: str
+    kw_en: Vec<str>
+    kw_es: Vec<str>
+    author: str
+    source_page: str
+    licence: str
+    licence_page: str
+    date_checked: str
+    approved_by: Option<str>
+    approved_on: Option<str>
+}
+
+priv fn encode_template_item_json(meta: TemplateItemMeta) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", meta.id)
+    w.field_str("kind", "template")
+    w.field_str("title", meta.title)
+    w.key("keywords")
+    w.begin_object()
+    w.key("en")
+    w.begin_array()
+    for word in meta.kw_en { w.str(word) }
+    w.end_array()
+    w.key("es")
+    w.begin_array()
+    for word in meta.kw_es { w.str(word) }
+    w.end_array()
+    w.end_object()
+    w.field_str("author", meta.author)
+    w.field_str("source_page", meta.source_page)
+    w.field_str("licence", meta.licence)
+    w.field_str("licence_page", meta.licence_page)
+    w.field_str("date_checked", meta.date_checked)
+    if meta.approved_by is .Some(ab) {
+        w.field_str("approved_by", ab)
+    }
+    if meta.approved_on is .Some(ao) {
+        w.field_str("approved_on", ao)
+    }
+    w.end_object()
+    w.finish()
+}

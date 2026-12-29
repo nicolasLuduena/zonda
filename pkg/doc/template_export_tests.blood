@@ -1,0 +1,481 @@
+/// Unit, privacy, provenance, and filesystem-safety tests for `pkg/doc/template_export.blood`.
+namespace zonda.doc
+
+priv fn te_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600i64) }
+
+priv fn te_try_symlink(target: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.symlink(target, link) {
+        .Ok(_) => true,
+        .Err(e) => if std.os.target() is .Windows { false } else { fail e },
+    }
+}
+
+/// Builds a valid uncompressed RGBA8 PNG of `width` x `height` pixels (pure, no external deps).
+priv fn te_make_png(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let row_len = 1u64 + width.to_u64() * 4u64
+    let raw_len = row_len * height.to_u64()
+    let raw = std.bytes.Bytes.with_capacity(raw_len)
+    for _y in 0u64..height.to_u64() {
+        raw.push_byte(0u8)
+        for _x in 0u64..width.to_u64() {
+            raw.push_byte(r)
+            raw.push_byte(g)
+            raw.push_byte(b)
+            raw.push_byte(255u8)
+        }
+    }
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    // Minimal valid zlib stream: 0x78 0x01 + uncompressed DEFLATE blocks + Adler-32.
+    let zlib = std.bytes.Bytes.with_capacity(raw_vec.len() + 64u64)
+    zlib.push_bytes([0x78u8, 0x01u8])
+    let pos: u64 = 0u64
+    while pos < raw_vec.len() {
+        let rem = raw_vec.len() - pos
+        let chunk = if rem > 65535u64 { 65535u64 } else { rem }
+        let is_last = pos + chunk >= raw_vec.len()
+        zlib.push_byte(if is_last { 0x01u8 } else { 0x00u8 })
+        let cl = chunk.to_u16()
+        let ncl = ~cl
+        zlib.push_byte((cl & 0xFFu16).to_u8())
+        zlib.push_byte(((cl >> 8u16) & 0xFFu16).to_u8())
+        zlib.push_byte((ncl & 0xFFu16).to_u8())
+        zlib.push_byte(((ncl >> 8u16) & 0xFFu16).to_u8())
+        zlib.push_bytes(raw_vec.view_of()[pos..pos + chunk])
+        pos += chunk
+    }
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    for byte in raw_vec {
+        s1 = (s1 + byte.to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    zlib.push_u32_be((s2 << 16u32) | s1)
+    let idat_data = std.bytes.Bytes.into_vec(move zlib)
+
+    let out = std.bytes.Bytes.with_capacity(64u64 + idat_data.len())
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_u32_be(13u32)
+    out.push_bytes(b"IHDR")
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_bytes([8u8, 6u8, 0u8, 0u8, 0u8])
+    out.push_u32_be(std.hash.crc32(out.view_of()[12..29]))
+    out.push_u32_be(idat_data.len().to_u32())
+    let idat_start = out.len()
+    out.push_bytes(b"IDAT")
+    out.push_bytes(idat_data.view_of())
+    out.push_u32_be(std.hash.crc32(out.view_of()[idat_start..out.len()]))
+    out.push_u32_be(0u32)
+    out.push_bytes(b"IEND")
+    out.push_u32_be(0xAE42_6082u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a rich test project folder containing:
+/// - 2 main-track clips (personal user footage, including a PathReference with a private path)
+/// - 1 overlay sticker from Library (`ext["zonda.library"]`)
+/// - 1 non-guide sound effect NOT from Library (tests author's-own-work gating)
+/// - 1 guide audio track + beats + song metadata
+/// - 1 timed shape + 1 timed text + motion on clip/shape/text
+/// - 1 second static composition + deliverable + custom ext (to verify nothing leaks)
+priv fn build_rich_reel_project(
+    root: str,
+) -> (str, Project, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, DocError, zonda.time.TimeError } {
+    let flavor = std.path.host_flavor()
+    let proj_dir = std.path.join_in(flavor, root, "my-secret-project")
+    let assets_dir = std.path.join_in(flavor, proj_dir, "assets")
+    let private_dir = std.path.join_in(flavor, root, "alice-private-camera-roll")
+    std.sys.Fs.make_dir_all(assets_dir)?
+    std.sys.Fs.make_dir_all(private_dir)?
+
+    let clip1_bytes = te_make_png(108u32, 192u32, 200u8, 30u8, 40u8)
+    let clip2_bytes = te_make_png(108u32, 192u32, 30u8, 200u8, 40u8)
+    let sticker_bytes = te_make_png(64u32, 64u32, 240u8, 220u8, 20u8)
+    // Valid WAV header (44 bytes) for non-guide sfx and guide track.
+    let sfx_bytes: Vec<u8> = [
+        'R', 'I', 'F', 'F', 36u8, 0u8, 0u8, 0u8, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+        0x44u8, 0xACu8, 0u8, 0u8, 0x88u8, 0x58u8, 0x01u8, 0u8, 2u8, 0u8, 16u8, 0u8,
+        'd', 'a', 't', 'a', 0u8, 0u8, 0u8, 0u8,
+    ]
+    let guide_bytes: Vec<u8> = [
+        'R', 'I', 'F', 'F', 38u8, 0u8, 0u8, 0u8, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+        0x44u8, 0xACu8, 0u8, 0u8, 0x88u8, 0x58u8, 0x01u8, 0u8, 2u8, 0u8, 16u8, 0u8,
+        'd', 'a', 't', 'a', 2u8, 0u8, 0u8, 0u8, 7u8, 9u8,
+    ]
+
+    let private_clip2_path = std.path.join_in(flavor, private_dir, "IMG_family_vacation_secret.png")
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "personal_footage_1.png"), clip1_bytes)?
+    std.sys.Fs.write(private_clip2_path, clip2_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "lib_sticker.png"), sticker_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "my_whoosh.wav"), sfx_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "secret_viral_song_guide.wav"), guide_bytes)?
+
+    let project = Project.new("Alice Private Project", "2026-12-28T00:00:00Z")?
+    project.media.insert("m-clip-1", SmartMedia {
+        id: "m-clip-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/personal_footage_1.png",
+        sha256: sha256_bytes(clip1_bytes.view_of()), size_bytes: clip1_bytes.len(), width: 108u32, height: 192u32,
+    })
+    project.media.insert("m-clip-2", SmartMedia {
+        id: "m-clip-2", kind: .Image, storage: .PathReference, asset_path: private_clip2_path,
+        sha256: sha256_bytes(clip2_bytes.view_of()), size_bytes: clip2_bytes.len(), width: 108u32, height: 192u32,
+    })
+    project.media.insert("m-sticker", SmartMedia {
+        id: "m-sticker", kind: .Image, storage: .CopiedAsset, asset_path: "assets/lib_sticker.png",
+        sha256: sha256_bytes(sticker_bytes.view_of()), size_bytes: sticker_bytes.len(), width: 64u32, height: 64u32,
+    })
+    project.media.insert("m-sfx", SmartMedia {
+        id: "m-sfx", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/my_whoosh.wav",
+        sha256: sha256_bytes(sfx_bytes.view_of()), size_bytes: sfx_bytes.len(), width: 0u32, height: 0u32,
+        duration: .Some(te_ms(1_000)),
+    })
+    project.media.insert("m-guide", SmartMedia {
+        id: "m-guide", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/secret_viral_song_guide.wav",
+        sha256: sha256_bytes(guide_bytes.view_of()), size_bytes: guide_bytes.len(), width: 0u32, height: 0u32,
+        duration: .Some(te_ms(60_000)),
+    })
+
+    // Mark only `m-sticker` as coming from the Library.
+    let lib_ext = LibraryExt {}.with_record("m-sticker", LibraryLicenceRecord {
+        item_id: "star-sticker",
+        title: "Star Sticker",
+        author: "Zonda",
+        source_page: "https://example.org/stickers/star",
+        licence: "CC0-1.0",
+        licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+        date_checked: "2026-12-20",
+    })
+    project.ext.insert(LIBRARY_EXT_NAMESPACE.clone(), lib_ext.to_ext_value()?)
+
+    let one = zonda.time.Rational.new(1, 1)?
+    let tr = Transform2D { x: 270.0f32, y: 480.0f32, scale_x: 5.0f32, scale_y: 5.0f32, rotation_deg: 0.0f32 }
+    let ov_tr = Transform2D { x: 100.0f32, y: 120.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+    project.compositions.insert("comp-reel", Composition {
+        id: "comp-reel",
+        name: "Alice Summer Reel",
+        body: .Timed {
+            timeline: Timeline {
+                width: 540u32,
+                height: 960u32,
+                background: ColorRgba.from_u8(12u8, 16u8, 24u8, 255u8),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                duration: te_ms(3_000),
+                tracks: [
+                    Track {
+                        id: "track-main",
+                        name: "Video",
+                        kind: .Video,
+                        visible: true,
+                        clips: [
+                            Clip {
+                                id: "clip-1", name: "IMG_personal_beach.mp4", media_id: "m-clip-1",
+                                timeline_in: te_ms(0), duration: te_ms(1_500), source_in: zonda.time.ZERO,
+                                playback_rate: one, opacity: 1.0f32, transform: tr,
+                            },
+                            Clip {
+                                id: "clip-2", name: "/home/alice/secret_clip.mp4", media_id: "m-clip-2",
+                                timeline_in: te_ms(1_500), duration: te_ms(1_500), source_in: zonda.time.ZERO,
+                                playback_rate: one, opacity: 0.9f32, transform: tr,
+                            },
+                        ],
+                    },
+                    Track {
+                        id: "track-overlay",
+                        name: "Overlay",
+                        kind: .Overlay,
+                        visible: true,
+                        clips: [
+                            Clip {
+                                id: "clip-sticker", name: "Star", media_id: "m-sticker",
+                                timeline_in: te_ms(200), duration: te_ms(2_000), source_in: zonda.time.ZERO,
+                                playback_rate: one, opacity: 1.0f32, transform: ov_tr,
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    })
+    // Second composition & deliverable that MUST NOT leak into the template folder.
+    project.compositions.insert("comp-other-secret", Composition {
+        id: "comp-other-secret",
+        name: "Confidential Client Deck",
+        body: .Static {
+            pages: [Page {
+                id: "page-secret", name: "Secret Page", width: 1080u32, height: 1080u32,
+                background: ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), layers: [],
+            }],
+        },
+    })
+    project.deliverables.insert("deliv-reel", Deliverable {
+        id: "deliv-reel", name: "Alice Summer Reel", composition_id: "comp-reel",
+        format: .Mp4, width: 540u32, height: 960u32, copy_docs: [],
+    })
+    project.deliverables.insert("deliv-secret", Deliverable {
+        id: "deliv-secret", name: "Confidential Client Deck", composition_id: "comp-other-secret",
+        format: .Png, width: 1080u32, height: 1080u32, copy_docs: [],
+    })
+
+    // Guide audio track + non-guide sound track.
+    project.audio_tracks.insert("comp-reel", [
+        AudioTrack {
+            id: "atrack-guide", name: "Guide Song", gain: 1.0f32, muted: false,
+            clips: [AudioClip {
+                id: "aclip-guide", name: "secret_viral_song_guide.wav", media_id: "m-guide",
+                timeline_in: te_ms(0), duration: te_ms(3_000), source_in: te_ms(42_000),
+                playback_rate: one, gain: 1.0f32, muted: false,
+            }],
+        },
+        AudioTrack {
+            id: "atrack-sfx", name: "SFX", gain: 0.8f32, muted: false,
+            clips: [AudioClip {
+                id: "aclip-sfx", name: "Whoosh", media_id: "m-sfx",
+                timeline_in: te_ms(1_500), duration: te_ms(500), source_in: zonda.time.ZERO,
+                playback_rate: one, gain: 0.8f32, muted: false,
+            }],
+        },
+    ])
+
+    // Timed shape + timed text.
+    project.timed_shapes.insert("comp-reel", [TimedShapeLayer {
+        id: "sh-bar", name: "Accent Bar", timeline_in: te_ms(0), duration: te_ms(3_000),
+        visible: true, opacity: 1.0f32,
+        shape: ShapeLayer {
+            geometry: .Rect { width: 400.0f32, height: 12.0f32, corner_radius: 4.0f32 },
+            fill: .Solid(ColorRgba.from_u8(255u8, 120u8, 40u8, 255u8)),
+        },
+        transform: Transform2D { x: 270.0f32, y: 800.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+    }])
+    project.timed_texts.insert("comp-reel", [TimedTextLayer {
+        id: "tx-hook", name: "Hook", text: "Summer Vibes", language: "en",
+        style: TextStyle {
+            font_family: "Inter", font_size: 48.0f32, font_weight: 700u16,
+            color: ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), alignment: .Center,
+        },
+        timeline_in: te_ms(0), duration: te_ms(2_000),
+        visible: true, opacity: 1.0f32,
+        transform: Transform2D { x: 270.0f32, y: 200.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+    }])
+
+    // Sound ext: guide track + beats + partial song (start derived from guide clip's source_in = 42s).
+    let sound_ext = SoundExt {}
+    sound_ext.set_guide_track("comp-reel", .Some("atrack-guide"))
+    sound_ext.set_beats("comp-reel", [te_ms(0), te_ms(1_500)])
+    sound_ext.set_song("comp-reel", Song {
+        title: "Midnight Pulse",
+        artist: "Aria",
+        page: "https://open.spotify.com/track/abc123",
+    })
+    write_sound_ext(mut project, sound_ext)?
+
+    // Motion ext on clip-1, sh-bar, tx-hook.
+    let motion_ext = AppliedMotionExt {}
+    motion_ext.set("comp-reel", .clip("clip-1"), .Some(ItemMotion {
+        hold: .Some(HoldMotion { kind: .ZoomIn, strength: 0.08f32 }),
+    }))
+    motion_ext.set("comp-reel", .text("tx-hook"), .Some(ItemMotion {
+        enter: .Some(EdgeMotion { kind: .Pop, length: DEFAULT_EDGE_LENGTH }),
+    }))
+    if motion_ext.to_ext_value()? is .Some(mv) {
+        project.ext.insert(MOTION_EXT_NAMESPACE.clone(), move mv)
+    }
+
+    // Custom ext / secret marker that MUST NOT leak into template.json.
+    project.ext.insert("zonda.custom_secret_ext", "{\"api_key\":\"sk-never-leak-me\"}")
+
+    let _ = save_project_dir(proj_dir, project)?
+    let (ph_w, ph_h) = template_placeholder_dimensions(540u32, 960u32)
+    let ph_png = te_make_png(ph_w, ph_h, 36u8, 42u8, 54u8)
+    (proj_dir, project, ph_png)
+}
+
+test "template_export inspection defaults main-track clips and texts to replaceable, excludes guide track" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_te_inspect_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (_, project, _) = build_rich_reel_project(td.path())?
+
+        let insp = inspect_template_export(project, "comp-reel")?
+        assert insp.has_guide_track
+        assert insp.requires_song_details
+        assert insp.beats == [te_ms(0), te_ms(1_500)]
+        assert insp.song.title == "Midnight Pulse"
+        assert insp.song.artist == "Aria"
+        assert insp.song.start == .Some(te_ms(42_000))
+
+        // Main-track clips and timed text start ticked; sticker, shape, and non-guide sound start unticked.
+        let clip1 = insp.items.find(|it| it.id == "clip-1")
+        let clip2 = insp.items.find(|it| it.id == "clip-2")
+        let text1 = insp.items.find(|it| it.id == "tx-hook")
+        let sticker = insp.items.find(|it| it.id == "clip-sticker")
+        let shape = insp.items.find(|it| it.id == "sh-bar")
+        let sfx = insp.items.find(|it| it.id == "aclip-sfx")
+        let guide = insp.items.find(|it| it.id == "aclip-guide")
+
+        assert clip1 is .Some(c) && c.default_replaceable && c.can_replace && !c.from_library
+        assert clip2 is .Some(c) && c.default_replaceable && c.can_replace && !c.from_library
+        assert text1 is .Some(t) && t.default_replaceable && t.can_replace
+        assert sticker is .Some(s) && !s.default_replaceable && !s.can_replace && s.from_library
+        assert shape is .Some(s) && !s.default_replaceable && !s.can_replace
+        assert sfx is .Some(a) && !a.default_replaceable && !a.can_replace && !a.from_library
+        assert guide is .None
+    }
+}
+
+test "template_export refuses missing title, missing words, missing song details, and unconfirmed non-library media" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_te_validate_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (_, project, ph_png) = build_rich_reel_project(td.path())?
+
+        let base = TemplateExportSpec {
+            title: "Beat Cut Reel",
+            keywords_en: ["beat", "summer"],
+            keywords_es: ["ritmo", "verano"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: "2026-12-28",
+        }
+        // Baseline passes.
+        assert (try plan_export_template(project, "comp-reel", base, ph_png.view_of())).is_ok()
+
+        // Missing title refused.
+        let no_title = base.clone()
+        no_title.title = "   "
+        assert (try plan_export_template(project, "comp-reel", no_title, ph_png.view_of())).is_err()
+
+        // Missing EN or ES words refused.
+        let no_en = base.clone()
+        no_en.keywords_en = []
+        assert (try plan_export_template(project, "comp-reel", no_en, ph_png.view_of())).is_err()
+        let no_es = base.clone()
+        no_es.keywords_es = []
+        assert (try plan_export_template(project, "comp-reel", no_es, ph_png.view_of())).is_err()
+
+        // Missing non-library kept media confirmation refused (`m-sfx` is not in ext["zonda.library"]).
+        let unconfirmed = base.clone()
+        unconfirmed.author_own_media_ids = []
+        assert (try plan_export_template(project, "comp-reel", unconfirmed, ph_png.view_of())).is_err()
+
+        // Missing song details (artist/page/title) refused when reel has a guide track / beats.
+        let no_artist = base.clone()
+        no_artist.song_artist = .Some("")
+        assert (try plan_export_template(project, "comp-reel", no_artist, ph_png.view_of())).is_err()
+        let bad_page = base.clone()
+        bad_page.song_page = .Some("http://insecure.example.com/song")
+        assert (try plan_export_template(project, "comp-reel", bad_page, ph_png.view_of())).is_err()
+
+        // Zero replaceable clips refused.
+        let no_slots = base.clone()
+        no_slots.replaceable_clip_ids = .Some([])
+        assert (try plan_export_template(project, "comp-reel", no_slots, ph_png.view_of())).is_err()
+    }
+}
+
+test "template_export writes clean folder with zero guide audio, zero replaceable media, zero personal paths, zero project mutation" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zonda_te_privacy_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (proj_dir, project, ph_png) = build_rich_reel_project(td.path())?
+
+        let proj_json_before = std.sys.Fs.read(std.path.join_in(flavor, proj_dir, PROJECT_FILE_NAME))?
+
+        let spec = TemplateExportSpec {
+            title: "Summer Beat Reel",
+            keywords_en: ["summer", "beat"],
+            keywords_es: ["verano", "ritmo"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: "2026-12-28",
+            approved_by: .Some("Nico"),
+        }
+        let plan = plan_export_template(project, "comp-reel", spec, ph_png.view_of())?
+        let out_dir = std.path.join_in(flavor, td.path(), "exported-template")
+        let res = write_template_export_folder(proj_dir, out_dir, plan, ph_png.view_of())?
+
+        assert res.item_id == "summer-beat-reel"
+        assert res.media_slot_count == 2u64
+        assert res.text_slot_count == 1u64
+        assert res.kept_asset_count == 2u64 // m-sticker + m-sfx ONLY (no clip1, no clip2, no guide!)
+        assert res.has_song
+        assert !res.has_preview
+        assert res.approved
+
+        // Read written JSONs and inspect for ZERO leaks.
+        let tpl_raw = std.text.from_utf8(std.sys.Fs.read(res.template_json_path)?)?
+        let item_raw = std.text.from_utf8(std.sys.Fs.read(res.item_json_path)?)?
+        let combined = "$tpl_raw\n$item_raw"
+
+        // No personal paths, no original replaceable filenames, no other outputs, no custom ext/secrets, no guide track!
+        for forbidden in [
+            "alice", "Alice", "personal_footage", "family_vacation", "secret_clip",
+            "secret_viral_song_guide", "atrack-guide", "guide_track_id",
+            "comp-other-secret", "Confidential Client Deck", "deliv-secret",
+            "sk-never-leak-me", "custom_secret_ext", "my-secret-project",
+        ] {
+            assert !combined.contains(forbidden)
+        }
+
+        // Verify assets/ holds ONLY placeholder.png + 2 kept assets (3 files total); NO replaceable media, NO guide audio.
+        let asset_entries = std.sys.Fs.list(std.path.join_in(flavor, out_dir, "assets"))?
+        assert asset_entries.len() == 3u64
+        let clip1_sha = match project.media.get_view("m-clip-1") { .Some(m) => m.sha256.clone(), .None => "" }
+        let clip2_sha = match project.media.get_view("m-clip-2") { .Some(m) => m.sha256.clone(), .None => "" }
+        let guide_sha = match project.media.get_view("m-guide") { .Some(m) => m.sha256.clone(), .None => "" }
+        assert !tpl_raw.contains(clip1_sha)
+        assert !tpl_raw.contains(clip2_sha)
+        assert !tpl_raw.contains(guide_sha)
+
+        // Verify template.json parses back cleanly and has motion + song + beats + 2 media slots + 1 text slot.
+        let parsed = TemplateDocument.from_json_str(tpl_raw)?
+        assert parsed.required_features == ["media_slots", "text_slots", "motion"]
+        assert parsed.media_slot_count() == 2u64
+        assert parsed.text_slots().len() == 1u64
+        assert parsed.audio_tracks.len() == 1u64
+        assert parsed.timed_shapes.len() == 1u64
+        assert parsed.timed_texts.len() == 1u64
+        assert parsed.sound is .Some(s) && s.guide_track_id is .None && s.beats == [te_ms(0), te_ms(1_500)] && s.song.start == .Some(te_ms(42_000))
+        assert !parsed.motion.clips.is_empty() && !parsed.motion.texts.is_empty()
+
+        // Verify open project was NOT mutated at all.
+        let proj_json_after = std.sys.Fs.read(std.path.join_in(flavor, proj_dir, PROJECT_FILE_NAME))?
+        assert proj_json_before == proj_json_after
+    }
+}
+
+test "template_export refuses saving inside project dir, non-empty out_dir, or symlink out_dir" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zonda_te_guards_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (proj_dir, project, ph_png) = build_rich_reel_project(td.path())?
+
+        let spec = TemplateExportSpec {
+            title: "Guard Test",
+            keywords_en: ["test"],
+            keywords_es: ["prueba"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: "2026-12-28",
+        }
+        let plan = plan_export_template(project, "comp-reel", spec, ph_png.view_of())?
+
+        // 1. Inside project dir refused.
+        let inside_proj = std.path.join_in(flavor, proj_dir, "tpl-out")
+        assert (try write_template_export_folder(proj_dir, inside_proj, plan, ph_png.view_of())).is_err()
+
+        // 2. Non-empty output dir refused.
+        let non_empty = std.path.join_in(flavor, td.path(), "occupied")
+        std.sys.Fs.make_dir_all(non_empty)?
+        std.sys.write_text(std.path.join_in(flavor, non_empty, "existing.txt"), "keep me")?
+        assert (try write_template_export_folder(proj_dir, non_empty, plan, ph_png.view_of())).is_err()
+
+        // 3. Symlinked output dir refused.
+        let real_empty = std.path.join_in(flavor, td.path(), "real-empty")
+        std.sys.Fs.make_dir_all(real_empty)?
+        let link_out = std.path.join_in(flavor, td.path(), "link-out")
+        if te_try_symlink(real_empty, link_out)? {
+            assert (try write_template_export_folder(proj_dir, link_out, plan, ph_png.view_of())).is_err()
+        }
+    }
+}

@@ -129,6 +129,7 @@ pub enum Msg {
     OpenTemplateSongPage(str)
     CancelTemplateApply
     CloseTemplate
+    SaveTemplate(SaveTemplateMsg)
     DragTile { id: str, ev: ui.DragEvent }
     DragLibraryTile { id: str, ev: ui.DragEvent }
     CancelDrag
@@ -180,8 +181,7 @@ pub fn State.reset_media_panel_state(mut s: State) {
     s.search_query = ""
     s.search_typing = false
     s.library.adding_item_id = .None
-    s.library.about = .None
-    s.library.template_prompt = .None
+    s.clear_library_sheets()
     s.end_drag()
     let _ = s.dismiss_hover()
 }
@@ -409,6 +409,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Add(id) => add(mut s, id, Spot {}, desk, mut out)
         .AddLibrary(id) => add_library_item(mut s, id, Spot {}, desk, mut out)
         .OpenTemplate(_) | .TemplateTextChanged { .. } | .TemplateTextTyping(_) | .PickTemplateClips | .OpenTemplateSongPage(_) | .CancelTemplateApply | .CloseTemplate => { let _ = on_template_msg(mut s, msg, desk, mut out) }
+        .SaveTemplate(sub) => on_save_template_msg(mut s, sub, desk, mut out)
         .DragTile { id, ev } => drag_tile(mut s, id, ev, desk, mut out)
         .DragLibraryTile { id, ev } => drag_library_tile(mut s, id, ev, desk, mut out)
         .CancelDrag => { s.drag = .None; s.given_up = true }
@@ -751,8 +752,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.library.thumb_requested.clear()
             s.library.thumbs_in_flight = 0
             s.library.adding_item_id = .None
-            s.library.about = .None
-            s.library.template_prompt = .None
+            s.clear_library_sheets()
             s.library.preview = .None
         }
         .EventsMissed | .PluginsChanged => {
@@ -771,11 +771,9 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             let wanted = std.mem.take(mut s.finding)
             if wanted is .Some(id) && !paths.is_empty() { found_one(mut s, id, paths[0], desk, mut out) }
         }
-        .Picked { tag, paths } if tag == TAG_TEMPLATE_PICK => {
-            if !paths.is_empty() { start_template_apply(mut s, paths, desk, mut out) }
-        }
+        .Picked { tag, paths } if tag == TAG_TEMPLATE_PICK || tag == TAG_SAVE_TEMPLATE_DIR => { handle_template_picked(mut s, tag, paths, desk, mut out) }
         // Whatever opens over the window takes the menu's place.
-        .OverlayChanged { now: .Some(_), .. } => { s.menu = .None; s.library.about = .None; cancel_template_prompt(mut s, mut out); s.end_drag(); let _ = s.dismiss_hover() }
+        .OverlayChanged { now: .Some(_), .. } => { s.menu = .None; s.library.about = .None; cancel_template_prompt(mut s, mut out); close_save_template_prompt(mut s, mut out); s.end_drag(); let _ = s.dismiss_hover() }
         .Live { event: .MediaJobEvent { project_dir, job_json, .. } } => {
             if !desk.is_open(project_dir) { return }
             let parsed = try zonda_ui.panels.providers.decode_media_job(job_json)
@@ -805,7 +803,7 @@ priv fn on_refused(mut s: State, tag: str) {
         return
     }
     if tag.starts_with(TAG_LIBRARY_PREVIEW_PREFIX) { s.hear_library_preview(tag, .Err("")); return }
-    if tag.starts_with(TAG_TEMPLATE_INSPECT_PREFIX) { handle_template_inspect_answer(mut s, tag, .Err("")); return }
+    if handle_template_refused(mut s, tag) { return }
     let .Some(kind) = s.in_flight.remove(tag) else { return }
     s.to_import.clear()
     s.import_errors.clear()
@@ -840,7 +838,7 @@ priv fn on_answer(
         return
     }
 
-    if tag == TAG_BROWSE_IMPORT || tag == TAG_FIND_FOLDER || tag == TAG_FIND_ONE || tag == TAG_TEMPLATE_PICK {
+    if tag == TAG_BROWSE_IMPORT || tag == TAG_FIND_FOLDER || tag == TAG_FIND_ONE || tag == TAG_TEMPLATE_PICK || tag == TAG_SAVE_TEMPLATE_DIR {
         // File picker launch/poll error; leave existing input intact.
         if result is .Err(reason) {
             let msg = desk.say_about("media-import-failed", "reason", reason)
@@ -878,7 +876,7 @@ priv fn on_answer(
     }
 
     if tag.starts_with(TAG_LIBRARY_PREVIEW_PREFIX) { s.hear_library_preview(tag, result); return }
-    if tag.starts_with(TAG_TEMPLATE_INSPECT_PREFIX) { handle_template_inspect_answer(mut s, tag, result); return }
+    if handle_template_answer(mut s, tag, result, desk, mut out) { return }
 
     if tag.starts_with(TAG_LIBRARY_THUMB_PREFIX) {
         s.library.thumbs_in_flight = s.library.thumbs_in_flight.saturating_sub(1)

@@ -1,0 +1,196 @@
+/// `POST /v1/library/template/save`: turns a timed composition in a project into a clean,
+/// publishable Library template folder (`item.json`, `template.json`, `assets/`) via the
+/// canonical `zonda.doc` exporter without mutating the open project.
+namespace zondad
+
+/// Strict wire request payload for `POST /v1/library/template/save`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LibraryTemplateSaveRequest {
+    pub project_dir: str
+    pub composition_id: Option<str> = .None
+    pub deliverable_id: Option<str> = .None
+    pub out_dir: str
+    pub title: str
+    pub id: Option<str> = .None
+    pub keywords_en: Vec<str> = []
+    pub keywords_es: Vec<str> = []
+    pub replaceable_clip_ids: Option<Vec<str>> = .None
+    pub replaceable_text_ids: Option<Vec<str>> = .None
+    pub author_own_media_ids: Vec<str> = []
+    pub song_title: Option<str> = .None
+    pub song_artist: Option<str> = .None
+    pub song_page: Option<str> = .None
+    pub song_start_ticks: Option<i64> = .None
+    pub author: Option<str> = .None
+    pub source_page: Option<str> = .None
+    pub licence: Option<str> = .None
+    pub licence_page: Option<str> = .None
+    pub date_checked: Option<str> = .None
+    pub approved_by: Option<str> = .None
+    pub approved_on: Option<str> = .None
+    pub preview_path: Option<str> = .None
+}
+
+/// Strict wire response payload for `POST /v1/library/template/save`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LibraryTemplateSaveResponse {
+    pub out_dir: str
+    pub item_id: str
+    pub title: str
+    pub template_json: str
+    pub item_json: str
+    pub media_slot_count: u64
+    pub text_slot_count: u64
+    pub kept_asset_count: u64
+    pub has_song: bool
+    pub has_preview: bool
+    pub approved: bool
+}
+
+/// Decodes and validates a bounded `POST /v1/library/template/save` JSON body.
+pub fn decode_library_template_save_request(body: [u8]) -> Result<LibraryTemplateSaveRequest, LibraryError> {
+    let text = match decode_library_json_body(body) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let req = match (try std.json.decode<LibraryTemplateSaveRequest>(text)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.InvalidRequest {
+            reason: match e.field {
+                .Some(name) => "invalid request payload near `$name` (byte ${e.at})",
+                .None => "invalid request payload at byte ${e.at}",
+            },
+        }),
+    }
+    if (try zonda.doc.validate_no_traversal_str(req.project_dir)) is .Err(e) {
+        return .Err(.InvalidRequest { reason: e.message() })
+    }
+    if (try zonda.doc.validate_no_traversal_str(req.out_dir)) is .Err(e) {
+        return .Err(.InvalidRequest { reason: e.message() })
+    }
+    if req.preview_path is .Some(pv) && !zonda.doc.is_blank(pv) {
+        if (try zonda.doc.validate_no_traversal_str(pv)) is .Err(e) {
+            return .Err(.InvalidRequest { reason: e.message() })
+        }
+    }
+    if req.keywords_en.len() > zonda.doc.MAX_LIBRARY_KEYWORDS_PER_LANG
+        || req.keywords_es.len() > zonda.doc.MAX_LIBRARY_KEYWORDS_PER_LANG
+    {
+        return .Err(.InvalidRequest { reason: "too many search words" })
+    }
+    if req.author_own_media_ids.len() > zonda.doc.MAX_TEMPLATE_MEDIA {
+        return .Err(.InvalidRequest { reason: "too many author-owned media confirmations" })
+    }
+    if req.replaceable_clip_ids is .Some(cids) && cids.len() > zonda.doc.MAX_TEMPLATE_CLIPS {
+        return .Err(.InvalidRequest { reason: "too many replaceable clips" })
+    }
+    if req.replaceable_text_ids is .Some(tids) && tids.len() > zonda.doc.MAX_TEMPLATE_TEXTS {
+        return .Err(.InvalidRequest { reason: "too many replaceable texts" })
+    }
+    .Ok(move req)
+}
+
+/// Handles `POST /v1/library/template/save` (read-only on `project_dir`, runs off `EDIT_WORKERS`).
+pub fn handle_library_template_save(
+    body: [u8],
+) -> Reply needs { std.sys.Clock, std.sys.Fs } {
+    let req = match decode_library_template_save_request(body) {
+        .Ok(r) => r,
+        .Err(err) => return err.to_reply(),
+    }
+
+    let canon_proj = match (try zonda.doc.canonicalize_existing(req.project_dir)) {
+        .Ok(p) => p,
+        .Err(e) => return Reply.error(400u16, e.message()),
+    }
+    let project = match (try zonda.doc.load_project_dir(canon_proj)) {
+        .Ok(p) => p,
+        .Err(e) => return Reply.error(400u16, e.message()),
+    }
+    let comp_id = match (try zonda.doc.resolve_template_export_composition(project, req.deliverable_id, req.composition_id)) {
+        .Ok(id) => id,
+        .Err(e) => return Reply.error(400u16, e.message()),
+    }
+
+    let (cw, ch) = match project.compositions.get_view(comp_id) {
+        .Some(c) => match c.body {
+            .Timed { timeline } => (timeline.width, timeline.height),
+            .Static { .. } => return Reply.error(400u16, "only a video composition can be saved as a template"),
+        },
+        .None => return Reply.error(404u16, "composition not found"),
+    }
+    let (ph_w, ph_h) = zonda.doc.template_placeholder_dimensions(cw, ch)
+    let (pr, pg, pb, pa) = zonda.doc.TEMPLATE_PLACEHOLDER_RGBA
+    let ph_png = match (try zonda.picture.encode_solid_rgba_png(ph_w, ph_h, pr, pg, pb, pa)) {
+        .Ok(bytes) => bytes,
+        .Err(e) => return Reply.error(500u16, "could not build template placeholder: ${e.message()}"),
+    }
+
+    let date_checked = match req.date_checked {
+        .Some(d) if !zonda.doc.is_blank(d) => d,
+        _ => zonda.doc.utc_iso_date_from_unix_secs(std.sys.Clock.wall().ns / 1_000_000_000i64),
+    }
+
+    let spec = zonda.doc.TemplateExportSpec {
+        title: req.title,
+        id: req.id,
+        keywords_en: req.keywords_en,
+        keywords_es: req.keywords_es,
+        replaceable_clip_ids: req.replaceable_clip_ids,
+        replaceable_text_ids: req.replaceable_text_ids,
+        author_own_media_ids: req.author_own_media_ids,
+        song_title: req.song_title,
+        song_artist: req.song_artist,
+        song_page: req.song_page,
+        song_start: match req.song_start_ticks {
+            .Some(ticks) => .Some(zonda.time.Ticks.new(ticks)),
+            .None => .None,
+        },
+        author: req.author,
+        source_page: req.source_page,
+        licence: req.licence,
+        licence_page: req.licence_page,
+        date_checked,
+        approved_by: req.approved_by,
+        approved_on: req.approved_on,
+    }
+
+    let plan = match (try zonda.doc.plan_export_template(project, comp_id, spec, ph_png.view_of())) {
+        .Ok(p) => p,
+        .Err(e) => return Reply.error(422u16, e.message()),
+    }
+
+    // Validate optional preview_path via canonical source-path firewall before writing.
+    if req.preview_path is .Some(pv) && !zonda.doc.is_blank(pv) {
+        let check = try {
+            validate_regular_source_path(pv, "preview_path")?
+            check_regular_source_lstat(pv, "preview_path")?
+        }
+        if check is .Err(err) {
+            return err.to_reply()
+        }
+    }
+
+    let res = match (try zonda.doc.write_template_export_folder(canon_proj, req.out_dir, plan, ph_png.view_of(), req.preview_path)) {
+        .Ok(r) => r,
+        .Err(e) => return Reply.error(422u16, e.message()),
+    }
+
+    let resp = LibraryTemplateSaveResponse {
+        out_dir: res.out_dir,
+        item_id: res.item_id,
+        title: res.title,
+        template_json: res.template_json_path,
+        item_json: res.item_json_path,
+        media_slot_count: res.media_slot_count,
+        text_slot_count: res.text_slot_count,
+        kept_asset_count: res.kept_asset_count,
+        has_song: res.has_song,
+        has_preview: res.has_preview,
+        approved: res.approved,
+    }
+    let body_out = std.json.encode<LibraryTemplateSaveResponse>(resp)
+    Reply { status: 200u16, body: body_out }
+}
