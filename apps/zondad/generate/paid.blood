@@ -80,6 +80,7 @@ fn Front.ask_paid(mut f: Front, i: u64, job: PaidJob, chats: std.sync.Mutex<Chat
     }
     f.show_event(job.project, PermissionRequestEvent { project_dir: job.project.clone(), thread_id: job.thread.clone(), turn_id: job.turn.clone(), request }.encode_json())
     f.media.paid.push(PaidQuestion { request_id, who: f.name(i), until_ms: f.wait_until(i, PAID_WAIT_MS), job: job.clone() })
+    f.sync_attention(job.project)
 }
 
 /// Whether the chat that asks is still open. From the request to close it on, its room starts no paid job, also
@@ -111,13 +112,16 @@ fn Front.allow_paid_always(mut f: Front, job: PaidJob) {
 /// Starts what the chats asked about before the tool was allowed for good. The user has answered those questions too.
 priv fn Front.start_allowed(mut f: Front, chats: std.sync.Mutex<Chats>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let waiting = std.mem.take(mut f.media.paid)
+    let touched: Vec<str> = []
     for q in move waiting {
         if !f.media.paid_allowed.any(|a| a.covers(q.job)) { f.media.paid.push(q); continue }
+        if !touched.contains(q.job.project) { touched.push(q.job.project.clone()) }
         f.take_back(q)
         let .Some(i) = f.find(q.who) else { continue }
         if f.may_pay(q.job, chats) { f.start_paid(i, q.job) } else { f.answer(i, chat_closed(q.job.id)) }
         f.settle(i)
     }
+    for project in touched { f.sync_attention(project) }
 }
 
 /// Has the windows take away a question that nobody has to answer any more.
@@ -151,6 +155,7 @@ fn Front.answer_paid(mut f: Front, i: u64, asked: ChatPermissionAnswerRequest, c
     let .Some(q) = move question else { return }
     // Other windows show it too.
     f.take_back(q)
+    f.sync_attention(q.job.project)
     let .Some(n) = agent else { return }
     if !is_open { f.answer(n, chat_closed(q.job.id)); f.settle(n); return }
     let always = asked.option_id == .Some(PAID_ALLOW_ALWAYS)
@@ -195,24 +200,30 @@ fn Front.stop_paid(mut f: Front, request: Request, chats: std.sync.Mutex<Chats>)
         }
     }
     let waiting = std.mem.take(mut f.media.paid)
+    let changed = false
     for q in move waiting {
         if q.job.project != project || q.job.thread != thread { f.media.paid.push(q); continue }
+        changed = true
         f.take_back(q)
         let .Some(i) = f.find(q.who) else { continue }
         f.answer(i, tool_refusal(q.job.id, "${HOST_REFUSED}the chat was stopped before the user allowed this paid cloud job"))
         f.settle(i)
     }
+    if changed { f.sync_attention(project) }
 }
 
 /// Forgets the questions of agents that left, and refuses the jobs that nobody allowed in time.
 fn Front.end_paid(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
     let waiting = std.mem.take(mut f.media.paid)
+    let touched: Vec<str> = []
     for q in move waiting {
         let agent = f.find(q.who)
         if agent is .Some(_) && f.now.ms < q.until_ms { f.media.paid.push(q); continue }
+        if !touched.contains(q.job.project) { touched.push(q.job.project.clone()) }
         f.take_back(q)
         let .Some(i) = agent else { continue }
         f.answer(i, tool_refusal(q.job.id, "${HOST_REFUSED}not sent to provider: timed out waiting for user approval. No job was started and nothing was billed."))
         f.settle(i)
     }
+    for project in touched { f.sync_attention(project) }
 }

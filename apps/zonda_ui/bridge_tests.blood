@@ -38,3 +38,145 @@ test "Bloodshot status, check, and install run off the main bridge worker" {
     assert asked_of("/v1/tools/bloodshot/check") == .Some(.Look)
     assert asked_of("/v1/tools/bloodshot/install") == .Some(.Bloodshot)
 }
+
+priv fn bridge_test_send_all(sock: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(sock, data)
+}
+
+priv fn bridge_test_http_reply(sock: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let payload = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    bridge_test_send_all(sock, std.bytes.of_str(payload))
+}
+
+priv fn bridge_test_ws_accept(req: str) -> str {
+    let key = ""
+    for line in req.split("\r\n") {
+        let lower = line.lower()
+        if lower.starts_with("sec-websocket-key:") {
+            key = line[18..].trim()
+            break
+        }
+    }
+    let digest = std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    zonda.acp.base64_encode(digest)
+}
+
+priv fn bridge_test_ws_text_frame(text: str) -> std.bytes.Bytes {
+    let payload = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let n = payload.len()
+    if n < 126u64 {
+        let hdr: [u8; 2] = [0x81u8, n.to_u8()]
+        out.push_bytes(hdr)
+    } else {
+        let hdr: [u8; 4] = [0x81u8, 126u8, ((n >> 8u64) & 0xFFu64).to_u8(), (n & 0xFFu64).to_u8()]
+        out.push_bytes(hdr)
+    }
+    out.push_bytes(payload.view_of())
+    out
+}
+
+test "Worker refreshes pending_approvals on ResyncRequired and WS-only reconnect (#189 review #5)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let list_calls = std.sync.Shared.new_atomic<u64>(0u64)
+        defer { std.sync.Shared.release_atomic<u64>(move list_calls) }
+        let stop = std.sync.Shared.new_atomic<u8>(0u8)
+        defer { std.sync.Shared.release_atomic<u8>(move stop) }
+
+        let client = zonda.client.DaemonClient.from_endpoint("http://127.0.0.1:${port}", std.text.repeat("ab", 32))?
+        let news = std.sync.Channel.new<News>(16u64)
+        defer { std.sync.Channel.release(move news) }
+
+        scope {
+            let server = fork {
+                let ws_count: u64 = 0u64
+                let kept_ws: Option<std.os.Fd> = .None
+                defer { if move kept_ws is .Some(s) { let _ = try std.sys.Net.close(move s) } }
+                while stop.with({ a => a.load(.Acquire) }) == 0u8 {
+                    let conn = match (try std.sys.Net.accept(listener)) {
+                        .Ok(c) => c,
+                        .Err(_) => break,
+                    }
+                    let raw = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(conn, mut raw, 4096u64)
+                    let req = std.text.from_utf8_lossy(raw.view_of())
+                    if req.starts_with("GET /v1/health") {
+                        bridge_test_http_reply(conn, "200 OK", "{\"status\":\"ok\",\"pid\":1,\"protocol_version\":1}")
+                        let _ = try std.sys.Net.close(move conn)
+                    } else if req.starts_with("GET /v1/projects") {
+                        let call_n = list_calls.with({ a => a.fetch_add(1u64, .AcqRel) }) + 1u64
+                        // Call 1 (ResyncRequired) returns pending_approvals=2; call 2 (listen_again) returns 0!
+                        let pending = if call_n == 1u64 { 2u64 } else { 0u64 }
+                        let body = "{\"schema_version\":1,\"projects\":[{\"path\":\"/p/other\",\"title\":\"Other\",\"last_opened\":\"2026-12-16T12:00:00Z\",\"pending_approvals\":${pending}}]}"
+                        bridge_test_http_reply(conn, "200 OK", body)
+                        let _ = try std.sys.Net.close(move conn)
+                    } else if req.starts_with("GET /v1/commands") {
+                        bridge_test_http_reply(conn, "200 OK", "{\"schema_version\":1,\"commands\":[],\"projects\":[]}")
+                        let _ = try std.sys.Net.close(move conn)
+                    } else if req.starts_with("GET /v1/ws") {
+                        ws_count += 1u64
+                        let accept = bridge_test_ws_accept(req)
+                        let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+                        bridge_test_send_all(conn, std.bytes.of_str(hs))
+                        let hello = bridge_test_ws_text_frame("{\"type\":\"hello\",\"protocol_version\":1}")
+                        bridge_test_send_all(conn, hello.view_of())
+                        if ws_count == 1u64 {
+                            let resync = bridge_test_ws_text_frame("{\"type\":\"resync_required\",\"project_dir\":\"/p/other\",\"latest_revision\":5}")
+                            bridge_test_send_all(conn, resync.view_of())
+                            // Close immediately after resync so next listen() triggers listen_again()!
+                            let _ = try std.sys.Net.close(move conn)
+                        } else {
+                            // Keep WS #2 open while returning to accept() for /v1/projects and /v1/commands!
+                            if std.mem.replace(mut kept_ws, .Some(move conn)) is .Some(old) {
+                                let _ = try std.sys.Net.close(move old)
+                            }
+                        }
+                    } else {
+                        bridge_test_http_reply(conn, "404 Not Found", "{}")
+                        let _ = try std.sys.Net.close(move conn)
+                    }
+                }
+            }
+
+            let ws: Option<zonda.client.WsStream> = match (try client.connect_ws(.None)) {
+                .Ok(stream) => .Some(move stream),
+                .Err(_) => .None,
+            }
+            defer { if move ws is .Some(s) { s.abort() } }
+            let got_resync_recent = false
+            let got_synced_zero = false
+            let connected = ws is .Some(_)
+            if ws is .Some(_) {
+                let paths = zonda.client.DaemonPaths { runtime_dir: "/tmp", config_dir: "/tmp", projects_dir: "/tmp", daemon_bin_override: .None }
+                let worker = Worker { paths, url: .Some("http://127.0.0.1:${port}"), client: .Some(client), recent: [Recent { path: "/p/other", title: "Other", pending_approvals: 9u64 }] }
+
+                // 1. First listen receives Hello (Live), second receives ResyncRequired -> refreshes /v1/projects (pending=2)!
+                for _ in 0u64..4u64 {
+                    worker.listen(mut ws, news, || -> bool { true })
+                    while news.try_recv() is .Ok(n) {
+                        if n is .RecentChanged(recents) {
+                            assert recents.len() == 1u64 && recents[0].pending_approvals == 2u64
+                            got_resync_recent = true
+                        }
+                        if n is .Synced { picture, .. } {
+                            assert picture.recent.len() == 1u64 && picture.recent[0].pending_approvals == 0u64
+                            got_synced_zero = true
+                        }
+                    }
+                    if got_resync_recent && got_synced_zero { break }
+                }
+                swap_stream(mut ws, .None)
+            }
+
+            stop.with { a => a.store(1u8, .Release) }
+            let _ = try { let wake = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?; std.sys.Net.close(move wake)? }
+            std.tasks.Task.join_ok(move server)
+            assert connected
+            assert got_resync_recent
+            assert got_synced_zero
+        }
+    }
+}
