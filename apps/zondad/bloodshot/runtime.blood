@@ -96,30 +96,38 @@ priv fn is_ffmpeg8_license_file(name: str) -> bool {
 }
 
 priv fn is_clean_ld_segment(seg: str) -> bool {
+    if seg.is_empty() || !seg.starts_with("/") { return false }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(seg) { return false }
     for i in 0u64..seg.len() {
         let b = seg.byte(i)
-        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 { return false }
+        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 || b == ':' || b == ';' || b == '$' {
+            return false
+        }
     }
     true
 }
 
 /// Prepends `runtime_dir` to an optional `LD_LIBRARY_PATH` value without ever introducing empty
-/// segments (which Linux `ld.so` interprets as `.`) or allowing traversal/control characters.
+/// segments, semicolon separators, relative paths, or `$` dynamic string tokens (which glibc
+/// `ld.so` interprets as CWD `.` or DST expansions like `$ORIGIN`).
 pub fn scoped_ld_library_path(runtime_dir: str, existing: Option<str>) -> Option<str> {
-    if runtime_dir.is_empty() || !runtime_dir.starts_with("/") || runtime_dir.contains(":") {
-        return .None
-    }
-    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(runtime_dir) {
-        return .None
-    }
     if !is_clean_ld_segment(runtime_dir) { return .None }
     let parts: Vec<str> = [runtime_dir.clone()]
     if existing is .Some(raw) {
-        for seg in raw.split(":") {
-            if seg.is_empty() || seg == runtime_dir { continue }
-            if is_clean_ld_segment(seg) && !parts.contains(seg) {
-                parts.push(seg.clone())
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= raw.len() {
+            let at_sep = i == raw.len() || raw.byte(i) == ':' || raw.byte(i) == ';'
+            if at_sep {
+                if i > start {
+                    let seg = "${raw[start..i]}"
+                    if seg != runtime_dir && is_clean_ld_segment(seg) && !parts.contains(seg) {
+                        parts.push(seg)
+                    }
+                }
+                start = i + 1u64
             }
+            i += 1u64
         }
     }
     .Some(std.text.join(parts, ":"))
@@ -127,7 +135,8 @@ pub fn scoped_ld_library_path(runtime_dir: str, existing: Option<str>) -> Option
 
 /// Verifies that `dir_canon` is a real non-symlink directory containing ONLY allowed regular files
 /// (no symlinks, no subdirectories, no unexpected files), all four required FFmpeg 8 SONAMEs,
-/// a license file, and `FFMPEG-BUILD-INFO.txt`.
+/// a license file, `LICENSE.OpenH264` whenever `libopenh264.so.*` is bundled, and
+/// `FFMPEG-BUILD-INFO.txt`.
 pub fn verify_ffmpeg8_runtime_dir_contents(dir_canon: str, allow_marker: bool) -> bool needs { std.sys.Fs } {
     let .Ok(st_dir) = try std.sys.Fs.lstat(dir_canon) else { return false }
     if !(st_dir.kind is .Dir) { return false }
@@ -139,6 +148,8 @@ pub fn verify_ffmpeg8_runtime_dir_contents(dir_canon: str, allow_marker: bool) -
     let seen: Vec<str> = []
     let has_license = false
     let has_build_info = false
+    let has_openh264 = false
+    let has_openh264_license = false
     for entry in entries {
         let is_marker = allow_marker && entry.name == BLOODSHOT_FFMPEG8_MARKER_FILE
         if !is_marker && !is_allowed_ffmpeg8_runtime_entry(entry.name) {
@@ -151,20 +162,23 @@ pub fn verify_ffmpeg8_runtime_dir_contents(dir_canon: str, allow_marker: bool) -
         if child_canon != child { return false }
         if is_ffmpeg8_license_file(entry.name) { has_license = true }
         if entry.name == "FFMPEG-BUILD-INFO.txt" { has_build_info = true }
+        if is_allowed_openh264_soname(entry.name) { has_openh264 = true }
+        if entry.name == "LICENSE.OpenH264" { has_openh264_license = true }
         seen.push(entry.name.clone())
     }
     if !has_license || !has_build_info { return false }
+    if has_openh264 && !has_openh264_license { return false }
     for req in BLOODSHOT_FFMPEG8_REQUIRED_SONAMES {
         if !seen.contains(req) { return false }
     }
     true
 }
 
-/// Resolves and verifies `<config_dir>/tools/bloodshot/runtime/ffmpeg8` ONLY when `metadata.json`
-/// records `runtime_rel_path == "runtime/ffmpeg8"` and the directory passes full non-symlink
-/// containment and required-SONAME verification.
+/// Resolves and verifies `<config_dir>/tools/bloodshot/runtime/ffmpeg8` ONLY on Linux when
+/// `metadata.json` records `runtime_rel_path == "runtime/ffmpeg8"` and the directory passes full
+/// non-symlink containment and required-SONAME verification.
 pub fn managed_bloodshot_runtime_dir(config_dir: str) -> Option<str> needs { std.sys.Fs } {
-    if std.os.target() is .Windows { return .None }
+    if !(std.os.target() is .Linux) { return .None }
     let bs_dir = existing_managed_bloodshot_dir(config_dir) ?? return .None
     let meta = read_bloodshot_metadata(config_dir) ?? return .None
     if meta.runtime_rel_path != .Some(BLOODSHOT_FFMPEG8_RUNTIME_REL_PATH) { return .None }
@@ -320,15 +334,15 @@ pub fn prepare_bloodshot_ffmpeg8_runtime(
         }
     }
 
-    // Enforce non-executable 0644 permissions on extracted regular files.
-    if !(std.os.target() is .Windows) {
+    // Enforce non-executable 0644 permissions on extracted regular files (defense-in-depth no-follow open).
+    if std.os.target() is .Linux {
         let .Ok(entries) = try std.sys.Fs.list(staging_canon) else {
             remove_dir_quiet(staging)
             fail .Io { path: staging_canon, detail: "failed to list staged FFmpeg 8 runtime" }
         }
         for entry in entries {
             let child = bs_join(staging_canon, entry.name)
-            match (try std.sys.Fs.open(child, .Read)) {
+            match (try std.sys.Fs.open(child, .ReadNonBlockNoFollow)) {
                 .Ok(fd) => {
                     let chmod = try std.sys.set_file_mode(fd, 0o644u32)
                     std.sys.Fs.close_quiet(move fd)

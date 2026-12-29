@@ -14,6 +14,7 @@
 #   libswresample.so.6
 #   libopenh264.so.<N>   (bundled from build host so runtime works without host libopenh264)
 #   LICENSE.LGPLv2.1
+#   LICENSE.OpenH264
 #   FFMPEG-BUILD-INFO.txt
 set -euo pipefail
 umask 0022
@@ -136,25 +137,72 @@ for soname in "${EXPECTED_SONAMES[@]}"; do
   patchelf --force-rpath --set-rpath '$ORIGIN' "${STAGE_DIR}/${soname}"
 done
 
-# Bundle BSD-2-Clause libopenh264.so.<N> beside libavcodec.so.62 so hosts without it still work.
-OPENH264_LINE="$(LD_LIBRARY_PATH="${STAGE_DIR}" ldd "${STAGE_DIR}/libavcodec.so.62" | awk '$1 ~ /^libopenh264\.so\.[0-9]+$/ && $2 == "=>" && $3 != "not" {print $1, $3}')"
-if [[ -n "${OPENH264_LINE}" ]]; then
+# Fail-closed OpenH264 staging: if libavcodec.so.62 DT_NEEDED references libopenh264, we MUST
+# bundle both libopenh264.so.<N> and Cisco's BSD-2-Clause license/copyright notice.
+OPENH264_NEEDED="$(readelf -d "${STAGE_DIR}/libavcodec.so.62" | sed -n 's/.*(NEEDED).*\[\(libopenh264\.so\.[^]]*\)\]/\1/p')"
+OPENH264_PKG_VERSION="none"
+if [[ -n "${OPENH264_NEEDED}" ]]; then
+  OPENH264_LINE="$(LD_LIBRARY_PATH="${STAGE_DIR}" ldd "${STAGE_DIR}/libavcodec.so.62" | awk '$1 ~ /^libopenh264\.so\.[0-9]+$/ && $2 == "=>" && $3 != "not" {print $1, $3}')"
+  [[ -n "${OPENH264_LINE}" ]] \
+    || die "libavcodec.so.62 requires ${OPENH264_NEEDED} via DT_NEEDED, but ldd could not resolve it"
   read -r openh264_soname openh264_path <<< "${OPENH264_LINE}"
+  [[ "${openh264_soname}" == "${OPENH264_NEEDED}" ]] \
+    || die "libopenh264 SONAME mismatch: DT_NEEDED=${OPENH264_NEEDED}, ldd=${openh264_soname}"
   [[ "${openh264_soname}" =~ ^libopenh264\.so\.[0-9]{1,4}$ ]] \
     || die "unexpected libopenh264 SONAME: ${openh264_soname}"
   install -m 0644 "$(realpath "${openh264_path}")" "${STAGE_DIR}/${openh264_soname}"
   patchelf --force-rpath --set-rpath '$ORIGIN' "${STAGE_DIR}/${openh264_soname}"
+
+  OPENH264_LICENSE_SRC=""
+  for cand in \
+    /usr/share/doc/libopenh264-dev/copyright \
+    /usr/share/doc/libopenh264-*/copyright \
+    /usr/share/licenses/openh264/LICENSE \
+    /usr/share/licenses/libopenh264/LICENSE; do
+    if [[ -f "${cand}" && -s "${cand}" ]]; then
+      OPENH264_LICENSE_SRC="${cand}"
+      break
+    fi
+  done
+  [[ -n "${OPENH264_LICENSE_SRC}" ]] \
+    || die "could not locate BSD-2-Clause license/copyright file for bundled ${openh264_soname}"
+  install -m 0644 "${OPENH264_LICENSE_SRC}" "${STAGE_DIR}/LICENSE.OpenH264"
+  [[ -s "${STAGE_DIR}/LICENSE.OpenH264" ]] || die "staged LICENSE.OpenH264 is empty"
+
+  if command -v dpkg-query >/dev/null 2>&1; then
+    OPENH264_PKG_VERSION="$(dpkg-query -W -f='${Package} ${Version}' libopenh264-dev 2>/dev/null || pkg-config --modversion openh264 2>/dev/null || echo unknown)"
+  else
+    OPENH264_PKG_VERSION="$(pkg-config --modversion openh264 2>/dev/null || echo unknown)"
+  fi
 fi
 
-# Reject GPL codecs and verify zero unresolved or unexpected non-system shared-library deps.
+# Reject GPL codecs and audit every staged .so's DT_NEEDED entries against ${STAGE_DIR}
+# plus the minimal universal Linux system library allowlist.
 if find "${STAGE_DIR}" -maxdepth 1 \( -name 'libx264*' -o -name 'libx265*' \) | grep -q .; then
   die "found forbidden GPL codec library in staged sidecar"
 fi
+
+is_allowed_system_needed() {
+  case "$1" in
+    libc.so.6|libm.so.6|libmvec.so.1|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux-x86-64.so.2|libz.so.1|libstdc++.so.6|libgcc_s.so.1)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
 for lib in "${STAGE_DIR}"/*.so.*; do
   if LD_LIBRARY_PATH="${STAGE_DIR}" ldd "${lib}" | grep -q 'not found'; then
     LD_LIBRARY_PATH="${STAGE_DIR}" ldd "${lib}" >&2
     die "unresolved shared library dependency in $(basename "${lib}")"
   fi
+  while IFS= read -r needed; do
+    [[ -n "${needed}" ]] || continue
+    if [[ -f "${STAGE_DIR}/${needed}" ]] || is_allowed_system_needed "${needed}"; then
+      continue
+    fi
+    die "unexpected DT_NEEDED dependency '${needed}' in $(basename "${lib}") (not staged and not in minimal system allowlist)"
+  done < <(readelf -d "${lib}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
 done
 
 # Copy exact LGPLv2.1 license text and write build provenance metadata.
@@ -169,7 +217,7 @@ grep -qi 'GNU LESSER GENERAL PUBLIC LICENSE' "${STAGE_DIR}/LICENSE.LGPLv2.1" \
   echo "Upstream source: ${FFMPEG_URL}"
   echo "Upstream SHA-256: ${FFMPEG_SHA256}"
   echo "License: GNU Lesser General Public License v2.1+ (see LICENSE.LGPLv2.1)"
-  echo "OpenH264: BSD-2-Clause (https://github.com/cisco/openh264)"
+  echo "OpenH264: BSD-2-Clause (see LICENSE.OpenH264; package: ${OPENH264_PKG_VERSION})"
   echo "Licensing ADR: docs/adr/0006-ffmpeg-release-licensing.md"
   echo ""
   echo "Packaged files:"
