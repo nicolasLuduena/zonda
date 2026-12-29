@@ -310,3 +310,116 @@ test "registry archive and unarchive persist atomically, stay non-destructive, p
     }
 }
 
+test "registry archive handles deleted registered projects, rejects dangling symlinks, and enforces Gate/method/parser guards" {
+    provide { Parent, std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_reg_archive_adv_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let flavor = std.path.host_flavor()
+        let cfg = std.path.join_in(flavor, td.path(), "cfg")
+        let proj_gone = std.path.join_in(flavor, td.path(), "proj-deleted")
+        let doc = zonda.doc.Project.new("Deleted Project", "2026-12-20T00:00:00Z")?
+        std.sys.Fs.make_dir_all(proj_gone)?
+        let _ = zonda.doc.save_project_dir(proj_gone, doc)?
+        let canon_gone = zonda.doc.canonicalize_existing(proj_gone)?
+
+        let reg = ProjectRegistry.empty()
+        registry_record_opened(mut reg, canon_gone, "Deleted Project", "2026-12-20T01:00:00Z")
+        let _ = registry_save(reg, cfg)?
+
+        // Delete the project directory on disk (simulating externally deleted/moved/unmounted folder).
+        std.sys.Fs.remove_tree(canon_gone)?
+        assert !(std.sys.Fs.exists(canon_gone) ?? true)
+
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let facts = Facts { pid: 100, stopping: false, config_dir: cfg.clone() }
+
+        // 1. Archiving & unarchiving an already-registered deleted project succeeds and persists without touching disk.
+        let arch_body = "{\"path\":${quoted(canon_gone)},\"archived\":true}"
+        let (arch_reply, arch_change) = archive_project_in_registry(std.bytes.of_str(arch_body).view_of(), facts, lock)?
+        assert arch_reply.status == 200
+        assert std.json.decode<ArchiveProjectResponse>(arch_reply.body)?.archived
+        assert arch_change is .Some(c) && c.everywhere && c.broadcast[0] == PROJECTS_LIST_UPDATED
+        let reloaded = ProjectRegistry.load(cfg)?
+        assert reloaded.projects[0].path == canon_gone && reloaded.projects[0].archived
+
+        let unarch_body = "{\"path\":${quoted(canon_gone)},\"archived\":false}"
+        let (unarch_reply, _) = archive_project_in_registry(std.bytes.of_str(unarch_body).view_of(), facts, lock)?
+        assert unarch_reply.status == 200
+        assert !std.json.decode<ArchiveProjectResponse>(unarch_reply.body)?.archived
+        assert !ProjectRegistry.load(cfg)?.projects[0].archived
+
+        // 2. Unregistered missing path still returns 404.
+        let missing_path = std.path.join_in(flavor, td.path(), "never-registered")
+        let missing_res = try archive_project_in_registry(
+            std.bytes.of_str("{\"path\":${quoted(missing_path)},\"archived\":true}").view_of(),
+            facts, lock,
+        )
+        assert missing_res is .Err(e) && e.to_reply().status == 404
+
+        // 3. Dangling symlink (even if registered!) is rejected with 400 PathTraversal.
+        let dangling_sym = std.path.join_in(flavor, td.path(), "dangling-link")
+        let dangling_ok = try {
+            std.sys.Fs.symlink(missing_path, dangling_sym)?
+            true
+        } catch {
+            e => if std.os.target() is .Windows { false } else { fail e }
+        }
+        if dangling_ok {
+            let reg2 = ProjectRegistry.load(cfg)?
+            registry_record_opened(mut reg2, dangling_sym, "Dangling", "2026-12-20T02:00:00Z")
+            let _ = registry_save(reg2, cfg)?
+            let sym_res = try archive_project_in_registry(
+                std.bytes.of_str("{\"path\":${quoted(dangling_sym)},\"archived\":true}").view_of(),
+                facts, lock,
+            )
+            assert sym_res is .Err(.Doc(.PathTraversal { .. }))
+            if sym_res is .Err(e) { assert e.to_reply().status == 400 }
+        }
+
+        // 4. Hostile config_dir traversal -> 400.
+        let bad_cfg = "{\"path\":${quoted(canon_gone)},\"archived\":true,\"config_dir\":\"/tmp/a/../b\"}"
+        let bad_cfg_res = try archive_project_in_registry(std.bytes.of_str(bad_cfg).view_of(), facts, lock)
+        assert bad_cfg_res is .Err(e) && e.to_reply().status == 400
+
+        // 5. Duplicate JSON keys (400), oversized body > max_bytes (413), and nesting > max_depth (400).
+        let dup_keys = "{\"path\":${quoted(canon_gone)},\"path\":${quoted(canon_gone)},\"archived\":true}"
+        let dup_res = try decode_archive_project_request(std.bytes.of_str(dup_keys).view_of())
+        assert dup_res is .Err(e) && e.to_reply().status == 400
+
+        let max_b = zonda.doc.ParseLimits.default().max_bytes
+        let huge = Vec.filled<u8>(max_b + 1u64, ' ')
+        let huge_res = try decode_archive_project_request(huge.view_of())
+        assert huge_res is .Err(.Doc(.FileTooLarge { .. }))
+        if huge_res is .Err(e) { assert e.to_reply().status == 413 }
+
+        let deep_depth = zonda.doc.ParseLimits.default().max_depth + 4u64
+        let deep = std.text.Builder.new()
+        for _ in 0u64..deep_depth { deep.push_str("[") }
+        for _ in 0u64..deep_depth { deep.push_str("]") }
+        let deep_res = try decode_archive_project_request(std.bytes.of_str(deep.finish()).view_of())
+        assert deep_res is .Err(.Doc(.NestingTooDeep { .. }))
+        if deep_res is .Err(e) { assert e.to_reply().status == 400 }
+
+        // 6. Gate rejects foreign Origin (403), mismatched Host (403), missing/wrong token (401), and Agent token (401).
+        let line = "POST /v1/projects/archive HTTP/1.1"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${TOKEN}\r\nOrigin: https://evil.example\r\n") == "403 unexpected Origin header rejected"
+        assert verdict(line, "Host: evil.example:4321\r\nAuthorization: Bearer ${TOKEN}\r\n") == "403 forbidden Host header"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\n") == "401 missing Authorization header"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${OTHER}\r\n") == "401 invalid bearer token"
+        assert verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${TOKEN}\r\n") == "owner"
+
+        // 7. GET /v1/projects/archive -> 405 Method Not Allowed through Front.dispatch -> Front.edit.
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let cid = f.new_client(listener)?
+        f.dispatch(cid, asked(.Get, "/v1/projects/archive"), chats)
+        f.settle(cid)
+        let raw_405 = sent_to(listener)?
+        assert raw_405.starts_with("HTTP/1.1 405 ")
+    }
+}
+

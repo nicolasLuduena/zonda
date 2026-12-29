@@ -384,3 +384,53 @@ test "headless live zondad: archive persists across UI restart, keeps files inta
         assert std.sys.Fs.read_text(sentinel)? == "untouched"
     }
 }
+
+test "hover-opened switcher pinned by OpenProjectMenu clears left_since_ns and stays open past hover close delay" {
+    let s = archive_stage()?
+    let trig = s.get("projects-switcher-trigger")?.rect
+    let tr = ui.Rect { x: trig[0].to_f32(), y: trig[1].to_f32(), w: trig[2].to_f32(), h: trig[3].to_f32() }
+    let cx = tr.x + tr.w * 0.5
+    let cy = tr.y + tr.h * 0.5
+    let t0: u64 = 20_000_000_000u64
+
+    // 1. Open switcher via hover debounce (.Hover).
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0)
+    assert s.app.panels.projects.follow_switcher(s.app.desk, switcher_trigger_id(), cx, cy, .Some(tr), .None, t0 + HOVER_OPEN_DELAY_NS)
+    assert s.app.panels.projects.is_switcher_open()
+    s.scene.invalidate()
+    s.pass(0.05)
+    let mr_raw = s.get("projects-switcher-panel")?.rect
+    let mr = ui.Rect { x: mr_raw[0].to_f32(), y: mr_raw[1].to_f32(), w: mr_raw[2].to_f32(), h: mr_raw[3].to_f32() }
+
+    // 2. Move pointer outside switcher to enter the hover-leave grace window (sets left_since_ns -> is_switcher_busy() == true).
+    let t_leave = t0 + HOVER_OPEN_DELAY_NS + 50_000_000u64
+    let _ = s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .Some(mr), t_leave)
+    assert s.app.panels.projects.is_switcher_open()
+    assert s.app.panels.projects.is_switcher_busy()
+
+    // 3. Trigger OpenProjectMenu during the grace window -> pins .Hover -> .Press AND clears left_since_ns.
+    let anchor = ui.Rect.new(mr.x + mr.w - 30.0, mr.y + 40.0, 24.0, 24.0)
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.projects, .OpenProjectMenu { path: "/clients/mate-co", archived: false, anchor }, s.app.desk, mut out, mut cmds)
+    assert s.app.panels.projects.is_switcher_open()
+    assert !s.app.panels.projects.is_switcher_busy()
+
+    // 4. Advance well past HOVER_CLOSE_DELAY_NS with pointer outside -> switcher stays open and not busy!
+    let t_after = t_leave + 5u64 * HOVER_CLOSE_DELAY_NS
+    assert !s.app.panels.projects.follow_switcher(s.app.desk, ui.Id.none(), 900.0, 500.0, .Some(tr), .Some(mr), t_after)
+    assert s.app.panels.projects.is_switcher_open()
+    assert !s.app.panels.projects.is_switcher_busy()
+
+    // 5. External RecentChanged flipping archived closes the stale popover in both switcher and All projects palette.
+    assert s.app.panels.projects.project_menu is .Some(_)
+    mark_archived_in_stage(mut s, "/clients/mate-co", true)
+    assert s.app.panels.projects.project_menu is .None
+
+    s.play("[{\"key\": \"btn-all-projects\"}]")?
+    assert s.app.desk.overlay == .Some(.Palette)
+    s.play("[{\"key\": \"btn-palette-project-more-0\"}]")?
+    assert s.app.panels.palette.project_menu is .Some(_)
+    mark_archived_in_stage(mut s, "/work/zonda-launch", true)
+    assert s.app.panels.palette.project_menu is .None
+}
