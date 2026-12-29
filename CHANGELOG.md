@@ -2,6 +2,14 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.13.1] - 2026-12-29
+
+### Fixes & Improvements
+
+- Hardened `zondad` and secret redaction against encoded-secret leaks (URL-encoded, Base64/Base64URL, and JSON-escaped variants across HTTP, WebSocket, MCP, saved chats, and daemon logs), inherited host credential env leaks into subprocess media tools, orphan media-tool subprocesses on `SIGKILL`, and hostile FIFO runtime paths.
+- Hardened project persistence, snapshot storage, and MP4 export against mid-operation crashes (`SIGKILL`) and full-disk (`ENOSPC`) failures by adding a crash-safe redo commit journal for multi-file project commits, atomic `history.db` genesis with read-side hot-journal settlement, and explicit AVIO flush + `fsync` checks before publishing exported MP4 files.
+- Hardened first-run experience, Spanish (`es`) narrow-viewport label fitting across panels and popovers, keyboard shortcut-while-typing isolation (`Ctrl+Shift+B` and chat attach search), and actionable EN/ES guidance for unavailable commands and library items.
+
 ## [0.13.0] - 2026-12-29
 
 ### Features
