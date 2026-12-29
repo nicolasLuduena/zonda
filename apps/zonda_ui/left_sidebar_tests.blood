@@ -1,0 +1,285 @@
+/// Tests for collapsible left sidebar behavior (#236): toggle button, `Ctrl+B` shortcut & text-input
+/// guard, responsive sizing at `1280×800` and `800×520` in `en`/`es`, Command Palette toggle and
+/// sidebar-scoped auto-expand, and canvas `U4` hit-testing / handle freshness after resize.
+namespace zonda_ui
+
+priv const SB_DIR: str = "/projects/LaunchCampaign"
+priv const SB_OUTPUT: str = "a-poster"
+
+priv const SB_TWO: str = """
+    {"schema_version":1,"title":"Launch Campaign Q2","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "compositions":{
+       "comp-still":{"id":"comp-still","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1350,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}},
+       "comp-timed":{"id":"comp-timed","name":"Reel","body":{"kind":"timed","timeline":{"width":1080,"height":1920,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":705600000,"tracks":[]}}}},
+     "deliverables":{
+       "b-reel":{"id":"b-reel","name":"Summer Reel","composition_id":"comp-timed","format":"mp4","width":1080,"height":1920},
+       "a-poster":{"id":"a-poster","name":"Hero Poster","composition_id":"comp-still","format":"png","width":1080,"height":1350}}}
+    """
+
+priv const SB_WITH_SHAPE: str = """
+    {"schema_version":1,"title":"Launch Campaign Q2","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "compositions":{
+       "comp-still":{"id":"comp-still","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1080,"background":{"r":0.1,"g":0.1,"b":0.1,"a":1.0},"layers":[
+         {"id":"shape-1","name":"Hero Box","visible":true,"locked":false,"opacity":1.0,
+          "transform":{"x":240.0,"y":240.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0},
+          "content":{"kind":"shape","geometry":{"primitive":"rect","width":400.0,"height":400.0,"corner_radius":0.0},"fill":{"kind":"solid","r":0.2,"g":0.5,"b":0.9,"a":1.0}}}
+       ]}]}},
+       "comp-timed":{"id":"comp-timed","name":"Reel","body":{"kind":"timed","timeline":{"width":1080,"height":1920,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":705600000,"tracks":[]}}}},
+     "deliverables":{
+       "b-reel":{"id":"b-reel","name":"Summer Reel","composition_id":"comp-timed","format":"mp4","width":1080,"height":1920},
+       "a-poster":{"id":"a-poster","name":"Hero Poster","composition_id":"comp-still","format":"png","width":1080,"height":1080}}}
+    """
+
+priv fn sb_mirror(raw: str = SB_TWO) -> Mirror fails { zonda.doc.DocError } {
+    Mirror { project_dir: SB_DIR, revision: 7, can_undo: true, project: zonda.doc.Project.from_json_str(raw)?, project_json: raw.clone() }
+}
+
+priv fn sb_picture(move m: Option<Mirror>) -> Picture {
+    let recent: Vec<Recent> = [Recent { path: SB_DIR, title: "Launch Campaign Q2" }]
+    Picture { recent, mirror: move m, ws_live: true, commands_json: "", enabled_commands: ["edit.undo"] }
+}
+
+priv fn sb_redraw(mut s: probe.Stage<Shell, Msg>) { s.scene.invalidate(); s.pass(0.1) }
+priv fn sb_width(mut s: probe.Stage<Shell, Msg>, name: str) -> f64 fails { probe.Refused } { s.get(name)?.rect[2] }
+
+test "Ctrl+B and btn-toggle-left collapse and expand cleanly at 1280x800 and 800x520 in EN and ES, resizing canvas and timeline immediately" {
+    let ctrl_b = "[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]"
+    for locale in ["en", "es"] {
+        for (w, h, starts_open) in [(1280.0f32, 800.0f32, true), (800.0f32, 520.0f32, false)] {
+            for deliverable in ["a-poster", "b-reel"] {
+                let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some(locale.clone()) }, true)?, w, h)
+                s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: sb_picture(.Some(sb_mirror()?)) })
+                s.app.desk.layout.selection.selected_deliverable_id = .Some(deliverable.clone())
+                s.app.fit_width(w)
+                sb_redraw(mut s)
+                assert s.tree().warnings == []
+                assert s.app.desk.layout.is_left_open() == starts_open
+                assert (s.tree().find("pane-slot-resources") is .Some(_)) == starts_open
+
+                // Toggle via button click.
+                let canvas_before = sb_width(mut s, "pane-slot-canvas")?
+                let timeline_before = if deliverable == "b-reel" { sb_width(mut s, "slot-video-transport")? } else { 0.0 }
+                s.play("[{\"key\": \"btn-toggle-left\"}]")?
+                assert s.tree().warnings == []
+                assert s.app.desk.layout.is_left_open() == !starts_open
+                assert (s.tree().find("pane-slot-resources") is .Some(_)) == !starts_open
+                let canvas_after = sb_width(mut s, "pane-slot-canvas")?
+                if starts_open {
+                    assert canvas_after > canvas_before + zonda.layout.MIN_LEFT_WIDTH.to_f64()
+                } else {
+                    assert canvas_after < canvas_before - 100.0
+                }
+                if deliverable == "b-reel" {
+                    let timeline_after = sb_width(mut s, "slot-video-transport")?
+                    assert std.f64.abs(timeline_after - canvas_after) < 1.5
+                    assert std.f64.abs(timeline_after - timeline_before) > 100.0
+                }
+
+                // Toggle back via Ctrl+B shortcut.
+                s.play(ctrl_b)?
+                assert s.tree().warnings == []
+                assert s.app.desk.layout.is_left_open() == starts_open
+                assert (s.tree().find("pane-slot-resources") is .Some(_)) == starts_open
+                assert std.f64.abs(sb_width(mut s, "pane-slot-canvas")? - canvas_before) < 1.0
+            }
+        }
+    }
+
+    // Custom left sidebar width is restored after collapsing and expanding (both Ctrl+B and Cmd+B).
+    let wide: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig {}, true)?, 1280.0, 800.0)
+    wide.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: sb_picture(.Some(sb_mirror()?)) })
+    wide.app.fit_width(1280.0)
+    sb_redraw(mut wide)
+    wide.play("[{\"type\": \"drag\", \"key\": \"splitter-left-center\", \"dx\": 80, \"dur\": 0.1}]")?
+    let custom_w = sb_width(mut wide, "pane-slot-resources")?
+    wide.play(ctrl_b)?
+    assert !wide.app.desk.layout.is_left_open() && wide.tree().find("pane-slot-resources") is .None
+    wide.play("[{\"type\": \"key\", \"name\": \"b\", \"cmd\": true}]")?
+    assert wide.app.desk.layout.is_left_open()
+    assert std.f64.abs(sb_width(mut wide, "pane-slot-resources")? - custom_w) < 1.0
+}
+
+test "Ctrl+B is ignored while focused inside text inputs and on the start screen, and collapsing cleans up left-pane drags and menus" {
+    let ctrl_b = "[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]"
+
+    // Start screen (no project): Ctrl+B and LeftPane must not silently collapse the left pane.
+    let empty: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig {}, true)?, WINDOW_W, WINDOW_H)
+    empty.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: sb_picture(.None) })
+    sb_redraw(mut empty)
+    empty.play(ctrl_b)?
+    empty.app.on(Msg.LeftPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    assert empty.app.desk.layout.is_left_open()
+
+    let s = window_with_project()?
+    assert s.app.desk.layout.is_left_open()
+
+    // Focused in chat composer input: Ctrl+B must be ignored.
+    s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]")?
+    assert s.app.desk.typing && s.app.desk.layout.is_left_open()
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert !s.app.desk.typing
+
+    // Focused in deliverable rename input: Ctrl+B must be ignored.
+    let rename_field = open_name_field(mut s, SB_OUTPUT)?
+    s.play("[{\"key\": \"$rename_field\"}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]")?
+    assert s.app.desk.typing && s.app.desk.layout.is_left_open()
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert !s.app.desk.typing
+
+    // Focused in Copy Doc editor: Ctrl+B must be ignored.
+    s.play("[{\"key\": \"chat-tab-copy\"}]")?
+    s.app.do_ask(.CopyDocs, .Typing(true))
+    sb_redraw(mut s)
+    s.play(ctrl_b)?
+    assert s.app.desk.typing && s.app.desk.layout.is_left_open()
+    s.app.do_ask(.CopyDocs, .Typing(false))
+    sb_redraw(mut s)
+
+    // Once focus leaves text inputs, Ctrl+B collapses the left sidebar cleanly.
+    s.play(ctrl_b)?
+    assert !s.app.desk.layout.is_left_open()
+    s.play(ctrl_b)?
+    assert s.app.desk.layout.is_left_open()
+
+    // Collapsing while a deliverable menu is open or left splitter drag is active clears both cleanly.
+    s.play("[{\"key\": \"btn-deliverable-more-$SB_OUTPUT\"}]")?
+    assert s.app.panels.projects.menu is .Some(_)
+    s.app.on_splitter(.LeftCenter, .Start, WINDOW_W)
+    assert s.app.dragging is .Some((.LeftCenter, _))
+    s.app.on(Msg.LeftPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    assert !s.app.desk.layout.is_left_open() && s.app.dragging is .None && s.app.panels.projects.menu is .None
+
+    // Narrow auto-collapse via fit_width(860.0) also clears left-pane menus, dialogs, and drags.
+    s.app.on(Msg.LeftPane { open: true, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    sb_redraw(mut s)
+    s.play("[{\"key\": \"btn-deliverable-more-$SB_OUTPUT\"}]")?
+    assert s.app.panels.projects.menu is .Some(_)
+    s.app.panels.media.menu = .Some(zonda_ui.panels.media.MediaMenu { at: ui.Rect.new(10.0, 10.0, 100.0, 30.0) })
+    s.app.panels.media.library.about = .Some(zonda_ui.panels.media.LibraryAbout { owner_prefix: "media-about", title: "Sunset", author: "Zonda", source_page: "https://example.com", licence: "CC0", licence_page: "https://example.com/cc0", date_checked: "2026-12-01", anchor: ui.Rect.new(10.0, 10.0, 100.0, 30.0) })
+    s.app.on_splitter(.LeftCenter, .Start, WINDOW_W)
+    s.app.fit_width(860.0)
+    assert !s.app.desk.layout.is_left_open()
+    assert s.app.dragging is .None && s.app.panels.projects.menu is .None && s.app.panels.media.menu is .None && s.app.panels.media.library.about is .None
+
+    // Collapsing while focused in Media search clears media.search_typing so reopening does not stick desk.typing=true.
+    s.app.fit_width(WINDOW_W)
+    s.app.on(Msg.LeftPane { open: true, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    s.app.on(Msg.LeftTab(.Media), mut ui.Cmds.new<Msg>())
+    sb_redraw(mut s)
+    s.app.on(Msg.Panel(.Media(.SearchTyping(true))), mut ui.Cmds.new<Msg>())
+    assert s.app.desk.typing
+    // Clicking the toggle button collapses the left pane and clears media focus flags.
+    s.play("[{\"key\": \"btn-toggle-left\"}]")?
+    assert !s.app.desk.layout.is_left_open() && !s.app.desk.typing
+    // Reopening and blurring the path input must not re-assert desk.typing=true from stale search_typing.
+    s.play(ctrl_b)?
+    assert s.app.desk.layout.is_left_open()
+    s.app.on(Msg.Panel(.Media(.Typing(false))), mut ui.Cmds.new<Msg>())
+    assert !s.app.desk.typing
+    s.play(ctrl_b)?
+    assert !s.app.desk.layout.is_left_open()
+}
+
+test "Command Palette toggles left sidebar and auto-expands it for sidebar-scoped actions in EN and ES" {
+    for (locale, toggle_query, deliverables_query, layers_query, media_query, brand_query) in [
+        ("en", "left sidebar", "Deliverables", "Layers", "Media", "Brand")
+        ("es", "barra lateral", "Entregables", "Capas", "Medios", "Marca")
+    ] {
+        for (w, h) in [(1280.0f32, 800.0f32), (800.0f32, 520.0f32)] {
+            let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some(locale.clone()) }, true)?, w, h)
+            s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: sb_picture(.Some(sb_mirror()?)) })
+            s.app.fit_width(w)
+            s.app.on(Msg.LeftPane { open: false, window_w: w }, mut ui.Cmds.new<Msg>())
+            sb_redraw(mut s)
+            assert !s.app.desk.layout.is_left_open()
+
+            // Toggle Left Sidebar command expands it, then collapses it again.
+            s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$toggle_query\", \"every\": 0.01}, {\"t\": 0.30, \"type\": \"key\", \"name\": \"Enter\"}]")?
+            assert s.app.desk.layout.is_left_open() && s.tree().find("pane-slot-resources") is .Some(_)
+            s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$toggle_query\", \"every\": 0.01}, {\"t\": 0.30, \"type\": \"key\", \"name\": \"Enter\"}]")?
+            assert !s.app.desk.layout.is_left_open() && s.tree().find("pane-slot-resources") is .None
+
+            // Sidebar-scoped Command Palette actions automatically expand the collapsed left sidebar to the target tab.
+            for (query, want_tab) in [
+                (media_query.clone(), zonda.layout.LeftTab.Media)
+                (brand_query.clone(), zonda.layout.LeftTab.Brand)
+                (deliverables_query.clone(), zonda.layout.LeftTab.Project)
+                (layers_query.clone(), zonda.layout.LeftTab.Project)
+            ] {
+                s.app.on(Msg.LeftPane { open: false, window_w: w }, mut ui.Cmds.new<Msg>())
+                sb_redraw(mut s)
+                assert !s.app.desk.layout.is_left_open()
+                s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$query\", \"every\": 0.01}, {\"t\": 0.25, \"type\": \"key\", \"name\": \"Enter\"}]")?
+                assert s.tree().warnings == []
+                assert s.app.desk.layout.is_left_open() && s.app.desk.layout.selection.left_tab == want_tab
+                assert s.tree().find("pane-slot-resources") is .Some(_)
+            }
+        }
+    }
+}
+
+test "canvas U4 hit-testing, handle dragging, and hover stay accurate immediately after collapsing and expanding the left sidebar" {
+    let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig {}, true)?, 1280.0, 800.0)
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: sb_picture(.Some(sb_mirror(SB_WITH_SHAPE)?)) })
+    s.app.fit_width(1280.0)
+    s.app.desk.layout.selection.selected_layer_id = .Some("shape-1")
+    sb_redraw(mut s)
+    let bounds_open = s.get("canvas-selection-bounds")?.rect
+    let handle_open = s.get("canvas-handle-bottom-right")?.rect
+
+    // Collapse the left sidebar via Ctrl+B: canvas expands leftwards so U4 bounds and handles shift immediately.
+    s.play("[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]")?
+    assert !s.app.desk.layout.is_left_open() && s.tree().warnings == []
+    let bounds_closed = s.get("canvas-selection-bounds")?.rect
+    let handle_closed = s.get("canvas-handle-bottom-right")?.rect
+    assert bounds_closed[0] < bounds_open[0] - 40.0
+    assert handle_closed[0] < handle_open[0] - 40.0
+
+    // Dragging the U4 bottom-right handle immediately after collapse commits a valid TransformLayer edit.
+    s.app.errands.clear()
+    let hx = (handle_closed[0] + handle_closed[2] * 0.5).to_f32()
+    let hy = (handle_closed[1] + handle_closed[3] * 0.5).to_f32()
+    s.scene.input(mut s.app, .Move { x: hx, y: hy })
+    s.scene.input(mut s.app, .Down { x: hx, y: hy })
+    s.pass(0.05)
+    s.scene.input(mut s.app, .Move { x: hx + 28.0, y: hy + 28.0 })
+    s.pass(0.05)
+    s.scene.input(mut s.app, .Up { x: hx + 28.0, y: hy + 28.0 })
+    s.pass(0.05)
+    assert s.app.errands.any(|e| e.ask is .Edit { tag, .. } && tag == zonda_ui.panels.canvas.TAG_TRANSFORM_LAYER)
+
+    // Clear selection and click directly on the shape in the collapsed viewport to verify hit-testing.
+    s.app.panels.canvas.pending_layer_preview = .None
+    s.app.desk.layout.selection.selected_layer_id = .None
+    s.app.panels.canvas.manipulation.clear_selection()
+    sb_redraw(mut s)
+    let cx = (bounds_closed[0] + bounds_closed[2] * 0.5).to_f32()
+    let cy = (bounds_closed[1] + bounds_closed[3] * 0.5).to_f32()
+    s.play("[{\"type\": \"tap\", \"x\": $cx, \"y\": $cy, \"hold\": 0.02}]")?
+    assert s.app.desk.layout.selection.selected_layer_id == .Some("shape-1")
+
+    // Hovering over the shape at a stationary point (px, cy), then expanding the left sidebar
+    // without moving the pointer, re-runs hit-testing immediately and drops the stale hover.
+    let px = (bounds_closed[0] + 4.0).to_f32()
+    let canvas_rect_closed = s.get("canvas-gpu-viewport")?.rect
+    let cr_closed = ui.Rect.new(canvas_rect_closed[0].to_f32(), canvas_rect_closed[1].to_f32(), canvas_rect_closed[2].to_f32(), canvas_rect_closed[3].to_f32())
+    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_closed), px, cy)
+    assert s.app.panels.canvas.pointed_layer == .Some("shape-1")
+
+    s.play("[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]")?
+    assert s.app.desk.layout.is_left_open() && s.tree().warnings == []
+    let bounds_reopened = s.get("canvas-selection-bounds")?.rect
+    assert std.f64.abs(bounds_reopened[0] - bounds_open[0]) < 1.0
+    let canvas_rect_open = s.get("canvas-gpu-viewport")?.rect
+    let cr_open = ui.Rect.new(canvas_rect_open[0].to_f32(), canvas_rect_open[1].to_f32(), canvas_rect_open[2].to_f32(), canvas_rect_open[3].to_f32())
+    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_open), px, cy)
+    assert s.app.panels.canvas.pointed_layer is .None
+
+    // Stationary hover also refreshes after panning the canvas viewport.
+    let mid_open_x = (bounds_reopened[0] + bounds_reopened[2] * 0.5).to_f32()
+    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_open), mid_open_x, cy)
+    assert s.app.panels.canvas.pointed_layer == .Some("shape-1")
+    s.app.panels.canvas.pan_by(400.0, 0.0)
+    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_open), mid_open_x, cy)
+    assert s.app.panels.canvas.pointed_layer is .None
+}

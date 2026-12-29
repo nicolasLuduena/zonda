@@ -434,3 +434,224 @@ test "template apply regression: Stage-2 cancellation rolls back assets and leav
         assert sign_ins.begin_template() is .Some((c2, _)) && c2 == cell
     }
 }
+
+test "template inspect returns text slots and motion offline, and apply handles text overrides, skipped example text, Brand Kit, and motion parity" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_text_motion_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, base_item) = write_starter_template_set(root)?
+
+        // Upgrade the starter template to include timed_texts, text slots, Brand Kit variables, and motion.
+        let orig_tpl_bytes = std.sys.Fs.read(std.path.join_in(flavor, set_dir, base_item.file.sha256))?
+        let tpl = zonda.doc.TemplateDocument.from_json_bytes(orig_tpl_bytes.view_of())?
+        tpl.required_features = ["media_slots", "text_slots", "motion"]
+        tpl.timed_texts = [
+            zonda.doc.TimedTextLayer {
+                id: "orig-title",
+                name: "Headline",
+                timeline_in: td_ms(0),
+                duration: td_ms(1_800),
+                visible: true,
+                opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 270.0f32, y: 200.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                text: "Example Headline",
+                language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Sans",
+                    font_size: 48.0f32,
+                    font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+                    alignment: .Center,
+                    max_width: .Some(480.0f32),
+                },
+                font_variable: .Some("font.heading"),
+                color_variable: .Some("color.primary"),
+            },
+            zonda.doc.TimedTextLayer {
+                id: "orig-sub",
+                name: "Tagline",
+                timeline_in: td_ms(400),
+                duration: td_ms(1_400),
+                visible: true,
+                opacity: 1.0f32,
+                transform: zonda.doc.Transform2D { x: 270.0f32, y: 320.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                text: "Example Tagline",
+                language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "Liberation Mono",
+                    font_size: 28.0f32,
+                    font_weight: 400u16,
+                    color: zonda.doc.ColorRgba.from_u8(220, 220, 220, 255),
+                    alignment: .Center,
+                    max_width: .Some(460.0f32),
+                },
+            },
+        ]
+        let l1: Map<str, str> = Map.new()
+        l1.insert("en", "Headline")
+        l1.insert("es", "Titular")
+        let l2: Map<str, str> = Map.new()
+        l2.insert("en", "Tagline")
+        l2.insert("es", "Subtítulo")
+        tpl.slots.push(zonda.doc.TemplateSlot {
+            id: "ts-title", name: "Headline", kind: .Text, text_id: "orig-title",
+            labels: l1, example_text: "Example Headline", max_length: 14u32, still_example: true,
+        })
+        tpl.slots.push(zonda.doc.TemplateSlot {
+            id: "ts-sub", name: "Tagline", kind: .Text, text_id: "orig-sub",
+            labels: l2, example_text: "Example Tagline", max_length: 20u32, still_example: true,
+        })
+        tpl.motion.clips.insert("tpl-c1", zonda.doc.ItemMotion {
+            enter: .Some(zonda.doc.EdgeMotion { kind: .Zoom, length: td_ms(400) }),
+            hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.08f32 }),
+        })
+        tpl.motion.texts.insert("orig-sub", zonda.doc.ItemMotion {
+            enter: .Some(zonda.doc.EdgeMotion { kind: .Pop, length: td_ms(300) }),
+        })
+        let new_bytes = std.bytes.of_str(tpl.to_json_str()?)
+        let new_sha = zonda.doc.sha256_bytes(new_bytes.view_of())
+        std.sys.Fs.write(std.path.join_in(flavor, set_dir, new_sha), new_bytes)?
+        let item = base_item.clone()
+        item.file.sha256 = new_sha
+        item.file.size_bytes = new_bytes.len()
+        item.required_features = ["media_slots", "text_slots", "motion"]
+        std.sys.write_text(
+            std.path.join_in(flavor, set_dir, "index.json"),
+            (zonda.doc.LibraryIndex { items: [item] }).to_json_str()?,
+        )?
+
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        // 1. POST /v1/library/template/inspect returns the validated TemplateDocument offline.
+        let inspect_reply = handle_library_template_inspect(
+            std.bytes.of_str("{\"item_id\":\"beat-cut-reel\"}"),
+            facts.clone(),
+            policy,
+            || -> bool { false },
+        )
+        assert inspect_reply.status == 200u16
+        assert inspect_reply.body.contains("\"ts-title\"") && inspect_reply.body.contains("\"Titular\"")
+
+        // Unknown field on inspect request is rejected cleanly.
+        let bad_inspect = handle_library_template_inspect(
+            std.bytes.of_str("{\"item_id\":\"beat-cut-reel\",\"extra\":1}"),
+            facts.clone(),
+            policy,
+            || -> bool { false },
+        )
+        assert bad_inspect.status == 400u16
+
+        // 2. Create project with active Brand Kit variables (`font.heading` + `color.primary`).
+        let proj_dir = std.path.join_in(flavor, root, "proj-brand")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let initial = zonda.doc.Project.new("Branded Reel", "2026-12-28T10:00:00Z")?
+        let brand_red = zonda.doc.ColorRgba.from_u8(230, 45, 58, 255)
+        initial.variables.insert("color.primary", zonda.doc.Variable {
+            id: zonda.doc.VariableId.new("color.primary")?,
+            name: .Some("Primary"),
+            value: .Color(brand_red),
+        })
+        initial.variables.insert("font.heading", zonda.doc.Variable {
+            id: zonda.doc.VariableId.new("font.heading")?,
+            name: .Some("Heading"),
+            value: .Font("Liberation Serif"),
+        })
+        let _ = zonda.doc.save_project_dir(proj_dir, initial)?
+        let photo = std.path.join_in(flavor, root, "photo.png")
+        std.sys.Fs.write(photo, td_png(80u8, 540u32, 960u32)?)?
+
+        // 3. Apply with text override on `ts-title` (long -> shrinks) and skip `ts-sub`.
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("project_dir", proj_dir)
+        w.field_str("item_id", "beat-cut-reel")
+        w.key("file_paths")
+        w.begin_array()
+        w.str(photo)
+        w.end_array()
+        w.key("text_overrides")
+        w.begin_object()
+        w.field_str("ts-title", "Big Launch Weekend")
+        w.end_object()
+        w.end_object()
+        let req_bytes = std.bytes.of_str(w.finish())
+
+        let prep = match prepare_template_apply(req_bytes.view_of(), facts.clone(), policy, || -> bool { false }) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return () },
+        }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (reply, _) = desk.commit_prepared_template_apply(prep, || -> bool { false })?
+        assert reply.status == 200u16
+
+        let saved = zonda.doc.load_project_dir(proj_dir)?
+        let comp_id = zonda.doc.sorted_keys(saved.compositions)[0]
+        let texts = saved.timed_texts_for(comp_id)
+        assert texts.len() == 2
+        assert texts[0].text == "Big Launch Weekend"
+        assert texts[0].style.font_size < 48.0f32 // shrunk to fit
+        assert texts[0].style.font_family == "Liberation Serif"
+        assert texts[0].style.color == brand_red
+        assert texts[1].text == "Example Tagline"
+        assert texts[1].style.font_family == "Liberation Mono" // template locked font untouched
+        let examples = zonda.doc.example_text_slots_for_composition(saved, comp_id)
+        assert examples.len() == 1 && examples[0].text_id == texts[1].id
+
+        // Motion parity between preview project and applied project!
+        let preview_proj = tpl.to_project()?
+        let .Some(motion_ext) = zonda.doc.read_motion_ext(saved)? else { assert false; return () }
+        assert motion_ext.of(comp_id, .text(texts[1].id)) is .Some(_)
+        let prev_pose = zonda.doc.motion_at(preview_proj, "tpl-orig-comp", .text("orig-sub"), td_ms(500), .Built_in)?
+        let app_pose = zonda.doc.motion_at(saved, comp_id, .text(texts[1].id), td_ms(500), .Built_in)?
+        assert prev_pose == app_pose
+
+        // 4. Adversarial unknown text slot id is refused in Stage 1 (Windows-safe JSON encoding)
+        //    before downloading/staging any runtime assets or touching the project.
+        let bw = std.json.Writer.new()
+        bw.begin_object()
+        bw.field_str("project_dir", proj_dir)
+        bw.field_str("item_id", "beat-cut-reel")
+        bw.key("file_paths")
+        bw.begin_array()
+        bw.str(photo)
+        bw.end_array()
+        bw.key("text_overrides")
+        bw.begin_object()
+        bw.field_str("no-such-slot", "hi")
+        bw.end_object()
+        bw.end_object()
+        let bad_bytes = std.bytes.of_str(bw.finish())
+        match prepare_template_apply(bad_bytes.view_of(), facts.clone(), policy, || -> bool { false }) {
+            .Ok(p) => { p.discard_staged(); assert false },
+            .Err(err_reply) => assert err_reply.status == 400u16,
+        }
+
+        // 5. Client disconnect / cancellation cell aborts `/v1/library/template/inspect` immediately
+        //    so disconnected callers never pin `SERVICE_READERS`.
+        let sign_ins = SignIns {}
+        let .Some((cell, ticket)) = sign_ins.begin_template() else { assert false; return () }
+        let cells = std.Vec.zeroed_atomic_u64(AGENT_CELLS)
+        mark_agent_cells(cells, sign_ins.marks)
+        sign_ins.marks.clear()
+        assert agent_cell(cells, cell) == ticket
+        // Simulate Front.lost dropping the client's ticket before inspect finishes.
+        sign_ins.drop_ticket(ticket)
+        mark_agent_cells(cells, sign_ins.marks)
+        assert agent_cell(cells, cell) == 0u64
+        let inspect_body = std.bytes.of_str("{\"item_id\":\"beat-cut-reel\"}")
+        let cancelled = handle_library_template_inspect(
+            inspect_body.view_of(),
+            facts,
+            policy,
+            || -> bool { agent_cell(cells, cell) != ticket },
+        )
+        assert cancelled.status == 499u16 || cancelled.status == 408u16 || cancelled.status >= 400u16
+
+        // 6. Parallel-agent conflict owner recognizes `zonda.motion.clip_spans` on the owning clip.
+        assert ext_owner(zonda.doc.MOTION_EXT_NAMESPACE, ["clip_spans", "comp-1", "clip-9"])
+            == .Some((["clip", "comp-1", "clip-9"], "motion span"))
+    }
+}
