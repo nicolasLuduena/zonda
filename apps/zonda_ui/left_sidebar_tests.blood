@@ -85,7 +85,7 @@ test "Ctrl+B and btn-toggle-left collapse and expand cleanly at 1280x800 and 800
         }
     }
 
-    // Custom left sidebar width is restored after collapsing and expanding.
+    // Custom left sidebar width is restored after collapsing and expanding (both Ctrl+B and Cmd+B).
     let wide: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig {}, true)?, 1280.0, 800.0)
     wide.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: sb_picture(.Some(sb_mirror()?)) })
     wide.app.fit_width(1280.0)
@@ -94,7 +94,7 @@ test "Ctrl+B and btn-toggle-left collapse and expand cleanly at 1280x800 and 800
     let custom_w = sb_width(mut wide, "pane-slot-resources")?
     wide.play(ctrl_b)?
     assert !wide.app.desk.layout.is_left_open() && wide.tree().find("pane-slot-resources") is .None
-    wide.play(ctrl_b)?
+    wide.play("[{\"type\": \"key\", \"name\": \"b\", \"cmd\": true}]")?
     assert wide.app.desk.layout.is_left_open()
     assert std.f64.abs(sb_width(mut wide, "pane-slot-resources")? - custom_w) < 1.0
 }
@@ -148,12 +148,42 @@ test "Ctrl+B is ignored while focused inside text inputs and on the start screen
     assert s.app.dragging is .Some((.LeftCenter, _))
     s.app.on(Msg.LeftPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
     assert !s.app.desk.layout.is_left_open() && s.app.dragging is .None && s.app.panels.projects.menu is .None
+
+    // Narrow auto-collapse via fit_width(860.0) also clears left-pane menus, dialogs, and drags.
+    s.app.on(Msg.LeftPane { open: true, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    sb_redraw(mut s)
+    s.play("[{\"key\": \"btn-deliverable-more-$SB_OUTPUT\"}]")?
+    assert s.app.panels.projects.menu is .Some(_)
+    s.app.panels.media.menu = .Some(zonda_ui.panels.media.MediaMenu { at: ui.Rect.new(10.0, 10.0, 100.0, 30.0) })
+    s.app.panels.media.library.about = .Some(zonda_ui.panels.media.LibraryAbout { owner_prefix: "media-about", title: "Sunset", author: "Zonda", source_page: "https://example.com", licence: "CC0", licence_page: "https://example.com/cc0", date_checked: "2026-12-01", anchor: ui.Rect.new(10.0, 10.0, 100.0, 30.0) })
+    s.app.on_splitter(.LeftCenter, .Start, WINDOW_W)
+    s.app.fit_width(860.0)
+    assert !s.app.desk.layout.is_left_open()
+    assert s.app.dragging is .None && s.app.panels.projects.menu is .None && s.app.panels.media.menu is .None && s.app.panels.media.library.about is .None
+
+    // Collapsing while focused in Media search clears media.search_typing so reopening does not stick desk.typing=true.
+    s.app.fit_width(WINDOW_W)
+    s.app.on(Msg.LeftPane { open: true, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    s.app.on(Msg.LeftTab(.Media), mut ui.Cmds.new<Msg>())
+    sb_redraw(mut s)
+    s.app.on(Msg.Panel(.Media(.SearchTyping(true))), mut ui.Cmds.new<Msg>())
+    assert s.app.desk.typing
+    // Clicking the toggle button collapses the left pane and clears media focus flags.
+    s.play("[{\"key\": \"btn-toggle-left\"}]")?
+    assert !s.app.desk.layout.is_left_open() && !s.app.desk.typing
+    // Reopening and blurring the path input must not re-assert desk.typing=true from stale search_typing.
+    s.play(ctrl_b)?
+    assert s.app.desk.layout.is_left_open()
+    s.app.on(Msg.Panel(.Media(.Typing(false))), mut ui.Cmds.new<Msg>())
+    assert !s.app.desk.typing
+    s.play(ctrl_b)?
+    assert !s.app.desk.layout.is_left_open()
 }
 
 test "Command Palette toggles left sidebar and auto-expands it for sidebar-scoped actions in EN and ES" {
-    for (locale, toggle_query, layers_query, media_query, brand_query) in [
-        ("en", "left sidebar", "Layers", "Media", "Brand")
-        ("es", "panel izquierdo", "Capas", "Medios", "Marca")
+    for (locale, toggle_query, deliverables_query, layers_query, media_query, brand_query) in [
+        ("en", "left sidebar", "Deliverables", "Layers", "Media", "Brand")
+        ("es", "barra lateral", "Entregables", "Capas", "Medios", "Marca")
     ] {
         for (w, h) in [(1280.0f32, 800.0f32), (800.0f32, 520.0f32)] {
             let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some(locale.clone()) }, true)?, w, h)
@@ -173,6 +203,7 @@ test "Command Palette toggles left sidebar and auto-expands it for sidebar-scope
             for (query, want_tab) in [
                 (media_query.clone(), zonda.layout.LeftTab.Media)
                 (brand_query.clone(), zonda.layout.LeftTab.Brand)
+                (deliverables_query.clone(), zonda.layout.LeftTab.Project)
                 (layers_query.clone(), zonda.layout.LeftTab.Project)
             ] {
                 s.app.on(Msg.LeftPane { open: false, window_w: w }, mut ui.Cmds.new<Msg>())
@@ -227,10 +258,12 @@ test "canvas U4 hit-testing, handle dragging, and hover stay accurate immediatel
     s.play("[{\"type\": \"tap\", \"x\": $cx, \"y\": $cy, \"hold\": 0.02}]")?
     assert s.app.desk.layout.selection.selected_layer_id == .Some("shape-1")
 
-    // Hovering over the shape then expanding the left sidebar without moving the pointer re-runs hit-testing immediately.
+    // Hovering over the shape at a stationary point (px, cy), then expanding the left sidebar
+    // without moving the pointer, re-runs hit-testing immediately and drops the stale hover.
+    let px = (bounds_closed[0] + 4.0).to_f32()
     let canvas_rect_closed = s.get("canvas-gpu-viewport")?.rect
     let cr_closed = ui.Rect.new(canvas_rect_closed[0].to_f32(), canvas_rect_closed[1].to_f32(), canvas_rect_closed[2].to_f32(), canvas_rect_closed[3].to_f32())
-    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_closed), cx, cy)
+    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_closed), px, cy)
     assert s.app.panels.canvas.pointed_layer == .Some("shape-1")
 
     s.play("[{\"type\": \"key\", \"name\": \"b\", \"ctrl\": true}]")?
@@ -239,7 +272,14 @@ test "canvas U4 hit-testing, handle dragging, and hover stay accurate immediatel
     assert std.f64.abs(bounds_reopened[0] - bounds_open[0]) < 1.0
     let canvas_rect_open = s.get("canvas-gpu-viewport")?.rect
     let cr_open = ui.Rect.new(canvas_rect_open[0].to_f32(), canvas_rect_open[1].to_f32(), canvas_rect_open[2].to_f32(), canvas_rect_open[3].to_f32())
-    // At the old collapsed left-edge coordinates, the reopened canvas moved right, so follow_pointer updates!
-    let _ = s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_open), (bounds_closed[0] + 4.0).to_f32(), cy)
-    assert s.app.panels.canvas.pointed_layer != .Some("shape-1")
+    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_open), px, cy)
+    assert s.app.panels.canvas.pointed_layer is .None
+
+    // Stationary hover also refreshes after panning the canvas viewport.
+    let mid_open_x = (bounds_reopened[0] + bounds_reopened[2] * 0.5).to_f32()
+    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_open), mid_open_x, cy)
+    assert s.app.panels.canvas.pointed_layer == .Some("shape-1")
+    s.app.panels.canvas.pan_by(400.0, 0.0)
+    assert s.app.panels.canvas.follow_pointer(s.app.desk, .Some(cr_open), mid_open_x, cy)
+    assert s.app.panels.canvas.pointed_layer is .None
 }
