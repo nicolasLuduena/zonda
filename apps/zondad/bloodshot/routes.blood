@@ -96,6 +96,7 @@ pub fn answer_bloodshot_read(
     request: Request,
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
 ) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
     match (request.path, request.method) {
         ("/v1/tools/bloodshot/status", .Get) => {
@@ -114,7 +115,7 @@ pub fn answer_bloodshot_read(
                 let req = decode_bloodshot_check_request(request.body.view_of())?
                 let (cfg_dir, proj_dir) = resolve_bloodshot_route_dirs(facts, req.config_dir, req.project_dir)?
                 let cfg = bloodshot_install_config_from_env()?
-                check_bloodshot_updates(cfg_dir, proj_dir, cfg, policy)
+                check_bloodshot_updates(cfg_dir, proj_dir, cfg, policy, stopped)
             }
             match move res {
                 .Ok(status) => Reply { status: 200u16, body: std.json.encode(status) },
@@ -139,6 +140,7 @@ pub fn answer_bloodshot_install(
     request: Request,
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
 ) -> BloodshotRouteAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
     if request.path != BLOODSHOT_INSTALL_PATH || !(request.method is .Post) {
         return BloodshotRouteAnswer { reply: Reply.error(405u16, "method not allowed") }
@@ -153,7 +155,19 @@ pub fn answer_bloodshot_install(
         .Ok(v) => v,
         .Err(e) => return BloodshotRouteAnswer { reply: Reply.error(e.http_status(), e.message()), changed_tools: false },
     }
-    match (try install_or_update_bloodshot(cfg_dir, proj_dir, cfg, policy, repair)) {
+    answer_bloodshot_install_with_config(cfg_dir, proj_dir, repair, cfg, policy, stopped)
+}
+
+/// Testable helper executing `POST /v1/tools/bloodshot/install` against an explicit `BloodshotInstallConfig`.
+pub fn answer_bloodshot_install_with_config(
+    cfg_dir: str,
+    proj_dir: Option<str>,
+    repair: bool,
+    config: BloodshotInstallConfig,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+) -> BloodshotRouteAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
+    match (try install_or_update_bloodshot(cfg_dir, proj_dir, config, policy, repair, stopped)) {
         .Ok(status) => BloodshotRouteAnswer {
             reply: Reply {
                 status: 200u16,
@@ -162,7 +176,7 @@ pub fn answer_bloodshot_install(
             changed_tools: true,
         },
         .Err(e) => {
-            let current = bloodshot_local_status(cfg_dir, proj_dir, cfg.platform, policy)
+            let current = bloodshot_local_status(cfg_dir, proj_dir, config.platform, policy)
             BloodshotRouteAnswer {
                 reply: Reply {
                     status: 200u16,

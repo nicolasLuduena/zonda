@@ -125,4 +125,60 @@ test "Settings search finds Bloodshot and motion graphics keywords in en and es 
     }
     b.key("Enter")?
     assert b.at() == .Some(.Services) && !b.s.app.panels.settings.is_searching()
+    // `s.sought` is preserved while Connected Services & Bloodshot status are still loading,
+    // and scrolls the Bloodshot card into view once both replies arrive.
+    assert b.s.app.panels.settings.sought is .Some(Entry { id: "bloodshot", .. })
+    answer_with_services(mut b.s.app, some_services())
+    answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "not_installed", can_manage: true }))
+    b.rest()
+    let step = b.s.app.panels.settings.take_step(b.s.scene)
+    assert step is .Some(_) || b.s.app.panels.settings.sought is .None
+    assert b.has("service-bloodshot")
+}
+
+test "PluginsChanged and tab navigation mid-install do not lock Bloodshot card in busy" {
+    let b = Bench.services("en")?
+    answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "not_installed", can_manage: true }))
+    b.rest()
+
+    b.press("btn-bloodshot-install")?
+    let install_tag = b.s.app.panels.settings.services.bloodshot.install_tag()
+    assert b.s.app.panels.settings.services.bloodshot.busy is .Installing
+
+    // Daemon emits PluginsChanged BEFORE Done.Answered, and user switches tabs and returns.
+    b.s.app.tell(.None, .PluginsChanged)
+    b.s.app.show(.Settings(.Look))
+    b.s.app.show(.Settings(.Services))
+    b.rest()
+    // Status refresh bumped status_seq, NOT action_seq, so install_tag still matches!
+    assert b.s.app.panels.settings.services.bloodshot.install_tag() == install_tag
+    assert b.s.app.panels.settings.services.bloodshot.busy is .Installing
+
+    let installed = bloodshot_status_json(BloodshotStatus { state: "installed", source: "managed", installed_version: .Some("0.2.0"), available_version: .Some("0.2.0"), can_manage: true, ready: true })
+    b.s.app.tell(.Some(.Settings), .Answer { tag: install_tag, result: .Ok("{\"ok\":true,\"reason\":null,\"status\":$installed}") })
+    b.rest()
+    assert b.s.app.panels.settings.services.bloodshot.busy is .Idle
+    assert b.has("btn-bloodshot-check") && b.label("service-bloodshot-detail").contains("0.2.0")
+}
+
+test "ProjectChanged invalidates stale Bloodshot status and override/readonly-PATH cards omit managed actions" {
+    let b = Bench.services("en")?
+    let old_tag = b.s.app.panels.settings.services.bloodshot.status_tag()
+    answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "installed", source: "project_override", can_manage: true, ready: true }))
+    b.rest()
+    // Custom override shows Recheck only (never managed Update/Repair/Check).
+    assert b.has("btn-bloodshot-recheck") && !b.has("btn-bloodshot-check") && !b.has("btn-bloodshot-update") && !b.has("btn-bloodshot-repair")
+
+    // Project switch clears stale status and rejects pre-switch replies.
+    b.s.app.tell(.None, .ProjectChanged)
+    b.rest()
+    assert b.s.app.panels.settings.services.bloodshot.status is .None
+    b.s.app.tell(.Some(.Settings), .Answer { tag: old_tag, result: .Ok(bloodshot_status_json(BloodshotStatus { state: "installed", source: "project_override", can_manage: true, ready: true })) })
+    assert b.s.app.panels.settings.services.bloodshot.status is .None
+
+    // Windows / unsupported platform with local PATH binary omits "Install Zonda's copy" copy and Install button.
+    answer_bloodshot_status(mut b.s.app, bloodshot_status_json(BloodshotStatus { state: "installed", source: "path", can_manage: false, platform_note: .Some("windows_not_published"), ready: true }))
+    b.rest()
+    assert b.has("btn-bloodshot-recheck") && !b.has("btn-bloodshot-install")
+    assert !b.label("service-bloodshot-detail").contains("1-click updates")
 }

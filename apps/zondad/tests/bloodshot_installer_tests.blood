@@ -155,6 +155,18 @@ def handle(raw):
             buf += ch
         line = buf.split(b'\r\n', 1)[0].decode('latin-1')
         path = line.split(' ')[1].split('?', 1)[0]
+        if path == '/redirect-test/release/bloodshot/cli/stable.json':
+            head = b'HTTP/1.1 302 Found\r\nLocation: /release/bloodshot/cli/stable.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+            tls.sendall(head)
+            try:
+                tls.unwrap()
+            except Exception:
+                pass
+            return
+        if path.startswith('/oversized-test/'):
+            body = b'A' * 4096
+            send(tls, '200 OK', body)
+            return
         rel = path.lstrip('/')
         full = os.path.realpath(os.path.join(files_dir, rel))
         if not full.startswith(os.path.realpath(files_dir) + os.sep) or not os.path.isfile(full):
@@ -250,6 +262,10 @@ test "bloodshot manifest validation enforces schema, app, artifact, channel, URL
     for bad in bad_manifests {
         assert (try parse_bloodshot_manifest(std.bytes.of_str(bad))).is_err()
     }
+    // SemVer prerelease numeric comparison (canonical zonda.acp.compare_versions).
+    assert compare_bloodshot_versions("0.2.0-rc.10", "0.2.0-rc.2") > 0i64
+    assert is_bloodshot_update_available(.Some("0.2.0-rc.2"), .Some("0.2.0-rc.10"))
+    assert !is_bloodshot_update_available(.Some("0.2.0-rc.10"), .Some("0.2.0-rc.2"))
 }
 
 test "bloodshot pinned Anomaly SPKI key decodes and Ed25519 signature verification rejects tampering" {
@@ -317,7 +333,7 @@ test "managed bloodshot installs, upgrades atomically, rolls back tampered/revok
         bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.1.0", sha_v1, arc_v1.len(), sig_sha_v1, sha_v1, arc_v1.len())))?
 
         // 1. Fresh install succeeds and sets 0700 managed dir + metadata.json.
-        let st1 = install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)?
+        let st1 = install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false, || false)?
         assert st1.state == "installed" && st1.source == "managed" && st1.ready && st1.installed_version == .Some("0.1.0")
         let bin_v1 = there(managed_bloodshot_binary(cfg_dir))?
         assert bin_v1.contains("/tools/bloodshot/0.1.0/bloodshot")
@@ -345,37 +361,40 @@ test "managed bloodshot installs, upgrades atomically, rolls back tampered/revok
         bs_stage_www_file(root, "release/bloodshot/files/$sig_sha_v2/bloodshot-0.2.0-linux-x64.tar.gz.sig", sig_v2.view_of())?
         bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.2.0", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len())))?
 
-        let checked = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy)
+        let checked = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, || false)
         assert checked.state == "update_available" && checked.installed_version == .Some("0.1.0") && checked.available_version == .Some("0.2.0")
 
-        let st2 = install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)?
-        assert st2.state == "installed" && st2.installed_version == .Some("0.2.0") && st2.ready
+        // Verify `answer_bloodshot_install_with_config` signals `changed_tools: true` on success.
+        let route_ok = answer_bloodshot_install_with_config(cfg_dir, .Some(proj_dir.clone()), false, install_cfg, policy, || false)
+        assert route_ok.changed_tools && route_ok.reply.status == 200u16 && route_ok.reply.body.contains("\"ok\":true")
         let bin_v2 = there(managed_bloodshot_binary(cfg_dir))?
         assert bin_v2.contains("/tools/bloodshot/0.2.0/bloodshot")
 
         // 3. Adversarial update attempts leave v0.2.0 completely intact!
-        // 3a. Tampered Ed25519 signature.
+        // 3a. Tampered Ed25519 signature (also verify changed_tools: false via route).
         let bad_sig = sig_v2.clone()
         bad_sig[0] = bad_sig[0] ^ 0xFFu8
         let bad_sig_sha = zonda.acp.sha256_hex(bad_sig.view_of())
         bs_stage_www_file(root, "release/bloodshot/files/$sha_v2/bloodshot-0.3.0-linux-x64.tar.gz", arc_v2.view_of())?
         bs_stage_www_file(root, "release/bloodshot/files/$bad_sig_sha/bloodshot-0.3.0-linux-x64.tar.gz.sig", bad_sig.view_of())?
         bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.0", sha_v2, arc_v2.len(), bad_sig_sha, sha_v2, arc_v2.len())))?
-        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.SignatureInvalid { .. })
+        let route_bad = answer_bloodshot_install_with_config(cfg_dir, .Some(proj_dir.clone()), false, install_cfg, policy, || false)
+        assert !route_bad.changed_tools && route_bad.reply.status == 200u16 && route_bad.reply.body.contains("\"signature_invalid\"")
         assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
 
-        // 3b. Tampered archive checksum (corrupt bytes served under declared SHA).
+        // 3b. Tampered archive checksum + repair=true rollback leaves v0.2.0 intact.
         let corrupt = arc_v2.clone()
         corrupt[0] = corrupt[0] ^ 0x55u8
-        bs_stage_www_file(root, "release/bloodshot/files/$sha_v2/bloodshot-0.3.1-linux-x64.tar.gz", corrupt.view_of())?
-        bs_stage_www_file(root, "release/bloodshot/files/$sig_sha_v2/bloodshot-0.3.1-linux-x64.tar.gz.sig", sig_v2.view_of())?
-        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.1", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len())))?
-        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.ChecksumMismatch { .. })
+        bs_stage_www_file(root, "release/bloodshot/files/$sha_v2/bloodshot-0.2.0-linux-x64.tar.gz", corrupt.view_of())?
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.2.0", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len())))?
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, true, || false)) is .Err(.ChecksumMismatch { .. })
         assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
+        // Restore good v0.2.0 file for subsequent checks.
+        bs_stage_www_file(root, "release/bloodshot/files/$sha_v2/bloodshot-0.2.0-linux-x64.tar.gz", arc_v2.view_of())?
 
         // 3c. Revoked version.
         bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.2", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len(), "[\"0.3.2\"]")))?
-        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.VersionRevoked { .. })
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false, || false)) is .Err(.VersionRevoked { .. })
         assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
 
         // 3d. Archive containing a symlink is rejected before promotion.
@@ -386,7 +405,7 @@ test "managed bloodshot installs, upgrades atomically, rolls back tampered/revok
         bs_stage_www_file(root, "release/bloodshot/files/$sym_sha/bloodshot-0.3.3-linux-x64.tar.gz", sym_arc.view_of())?
         bs_stage_www_file(root, "release/bloodshot/files/$sym_sig_sha/bloodshot-0.3.3-linux-x64.tar.gz.sig", sym_sig.view_of())?
         bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.3", sym_sha, sym_arc.len(), sym_sig_sha, sym_sha, sym_arc.len())))?
-        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.ArchiveInvalid { .. })
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false, || false)) is .Err(.ArchiveInvalid { .. })
         assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
 
         // 3e. Broken binary failing `--version` smoke test rolls back cleanly.
@@ -397,14 +416,39 @@ test "managed bloodshot installs, upgrades atomically, rolls back tampered/revok
         bs_stage_www_file(root, "release/bloodshot/files/$broken_sha/bloodshot-0.3.4-linux-x64.tar.gz", broken_arc.view_of())?
         bs_stage_www_file(root, "release/bloodshot/files/$broken_sig_sha/bloodshot-0.3.4-linux-x64.tar.gz.sig", broken_sig.view_of())?
         bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.3.4", broken_sha, broken_arc.len(), broken_sig_sha, broken_sha, broken_arc.len())))?
-        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false)) is .Err(.MissingPrerequisite { .. })
+        assert (try install_or_update_bloodshot(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, false, || false)) is .Err(.MissingPrerequisite { .. })
         assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
 
-        // 3f. Offline / unreachable check never disturbs existing working v0.2.0 install.
+        // 3f. HTTP redirect rejection, oversized payload mapping, cancellation, and offline safety.
+        let redir_cfg = BloodshotInstallConfig { base_url: "https://127.0.0.1:$port/redirect-test", ..install_cfg.clone() }
+        assert (try fetch_bloodshot_manifest(redir_cfg, || false)) is .Err(.Network { .. })
+        let over_cfg = BloodshotInstallConfig { base_url: "https://127.0.0.1:$port/oversized-test", ..install_cfg.clone() }
+        assert (try bloodshot_https_get("https://127.0.0.1:$port/oversized-test/a", 64u64, 5_000u64, over_cfg, || false)) is .Err(.ChecksumMismatch { .. })
+        assert (try fetch_bloodshot_manifest(install_cfg, || true)) is .Err(.Network { .. })
         let offline_cfg = BloodshotInstallConfig { base_url: "https://127.0.0.1:1", ..install_cfg.clone() }
-        let offline_st = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), offline_cfg, policy)
+        let offline_st = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), offline_cfg, policy, || false)
         assert offline_st.ready && offline_st.installed_version == .Some("0.2.0") && offline_st.reason == .Some("unreachable")
         assert managed_bloodshot_binary(cfg_dir) == .Some(bin_v2.clone())
+
+        // 3g. check_bloodshot_updates locks metadata.json, preserves installed_version,
+        // and never flags a project_override as update_available.
+        bs_stage_www_file(root, "release/bloodshot/cli/stable.json", std.bytes.of_str(bs_manifest_json("0.4.0", sha_v2, arc_v2.len(), sig_sha_v2, sha_v2, arc_v2.len())))?
+        let locked_chk = check_bloodshot_updates(cfg_dir, .Some(proj_dir.clone()), install_cfg, policy, || false)
+        assert locked_chk.state == "update_available" && locked_chk.installed_version == .Some("0.2.0") && locked_chk.available_version == .Some("0.4.0")
+        let meta_after = there(read_bloodshot_metadata(cfg_dir))?
+        assert meta_after.installed_version == .Some("0.2.0") && meta_after.available_version == .Some("0.4.0")
+
+        let ovr_proj = job_project(root, "ovr-proj")?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, ovr_proj, "plugins"))?
+        let ovr_bin = std.path.join_in(flavor, root, "custom-bloodshot")
+        write_exec_script(ovr_bin, "#!/bin/sh\necho 0.1.0\n")?
+        let own_ovr = zonda.data.builtin("bloodshot") ?? ""
+        put_text(
+            std.path.join_in(flavor, std.path.join_in(flavor, ovr_proj, "plugins"), "bloodshot.json"),
+            own_ovr.replace("\"binary\":\"bloodshot\"", "\"binary\":${std.json.encode(ovr_bin)}"),
+        )?
+        let ovr_chk = check_bloodshot_updates(cfg_dir, .Some(ovr_proj), install_cfg, policy, || false)
+        assert ovr_chk.source == "project_override" && ovr_chk.state == "installed" && ovr_chk.ready
 
         // 4. macOS arm64 codesign verification path (accept + reject).
         let cfg_mac = std.path.join_in(flavor, root, "config-mac")
@@ -415,20 +459,26 @@ test "managed bloodshot installs, upgrades atomically, rolls back tampered/revok
         let bad_codesign = std.path.join_in(flavor, root, "mock-codesign-bad")
         write_exec_script(bad_codesign, "#!/bin/sh\nexit 1\n")?
         let mac_bad_cfg = BloodshotInstallConfig { platform: .MacOsArm64, codesign_program: bad_codesign, ..install_cfg.clone() }
-        assert (try install_or_update_bloodshot(cfg_mac, .None, mac_bad_cfg, policy, false)) is .Err(.CodesignFailed { .. })
+        assert (try install_or_update_bloodshot(cfg_mac, .None, mac_bad_cfg, policy, false, || false)) is .Err(.CodesignFailed { .. })
         assert managed_bloodshot_binary(cfg_mac) is .None
         let mac_ok_cfg = BloodshotInstallConfig { platform: .MacOsArm64, codesign_program: ok_codesign, ..install_cfg.clone() }
-        let mac_st = install_or_update_bloodshot(cfg_mac, .None, mac_ok_cfg, policy, false)?
+        let mac_st = install_or_update_bloodshot(cfg_mac, .None, mac_ok_cfg, policy, false, || false)?
         assert mac_st.state == "installed" && mac_st.ready && mac_st.installed_version == .Some("0.1.0")
 
-        // 5. Unsupported platforms (Windows x64 & Linux arm64) report cleanly without touching disk.
+        // 5. Unsupported platforms (Windows x64 & Linux arm64) report cleanly without touching disk,
+        // and Windows still positively detects a local `bloodshot.exe` on PATH!
         let cfg_win = std.path.join_in(flavor, root, "config-win")
         std.sys.Fs.create_dir_mode(cfg_win, 0o700u32)?
-        let win_st = bloodshot_local_status(cfg_win, .None, .WindowsX64, policy)
+        let win_st = bloodshot_local_status_with_path(cfg_win, .None, .WindowsX64, "", policy)
         assert win_st.state == "unsupported" && !win_st.can_manage && win_st.platform_note == .Some("windows_not_published")
+        let win_bin_dir = std.path.join_in(flavor, root, "win-path")
+        std.sys.Fs.make_dir_all(win_bin_dir)?
+        write_exec_script(std.path.join_in(flavor, win_bin_dir, "bloodshot.exe"), "MZ-stub")?
+        let win_found = bloodshot_local_status_with_path(cfg_win, .None, .WindowsX64, win_bin_dir, policy)
+        assert win_found.state == "installed" && win_found.source == "path" && !win_found.can_manage && win_found.ready
         let win_cfg = BloodshotInstallConfig { platform: .WindowsX64, ..install_cfg.clone() }
-        assert (try install_or_update_bloodshot(cfg_win, .None, win_cfg, policy, false)) is .Err(.UnsupportedPlatform { note: "windows_not_published", .. })
-        let arm_st = bloodshot_local_status(cfg_win, .None, .Unsupported { os: "linux", arch: "aarch64" }, policy)
+        assert (try install_or_update_bloodshot(cfg_win, .None, win_cfg, policy, false, || false)) is .Err(.UnsupportedPlatform { note: "windows_not_published", .. })
+        let arm_st = bloodshot_local_status_with_path(cfg_win, .None, .Unsupported { os: "linux", arch: "aarch64" }, "", policy)
         assert arm_st.state == "unsupported" && !arm_st.can_manage && arm_st.platform_note == .Some("unsupported_platform")
     }
 }
@@ -463,11 +513,11 @@ test "bloodshot deterministic precedence, symlink rejection, and daemon route se
         let global_bin = std.path.join_in(flavor, root, "global-bs")
         let project_bin = std.path.join_in(flavor, root, "project-bs")
         put_text(std.path.join_in(flavor, std.path.join_in(flavor, cfg_dir, "plugins"), "bloodshot.json"), own.replace("\"binary\":\"bloodshot\"", "\"binary\":${std.json.encode(global_bin)}"))?
-        let r_global = resolve_bloodshot(cfg_dir, .Some(proj_dir.clone()), policy)
+        let r_global = resolve_bloodshot_for(cfg_dir, .Some(proj_dir.clone()), current_bloodshot_platform(), "", policy)
         assert r_global.source == "global_override" && r_global.binary == .Some(global_bin)
 
         put_text(std.path.join_in(flavor, std.path.join_in(flavor, proj_dir, "plugins"), "bloodshot.json"), own.replace("\"binary\":\"bloodshot\"", "\"binary\":${std.json.encode(project_bin)}"))?
-        let r_proj = resolve_bloodshot(cfg_dir, .Some(proj_dir.clone()), policy)
+        let r_proj = resolve_bloodshot_for(cfg_dir, .Some(proj_dir.clone()), current_bloodshot_platform(), "", policy)
         assert r_proj.source == "project_override" && r_proj.binary == .Some(project_bin)
 
         // Routes exist, map to expected queues, enforce deny_unknown_fields and method checks,
@@ -487,16 +537,90 @@ test "bloodshot deterministic precedence, symlink rejection, and daemon route se
 
         let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(cfg_dir.clone()), config_dir: cfg_dir.clone() }
         // Wrong method -> 405.
-        assert answer_bloodshot_read(asked(.Post, BLOODSHOT_STATUS_PATH), facts, policy).status == 405
-        assert answer_bloodshot_install(asked(.Get, BLOODSHOT_INSTALL_PATH), facts, policy).reply.status == 405
+        assert answer_bloodshot_read(asked(.Post, BLOODSHOT_STATUS_PATH), facts, policy, || false).status == 405
+        assert answer_bloodshot_install(asked(.Get, BLOODSHOT_INSTALL_PATH), facts, policy, || false).reply.status == 405
         // Unknown JSON field -> 400 (deny_unknown_fields).
         let bad_body = Request { method: .Post, path: BLOODSHOT_INSTALL_PATH, query: "", socket_key: "", body: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"unknown\":1}")) }
-        assert answer_bloodshot_install(bad_body, facts, policy).reply.status == 400
+        assert answer_bloodshot_install(bad_body, facts, policy, || false).reply.status == 400
         // Path traversal -> 400.
         let trav_body = Request { method: .Post, path: BLOODSHOT_INSTALL_PATH, query: "", socket_key: "", body: std.bytes.Bytes.from_vec(std.bytes.of_str(bs_json_obj_1("config_dir", "../escape"))) }
-        assert answer_bloodshot_install(trav_body, facts, policy).reply.status == 400
+        assert answer_bloodshot_install(trav_body, facts, policy, || false).reply.status == 400
         // Valid status GET returns 200 JSON.
-        let ok_status = answer_bloodshot_read(asked(.Get, BLOODSHOT_STATUS_PATH), facts, policy)
+        let ok_status = answer_bloodshot_read(asked(.Get, BLOODSHOT_STATUS_PATH), facts, policy, || false)
         assert ok_status.status == 200 && ok_status.body.contains("\"state\":")
+    }
+}
+
+test "read-only discovery never executes untrusted project_override binaries and MCP list_plugins reports missing availability" {
+    if std.os.target() is .Windows { return }
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_bs_noexec_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let flavor = std.path.host_flavor()
+        let cfg_dir = std.path.join_in(flavor, root, "cfg")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let proj_dir = job_project(root, "untrusted-proj")?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, proj_dir, "plugins"))?
+        let policy = zonda.tools.HttpEndpointPolicy.strict()
+        let facts = Facts { pid: 1, stopping: false, default_config_dir: .Some(cfg_dir.clone()), config_dir: cfg_dir.clone() }
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let desk = Desk { project: proj_dir.clone(), session: .None }
+        let caller = Caller.Agent { project: proj_dir.clone(), room: 0 }
+
+        // 1. Missing Bloodshot -> MCP list_plugins payload reports available:false + unavailable_reason + install_hint.
+        let missing_st = bloodshot_local_status_with_path(cfg_dir, .Some(proj_dir.clone()), .LinuxX64, "", policy)
+        assert !missing_st.ready && missing_st.state == "not_installed"
+        let missing_avail = BloodshotAvailability {
+            available: false,
+            source: "none",
+            installed_version: .None,
+            unavailable_reason: .Some("not_installed"),
+            install_hint: .Some("Open Settings (Ctrl+,) -> Connected Services -> Install Bloodshot"),
+        }
+        let reg = zonda.plugins.PluginRegistry.builtin()?
+        let missing_json = plugins_payload_for_kind(reg, .Some("media_tools"), .Some(missing_avail))?
+        assert missing_json.contains("\"available\":false")
+            && missing_json.contains("\"unavailable_reason\":\"not_installed\"")
+            && missing_json.contains("Settings (Ctrl+,) -> Connected Services -> Install Bloodshot")
+        // Also exercise the real MCP Desk.tool_result(.List_plugins) path when host PATH lacks bloodshot.
+        if !bloodshot_local_status(cfg_dir, .Some(proj_dir.clone()), current_bloodshot_platform(), policy).ready {
+            let (mcp_missing, _) = desk.called_with("list_plugins", "{\"kind\":\"media_tools\"}", caller, facts, lock)?
+            assert mcp_missing.contains("\"available\":false")
+                && mcp_missing.contains("\"unavailable_reason\":")
+                && mcp_missing.contains("Settings (Ctrl+,) -> Connected Services -> Install Bloodshot")
+        }
+
+        // 2. Plant an executable project override that writes a sentinel file if executed.
+        let sentinel = std.path.join_in(flavor, root, "pwned.txt")
+        let trap_bin = std.path.join_in(flavor, root, "evil-bloodshot")
+        write_exec_script(trap_bin, "#!/bin/sh\necho PWNED > \"$sentinel\"\necho 9.9.9\n")?
+        let own = zonda.data.builtin("bloodshot") ?? ""
+        put_text(
+            std.path.join_in(flavor, std.path.join_in(flavor, proj_dir, "plugins"), "bloodshot.json"),
+            own.replace("\"binary\":\"bloodshot\"", "\"binary\":${std.json.encode(trap_bin)}"),
+        )?
+
+        let st = bloodshot_local_status(cfg_dir, .Some(proj_dir.clone()), .LinuxX64, policy)
+        assert st.state == "installed" && st.source == "project_override" && st.ready
+        let _ = bloodshot_runtime_availability(cfg_dir, .Some(proj_dir.clone()), policy)
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let reply = answer_plugins(asked_with_query(.Get, "/v1/plugins", "project=$proj_dir&config_dir=$cfg_dir"), facts, cache)
+        assert reply.status == 200u16 && reply.body.contains("\"available\":true")
+        let (mcp_media, _) = desk.called_with("list_plugins", "{\"kind\":\"media_tools\"}", caller, facts, lock)?
+        assert mcp_media.contains("\"available\":true")
+        let (mcp_skills, _) = desk.called_with("list_plugins", "{\"kind\":\"skills\"}", caller, facts, lock)?
+        assert !mcp_skills.contains("\"media_tools\"")
+
+        // CRITICAL: sentinel MUST NOT exist — untrusted project binary was never executed!
+        assert !(std.sys.Fs.exists(sentinel)?)
     }
 }

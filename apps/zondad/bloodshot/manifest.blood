@@ -42,14 +42,6 @@ pub fn BloodshotPlatform.can_manage(p: BloodshotPlatform) -> bool {
     p is .LinuxX64 | .MacOsArm64
 }
 
-pub fn BloodshotPlatform.target_key(p: BloodshotPlatform) -> Option<str> {
-    match p {
-        .LinuxX64 => .Some("linux-x64"),
-        .MacOsArm64 => .Some("macos-arm64"),
-        _ => .None,
-    }
-}
-
 pub fn BloodshotPlatform.note_code(p: BloodshotPlatform) -> Option<str> {
     match p {
         .WindowsX64 => .Some("windows_not_published"),
@@ -165,36 +157,13 @@ pub fn BloodshotError.message(e: BloodshotError) -> str {
     }
 }
 
-/// Checks JSON nesting depth over raw UTF-8 bytes before decoding.
+/// Checks JSON byte length and nesting depth via canonical `zonda.doc.validate_json_depth`.
 pub fn check_json_bounds(bytes: [u8], max_bytes: u64, max_depth: u64) fails { BloodshotError } {
     if bytes.len > max_bytes {
         fail .ManifestInvalid { detail: "JSON payload exceeds maximum size ($max_bytes bytes)" }
     }
-    let depth: u64 = 0u64
-    let in_str = false
-    let esc = false
-    for i in 0u64..bytes.len {
-        let b = bytes[i]
-        if in_str {
-            if esc {
-                esc = false
-            } else if b == 92u8 {
-                esc = true
-            } else if b == 34u8 {
-                in_str = false
-            }
-            continue
-        }
-        if b == 34u8 {
-            in_str = true
-        } else if b == 123u8 || b == 91u8 {
-            depth += 1u64
-            if depth > max_depth {
-                fail .ManifestInvalid { detail: "JSON payload exceeds maximum nesting depth ($max_depth)" }
-            }
-        } else if b == 125u8 || b == 93u8 {
-            if depth > 0u64 { depth -= 1u64 }
-        }
+    try { zonda.doc.validate_json_depth(bytes, max_depth)? } catch {
+        e => fail .ManifestInvalid { detail: e.message() }
     }
 }
 
@@ -206,7 +175,7 @@ pub fn is_valid_bloodshot_asset_url_path(path: str) -> bool {
     // Need 64 hex chars + '/' + at least 1 filename char.
     if path.len() < rest_start + 66u64 { return false }
     let hex_part = "${path[rest_start..rest_start + 64u64]}"
-    if !is_lower_hex_64(hex_part) { return false }
+    if !zonda.doc.is_valid_lower_sha256(hex_part) { return false }
     if path.byte(rest_start + 64u64) != '/' { return false }
     let file = "${path[rest_start + 65u64..]}"
     if file.is_empty() || file.len() > 255u64 || file == "." || file == ".." || file.contains("..") {
@@ -220,16 +189,6 @@ pub fn is_valid_bloodshot_asset_url_path(path: str) -> bool {
             || b == '.'
             || b == '_'
             || b == '-'
-        if !ok { return false }
-    }
-    true
-}
-
-pub fn is_lower_hex_64(s: str) -> bool {
-    if s.len() != 64u64 { return false }
-    for i in 0u64..64u64 {
-        let b = s.byte(i)
-        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
         if !ok { return false }
     }
     true
@@ -275,7 +234,7 @@ priv fn parse_target_asset(
     let .Some(sha256) = sha_v.as_str() else {
         fail .ManifestInvalid { detail: "target `$key` `sha256` must be a string" }
     }
-    if !is_lower_hex_64(sha256) {
+    if !zonda.doc.is_valid_lower_sha256(sha256) {
         fail .ManifestInvalid { detail: "target `$key` `sha256` must be 64 lowercase hex digits" }
     }
     .Some(BloodshotTargetAsset { url, size, sha256 })
@@ -391,7 +350,7 @@ pub fn verify_linux_bloodshot_signature(
     sig_bytes: [u8],
 ) -> bool {
     if sig_bytes.len != BLOODSHOT_SIG_BYTES { return false }
-    if !is_lower_hex_64(archive_sha256) { return false }
+    if !zonda.doc.is_valid_lower_sha256(archive_sha256) { return false }
     let key = match (try decode_ed25519_spki_base64(spki_b64)) {
         .Ok(k) => k,
         .Err(_) => return false,
@@ -414,53 +373,11 @@ pub fn verify_bloodshot_bytes(data: [u8], expected_size: u64, expected_sha256: s
     }
 }
 
-// ---- Semver comparison (major.minor.patch + prerelease) ----
-
-priv fn bs_parse_u64(s: str) -> Option<u64> {
-    let parsed: Option<u64> = try std.num.parse_u64(s)
-    parsed
-}
-
-priv fn bs_version_core(v: str) -> (u64, u64, u64) {
-    let end = v.len()
-    for i in 0u64..v.len() {
-        let b = v.byte(i)
-        if b == '-' || b == '+' { end = i; break }
-    }
-    let parts = "${v[..end]}".split(".")
-    let major = if parts.len() > 0 { bs_parse_u64(parts[0]) ?? 0u64 } else { 0u64 }
-    let minor = if parts.len() > 1 { bs_parse_u64(parts[1]) ?? 0u64 } else { 0u64 }
-    let patch = if parts.len() > 2 { bs_parse_u64(parts[2]) ?? 0u64 } else { 0u64 }
-    (major, minor, patch)
-}
-
-priv fn bs_prerelease(v: str) -> Option<str> {
-    let end = v.len()
-    for i in 0u64..v.len() { if v.byte(i) == '+' { end = i; break } }
-    let clean = "${v[..end]}"
-    for i in 0u64..clean.len() {
-        if clean.byte(i) == '-' { return .Some("${clean[i + 1..]}") }
-    }
-    .None
-}
+// ---- Semver comparison (delegates to canonical `zonda.acp.compare_versions`) ----
 
 /// Returns -1 if `a < b`, 0 if `a == b`, 1 if `a > b`.
 pub fn compare_bloodshot_versions(a: str, b: str) -> i64 {
-    let ac = bs_version_core(a)
-    let bc = bs_version_core(b)
-    if ac.0 != bc.0 { return if ac.0 < bc.0 { -1i64 } else { 1i64 } }
-    if ac.1 != bc.1 { return if ac.1 < bc.1 { -1i64 } else { 1i64 } }
-    if ac.2 != bc.2 { return if ac.2 < bc.2 { -1i64 } else { 1i64 } }
-    match (bs_prerelease(a), bs_prerelease(b)) {
-        (.None, .None) => 0i64,
-        (.None, .Some(_)) => 1i64,
-        (.Some(_), .None) => -1i64,
-        (.Some(pa), .Some(pb)) => match std.text.cmp(pa, pb) {
-            .Less => -1i64,
-            .Equal => 0i64,
-            .Greater => 1i64,
-        },
-    }
+    zonda.acp.compare_versions(a, b)
 }
 
 /// Returns true when `available` is strictly newer than `installed`.

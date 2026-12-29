@@ -21,7 +21,7 @@ pub struct BloodshotInstallConfig {
     pub tls: zonda.https_client.TlsConfig = zonda.https_client.TlsConfig.system()
     pub linux_spki_b64: str = BLOODSHOT_LINUX_SPKI_B64
     pub platform: BloodshotPlatform
-    pub codesign_program: str = "codesign"
+    pub codesign_program: str = "/usr/bin/codesign"
 }
 
 /// Resolves production config, permitting `ZONDA_BLOODSHOT_BASE_URL` strictly under `ZT_LOOPBACK=1`.
@@ -62,6 +62,7 @@ priv fn bloodshot_https_get(
     max_bytes: u64,
     timeout_ms: u64,
     cfg: BloodshotInstallConfig,
+    stopped: || -> bool,
 ) -> Vec<u8> needs { zonda.https_client.HttpsFfi } fails { BloodshotError } {
     let policy = if cfg.allow_loopback {
         zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
@@ -99,8 +100,11 @@ priv fn bloodshot_https_get(
         tls: cfg.tls.clone(),
         redactions: [],
     }
-    let outcome = try { zonda.https_client.send_http_request_raw(req)? } catch {
-        err => fail .Network { detail: err.message() }
+    let outcome = try { zonda.https_client.send_http_request_raw_until(req, stopped)? } catch {
+        zonda.https_client.HttpsError.PayloadTooLarge { actual, max } => fail .ChecksumMismatch {
+            detail: "downloaded file ($actual bytes) exceeded maximum allowed size ($max bytes)",
+        },
+        err => fail .Network { detail: err.message() },
     }
     let resp = match move outcome {
         .Response(r) => r,
@@ -112,32 +116,35 @@ priv fn bloodshot_https_get(
     if resp.status != 200u16 {
         fail .Network { detail: "unexpected HTTP status ${resp.status}" }
     }
-    if resp.body.len() > max_bytes {
-        fail .ChecksumMismatch { detail: "response exceeded maximum size ($max_bytes bytes)" }
-    }
     resp.body
 }
 
 /// Fetches and validates Anomaly's Bloodshot release manifest.
-pub fn fetch_bloodshot_manifest(config: BloodshotInstallConfig) -> BloodshotManifest needs { zonda.https_client.HttpsFfi } fails { BloodshotError } {
+pub fn fetch_bloodshot_manifest(config: BloodshotInstallConfig, stopped: || -> bool) -> BloodshotManifest needs { zonda.https_client.HttpsFfi } fails { BloodshotError } {
     let url = "${config.base_url}${BLOODSHOT_MANIFEST_PATH}"
-    let body = bloodshot_https_get(url, BLOODSHOT_MAX_MANIFEST_BYTES, BLOODSHOT_MANIFEST_TIMEOUT_MS, config)?
+    let body = try {
+        bloodshot_https_get(url, BLOODSHOT_MAX_MANIFEST_BYTES, BLOODSHOT_MANIFEST_TIMEOUT_MS, config, stopped)?
+    } catch {
+        BloodshotError.ChecksumMismatch { detail } => fail .ManifestInvalid { detail },
+        err => fail err,
+    }
     parse_bloodshot_manifest(body.view_of())?
 }
 
-/// Offline-safe update check: fetches manifest and updates cached `available_version`,
-/// never disturbing an existing working installation on network or manifest failure.
+/// Offline-safe update check: fetches manifest and updates cached `available_version` under the
+/// managed install lock, never disturbing an existing working installation on network failure.
 pub fn check_bloodshot_updates(
     config_dir: str,
     project_dir: Option<str>,
     config: BloodshotInstallConfig,
     policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
 ) -> BloodshotStatus needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
     let local = bloodshot_local_status(config_dir, project_dir, config.platform, policy)
     if !config.platform.can_manage() {
         return local
     }
-    let fetched = try fetch_bloodshot_manifest(config)
+    let fetched = try fetch_bloodshot_manifest(config, stopped)
     match move fetched {
         .Err(err) => {
             let out = local.clone()
@@ -146,14 +153,21 @@ pub fn check_bloodshot_updates(
         }
         .Ok(manifest) => {
             if existing_managed_bloodshot_dir(config_dir) is .Some(bs_dir) {
-                let meta = read_bloodshot_metadata(config_dir) ?? BloodshotMetadata {}
-                meta.available_version = .Some(manifest.version.clone())
-                meta.last_checked_at = .Some(zonda.secrets.now_rfc3339())
-                match (try write_bloodshot_metadata_atomic(bs_dir, meta)) { .Ok(_) => (), .Err(_) => () }
+                match (try take_bloodshot_lock(bs_dir)) {
+                    .Ok(lock) => {
+                        defer { std.sys.Fs.close_quiet(move lock) }
+                        let meta = read_bloodshot_metadata(config_dir) ?? BloodshotMetadata {}
+                        meta.available_version = .Some(manifest.version.clone())
+                        meta.last_checked_at = .Some(zonda.secrets.now_rfc3339())
+                        match (try write_bloodshot_metadata_atomic(bs_dir, meta)) { .Ok(_) => (), .Err(_) => () }
+                    }
+                    .Err(_) => (),
+                }
             }
-            let out = local.clone()
+            let out = bloodshot_local_status(config_dir, project_dir, config.platform, policy)
             out.available_version = .Some(manifest.version.clone())
-            if out.ready && is_bloodshot_update_available(out.installed_version, .Some(manifest.version)) {
+            let is_override = out.source == "project_override" || out.source == "global_override"
+            if out.ready && !is_override && is_bloodshot_update_available(out.installed_version, .Some(manifest.version)) {
                 out.state = "update_available"
             }
             out
@@ -185,8 +199,13 @@ priv fn take_bloodshot_lock(bs_dir: str) -> std.os.Fd needs { std.sys.Clock, std
     }
 }
 
-/// Runs `codesign --verify --strict --check-notarization -R=<req> <binary>` via direct argv.
-pub fn verify_macos_bloodshot_codesign(codesign_program: str, staged_binary: str) needs { std.sys.Process } fails { BloodshotError } {
+/// Runs `codesign --verify --strict --check-notarization -R=<req> <binary>` via direct argv
+/// with a sanitized environment (defaulting to `/usr/bin/codesign`).
+pub fn verify_macos_bloodshot_codesign(codesign_program: str, staged_binary: str) needs { std.sys.Env, std.sys.Process } fails { BloodshotError } {
+    let env = match (try zonda.run_tool.build_sanitized_env(.InheritSanitized(zonda.run_tool.snapshot_host_env()), Map.new())) {
+        .Ok(e) => e,
+        .Err(_) => [],
+    }
     let cmd = std.sys.command(codesign_program)
     cmd.args = [
         "--verify",
@@ -195,6 +214,7 @@ pub fn verify_macos_bloodshot_codesign(codesign_program: str, staged_binary: str
         "-R=${BLOODSHOT_MACOS_CODESIGN_REQ}",
         staged_binary.clone(),
     ]
+    cmd.env = .Some(env)
     cmd.timeout_ns = BLOODSHOT_CODESIGN_TIMEOUT_NS
     let out = match (try std.sys.run_bytes(cmd, BLOODSHOT_MAX_PROBE_OUTPUT_BYTES)) {
         .Ok(o) => o,
@@ -233,7 +253,8 @@ pub fn install_or_update_bloodshot(
     project_dir: Option<str>,
     config: BloodshotInstallConfig,
     policy: zonda.tools.HttpEndpointPolicy,
-    repair: bool = false,
+    repair: bool,
+    stopped: || -> bool,
 ) -> BloodshotStatus needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } fails { BloodshotError } {
     if !config.platform.can_manage() {
         let note = config.platform.note_code() ?? "unsupported_platform"
@@ -250,7 +271,7 @@ pub fn install_or_update_bloodshot(
     defer { std.sys.Fs.close_quiet(move lock) }
 
     let prev_meta = read_bloodshot_metadata(config_dir)
-    let manifest = fetch_bloodshot_manifest(config)?
+    let manifest = fetch_bloodshot_manifest(config, stopped)?
 
     let target = match config.platform {
         .LinuxX64 => match manifest.linux_x64 {
@@ -286,7 +307,7 @@ pub fn install_or_update_bloodshot(
 
     // Download and verify archive exact byte length + SHA-256.
     let archive_url = "${config.base_url}${target.url}"
-    let archive_bytes = bloodshot_https_get(archive_url, target.size, BLOODSHOT_ARCHIVE_TIMEOUT_MS, config)?
+    let archive_bytes = bloodshot_https_get(archive_url, target.size, BLOODSHOT_ARCHIVE_TIMEOUT_MS, config, stopped)?
     verify_bloodshot_bytes(archive_bytes.view_of(), target.size, target.sha256)?
 
     // Linux x86_64: download and verify 64-byte Ed25519 signature before unpacking.
@@ -295,7 +316,7 @@ pub fn install_or_update_bloodshot(
             fail .ManifestInvalid { detail: "manifest missing `linux-x64-sig` signature target" }
         }
         let sig_url = "${config.base_url}${sig_target.url}"
-        let sig_bytes = bloodshot_https_get(sig_url, BLOODSHOT_SIG_BYTES, BLOODSHOT_SIG_TIMEOUT_MS, config)?
+        let sig_bytes = bloodshot_https_get(sig_url, BLOODSHOT_SIG_BYTES, BLOODSHOT_SIG_TIMEOUT_MS, config, stopped)?
         verify_bloodshot_bytes(sig_bytes.view_of(), BLOODSHOT_SIG_BYTES, sig_target.sha256)?
         if !verify_linux_bloodshot_signature(config.linux_spki_b64, target.sha256, sig_bytes.view_of()) {
             fail .SignatureInvalid { detail: "Linux Ed25519 release signature verification failed" }
