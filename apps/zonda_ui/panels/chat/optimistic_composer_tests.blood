@@ -1,0 +1,361 @@
+/// Headless UI acceptance tests for Issue #220:
+/// - Instant next-frame optimistic message rendering with subtle sending state
+/// - Authoritative daemon reconciliation without duplicates (including identical consecutive
+///   messages, mismatched server turn IDs, early WebSocket events, and in-flight refreshes)
+/// - Failed-send rollback preserving draft + attachments + skill with inline error + Retry
+/// - Thread switch, project switch, and disconnect scoping (zero cross-bleed)
+/// - Icon-first composer accessible labels/tooltips in `en` and `es` at 1280x800 & 860x560
+/// - Dark & Light WCAG contrast verification for all new composer & optimistic states
+namespace zonda_ui.panels.chat
+
+priv fn opt_stage(locale: str, w: f32 = 1280.0, h: f32 = 800.0) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError }
+{
+    let launch = zonda_ui.LaunchConfig { locale: .Some(locale.clone()), chat_profile: .Some("mock") }
+    let shell = zonda_ui.Shell.new(launch, true)?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, w, h)
+    let m = zonda_ui.Mirror {
+        project_dir: COMPOSER_DIR,
+        revision: 3u64,
+        can_undo: false,
+        project: zonda.doc.Project.from_json_str(COMPOSER_PROJECT_JSON)?,
+        project_json: COMPOSER_PROJECT_JSON,
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: COMPOSER_DIR, title: "Composer Studio" }],
+        mirror: .Some(move m),
+        ws_live: true,
+        commands_json: "",
+        enabled_commands: [],
+    }
+    stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    stage.app.desk.ai = zonda_ui.panels.connect.AiNow { who: .ClaudeCode, is_ready: true }
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage
+}
+
+priv fn load_single_turn_thread(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, tid: str, prompt: str) {
+    let thread = unit_empty_thread(tid)
+    thread.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-1",
+        turn_index: 1u64,
+        prompt: prompt.clone(),
+        assistant_text: "Done.",
+        status: .Completed,
+        stop_reason: .Some(.EndTurn),
+        started_at: "2026-12-28T10:00:00Z",
+    })
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Answer { tag: TAG_GET, result: .Ok(chat_body(COMPOSER_DIR, thread, .Some(.ClaudeCode))) }, s.app.desk, mut out)
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+test "optimistic message renders on next frame with sending state and never duplicates identical consecutive sends or mismatched server turn ids" {
+    let s = opt_stage("en")?
+    load_single_turn_thread(mut s, "chat-opt", "Make it warmer")
+    assert s.app.panels.chat.pane.active_thread() is .Some(t0) && t0.turns.len() == 1u64
+
+    // Send the exact same text again, with a staged attachment.
+    s.app.panels.chat.set_draft("Make it warmer")
+    s.app.panels.chat.pane.stage_local_files(["/tmp/palette.png"])
+    s.scene.invalidate()
+    s.pass(0.1)
+
+    let tag1 = send(mut s)?
+    assert tag1 != ""
+    // Next frame: optimistic turn 1 is immediately rendered before any daemon ack, with attachment & "Sending…".
+    s.scene.invalidate()
+    s.pass(0.016)
+    let tree = s.tree()
+    assert tree.warnings == []
+    assert tree.find("chat-turn-1") is .Some(_)
+    assert tree.find("chat-turn-2") is .None
+    assert s.get("chat-turn-prompt-text-1")?.label == .Some("Make it warmer")
+    assert s.get("chat-turn-attachments-1")?.text == .Some("palette.png")
+    assert s.get("chat-turn-status-running-1")?.label == .Some("Sending…")
+    assert tree.find("chat-cancel-btn") is .Some(_) && tree.find("chat-send-btn") is .None
+    assert s.app.panels.chat.composer_input == "" && pane_staged_attachments(s.app.panels.chat.pane).len == 0u64
+
+    // An older refresh snapshot arrives while prompt HTTP is still in flight -> optimistic turn stays visible (no flicker).
+    let stale_thread = unit_empty_thread("chat-opt")
+    stale_thread.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-1", turn_index: 1u64, prompt: "Make it warmer", assistant_text: "Done.",
+        status: .Completed, stop_reason: .Some(.EndTurn), started_at: "2026-12-28T10:00:00Z",
+    })
+    let out = zonda_ui.Out.new()
+    s.app.panels.chat.refresh_pending = .Some("chat-opt")
+    hear(mut s.app.panels.chat, .Answer { tag: refresh_tag_for("chat-opt"), result: .Ok(chat_body(COMPOSER_DIR, stale_thread, .Some(.ClaudeCode))) }, s.app.desk, mut out)
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_stale) && t_stale.turns.len() == 2u64
+
+    // Authoritative daemon ack arrives -> reconciles in place, flips from "Sending…" to "Working…", zero duplicates.
+    let ack1 = "{\"project_dir\":${zonda_ui.json_text(COMPOSER_DIR)},\"thread_id\":\"chat-opt\",\"turn_id\":\"turn-2\",\"turn_index\":2}"
+    let _ = answered(mut s, tag1, .Ok(ack1))
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_ack) && t_ack.turns.len() == 2u64
+    assert s.get("chat-turn-status-running-1")?.label == .Some("Working…")
+
+    // Complete turn 2 via WS + authoritative snapshot.
+    hear(mut s.app.panels.chat, .Live { event: .AgentEvent {
+        project_dir: COMPOSER_DIR, thread_id: "chat-opt", turn_id: "turn-2", sequence: 1u64,
+        event_json: zonda.acp.AgentEvent.MessageChunk { text: "Warmed up." }.encode_json(),
+    } }, s.app.desk, mut out)
+    hear(mut s.app.panels.chat, .Live { event: .AgentEvent {
+        project_dir: COMPOSER_DIR, thread_id: "chat-opt", turn_id: "turn-2", sequence: 2u64,
+        event_json: zonda.acp.AgentEvent.TurnCompleted { stop_reason: .EndTurn }.encode_json(),
+    } }, s.app.desk, mut out)
+    let auth2 = stale_thread.clone()
+    auth2.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-2", turn_index: 2u64, prompt: "Make it warmer", assistant_text: "Warmed up.",
+        status: .Completed, stop_reason: .Some(.EndTurn), started_at: "2026-12-28T10:01:00Z",
+    })
+    let _ = answered(mut s, TAG_GET, .Ok(chat_body(COMPOSER_DIR, auth2, .Some(.ClaudeCode))))
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_done2) && t_done2.turns.len() == 2u64
+
+    // Send a 3rd identical message where WS event arrives BEFORE HTTP ack with a different server turn_id!
+    s.app.panels.chat.set_draft("Make it warmer")
+    let tag2 = send(mut s)?
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_opt3) && t_opt3.turns.len() == 3u64
+    hear(mut s.app.panels.chat, .Live { event: .AgentEvent {
+        project_dir: COMPOSER_DIR, thread_id: "chat-opt", turn_id: "turn-srv-99", sequence: 1u64,
+        event_json: zonda.acp.AgentEvent.MessageChunk { text: "Third time." }.encode_json(),
+    } }, s.app.desk, mut out)
+    let ack2 = "{\"project_dir\":${zonda_ui.json_text(COMPOSER_DIR)},\"thread_id\":\"chat-opt\",\"turn_id\":\"turn-srv-99\",\"turn_index\":3}"
+    let _ = answered(mut s, tag2, .Ok(ack2))
+    assert s.app.panels.chat.pane.active_thread() is .Some(t_final)
+        && t_final.turns.len() == 3u64
+        && t_final.turns[2].turn_id == "turn-srv-99"
+        && t_final.turns[2].prompt == "Make it warmer"
+        && t_final.turns[2].assistant_text == "Third time."
+}
+
+test "failed send rolls back optimistic turn, preserves draft and attachments, and surfaces localized Retry in en and es" {
+    for (locale, retry_word, dismiss_word, sending_word) in [
+        ("en", "Retry", "Dismiss error", "Sending…"),
+        ("es", "Reintentar", "Cerrar error", "Enviando…"),
+    ] {
+        let s = opt_stage(locale)?
+        load_single_turn_thread(mut s, "chat-fail", "First request")
+
+        let skill = PickedSkill { id: "hook-writer", name: "Hook Writer" }
+        s.app.panels.chat.picked_skill = .Some(skill.clone())
+        s.app.panels.chat.set_draft("Add a bold headline")
+        s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
+        s.app.panels.chat.pane.stage_project_asset(.SmartMedia { asset_id: "media-hero", name: "hero_badge.png", kind_label: "Image" })
+        s.scene.invalidate()
+        s.pass(0.1)
+
+        let tag = send(mut s)?
+        s.scene.invalidate()
+        s.pass(0.016)
+        assert s.get("chat-turn-status-running-1")?.label == .Some(sending_word.clone())
+        assert s.app.panels.chat.pane.active_thread() is .Some(t_sending) && t_sending.turns.len() == 2u64
+
+        // Send fails -> optimistic turn rolls back cleanly, draft + attachments + skill restored, Retry banner appears.
+        let _ = answered(mut s, tag, .Err("agent offline"))
+        s.scene.invalidate()
+        s.pass(0.016)
+        let t_err = s.tree()
+        assert t_err.warnings == []
+        assert s.app.panels.chat.pane.active_thread() is .Some(t_after) && t_after.turns.len() == 1u64
+        assert t_err.find("chat-turn-1") is .None
+        assert s.app.panels.chat.composer_input == "Add a bold headline"
+        assert s.app.panels.chat.picked_skill == .Some(skill)
+        assert pane_staged_attachments(s.app.panels.chat.pane).len == 2u64
+        assert t_err.find("chat-error-banner") is .Some(_)
+        assert s.get("chat-retry-send-btn")?.label == .Some(retry_word.clone())
+        assert s.get("chat-error-dismiss-btn")?.label == .Some(dismiss_word.clone())
+
+        // Clicking Retry clears error banner and re-submits the preserved draft + attachments + skill!
+        s.app.errands.clear()
+        s.play("[{\"key\": \"chat-retry-send-btn\"}]")?
+        s.scene.invalidate()
+        s.pass(0.016)
+        assert s.tree().find("chat-error-banner") is .None
+        assert s.app.panels.chat.composer_input == ""
+        assert s.app.panels.chat.picked_skill is .None
+        assert pane_staged_attachments(s.app.panels.chat.pane).len == 0u64
+        assert s.app.panels.chat.pane.active_thread() is .Some(t_retry) && t_retry.turns.len() == 2u64
+        assert s.app.errands.any(|e| e.ask is .Call { route: "/v1/chats/prompt", body: .Some(body), .. } && body.contains("Hook Writer: Add a bold headline"))
+
+        // Fail again and verify Dismiss clears the banner while preserving the restored draft & attachments.
+        let retry_tag = s.app.panels.chat.sending[0].tag.clone()
+        let _ = answered(mut s, retry_tag, .Err("still offline"))
+        s.scene.invalidate()
+        s.pass(0.016)
+        assert s.tree().find("chat-retry-send-btn") is .Some(_)
+        s.play("[{\"key\": \"chat-error-dismiss-btn\"}]")?
+        s.scene.invalidate()
+        s.pass(0.016)
+        assert s.tree().find("chat-error-banner") is .None
+        assert s.app.panels.chat.composer_input == "Add a bold headline"
+        assert pane_staged_attachments(s.app.panels.chat.pane).len == 2u64
+    }
+}
+
+test "failed new-thread send clears sending bubble and offers working Retry" {
+    let s = opt_stage("en")?
+    s.app.panels.chat.set_draft("Start fresh")
+    s.app.panels.chat.pane.stage_local_files(["/tmp/cover.png"])
+    let start_tag = send(mut s)?
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-sending") is .Some(_) && s.get("chat-sending-label")?.text == .Some("Sending…")
+
+    let _ = answered(mut s, start_tag, .Err("disk full"))
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-sending") is .None
+    assert s.app.panels.chat.composer_input == "Start fresh"
+    assert pane_staged_attachments(s.app.panels.chat.pane).len == 1u64
+    assert s.tree().find("chat-retry-send-btn") is .Some(_)
+
+    s.app.errands.clear()
+    s.play("[{\"key\": \"chat-retry-send-btn\"}]")?
+    assert s.app.errands.any(|e| e.ask is .Call { route: "/v1/chats/start", edits: true, .. })
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-sending") is .Some(_)
+}
+
+test "optimistic sending and failed-send retry state stay scoped across thread switch, project switch, and disconnect" {
+    let s = opt_stage("en")?
+    load_single_turn_thread(mut s, "chat-a", "In A")
+    s.app.panels.chat.set_draft("Only for A")
+    let tag_a = send(mut s)?
+    assert s.app.panels.chat.pane.active_thread() is .Some(ta) && ta.turns.len() == 2u64
+
+    // Switch to thread B: zero bleed from thread A's optimistic send.
+    load_single_turn_thread(mut s, "chat-b", "In B")
+    let tb_tree = s.tree()
+    assert tb_tree.find("chat-turn-1") is .None && tb_tree.find("chat-sending") is .None
+    assert tb_tree.find("chat-send-btn") is .Some(_) && tb_tree.find("chat-cancel-btn") is .None
+
+    // Fail thread A while viewing B: B gets no error banner and no retry button.
+    let _ = answered(mut s, tag_a, .Err("network error"))
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert s.tree().find("chat-error-banner") is .None && s.tree().find("chat-retry-send-btn") is .None
+
+    // Return to thread A: A restores its draft and shows Retry!
+    load_single_turn_thread(mut s, "chat-a", "In A")
+    assert s.app.panels.chat.composer_input == "Only for A"
+    assert s.tree().find("chat-retry-send-btn") is .Some(_)
+
+    // Project switch clears failed-send Retry state so it never bleeds into another project.
+    let other_pic = zonda_ui.panels.connect.a_picture(true, "/projects/OtherStudio")?
+    s.app.take_in(.Opened(move other_pic))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.app.panels.chat.failed_send is .None
+    assert s.tree().find("chat-retry-send-btn") is .None && s.tree().find("chat-sending") is .None
+
+    // Disconnect clears active sending state cleanly.
+    load_single_turn_thread(mut s, "chat-c", "In C")
+    s.app.panels.chat.set_draft("Will disconnect")
+    let _ = send(mut s)?
+    let out = zonda_ui.Out.new()
+    s.app.desk.status = .Disconnected { reason: "lost" }
+    hear(mut s.app.panels.chat, .Disconnected, s.app.desk, mut out)
+    s.scene.invalidate()
+    s.pass(0.016)
+    assert !s.app.panels.chat.is_sending()
+    assert s.tree().find("chat-offline") is .Some(_)
+}
+
+test "icon-first composer controls carry localized labels and tooltips in en and es across 1280x800 and 860x560" {
+    for (locale, send_lbl, cancel_lbl, attach_lbl, skills_lbl, hint_sub) in [
+        ("en", "Send", "Cancel", "Attach", "Skills", "Shift+Enter"),
+        ("es", "Enviar", "Cancelar", "Adjuntar", "Habilidades", "Shift+Enter"),
+    ] {
+        for (w, h) in [(1280.0f32, 800.0f32), (860.0f32, 560.0f32)] {
+            let s = opt_stage(locale, w, h)?
+            load_single_turn_thread(mut s, "chat-ico", "Hello")
+            let t = s.tree()
+            assert t.warnings == []
+
+            let send_btn = s.get("chat-send-btn")?
+            assert send_btn.label == .Some(send_lbl.clone())
+            assert send_btn.help is .Some(tip) && !tip.is_empty()
+            assert std.f64.abs(send_btn.rect[2] - kit.CONTROL_MD.to_f64()) < 0.5
+            assert std.f64.abs(send_btn.rect[3] - kit.CONTROL_MD.to_f64()) < 0.5
+
+            let attach_btn = s.get("chat-attach-btn")?
+            assert attach_btn.label == .Some(attach_lbl.clone())
+            assert attach_btn.help is .Some(tip) && !tip.is_empty()
+            assert std.f64.abs(attach_btn.rect[2] - kit.CONTROL_MD.to_f64()) < 0.5
+
+            let skills_btn = s.get("btn-composer-skills")?
+            assert skills_btn.label == .Some(skills_lbl.clone())
+            assert skills_btn.help is .Some(tip) && !tip.is_empty()
+            assert std.f64.abs(skills_btn.rect[2] - kit.CONTROL_MD.to_f64()) < 0.5
+
+            let ai_btn = s.get("btn-composer-ai")?
+            assert ai_btn.label is .Some(lbl) && !lbl.is_empty()
+            assert ai_btn.help is .Some(tip) && !tip.is_empty()
+
+            let mode_btn = s.get("chat-mode-picker-btn")?
+            assert mode_btn.label is .Some(lbl) && !lbl.is_empty()
+            assert mode_btn.help is .Some(tip) && !tip.is_empty()
+
+            let hint = s.get("chat-composer-hint")?
+            assert hint.text is .Some(txt) && txt.contains(hint_sub)
+
+            // Trigger sending to check icon cancel button accessible label, tooltip, and square geometry.
+            s.app.panels.chat.set_draft("Go")
+            let _ = send(mut s)?
+            s.scene.invalidate()
+            s.pass(0.016)
+            assert s.tree().warnings == []
+            let cancel_btn = s.get("chat-cancel-btn")?
+            assert cancel_btn.label == .Some(cancel_lbl.clone())
+            assert cancel_btn.help is .Some(tip) && !tip.is_empty()
+            assert std.f64.abs(cancel_btn.rect[2] - kit.CONTROL_MD.to_f64()) < 0.5
+            assert std.f64.abs(cancel_btn.rect[3] - kit.CONTROL_MD.to_f64()) < 0.5
+        }
+    }
+}
+
+test "optimistic sending, failed-send Retry banner, and icon-first composer pass Dark and Light WCAG contrast" {
+    let w = zonda_ui.Words {}
+    // State 1: Icon composer with hint, picked skill, staged attachment, and pending optimistic turn.
+    let s1 = opt_stage("en", 1280.0, 800.0)?
+    load_single_turn_thread(mut s1, "chat-c1", "Warm up the colors")
+    s1.app.panels.chat.set_draft("Add a border")
+    s1.app.panels.chat.pane.stage_local_files(["/tmp/frame.png"])
+    let _ = send(mut s1)?
+    s1.app.panels.chat.picked_skill = .Some(PickedSkill { id: "hook-writer", name: "Hook Writer" })
+    zonda_ui.read_both(mut s1, "chat optimistic sending", mut w)
+
+    // State 2: Failed send with inline error banner + Retry + Dismiss + preserved draft & attachment.
+    let s2 = opt_stage("es", 860.0, 560.0)?
+    load_single_turn_thread(mut s2, "chat-c2", "Primer pedido")
+    s2.app.panels.chat.set_draft("Segundo pedido")
+    s2.app.panels.chat.pane.stage_local_files(["/tmp/foto.png"])
+    let tag2 = send(mut s2)?
+    let _ = answered(mut s2, tag2, .Err("agent offline"))
+    s2.scene.invalidate()
+    s2.pass(0.016)
+    assert s2.tree().find("chat-retry-send-btn") is .Some(_)
+    zonda_ui.read_both(mut s2, "chat failed retry es 860x560", mut w)
+
+    // State 3: Brand-new thread sending bubble (`chat-sending`).
+    let s3 = opt_stage("en", 1280.0, 800.0)?
+    s3.app.panels.chat.set_draft("New thread prompt")
+    let _ = send(mut s3)?
+    s3.scene.invalidate()
+    s3.pass(0.016)
+    assert s3.tree().find("chat-sending") is .Some(_)
+    zonda_ui.read_both(mut s3, "chat new thread sending", mut w)
+
+    provide { std.sys.SystemStdio } {
+        for line in w.faint { std.sys.Stdio.eprintln(line) }
+        for line in w.foreign { std.sys.Stdio.eprintln(line) }
+    }
+    assert w.faint == []
+    assert w.foreign == []
+    assert w.read > 100
+}

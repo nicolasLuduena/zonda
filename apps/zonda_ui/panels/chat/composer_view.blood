@@ -144,22 +144,65 @@ priv fn view_attachment_strip(mut v: ui.View<Msg>, s: State, width: f32, desk: z
     }
 }
 
-/// Send, or what stops an answer.
-priv fn action_look(is_running: bool) -> kit.ButtonSpec { kit.ButtonSpec { kind: if is_running { .Danger } else { .Primary }, in_box: true } }
-
 /// Send, or Cancel while the AI answers, at the right of `chat-composer-controls`.
 priv fn view_composer_action_btn(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let is_running = pane_is_turn_running(s.pane) || s.is_sending()
     let tip = desk.say(if is_running { "chat-cancel-tooltip" } else if is_offline(desk) { "chat-send-offline" } else { "chat-send-tooltip" })
-    let look = action_look(is_running)
-    look.tooltip = tip.clone()
     if is_running {
-        kit.button(mut v, "chat-cancel-btn", desk.say("chat-cancel"), look, desk.theme, Msg.CancelTurn)
+        kit.icon_button(
+            mut v,
+            "chat-cancel-btn",
+            .Stop,
+            desk.say("chat-cancel"),
+            kit.IconButtonSpec { kind: .Danger, size: .Md, in_box: true, tooltip: tip.clone() },
+            desk.theme,
+            Msg.CancelTurn,
+        )
     } else {
-        look.disabled = desk.project_dir() is .None || is_offline(desk) || !s.has_message()
-        kit.button(mut v, "chat-send-btn", desk.say("chat-send"), look, desk.theme, Msg.SubmitComposer)
+        let disabled = desk.project_dir() is .None || is_offline(desk) || !s.has_message()
+        kit.icon_button(
+            mut v,
+            "chat-send-btn",
+            .Send,
+            desk.say("chat-send"),
+            kit.IconButtonSpec { kind: .Primary, size: .Md, disabled, in_box: true, tooltip: tip.clone() },
+            desk.theme,
+            Msg.SubmitComposer,
+        )
     }
     probe.note(mut v, .Description, tip)
+}
+
+/// Inline error banner, offering a Retry action whenever a send failed with draft preserved.
+priv fn view_error_banner(mut v: ui.View<Msg>, s: State, err: str, width: f32, desk: zonda_ui.Desk) {
+    if !s.can_retry_failed_send(err, desk) {
+        chat_banner(mut v, "chat-error-banner", .Error, err, width, desk)
+        return
+    }
+    let t = desk.theme
+    kit.banner_box(mut v, "chat-error-banner", .Error, t) { mut v =>
+        kit.banner_message(mut v, "chat-error-banner", err, text_spot("", "chat-error-banner", width), desk.text, t, text_msg)
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM }) { mut v =>
+            kit.button(
+                mut v,
+                "chat-retry-send-btn",
+                desk.say("chat-retry-send"),
+                kit.ButtonSpec { kind: .Secondary, size: .Sm, in_box: true, sign: .Some(.Rotate), tooltip: desk.say("chat-retry-send-tooltip"), disabled: is_offline(desk) || s.is_turn_running() },
+                t,
+                Msg.RetryFailedSend,
+            )
+            let dismiss = desk.say("chat-error-dismiss")
+            kit.icon_button(
+                mut v,
+                "chat-error-dismiss-btn",
+                .Close,
+                dismiss,
+                kit.IconButtonSpec { kind: .Quiet, size: .Sm, in_box: true, tooltip: dismiss.clone() },
+                t,
+                Msg.DismissError,
+            )
+        }
+    }
 }
 
 /// The model and the effort of the AI in use, below the AIs in their menu.
@@ -180,18 +223,18 @@ priv const LEAST_ROWS: f32 = 2.0
 priv const MOST_ROWS: f32 = 9.0
 
 /// The message box: what is written, over what it goes with.
-pub fn view_acp_chat_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+pub fn view_acp_chat_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, show_hint: bool = true) {
     let t = desk.theme
     let slot_avail = std.num.max<f32>(160.0, zonda_ui.pane_room(chat_pane_width(mut v, desk)))
 
     v.col("slot-chat-composer", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, style: v.style(ui.Style { pad: ui.Insets { left: zonda_ui.PANE_PAD, right: zonda_ui.PANE_PAD, top: kit.SPACE_XS, bottom: zonda_ui.PANE_PAD } }) }) { mut v =>
         probe.name(mut v, "slot-chat-composer")
         if pane_chat_error(s.pane) is .Some(err) && !pane_last_turn_says(s.pane, err) {
-            chat_banner(mut v, "chat-error-banner", .Error, err, slot_avail, desk)
+            view_error_banner(mut v, s, err, slot_avail, desk)
         }
         if desk.mirror is .None {
             // Nobody to write to yet, but what the AI knows how to do can be read.
-            v.row("chat-composer-controls", ui.Box { w: .Fill, h: .Hug }) { mut v => view_skills_trigger(mut v, s, desk, 0.0) }
+            v.row("chat-composer-controls", ui.Box { w: .Fill, h: .Hug }) { mut v => view_skills_trigger(mut v, s, desk) }
             return
         }
 
@@ -214,6 +257,13 @@ pub fn view_acp_chat_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk
             view_attachment_strip(mut v, s, slot_avail - 2.0 * zonda_ui.WORDS_IN, desk)
             view_text(mut v, s, slot_avail, desk)
             view_controls(mut v, s, slot_avail - 2.0 * kit.SPACE_XS, desk)
+        }
+        if show_hint && desk.ai.is_ready && pane_current_permission(s.pane) is .None && !is_offline(desk) {
+            v.row("chat-composer-hint-row", ui.Box { w: .Fill, h: .Hug, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }) }) { mut v =>
+                let hint = desk.say("chat-composer-hint")
+                zonda_ui.line(mut v, "chat-composer-hint", hint, kit.font_small(), t.text_muted, slot_avail - 2.0 * zonda_ui.WORDS_IN)
+                probe.name(mut v, "chat-composer-hint")
+            }
         }
     }
 }
@@ -264,29 +314,31 @@ priv struct Placed { what: Control, most: f32 }
 /// doesn't fit even then is cut, the longer words of a line first.
 priv fn lines_of_controls(mut v: ui.View<Msg>, s: State, mode: str, whole: f32, beside_send: f32, desk: zonda_ui.Desk) -> Vec<Vec<Placed>> {
     let all = [Control.Agent, Control.Skills, Control.Attach, Control.Mode]
-    let wide: Vec<f32> = []
-    let total: f32 = 0.0
-    let skills = if s.picked_skill is .Some(skill) { skill.name.clone() } else { desk.say("skills-panel-heading") }
-    for words in [ai_button_label(desk), skills, desk.say("chat-attach-button"), "$mode"] {
-        // As wide as while what it opens is open, so that this moves nothing to another line.
-        let w = kit.button_width(mut v, words, kit.ButtonSpec { kind: .Selected })
-        // What takes a skill out again stands beside its name.
-        if wide.len() == 1 && s.picked_skill is .Some(_) { w += DROP_W }
-        wide.push(w)
-        total += w + kit.SPACE_HAIR
+    let w_agent = kit.button_width(mut v, ai_button_label(desk), kit.ButtonSpec { kind: .Selected, sign: .Some(.Agent) })
+    let w_skills = if s.picked_skill is .Some(skill) {
+        kit.button_width(mut v, skill.name, kit.ButtonSpec { kind: .Selected }) + PICKED_EXTRA_W
+    } else {
+        kit.CONTROL_MD
     }
+    let w_attach = kit.CONTROL_MD
+    let w_mode = kit.button_width(mut v, mode, kit.ButtonSpec { kind: .Selected, sign: .Some(.Shield) })
+    let total = w_agent + w_skills + w_attach + w_mode + 3.0 * kit.SPACE_HAIR
     if total <= beside_send { return [[Placed { what: one, most: beside_send } for one in all]] }
     let around = 2.0 * kit.ButtonSize.Md.pad()
-    let lines: Vec<Vec<Placed>> = []
-    for (i, room) in [(0u64, whole), (2u64, beside_send)] {
-        let (a, b) = (wide[i], wide[i + 1])
-        let half = std.f32.floor((room - kit.SPACE_HAIR) / 2.0)
-        if a + b + kit.SPACE_HAIR > room {
-            if a <= half { b = room - kit.SPACE_HAIR - a } else if b <= half { a = room - kit.SPACE_HAIR - b } else { a = half; b = half }
+    let (a0, b0) = (w_agent, w_skills)
+    if a0 + b0 + kit.SPACE_HAIR > whole {
+        if s.picked_skill is .None {
+            a0 = whole - kit.SPACE_HAIR - b0
+        } else {
+            let half = std.f32.floor((whole - kit.SPACE_HAIR) / 2.0)
+            if a0 <= half { b0 = whole - kit.SPACE_HAIR - a0 } else if b0 <= half { a0 = whole - kit.SPACE_HAIR - b0 } else { a0 = half; b0 = half }
         }
-        lines.push([Placed { what: all[i], most: a - around }, Placed { what: all[i + 1], most: b - around }])
     }
-    lines
+    let m1 = std.num.min<f32>(w_mode, beside_send - kit.SPACE_HAIR - w_attach)
+    [
+        [Placed { what: .Agent, most: a0 - around }, Placed { what: .Skills, most: b0 - around }],
+        [Placed { what: .Attach, most: w_attach }, Placed { what: .Mode, most: m1 - around }],
+    ]
 }
 
 /// The AI in use, Skills, Attach and the permission mode, and Send at the right of the last line.
@@ -295,9 +347,7 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
     let mode_option: Option<zonda.acp.SessionConfigOption> = if config is .Some(cfg) { cfg.mode_option() } else { .None }
     let policy = pane_active_fallback_policy(s.pane)
     let (mode, _) = mode_picker_display(desk, mode_option, policy)
-    let is_running = pane_is_turn_running(s.pane) || s.is_sending()
-    let action = desk.say(if is_running { "chat-cancel" } else { "chat-send" })
-    let beside_send = std.num.max<f32>(80.0, width - kit.SPACE_SM - kit.button_width(mut v, action, action_look(is_running)))
+    let beside_send = std.num.max<f32>(80.0, width - kit.SPACE_SM - kit.CONTROL_MD)
     let lines = lines_of_controls(mut v, s, mode_name(mode, desk), width, beside_send, desk)
 
     v.col("chat-composer-controls", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR, style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_XS, 0.0) }) }) { mut v =>
@@ -308,9 +358,9 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
                     for one in lines[i] {
                         let most = one.most
                         match one.what {
-                            .Agent => composer_anchored_trigger(mut v, "btn-composer-ai", ai_button_label(desk), desk.say("ai-menu-tooltip"), s.ai_menu_open(), desk.theme, Msg.ToggleAi, |rect| Msg.ToggleAiAt(rect), most)
-                            .Skills => if s.picked_skill is .Some(skill) { view_picked_skill(mut v, skill, most, desk) } else { view_skills_trigger(mut v, s, desk, most) }
-                            .Attach => composer_anchored_trigger(mut v, "chat-attach-btn", desk.say("chat-attach-button"), desk.say("chat-attach-tooltip"), false, desk.theme, Msg.ToggleAttachPopover, |rect| Msg.ToggleAttachPopoverAt(rect), most)
+                            .Agent => composer_anchored_trigger(mut v, "btn-composer-ai", ai_button_label(desk), desk.say("ai-menu-tooltip"), s.ai_menu_open(), desk.theme, Msg.ToggleAi, |rect| Msg.ToggleAiAt(rect), most, "", true, .Some(.Agent))
+                            .Skills => if s.picked_skill is .Some(skill) { view_picked_skill(mut v, skill, most, desk) } else { view_skills_trigger(mut v, s, desk) }
+                            .Attach => view_attach_trigger(mut v, s, desk)
                             .Mode => view_mode_picker(mut v, desk, mode_option, policy, most)
                         }
                     }
@@ -325,29 +375,57 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
 priv fn ai_button_label(desk: zonda_ui.Desk) -> str { if desk.ai.is_ready || desk.ai.is_looking { zonda_ui.panels.connect.ai_name(desk, desk.ai.who) } else { desk.say("ai-menu-none") } }
 
 /// Opens the skills over the message box.
-priv fn view_skills_trigger(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, room: f32) {
-    composer_anchored_trigger(mut v, "btn-composer-skills", desk.say("skills-panel-heading"), desk.say("skills-open-tooltip"), s.skills_open(), desk.theme, Msg.ToggleSkills, |rect| Msg.ToggleSkillsAt(rect), room)
+priv fn view_skills_trigger(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let tip = desk.say("skills-open-tooltip")
+    kit.icon_button_anchored(
+        mut v,
+        "btn-composer-skills",
+        .Skills,
+        desk.say("skills-panel-heading"),
+        kit.IconButtonSpec { kind: .Quiet, size: .Md, is_on: .Some(s.skills_open()), in_box: true, tooltip: tip.clone() },
+        desk.theme,
+        Msg.ToggleSkills,
+        |rect| Msg.ToggleSkillsAt(rect),
+    )
+    probe.note(mut v, .Description, tip)
 }
 
-/// The cross beside the name of a skill.
-priv const DROP_W: f32 = kit.SPACE_SM + kit.ICON_ARROW
+/// Opens the attach popover over the message box.
+priv fn view_attach_trigger(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let tip = desk.say("chat-attach-tooltip")
+    kit.icon_button_anchored(
+        mut v,
+        "chat-attach-btn",
+        .Attach,
+        desk.say("chat-attach-button"),
+        kit.IconButtonSpec { kind: .Quiet, size: .Md, is_on: .Some(s.composer_ui.open_overlay == .AttachPopover), in_box: true, tooltip: tip.clone() },
+        desk.theme,
+        Msg.ToggleAttachPopover,
+        |rect| Msg.ToggleAttachPopoverAt(rect),
+    )
+    probe.note(mut v, .Description, tip)
+}
+
+/// Leading skills icon and trailing cross beside the name of a picked skill.
+priv const PICKED_EXTRA_W: f32 = 2.0 * (kit.SPACE_XS + kit.ICON_ARROW)
 
 /// The skill that the message asks for, in the place of the button. A press takes it out again.
 priv fn view_picked_skill(mut v: ui.View<Msg>, skill: PickedSkill, room: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
     let font = kit.button_font(.Selected, .Md)
-    let name = zonda_ui.cut(mut v, skill.name, font, room - DROP_W)
+    let name = zonda_ui.cut(mut v, skill.name, font, room - PICKED_EXTRA_W)
     let tip = desk.say("chat-skill-drop")
     let look = kit.button_style(t, .Selected)
     look.radius = kit.RADIUS_SMALL
     look.pad = ui.Insets.xy(kit.ButtonSize.Md.pad(), 0.0)
-    v.row("chat-picked-skill", ui.Box { w: .Hug, h: .Fixed { pt: kit.CONTROL_MD }, align: .Center, gap: kit.SPACE_SM, style: v.style(look) }) { mut v =>
+    v.row("chat-picked-skill", ui.Box { w: .Hug, h: .Fixed { pt: kit.CONTROL_MD }, align: .Center, gap: kit.SPACE_XS, style: v.style(look) }) { mut v =>
         v.on_click(Msg.DropSkill)
         probe.name(mut v, "chat-picked-skill")
         probe.note(mut v, .Role, "button")
         probe.note(mut v, .Label, skill.name)
         probe.note(mut v, .Help, tip)
         v.describe(0u8, tip)
+        kit.icon(mut v, "sign", .Skills, kit.ICON_ARROW, t.text_primary)
         zonda_ui.unbroken(mut v, "name", name, font, v.style(ui.Style { font, color: .Some(t.text_primary) }))
         kit.icon(mut v, "glyph", .Close, kit.ICON_ARROW, t.text_secondary)
     }

@@ -2226,3 +2226,7 @@ service-bloodshot-why-checksum = The downloaded Bloodshot package did not match 
 service-bloodshot-why-revoked = This Bloodshot release has been revoked and was not installed.
 service-bloodshot-why-archive = The downloaded Bloodshot archive was invalid or unsafe and was discarded.
 service-bloodshot-why-other = Bloodshot installation or update failed. Your existing setup was left untouched. Try again.
+chat-composer-hint = Enter to send · Shift+Enter for new line
+chat-retry-send = Retry
+chat-retry-send-tooltip = Try sending this message again
+chat-error-dismiss = Dismiss error
