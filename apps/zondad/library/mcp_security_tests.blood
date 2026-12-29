@@ -444,3 +444,68 @@ test "verify_agent_file_within_project accepts non-canonical alias inside projec
         assert (try verify_agent_file_within_project(proj, std.path.join_in(flavor, escape_dir, "escape.png"))) is .Err(.Doc(.PathTraversal { .. }))
     }
 }
+
+test "closing room A while room B stays open marks room A staged Library edit late and refuses it cleanly" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_mcp_two_room_late_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, index, _) = write_mcp_library_fixture(std.path.join_in(flavor, root, "mcp-lib-set"), false)?
+        let proj = make_test_timed_project(root, "two-room", false)?
+        let staged = std.path.join_in(flavor, root, "staged-sticker.png")
+        std.sys.Fs.write(staged, td_png(200u8, 32u32, 32u32)?)?
+        let _ = set_dir
+
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let room_a = agent_in(chats, proj, "room-a")
+        let room_b = agent_in(chats, proj, "room-b")
+
+        // Room A closes while Room B stays open, keeping the project's ChangeLog alive.
+        chats.with { mut c => c.revoke(room_a) }
+        assert chats.with { mut c => c.logs.len() == 1 && c.seats.len() == 1 }
+
+        let dummy_req = Request { method: .Post, path: LIBRARY_ADD_PATH, query: "", body: std.bytes.Bytes.new(), socket_key: "", limit: MAX_BODY }
+        let work_a = EditWork {
+            who: 1,
+            turn: 1,
+            request: move dummy_req,
+            facts: Facts { pid: 1, stopping: false },
+            library_add: .Some(PreparedLibraryAdd {
+                project_dir: proj.clone(),
+                item: index.items[1].clone(),
+                staged_path: .Some(staged.clone()),
+                mcp_library: .Some(McpLibraryMeta { room: room_a, include_diff: false }),
+            }),
+            mcp_library: .Some(McpLibraryMeta { room: room_a, include_diff: false }),
+        }
+        let started_a = chats.with { mut c => c.start_work(proj, work_a) }
+        // Even though Room B keeps a Watch alive on `proj`, Room A has no seat (`sight is .None`),
+        // so `late` MUST be true to refuse Room A's staged Library commit!
+        assert started_a.late
+        assert started_a.watch is .Some(_)
+        if move started_a.watch is .Some(w) {
+            assert w.sight is .None
+            chats.with { mut c => c.keep_watch(move w) }
+        }
+        if work_a.library_add is .Some(prep) { prep.discard_staged() }
+        assert !(std.sys.Fs.exists(staged) ?? true)
+
+        // Meanwhile Room B's own staged Library edit is NOT late and receives its active Sight.
+        let dummy_req_b = Request { method: .Post, path: LIBRARY_ADD_PATH, query: "", body: std.bytes.Bytes.new(), socket_key: "", limit: MAX_BODY }
+        let work_b = EditWork {
+            who: 2,
+            turn: 2,
+            request: move dummy_req_b,
+            facts: Facts { pid: 1, stopping: false },
+            mcp_library: .Some(McpLibraryMeta { room: room_b, include_diff: false }),
+        }
+        let started_b = chats.with { mut c => c.start_work(proj, work_b) }
+        assert !started_b.late
+        if move started_b.watch is .Some(w) {
+            assert w.sight is .Some(_)
+            chats.with { mut c => c.keep_watch(move w) }
+        }
+    }
+}
