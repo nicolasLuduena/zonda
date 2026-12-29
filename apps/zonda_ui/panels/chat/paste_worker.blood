@@ -1,0 +1,378 @@
+/// Off-thread worker, queue/sequence invalidation, GPU thumbnail upload/eviction, and
+/// `ClipboardRich` dispatch for the ACP Chat composer (#170).
+namespace zonda_ui.panels.chat
+
+/// Background I/O job for chat composer clipboard image staging, file URI validation, and
+/// attachment thumbnail decoding.
+pub enum IoJob {
+    Thumb { project_dir: str, path: str }
+    StageImage {
+        seq: u64
+        project_dir: str
+        raw_bytes: Vec<u8>
+        fallback_text: str
+    }
+    ValidateFiles {
+        seq: u64
+        project_dir: str
+        candidates: Vec<str>
+    }
+}
+
+/// Result returned from `work_chat_io` back to the UI thread.
+pub enum IoAnswer {
+    Thumb {
+        project_dir: str
+        path: str
+        width: u32
+        height: u32
+        rgba: Vec<u8>
+        failed: bool
+    }
+    StagedImage {
+        seq: u64
+        project_dir: str
+        result: Result<StagedPastedImage, PasteImageError>
+        fallback_text: str
+    }
+    ValidatedFiles {
+        seq: u64
+        project_dir: str
+        valid_paths: Vec<str>
+    }
+}
+
+/// Executes one `IoJob` into an `IoAnswer` (shared by the background worker thread and tests).
+fn run_chat_io_job(move job: IoJob) -> IoAnswer needs { std.sys.Fs } {
+    match move job {
+        .Thumb { project_dir, path } => match decode_attachment_thumb_path(path) {
+            .Some((width, height, rgba)) => IoAnswer.Thumb {
+                project_dir, path, width, height, rgba: move rgba, failed: false,
+            },
+            .None => IoAnswer.Thumb {
+                project_dir, path, width: 0u32, height: 0u32, rgba: [], failed: true,
+            },
+        },
+        .StageImage { seq, project_dir, raw_bytes, fallback_text } => {
+            let result = try stage_pasted_image_bytes(project_dir, raw_bytes.view_of())
+            IoAnswer.StagedImage { seq, project_dir, result: move result, fallback_text }
+        },
+        .ValidateFiles { seq, project_dir, candidates } => {
+            let valid_paths = filter_valid_local_files(candidates.view_of())
+            IoAnswer.ValidatedFiles { seq, project_dir, valid_paths: move valid_paths }
+        },
+    }
+}
+
+/// Dedicated background worker thread for chat clipboard image staging and attachment thumbnails.
+pub fn work_chat_io(
+    jobs: std.sync.Channel<IoJob>,
+    answers: std.sync.Channel<IoAnswer>,
+) needs { std.sys.Fs } {
+    loop {
+        let job = jobs.recv() ?? break
+        let answer = run_chat_io_job(move job)
+        if answers.send(move answer) is .Err(_) { break }
+    }
+}
+
+/// Whether chat clipboard staging, file validation, or attachment thumbnail work is pending.
+pub fn State.has_pending_chat_io(s: State) -> bool {
+    !s.chat_io_queue.is_empty() || s.chat_io_in_flight > 0u64
+}
+
+/// Bumps `paste_min_seq` and drops queued image/file paste jobs so late worker answers from
+/// before a project switch, submit, hold, clear, or new thread cannot attach to the new state.
+fn State.invalidate_pending_pastes(mut s: State) {
+    s.paste_io_seq += 1u64
+    s.paste_min_seq = s.paste_io_seq
+    let kept: Vec<IoJob> = []
+    for job in move std.mem.replace(mut s.chat_io_queue, []) {
+        if job is .Thumb { .. } { kept.push(move job) }
+    }
+    s.chat_io_queue = move kept
+}
+
+/// Retires one staged local image attachment thumbnail GPU handle and drops its cache/dimension entries.
+fn State.retire_attach_thumb_for_path(mut s: State, project_dir: str, path: str) {
+    let key = attach_thumb_key(project_dir, path)
+    if s.attach_thumb_images.remove(key) is .Some(img_id) && !img_id.is_none() {
+        s.attach_thumb_retired.push(img_id)
+    }
+    let _ = s.attach_thumb_dims.remove(key)
+    s.attach_thumb_cache.remove_key(key)
+}
+
+/// Retires all uploaded composer attachment thumbnail GPU handles for release on the next pump.
+fn State.retire_all_attach_thumbs(mut s: State) {
+    let keys: Vec<ChatPreviewKey> = [k.clone() for k in s.attach_thumb_images.keys_view()]
+    for k in move keys {
+        if s.attach_thumb_images.remove(k) is .Some(img_id) && !img_id.is_none() {
+            s.attach_thumb_retired.push(img_id)
+        }
+    }
+    s.attach_thumb_cache.clear_all()
+    s.attach_thumb_dims = Map.new()
+    let kept: Vec<IoJob> = []
+    for job in move std.mem.replace(mut s.chat_io_queue, []) {
+        if !(job is .Thumb { .. }) { kept.push(move job) }
+    }
+    s.chat_io_queue = move kept
+}
+
+/// Key for a staged local image attachment thumbnail in `attach_thumb_cache`.
+fn attach_thumb_key(project_dir: str, path: str) -> ChatPreviewKey {
+    ChatPreviewKey { project_dir: project_dir.clone(), path_key: path.clone(), sha256: .None }
+}
+
+priv fn is_local_path_staged(pane: ChatPaneState, path: str) -> bool {
+    for attachment in pane_staged_attachments(pane) {
+        if attachment is .LocalFile { path: p, .. } && p == path { return true }
+    }
+    false
+}
+
+/// Queues off-thread thumbnail decodes for any staged image attachments not yet tracked.
+fn State.enqueue_attachment_thumbs(mut s: State, desk: zonda_ui.Desk) {
+    let project_dir = desk.project_dir() ?? ""
+    for attachment in pane_staged_attachments(s.pane) {
+        if attachment is .LocalFile { path, .. } && is_image_attachment_path(path) {
+            let key = attach_thumb_key(project_dir, path)
+            if !s.attach_thumb_cache.is_tracked(key) {
+                s.attach_thumb_cache.mark_in_flight(key)
+                s.chat_io_queue.push(IoJob.Thumb { project_dir: project_dir.clone(), path: path.clone() })
+            }
+        }
+    }
+}
+
+/// Applies one completed `IoAnswer` (from `work_chat_io` or headless test drain).
+fn State.apply_chat_io_answer(
+    mut s: State,
+    move answer: IoAnswer,
+    desk: zonda_ui.Desk,
+) -> bool {
+    let current_project = desk.project_dir() ?? ""
+    match move answer {
+        .Thumb { project_dir, path, width, height, rgba, failed } => {
+            if project_dir != current_project || !is_local_path_staged(s.pane, path) { return false }
+            let key = attach_thumb_key(project_dir, path)
+            if failed || width == 0u32 || height == 0u32 {
+                s.attach_thumb_cache.insert_failed(key.clone())
+                let _ = s.attach_thumb_dims.remove(key)
+            } else {
+                s.attach_thumb_dims.insert(key.clone(), (width, height))
+                s.attach_thumb_cache.insert_pixel(key, move rgba)
+            }
+            true
+        }
+        .StagedImage { seq, project_dir, result, fallback_text } => {
+            if seq < s.paste_min_seq || project_dir != current_project { return false }
+            match move result {
+                .Ok(staged) => {
+                    match s.pane.stage_pasted_image(staged.path, staged.ext) {
+                        .Ok(_) => {
+                            s.pane.set_chat_error(.None)
+                            if staged.thumb_w > 0u32 && staged.thumb_h > 0u32 && !staged.thumb_rgba.is_empty() {
+                                let key = attach_thumb_key(project_dir, staged.path)
+                                s.attach_thumb_dims.insert(key.clone(), (staged.thumb_w, staged.thumb_h))
+                                s.attach_thumb_cache.insert_pixel(key, move staged.thumb_rgba)
+                            }
+                        }
+                        .Err(_) => {
+                            s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
+                        }
+                    }
+                    true
+                }
+                .Err(err) => {
+                    if err is .Invalid && !fallback_text.is_empty() {
+                        let normalized = normalize_multiline_paste(fallback_text)
+                        if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
+                        if s.box.replace_selected_text(normalized) { s.composer_input = s.box.text() }
+                        return true
+                    }
+                    let msg_key = match err {
+                        .NoProject => "chat-paste-no-project",
+                        .Invalid => "chat-paste-image-invalid",
+                        .TooLarge => "chat-paste-image-too-large",
+                        .SaveFailed => "chat-paste-image-save-failed",
+                    }
+                    s.pane.set_chat_error(.Some(desk.say(msg_key)))
+                    true
+                }
+            }
+        }
+        .ValidatedFiles { seq, project_dir, valid_paths } => {
+            if seq < s.paste_min_seq || project_dir != current_project { return false }
+            if valid_paths.is_empty() {
+                s.pane.set_chat_error(.Some(desk.say("chat-paste-files-invalid")))
+                return true
+            }
+            let (_, overflowed) = s.pane.stage_local_files_checked(valid_paths.view_of())
+            if overflowed {
+                s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
+            } else {
+                s.pane.set_chat_error(.None)
+            }
+            true
+        }
+    }
+}
+
+/// Synchronizes retired/evicted/pending attachment thumbnail GPU handles and dimension metadata.
+fn State.sync_attach_thumb_gpu(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = false
+    let retired = std.mem.replace(mut s.attach_thumb_retired, [])
+    for img_id in move retired {
+        if !img_id.is_none() {
+            sh.release_image(img_id)
+            changed = true
+        }
+    }
+    let stale_img_keys: Vec<ChatPreviewKey> = []
+    for k in s.attach_thumb_images.keys_view() {
+        if !preview_cache_has_pixel(s.attach_thumb_cache, k) {
+            stale_img_keys.push(k.clone())
+        }
+    }
+    for k in move stale_img_keys {
+        if s.attach_thumb_images.remove(k) is .Some(old_id) && !old_id.is_none() {
+            sh.release_image(old_id)
+            changed = true
+        }
+        let _ = s.attach_thumb_dims.remove(k)
+    }
+    let stale_dim_keys: Vec<ChatPreviewKey> = []
+    for k in s.attach_thumb_dims.keys_view() {
+        if !preview_cache_has_pixel(s.attach_thumb_cache, k) {
+            stale_dim_keys.push(k.clone())
+        }
+    }
+    for k in move stale_dim_keys {
+        let _ = s.attach_thumb_dims.remove(k)
+    }
+    let cached_keys: Vec<ChatPreviewKey> = [k.clone() for k in preview_cache_pixel_keys(s.attach_thumb_cache)]
+    for k in move cached_keys {
+        if s.attach_thumb_images.lookup(k) is .Some(existing) && !existing.is_none() { continue }
+        let .Some((w, h)) = s.attach_thumb_dims.lookup(k) else { continue }
+        if w == 0u32 || h == 0u32 { continue }
+        let .Some(rgba_vec) = preview_cache_get_pixel(s.attach_thumb_cache, k) else { continue }
+        if rgba_vec.len() != w.to_u64() * h.to_u64() * 4u64 { continue }
+        let next_id = sh.replace_image(ui.ImageId.none(), rgba_vec.view_of(), w.to_u64(), h.to_u64())
+        if !next_id.is_none() {
+            s.attach_thumb_images.insert(k, next_id)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Non-blockingly dispatches queued `IoJob`s to `work_chat_io`, polls completed answers,
+/// and uploads decoded thumbnail RGBA textures to the window GPU.
+pub fn State.pump_chat_io(
+    mut s: State,
+    jobs: std.sync.Channel<IoJob>,
+    answers: std.sync.Channel<IoAnswer>,
+    mut sh: ui.Window,
+    desk: zonda_ui.Desk,
+) -> bool needs { ui.WindowHost } {
+    s.enqueue_attachment_thumbs(desk)
+    let queued = std.mem.replace(mut s.chat_io_queue, [])
+    for job in move queued {
+        if jobs.send(move job) is .Ok(_) {
+            s.chat_io_in_flight += 1u64
+        }
+    }
+    let changed = false
+    let taken: u64 = 0u64
+    while s.chat_io_in_flight > 0u64 && (desk.headless || taken < 8u64) {
+        let got: Option<IoAnswer> = .None
+        if desk.headless {
+            if answers.recv_timeout(zonda_ui.HEADLESS_ACTION_NS) is .Ok(one) { got = .Some(move one) }
+        } else if answers.try_recv() is .Ok(one) {
+            got = .Some(move one)
+        }
+        let .Some(ans) = move got else { break }
+        s.chat_io_in_flight = s.chat_io_in_flight.saturating_sub(1u64)
+        taken += 1u64
+        changed = s.apply_chat_io_answer(move ans, desk) || changed
+    }
+    // Staging an image or files may have introduced new image attachments needing thumbs.
+    s.enqueue_attachment_thumbs(desk)
+    let gpu_changed = s.sync_attach_thumb_gpu(mut sh)
+    changed || gpu_changed
+}
+
+/// Handles a rich clipboard paste delivered to the Chat composer:
+/// 1. Rich-text guard (`is_rich_text_paste`): pastes plain text instead of attaching an Office bitmap.
+/// 2. Copied files (`text/uri-list` / `x-special/gnome-copied-files`): parses `file://` URIs and queues validation.
+/// 3. Clipboard image bytes (or failed/oversized image read): checks open project and `MAX_ATTACHMENTS`, then queues off-thread staging/resizing or surfaces localized error.
+/// 4. Plain / multi-line text fallback: inserts with preserved newlines.
+fn handle_clipboard_rich(
+    mut s: State,
+    data: zonda_ui.ClipboardData,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    // 1. Rich-text guard: when non-empty plain text + RTF are both offered, paste text.
+    if is_rich_text_paste(data.text, data.offered_types.view_of(), data.rtf) {
+        edit_box(mut s, .Insert(normalize_multiline_paste(data.text)), s.box.scroll, mut out)
+        return
+    }
+    // 2. Copied files (`text/uri-list` / `x-special/gnome-copied-files`).
+    if data.uri_list is .Some(uri_list) && !uri_list.is_empty() {
+        let parsed = parse_clipboard_uri_list(uri_list, data.uri_list_mime)
+        if !parsed.is_empty() {
+            s.paste_io_seq += 1u64
+            s.chat_io_queue.push(IoJob.ValidateFiles {
+                seq: s.paste_io_seq,
+                project_dir: desk.project_dir() ?? "",
+                candidates: move parsed,
+            })
+            return
+        }
+        if !data.text.is_empty() {
+            edit_box(mut s, .Insert(normalize_multiline_paste(data.text)), s.box.scroll, mut out)
+        } else {
+            s.pane.set_chat_error(.Some(desk.say("chat-paste-files-invalid")))
+        }
+        return
+    }
+    // 3. Clipboard image bytes or failed image read (e.g. > 25 MiB cap or host read failure).
+    if data.image_bytes is .Some(raw_bytes) {
+        let .Some(dir) = desk.project_dir() else {
+            let msg = desk.say("chat-paste-no-project")
+            s.pane.set_chat_error(.Some(msg.clone()))
+            out.ask(.Say(move msg))
+            return
+        }
+        if s.pane.staged_attachments_val.len() >= MAX_ATTACHMENTS {
+            s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
+            return
+        }
+        s.paste_io_seq += 1u64
+        s.chat_io_queue.push(IoJob.StageImage {
+            seq: s.paste_io_seq,
+            project_dir: dir,
+            raw_bytes: raw_bytes.clone(),
+            fallback_text: data.text.clone(),
+        })
+        return
+    }
+    if data.image_read_failed {
+        if !data.text.is_empty() {
+            edit_box(mut s, .Insert(normalize_multiline_paste(data.text)), s.box.scroll, mut out)
+            return
+        }
+        let no_project = desk.project_dir() is .None
+        let msg = desk.say(if no_project { "chat-paste-no-project" } else { "chat-paste-image-invalid" })
+        s.pane.set_chat_error(.Some(msg.clone()))
+        if no_project { out.ask(.Say(move msg)) }
+        return
+    }
+    // 4. Plain / multi-line text paste.
+    if !data.text.is_empty() {
+        edit_box(mut s, .Insert(normalize_multiline_paste(data.text)), s.box.scroll, mut out)
+    }
+}

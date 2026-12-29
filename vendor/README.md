@@ -16,11 +16,14 @@ Left out: ui's `android`, `desktop`, `examples`, `inbox`, `terminal` and `web` p
 
 Our changes are what `../tools/vendor-blood diff` prints, and nothing else marks them. They are in
 `pkg/ui/linux/` (including `dialog_linux.c` for desktop portal file dialogs, `OpenURI` links and
-file reveal via `sd-bus` in `libsystemd`), `pkg/ui/package.blood` (linking `dialog_linux.c`,
+file reveal via `sd-bus` in `libsystemd`, and MIME-typed clipboard enumeration/reading in
+`wayland_linux.c`, `x11_linux.c`, and `shell_linux.c`, with matching macOS/Windows hooks in
+`mac/dialog_mac.m` and `win/dialog_win.c`), `pkg/ui/package.blood` (linking `dialog_linux.c`,
 `optional=systemd`, and `linux/third_party/lib`), `pkg/ui/ui_icons.h` (two icons stay letters, not emojis),
 `pkg/ui/linux_shell_tests.blood` (where our host sends more than upstream's: a key let go, the tilt wheel, drags
 on any button, and 72 pt for a notch of the wheel where upstream has 24),
-and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`.
+and two new files: `pkg/ui/window/linux_gpu.blood` and `pkg/ui/window/linux_dialog.blood`
+(including `Window.clipboard_types` and `Window.clipboard_read_mime`).
 Outside the host there are five: `pkg/ui/routing/routes.blood` keeps decorative parts out of the Tab
 order, and `pkg/ui/authority/contract.blood`, `pkg/ui/slab/field.blood`, `routing/ephemera.blood` and
 `step.blood` let the pointer select in single-line fields (`press_field`, `drag_field`), including

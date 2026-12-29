@@ -2525,8 +2525,12 @@ void blood_ui_wait(uint64_t wait_ms) {
 #ifndef UI_LINUX_SHELL_UNITY
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
+UI_LINUX_INTERNAL uint64_t wayland_clipboard_types(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL uint64_t wayland_clipboard_read_mime(LinuxShell *s, const uint8_t *mime, size_t mime_len, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_types(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_mime(LinuxShell *s, const uint8_t *mime, size_t mime_len, uint8_t *out, uint64_t cap);
 #endif
 
 // Windowed hosts delegate to Wayland wl_data_device or X11 CLIPBOARD (with a per-window local
@@ -2537,6 +2541,22 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     if (!s || s->dead) return 0uLL;
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_read(s, out, cap);
     if (s->kind == UI_SURFACE_XCB) return x11_clipboard_read(s, out, cap);
+    return 0uLL;
+}
+
+uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return 0uLL;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_types(s, out, cap);
+    if (s->kind == UI_SURFACE_XCB) return x11_clipboard_types(s, out, cap);
+    return 0uLL;
+}
+
+uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64_t mime_len, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !mime || mime_len == 0uLL || mime_len >= 128uLL) return 0uLL;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_read_mime(s, mime, (size_t)mime_len, out, cap);
+    if (s->kind == UI_SURFACE_XCB) return x11_clipboard_read_mime(s, mime, (size_t)mime_len, out, cap);
     return 0uLL;
 }
 
@@ -2889,6 +2909,16 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 void blood_ui_wait(uint64_t wait_ms) { (void)wait_ms; }
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     (void)host; (void)out; (void)cap;
+    errno = ENOSYS;
+    return 0uLL;
+}
+uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap) {
+    (void)host; (void)out; (void)cap;
+    errno = ENOSYS;
+    return 0uLL;
+}
+uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64_t mime_len, uint8_t *out, uint64_t cap) {
+    (void)host; (void)mime; (void)mime_len; (void)out; (void)cap;
     errno = ENOSYS;
     return 0uLL;
 }
