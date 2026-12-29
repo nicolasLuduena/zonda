@@ -407,3 +407,40 @@ test "adversarial CDN responses (wrong hash, oversized, redirect, unsupported re
         assert project_hashes(proj)? == before_hashes
     }
 }
+
+test "verify_agent_file_within_project accepts non-canonical alias inside project and rejects leaf & escaping symlinks" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_mcp_verify_path_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let proj = make_test_timed_project(root, "alias-proj", false)?
+        let assets = std.path.join_in(flavor, proj, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let shot = std.path.join_in(flavor, assets, "shot.png")
+        std.sys.Fs.write(shot, td_png(140u8, 64u32, 64u32)?)?
+
+        // Direct canonical path inside project succeeds.
+        assert (try verify_agent_file_within_project(proj, shot)) is .Ok(_)
+
+        // Non-canonical parent alias pointing to the project (mirrors macOS `/var -> /private/var`
+        // or Windows non-verbatim `C:\...` vs `\\?\C:\...`) succeeds when the leaf is a regular file.
+        let alias_proj = std.path.join_in(flavor, root, "proj-alias")
+        if !td_try_symlink(proj, alias_proj)? { return }
+        let aliased_shot = std.path.join_in(flavor, std.path.join_in(flavor, alias_proj, "assets"), "shot.png")
+        assert (try verify_agent_file_within_project(proj, aliased_shot)) is .Ok(_)
+
+        // Intra-project leaf symlink is rejected even though its target is inside `proj`.
+        let leaf_link = std.path.join_in(flavor, assets, "leaf-link.png")
+        assert td_try_symlink(shot, leaf_link)?
+        assert (try verify_agent_file_within_project(proj, leaf_link)) is .Err(.Doc(.PathTraversal { .. }))
+
+        // Escaping directory symlink pointing outside `proj` is rejected.
+        let outside = std.path.join_in(flavor, root, "outside-dir")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write(std.path.join_in(flavor, outside, "escape.png"), td_png(220u8, 64u32, 64u32)?)?
+        let escape_dir = std.path.join_in(flavor, assets, "escape-sub")
+        assert td_try_symlink(outside, escape_dir)?
+        assert (try verify_agent_file_within_project(proj, std.path.join_in(flavor, escape_dir, "escape.png"))) is .Err(.Doc(.PathTraversal { .. }))
+    }
+}
