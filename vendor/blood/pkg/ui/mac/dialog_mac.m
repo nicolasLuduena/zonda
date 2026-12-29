@@ -884,8 +884,15 @@ static NSData *mac_clip_tiff_to_png_bounded(NSData *tiff) {
     return png;
 }
 
+static bool mac_clip_has_window(uint64_t host) {
+    if (host == 0uLL || !ui_mac_shell_alive(host)) return false;
+    @autoreleasepool {
+        return blood_mac_nswindow(host) != NULL;
+    }
+}
+
 uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap) {
-    if (host == 0uLL || !ui_mac_shell_alive(host) || !blood_mac_nswindow(host)) return 0uLL;
+    if (!mac_clip_has_window(host)) return 0uLL;
     __block NSData *joined = nil;
     mac_run_on_main(^{
         @autoreleasepool {
@@ -911,14 +918,16 @@ uint64_t blood_ui_clipboard_types(uint64_t host, uint8_t *out, uint64_t cap) {
 }
 
 uint64_t blood_ui_clipboard_read_mime(uint64_t host, const uint8_t *mime, uint64_t mime_len, uint8_t *out, uint64_t cap) {
-    if (host == 0uLL || !ui_mac_shell_alive(host) || !blood_mac_nswindow(host) || !mime || mime_len == 0uLL || mime_len >= 128uLL) return 0uLL;
+    if (!mac_clip_has_window(host) || !mime || mime_len == 0uLL || mime_len >= 128uLL) return 0uLL;
     char mime_str[128];
     memcpy(mime_str, mime, (size_t)mime_len);
     mime_str[mime_len] = '\0';
 
     __block NSInteger cur_change = 0;
     mac_run_on_main(^{
-        cur_change = [[NSPasteboard generalPasteboard] changeCount];
+        @autoreleasepool {
+            cur_change = [[NSPasteboard generalPasteboard] changeCount];
+        }
     });
 
     pthread_mutex_lock(&g_mac_clip_mu);

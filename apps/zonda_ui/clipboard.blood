@@ -38,11 +38,15 @@ priv fn decode_bounded_uri_list(raw: Vec<u8>) -> Option<str> {
     }
 }
 
+/// Wall-clock budget across multi-MIME clipboard image reads so a stalling clipboard owner
+/// cannot multiply a 2 s per-transfer timeout into a multi-second UI freeze.
+priv const CLIPBOARD_IMAGE_BUDGET_NS: u64 = 2_000_000_000u64
+
 /// Reads offered MIME types, text, file URIs, or image bytes from the native clipboard.
 /// Applies the rich-text guard before requesting binary image payloads so Office/RTF copies
 /// never trigger slow bitmap transfers, and avoids unnecessary text reads when no text MIME
 /// is offered.
-priv fn read_rich_clipboard(sh: ui.Window) -> ClipboardData needs { ui.WindowHost, ui.LinuxDesktop } {
+priv fn read_rich_clipboard(sh: ui.Window) -> ClipboardData needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock } {
     let offered_types = sh.clipboard_types()
     let text = if offered_types.is_empty() || offers_text_mime(offered_types.view_of()) {
         sh.clipboard_read() ?? ""
@@ -70,7 +74,12 @@ priv fn read_rich_clipboard(sh: ui.Window) -> ClipboardData needs { ui.WindowHos
     }
     let image_mimes = zonda_ui.panels.chat.pick_image_mimes_ordered(offered_types.view_of())
     if !image_mimes.is_empty() {
-        for mime in image_mimes {
+        let started = std.sys.Clock.now()
+        for i in 0u64..image_mimes.len() {
+            if i > 0u64 && std.sys.Clock.now().saturating_sub(started) >= CLIPBOARD_IMAGE_BUDGET_NS {
+                break
+            }
+            let mime = image_mimes[i]
             if sh.clipboard_read_mime(mime) is .Some(bytes) && !bytes.is_empty() {
                 return ClipboardData {
                     offered_types: move offered_types,
@@ -94,7 +103,7 @@ priv fn read_rich_clipboard(sh: ui.Window) -> ClipboardData needs { ui.WindowHos
 /// Handles `Ask.ReadClipboard { rich: true }` by reading offered types/files/images/text from `sh` and
 /// delivering `.ClipboardRich` to `from` when any payload is present.
 fn Shell.read_clipboard_rich(mut s: Shell, from: PanelId, tag: str, sh: ui.Window) -> bool
-    needs { ui.WindowHost, ui.LinuxDesktop }
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock }
 {
     let data = read_rich_clipboard(sh)
     if data.text.is_empty()
