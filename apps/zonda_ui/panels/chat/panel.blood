@@ -280,6 +280,7 @@ pub enum Msg {
     ToggleSkillsAt(ui.Rect)
     CloseComposerOverlays
     AttachSearchChanged(str)
+    AttachSearchTyping(bool)
     BrowseAttachFiles
     PickProjectAsset(ProjectAttachableAsset)
     ChooseModel(str)
@@ -396,7 +397,7 @@ pub fn State.skills_open(s: State) -> bool { s.composer_ui.open_overlay == .Skil
 
 pub fn State.skills_anchor(s: State) -> Option<ui.Rect> { if s.skills_open() { s.composer_ui.overlay_anchor } else { .None } }
 
-pub fn State.open_skills(mut s: State) { if !s.skills_open() { toggle_overlay_at(mut s, .Skills, .None) } }
+pub fn State.open_skills(mut s: State) -> bool { if s.skills_open() { return false }; let was = s.composer_ui.attach_search_typing; s.composer_ui.close_all(); s.composer_ui.open_overlay = .Skills; was }
 
 /// While true, the frame marks the Chat tab in amber when another tab is open. U10.
 pub fn waits_for_answer(s: State) -> bool { s.pane.has_pending_permissions() }
@@ -932,7 +933,7 @@ priv fn ask_for(mut s: State, text: str, project_dir: Option<str>, desk: zonda_u
         if desk.mirror is .Some(_) && desk.ai.is_ready && desk.is_connected() { s.hold(text, .None, [], desk, mut out) } else { write_draft(mut s, text) }
         return
     }
-    s.composer_ui.close_all()
+    let _ = s.composer_ui.close_all_notifying(mut out)
     s.close_list(mut out)
     send_message(mut s, desk, mut out, s.shown_chat(), text, .None, [])
 }
@@ -989,7 +990,7 @@ fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     s.set_draft("")
     let skill = std.mem.replace(mut s.picked_skill, .None)
     let staged = s.pane.staged_attachments_val.clone()
-    s.composer_ui.close_all()
+    let _ = s.composer_ui.close_all_notifying(mut out)
     s.close_list(mut out)
     s.pane.clear_staged_attachments()
     s.invalidate_pending_pastes()
@@ -1144,14 +1145,8 @@ priv fn point_turn(mut s: State, turn_id: str, side: TurnSide, desk: zonda_ui.De
     out.ask(.Pointed)
 }
 
-priv fn toggle_overlay_at(mut s: State, kind: OpenComposerOverlay, anchor: Option<ui.Rect>) {
-    if s.composer_ui.open_overlay == kind {
-        s.composer_ui.close_all()
-    } else {
-        s.composer_ui.close_all()
-        s.composer_ui.open_overlay = kind
-        s.composer_ui.overlay_anchor = anchor
-    }
+priv fn toggle_overlay_at(mut s: State, kind: OpenComposerOverlay, anchor: Option<ui.Rect>, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    if s.composer_ui.toggle_notifying(kind, anchor, mut out) { cmds.focus(ui.Id.none()) }
 }
 
 /// The model and the effort are chosen from the menu of the AI, whose place the next menu takes.
@@ -1162,7 +1157,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .Nothing => {}
         .ToggleList => if s.list_open { s.close_list(mut out) } else {
             s.list_open = true; s.msg_hover.clear()
-            s.composer_ui.close_all()
+            let _ = s.composer_ui.close_all_notifying(mut out)
             request_list(desk, mut out)
         }
         .CloseList => s.close_list(mut out)
@@ -1203,14 +1198,14 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             // Without a project there is no message for it to go into.
             if desk.mirror is .None { return }
             s.picked_skill = .Some(skill.clone())
-            s.composer_ui.close_all()
+            let _ = s.composer_ui.close_all_notifying(mut out)
             cmds.focus(composer_input_id())
         }
         .DropSkill => s.picked_skill = .None
         .Typing(yes) => out.ask(.Typing(yes))
         .SelectProfile(profile) => {
             s.pane.set_selected_profile(profile)
-            s.composer_ui.close_all()
+            let _ = s.composer_ui.close_all_notifying(mut out)
             request_chat_agent_check(mut s, desk, mut out, false)
         }
         .SelectThread(thread_id) => {
@@ -1360,25 +1355,26 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .SubmitComposer => if is_offline(desk) { s.reconnect(desk, mut out) } else if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
         .RetryFailedSend => s.retry_failed_send(desk, mut out)
         .DismissError => { s.failed_send = .None; s.pane.set_chat_error(.None) }
-        .ToggleModelPicker => toggle_overlay_at(mut s, .ModelPicker, .None)
-        .ToggleModelPickerAt(rect) => toggle_overlay_at(mut s, .ModelPicker, s.anchor_of_choice(rect))
-        .ToggleEffortPicker => toggle_overlay_at(mut s, .EffortPicker, .None)
-        .ToggleEffortPickerAt(rect) => toggle_overlay_at(mut s, .EffortPicker, s.anchor_of_choice(rect))
-        .ToggleModePicker => toggle_overlay_at(mut s, .ModePicker, .None)
-        .ToggleModePickerAt(rect) => toggle_overlay_at(mut s, .ModePicker, .Some(rect))
-        .ToggleAttachPopover => toggle_overlay_at(mut s, .AttachPopover, .None)
-        .ToggleAttachPopoverAt(rect) => toggle_overlay_at(mut s, .AttachPopover, .Some(rect))
+        .ToggleModelPicker => toggle_overlay_at(mut s, .ModelPicker, .None, mut out, mut cmds)
+        .ToggleModelPickerAt(rect) => toggle_overlay_at(mut s, .ModelPicker, s.anchor_of_choice(rect), mut out, mut cmds)
+        .ToggleEffortPicker => toggle_overlay_at(mut s, .EffortPicker, .None, mut out, mut cmds)
+        .ToggleEffortPickerAt(rect) => toggle_overlay_at(mut s, .EffortPicker, s.anchor_of_choice(rect), mut out, mut cmds)
+        .ToggleModePicker => toggle_overlay_at(mut s, .ModePicker, .None, mut out, mut cmds)
+        .ToggleModePickerAt(rect) => toggle_overlay_at(mut s, .ModePicker, .Some(rect), mut out, mut cmds)
+        .ToggleAttachPopover => toggle_overlay_at(mut s, .AttachPopover, .None, mut out, mut cmds)
+        .ToggleAttachPopoverAt(rect) => toggle_overlay_at(mut s, .AttachPopover, .Some(rect), mut out, mut cmds)
         .AskFor { text, project_dir } => ask_for(mut s, text, project_dir, desk, mut out)
         .WriteDraft(text) => write_draft(mut s, text)
-        .ToggleAi => toggle_overlay_at(mut s, .Ai, .None)
-        .ToggleAiAt(rect) => toggle_overlay_at(mut s, .Ai, .Some(rect))
+        .ToggleAi => toggle_overlay_at(mut s, .Ai, .None, mut out, mut cmds)
+        .ToggleAiAt(rect) => toggle_overlay_at(mut s, .Ai, .Some(rect), mut out, mut cmds)
         .DropWaiting(id) => s.waiting.drop(id)
-        .ToggleSkills => toggle_overlay_at(mut s, .Skills, .None)
-        .ToggleSkillsAt(rect) => toggle_overlay_at(mut s, .Skills, .Some(rect))
-        .CloseComposerOverlays => s.composer_ui.close_all()
+        .ToggleSkills => toggle_overlay_at(mut s, .Skills, .None, mut out, mut cmds)
+        .ToggleSkillsAt(rect) => toggle_overlay_at(mut s, .Skills, .Some(rect), mut out, mut cmds)
+        .CloseComposerOverlays => if s.composer_ui.close_all_notifying(mut out) { cmds.focus(ui.Id.none()) }
         .AttachSearchChanged(txt) => s.composer_ui.attach_search = txt.clone()
+        .AttachSearchTyping(yes) => { s.composer_ui.attach_search_typing = yes; out.ask(.Typing(yes)) }
         .BrowseAttachFiles => {
-            s.composer_ui.close_attach_popover()
+            if s.composer_ui.close_attach_notifying(mut out) { cmds.focus(ui.Id.none()) }
             out.ask(.PickFiles {
                 tag: TAG_ATTACH_PICK,
                 title: desk.say("chat-attach-browse"),
@@ -1387,23 +1383,23 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             })
         }
         .PickProjectAsset(asset) => {
-            s.composer_ui.close_attach_popover()
+            if s.composer_ui.close_attach_notifying(mut out) { cmds.focus(ui.Id.none()) }
             s.pane.stage_project_asset(asset)
         }
         .ChooseModel(value) => {
-            s.composer_ui.close_all()
+            let _ = s.composer_ui.close_all_notifying(mut out)
             choose_category_option(mut s, desk, mut out, .Model, value)
         }
         .ChooseEffort(value) => {
-            s.composer_ui.close_all()
+            let _ = s.composer_ui.close_all_notifying(mut out)
             choose_category_option(mut s, desk, mut out, .ThoughtLevel, value)
         }
         .ChooseMode(value) => {
-            s.composer_ui.close_all()
+            let _ = s.composer_ui.close_all_notifying(mut out)
             choose_category_option(mut s, desk, mut out, .Mode, value)
         }
         .ChooseFallbackPolicy(policy) => {
-            s.composer_ui.close_all()
+            let _ = s.composer_ui.close_all_notifying(mut out)
             // Wait for daemon confirmation (`TAG_CONFIG:<profile>`) instead of unrolled-back optimistic mutation,
             // matching Rust `ShellState::chat_choose_fallback_policy` (`shell.rs:7505-7507`).
             send_chat_config_update(mut s, desk, mut out, .None, .None, .Some(policy))
@@ -1424,7 +1420,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.retire_all_attach_thumbs()
             s.refresh_pending = .None
             s.failed_send = .None
-            s.composer_ui.close_all()
+            let _ = s.composer_ui.close_all_notifying(mut out)
             for one in mut s.sending { one.has_left = true }
             s.pending_config = .None
             s.mock_config_check_pending = false
@@ -1477,7 +1473,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
         }
         .OverlayChanged { now, .. } => {
             if now.is_some() {
-                s.composer_ui.close_all(); s.msg_hover.clear()
+                let _ = s.composer_ui.close_all_notifying(mut out); s.msg_hover.clear()
             }
         }
         .SelectionChanged => {
@@ -1487,7 +1483,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             if !desk.layout.is_right_open() || desk.layout.selection.active_chat_tab != .Chat { s.msg_hover.clear() }
             if desk.layout.selection.active_chat_tab != .Chat {
                 if s.is_right_pane_naming() { s.naming = .None }
-                s.composer_ui.close_all()
+                let _ = s.composer_ui.close_all_notifying(mut out)
             }
             apply_follow_running_chat_turn(mut s, desk)
         }

@@ -10,9 +10,38 @@ priv const H_STD: f32 = 800.0
 priv const W_NARROW: f32 = 800.0
 priv const H_NARROW: f32 = 520.0
 
+priv fn hardening_250_transcript_doc() -> zonda.doc.TranscriptDocument fails { zonda.time.TimeError } {
+    let one_s = zonda.time.Ticks.from_seconds(1i64)?
+    let two_s = zonda.time.Ticks.from_seconds(2i64)?
+    let three_s = zonda.time.Ticks.from_seconds(3i64)?
+    zonda.doc.TranscriptDocument {
+        schema_version: 1u32
+        id: "tr-es"
+        source_media_id: .Some("m-clip")
+        language: "es"
+        words: [
+            zonda.doc.TranscriptWord { index: 0u32, text: "¡Diseño", start: zonda.time.ZERO, end: one_s }
+            zonda.doc.TranscriptWord { index: 1u32, text: "español", start: one_s, end: two_s }
+            zonda.doc.TranscriptWord { index: 2u32, text: "hoy!", start: two_s, end: three_s }
+        ]
+    }
+}
+
 priv fn hardening_250_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
     let three_s = zonda.time.Ticks.from_seconds(3i64)?
     let p = zonda.doc.Project.new("Diseño Español 2026", "2026-12-28T00:00:00Z")?
+    p.variables.insert("color.primary", zonda.doc.Variable {
+        id: zonda.doc.VariableId.from_unchecked("color.primary")
+        name: .Some("Primario")
+        value: .Color(zonda.doc.ColorRgba.from_u8(230u8, 45u8, 58u8, 255u8))
+    })
+    let tr_doc = hardening_250_transcript_doc()?
+    let tr_json = tr_doc.to_json_pretty()?
+    p.transcripts.insert("tr-es", zonda.doc.TranscriptAsset {
+        id: "tr-es", source_media_id: .Some("m-clip"), language: "es"
+        asset_path: "assets/transcripts/tr-es.json", sha256: zonda.doc.sha256_bytes(tr_json)
+        size_bytes: tr_json.len(), word_count: 3u32, duration: three_s
+    })
     p.media.insert("m-clip", zonda.doc.SmartMedia {
         id: "m-clip", kind: .Video, storage: .CopiedAsset, asset_path: "assets/clip_español.mp4"
         sha256: "a".repeat(64), size_bytes: 4096, width: 1080, height: 1920, duration: .Some(three_s)
@@ -87,6 +116,8 @@ priv fn make_250_stage(locale: str, w: f32, h: f32, with_project: bool) -> probe
         let json = p.to_json_pretty()?
         let copy_docs: Map<str, str> = Map.new()
         copy_docs.insert("docs/caption.md", "¡Lanzamiento! Diseño español: áéíóúñ¿¡")
+        let transcript_docs: Map<str, str> = Map.new()
+        transcript_docs.insert("tr-es", hardening_250_transcript_doc()?.to_json_pretty()?)
         let m = Mirror {
             project_dir: "/projects/DisenoEspanol"
             revision: 4u64
@@ -94,6 +125,7 @@ priv fn make_250_stage(locale: str, w: f32, h: f32, with_project: bool) -> probe
             project: move p
             project_json: move json
             copy_docs: move copy_docs
+            transcript_docs: .Some(move transcript_docs)
         }
         s.app.take_in(.Connected {
             pid: 1u32, port: 2u16
@@ -202,11 +234,13 @@ test "hardening #250 AC2: zero tree warnings across all panels, tabs, drawers, m
                     }
                 }
 
-                // Selected text layer in Inspector
+                // Selected text layer in Inspector (settle so `inspector.mind_words` mounts `edit-words-field`)
                 s.app.desk.layout.selection.selected_deliverable_id = .Some("a-poster")
                 s.app.desk.layout.selection.selected_layer_id = .Some("headline-1")
                 s.app.desk.layout.selection.active_chat_tab = .Inspector
+                s.app.settle()
                 collect_warnings("$tag inspector-text-layer", mut s, mut issues)
+                assert s.tree().find("edit-words-field") is .Some(_)
 
                 // 3. All drawers & overlays
                 let overlays: Vec<Overlay> = [
@@ -258,6 +292,37 @@ test "hardening #250 AC2: zero tree warnings across all panels, tabs, drawers, m
         }
         for line in issues { std.sys.Stdio.eprintln("LAYOUT WARN: $line") }
         assert issues == []
+
+        // Verify zero leaked untranslated English chrome labels in the rendered Spanish interface.
+        let es_start = make_250_stage("es", W_STD, H_STD, false)?
+        let es_texts: Set<str> = Set.new()
+        for el in es_start.tree().elements { if el.text is .Some(t) { es_texts.insert(t.clone()) } }
+        let es_ws = make_250_stage("es", W_STD, H_STD, true)?
+        for deliv in ["a-poster", "b-reel"] {
+            es_ws.app.desk.layout.selection.selected_deliverable_id = .Some(deliv.clone())
+            es_ws.app.settle()
+            es_ws.scene.invalidate()
+            es_ws.pass(0.05)
+            for el in es_ws.tree().elements { if el.text is .Some(t) { es_texts.insert(t.clone()) } }
+        }
+        for ov in [Overlay.Export, .Settings(.Look), .TimeTravel, .ImageGen, .CloseWarning] {
+            es_ws.app.show(ov)
+            es_ws.scene.invalidate()
+            es_ws.pass(0.05)
+            for el in es_ws.tree().elements { if el.text is .Some(t) { es_texts.insert(t.clone()) } }
+            es_ws.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
+        }
+        for must_be_es in ["¿Qué quieres hacer?", "Exportar", "Versiones", "Deshacer", "Rehacer", "Capas", "Salidas", "Transcripción"] {
+            assert es_texts.contains(must_be_es)
+        }
+        for forbidden_en in [
+            "What are you making?", "Search, or ask for a change", "Export", "Versions",
+            "Settings", "Undo", "Redo", "Layers", "Outputs", "Transcript", "Caption",
+            "Close", "Cancel", "Save", "Delete", "No image generator configured",
+            "Keep this project?", "Ask Zonda to edit, arrange, or caption…",
+        ] {
+            assert !es_texts.contains(forbidden_en)
+        }
     }
 }
 
@@ -349,12 +414,28 @@ test "hardening #250 AC7: missing Whisper, API key, AI agent, Bloodshot, and una
         s.play("[{\"key\": \"btn-image-gen-open-providers\"}]")?
         assert s.app.desk.overlay == .Some(.Settings(.Advanced))
 
-        // Unsupported palette command surfaces actionable notice.
+        // Unsupported palette command flows end-to-end through `palette.on(.ConfirmSelected)` -> `Shell` notice.
         s.app.on(Msg.Escape, mut ui.Cmds.new<Msg>())
-        let out = Out.new()
-        let cmds = ui.Cmds.new<Msg>()
-        zonda_ui.panels.palette.on(mut s.app.panels.palette, .ConfirmSelected, s.app.desk, mut out, mut cmds)
-        s.app.do_ask(.Palette, .Say(s.app.desk.say_about("palette-command-unsupported", "id", "future.tool")))
-        assert s.app.desk.notice is .Some(n) && n.text.contains(if locale == "es" { "Actualiza Zonda" } else { "Update Zonda" })
+        s.app.desk.notice = .None
+        s.app.panels.palette.set_extra_items("test-unsupported", [
+            zonda_ui.panels.palette.PaletteItem {
+                id: "future.tool"
+                title: "Future Unsupported Tool"
+                category: "Test"
+                enabled: true
+                action: .DaemonCommand { id: "future.tool" }
+            }
+        ])
+        s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}]")?
+        assert s.app.desk.overlay == .Some(.Palette)
+        s.scene.input(mut s.app, ui.Input.Commit { text: "Future Unsupported Tool", composed: false })
+        s.scene.invalidate()
+        s.pass(0.05)
+        s.scene.input(mut s.app, ui.Input.Key { key: .Enter, mods: ui.Mods {} })
+        s.scene.invalidate()
+        s.pass(0.05)
+        assert s.app.desk.notice is .Some(n)
+            && n.text.contains("future.tool")
+            && n.text.contains(if locale == "es" { "Actualiza Zonda" } else { "Update Zonda" })
     }
 }
