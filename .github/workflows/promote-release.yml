@@ -1,0 +1,470 @@
+name: Promote Release
+
+# Stage 2 of the two-stage release pipeline: manually promotes a verified GitHub Pre-release RC
+# (`vX.Y.Z-rc.N`) to stable `vX.Y.Z` (`latest`) and signs/publishes `latest.json` WITHOUT
+# rebuilding, preserving separated trust boundaries:
+#
+#   1. `verify-rc` (unprivileged, ZERO secrets, contents: read) validates inputs strictly, verifies
+#      the RC release is a published pre-release whose commit is on `main` and matches `VERSION`,
+#      verifies `vX.Y.Z` does not already exist as a Release or Git tag and is strictly newer than
+#      current `latest`, downloads only the allowlisted RC assets, re-verifies every SHA-256 digest
+#      against the required pinned `expected_sums_sha256` / `SHA256SUMS.txt` and `install-linux.sh`
+#      against git, and emits exact per-asset SHA-256 outputs.
+#   2. `sign-manifest` (isolated signing boundary, contents: read, ONLY `ZONDA_UPDATE_SIGNING_KEY`)
+#      sparse-checkouts ONLY `/scripts/` (never repo build code), verifies upstream SHA-256 digests
+#      before touching credentials, signs `latest.json` for `channel: stable`, and emits its SHA-256.
+#   3. `publish-stable` (unprivileged, ZERO signing secrets, contents: write) sparse-checkouts ONLY
+#      `/scripts/`, re-verifies every RC asset digest, absence of `vX.Y.Z` release/tag, SemVer
+#      monotonicity against `latest`, and `latest.json` against pinned `ZONDA_UPDATE_PUBLIC_KEYS`,
+#      writes unified `SHA256SUMS.txt`, and publishes stable `vX.Y.Z` (`--latest`) pointing at the
+#      exact RC commit.
+on:
+  workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: Verified pre-release RC tag to promote (e.g. v0.13.1-rc.1)
+        required: true
+        type: string
+      expected_sums_sha256:
+        description: Required SHA-256 of the RC SHA256SUMS.txt from Stage 1 publish-rc summary
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-promote
+  cancel-in-progress: false
+
+jobs:
+  verify-rc:
+    name: Verify RC artifacts and provenance (unprivileged)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      rc_tag: ${{ steps.verify.outputs.rc_tag }}
+      version: ${{ steps.verify.outputs.version }}
+      rc_commit: ${{ steps.verify.outputs.rc_commit }}
+      sums_sha256: ${{ steps.verify.outputs.sums_sha256 }}
+      notes_sha256: ${{ steps.verify.outputs.notes_sha256 }}
+      linux_tar_sha256: ${{ steps.verify.outputs.linux_tar_sha256 }}
+      linux_appimage_sha256: ${{ steps.verify.outputs.linux_appimage_sha256 }}
+      macos_archive_sha256: ${{ steps.verify.outputs.macos_archive_sha256 }}
+      macos_dmg_sha256: ${{ steps.verify.outputs.macos_dmg_sha256 }}
+      windows_zip_sha256: ${{ steps.verify.outputs.windows_zip_sha256 }}
+      windows_installer_sha256: ${{ steps.verify.outputs.windows_installer_sha256 }}
+      install_sh_sha256: ${{ steps.verify.outputs.install_sh_sha256 }}
+      licenses_manifest_sha256: ${{ steps.verify.outputs.licenses_manifest_sha256 }}
+      ffmpeg_info_sha256: ${{ steps.verify.outputs.ffmpeg_info_sha256 }}
+    steps:
+      - name: Check out release scripts and changelog only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /scripts/
+            /CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: verify
+        name: Validate RC tag, provenance, and SHA-256 digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RC_TAG: ${{ inputs.rc_tag }}
+          EXPECTED_SUMS_SHA256: ${{ inputs.expected_sums_sha256 }}
+        run: |
+          set -euo pipefail
+
+          VERSION="$(python3 scripts/release-rc.py parse-tag "$RC_TAG")"
+          if [ -z "$EXPECTED_SUMS_SHA256" ] || ! [[ "$EXPECTED_SUMS_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::Missing or invalid expected_sums_sha256 (required: 64 hex characters from Stage 1 publish-rc summary)."
+            exit 1
+          fi
+
+          RELEASED="$(scripts/release-published "$VERSION")"
+          if [ "$RELEASED" = yes ]; then
+            echo "::error::Stable release v$VERSION is already published; refusing to overwrite."
+            exit 1
+          fi
+
+          if tag_err=$(gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" 2>&1 > /dev/null); then
+            echo "::error::Git tag v$VERSION already exists; refusing to bind stable release to a pre-existing tag."
+            exit 1
+          elif [[ "$tag_err" != *"(HTTP 404)"* ]]; then
+            echo "::error::Could not verify absence of Git tag v$VERSION: $tag_err"
+            exit 1
+          fi
+
+          if latest_out=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>&1); then
+            python3 scripts/release-rc.py check-newer "$VERSION" "$latest_out"
+          elif [[ "$latest_out" == *"(HTTP 404)"* ]]; then
+            echo "No prior stable release found (HTTP 404); allowing initial stable release v$VERSION."
+          else
+            echo "::error::Could not query current latest release: $latest_out"
+            exit 1
+          fi
+
+          gh api "repos/$GH_REPO/releases/tags/$RC_TAG" > "$RUNNER_TEMP/rc-release.json"
+          python3 - "$RUNNER_TEMP/rc-release.json" "$RC_TAG" "$VERSION" <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          meta_path, rc_tag, version = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(meta_path, encoding="utf-8") as fh:
+              meta = json.load(fh)
+          if meta.get("tag_name") != rc_tag:
+              sys.exit(f"RC release tag_name mismatch: expected {rc_tag!r}, got {meta.get('tag_name')!r}")
+          if meta.get("draft") is not False:
+              sys.exit(f"Refusing to promote draft release {rc_tag}")
+          if meta.get("prerelease") is not True:
+              sys.exit(f"Refusing to promote non-prerelease {rc_tag} (prerelease={meta.get('prerelease')!r})")
+
+          expected_out = subprocess.check_output(
+              [sys.executable, "scripts/release-rc.py", "expected-assets", version],
+              text=True,
+          )
+          expected_assets = {"SHA256SUMS.txt", *(line for line in expected_out.splitlines() if line)}
+          actual_assets = {a["name"] for a in meta.get("assets", []) if isinstance(a, dict) and "name" in a}
+          if "latest.json" in actual_assets:
+              sys.exit(f"Unexpected latest.json already present on RC release {rc_tag}")
+          if actual_assets != expected_assets:
+              missing = sorted(expected_assets - actual_assets)
+              extra = sorted(actual_assets - expected_assets)
+              sys.exit(f"RC release {rc_tag} asset set mismatch (missing={missing}, unexpected={extra})")
+          PY
+
+          RC_COMMIT="$(gh api "repos/$GH_REPO/commits/refs/tags/$RC_TAG" --jq '.sha')"
+          if ! [[ "$RC_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve 40-char commit SHA for RC tag $RC_TAG (got '$RC_COMMIT')."
+            exit 1
+          fi
+
+          CMP_STATUS="$(gh api "repos/$GH_REPO/compare/${RC_COMMIT}...main" --jq '.status')"
+          if [ "$CMP_STATUS" != "identical" ] && [ "$CMP_STATUS" != "ahead" ]; then
+            echo "::error::RC commit $RC_COMMIT is not on main (compare status: $CMP_STATUS)."
+            exit 1
+          fi
+
+          gh api "repos/$GH_REPO/contents/pkg/proto/version.blood?ref=$RC_COMMIT" \
+            -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/rc-version.blood"
+          if ! grep -qxF "pub const VERSION: str = \"$VERSION\"" "$RUNNER_TEMP/rc-version.blood"; then
+            echo "::error::pkg/proto/version.blood at RC commit $RC_COMMIT does not declare VERSION = \"$VERSION\"."
+            exit 1
+          fi
+
+          RC_DIR="$(mktemp -d "$RUNNER_TEMP/rc-download.XXXXXX")"
+          mapfile -t RC_ASSETS < <(python3 scripts/release-rc.py expected-assets "$VERSION")
+          for asset in "SHA256SUMS.txt" "${RC_ASSETS[@]}"; do
+            gh release download "$RC_TAG" --pattern "$asset" --dir "$RC_DIR"
+          done
+
+          python3 scripts/release-rc.py verify-checksums \
+            --version "$VERSION" \
+            --dir "$RC_DIR" \
+            --expected-sums-sha256 "$EXPECTED_SUMS_SHA256" \
+            --github-output "$GITHUB_OUTPUT"
+
+          gh api "repos/$GH_REPO/contents/packaging/linux/install.sh?ref=$RC_COMMIT" \
+            -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/trusted-install.sh"
+          if ! cmp -s "$RC_DIR/install-linux.sh" "$RUNNER_TEMP/trusted-install.sh"; then
+            echo "::error::RC install-linux.sh does not match packaging/linux/install.sh at RC commit $RC_COMMIT."
+            exit 1
+          fi
+
+          rm -rf verified-assets
+          mkdir -p verified-assets
+          for asset in "${RC_ASSETS[@]}"; do
+            cp "$RC_DIR/$asset" "verified-assets/$asset"
+          done
+
+          mkdir -p "$RUNNER_TEMP/notes"
+          python3 scripts/release-changeset.py notes "$VERSION" > "$RUNNER_TEMP/notes/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes/notes.md" ]; then
+            echo "::error::Missing or empty CHANGELOG.md release notes for version $VERSION."
+            exit 1
+          fi
+          notes_sha="$(sha256sum "$RUNNER_TEMP/notes/notes.md" | awk '{ print $1 }')"
+
+          {
+            echo "rc_tag=$RC_TAG"
+            echo "version=$VERSION"
+            echo "rc_commit=$RC_COMMIT"
+            echo "notes_sha256=$notes_sha"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rc-verified-assets
+          path: verified-assets/
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rc-release-notes
+          path: ${{ runner.temp }}/notes/notes.md
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-manifest:
+    name: Sign rune-update latest.json manifest
+    needs: [verify-rc]
+    if: ${{ needs.verify-rc.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      latest_sha256: ${{ steps.sign.outputs.latest_sha256 }}
+    steps:
+      - name: Check out release signing script only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download verified RC assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rc-verified-assets
+          path: release
+      - name: Download verified release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rc-release-notes
+          path: ${{ runner.temp }}/notes
+      - id: sign
+        name: Verify upstream digests and sign latest.json
+        env:
+          VERSION: ${{ needs.verify-rc.outputs.version }}
+          EXPECTED_TAR_SHA: ${{ needs.verify-rc.outputs.linux_tar_sha256 }}
+          EXPECTED_APPIMAGE_SHA: ${{ needs.verify-rc.outputs.linux_appimage_sha256 }}
+          EXPECTED_NOTES_SHA: ${{ needs.verify-rc.outputs.notes_sha256 }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}
+          ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Refusing to sign stable latest.json for non-stable version '$VERSION'."
+            exit 1
+          fi
+
+          tarball="release/zonda-$VERSION-linux-x64.tar.zst"
+          appimage="release/Zonda-$VERSION-x86_64.AppImage"
+          notes="$RUNNER_TEMP/notes/notes.md"
+
+          actual_tar="$(sha256sum "$tarball" | awk '{ print $1 }')"
+          actual_appimage="$(sha256sum "$appimage" | awk '{ print $1 }')"
+          actual_notes="$(sha256sum "$notes" | awk '{ print $1 }')"
+          [[ "$actual_tar" == "$EXPECTED_TAR_SHA" ]] || { echo "::error::Linux tarball digest mismatch in sign-manifest"; exit 1; }
+          [[ "$actual_appimage" == "$EXPECTED_APPIMAGE_SHA" ]] || { echo "::error::Linux AppImage digest mismatch in sign-manifest"; exit 1; }
+          [[ "$actual_notes" == "$EXPECTED_NOTES_SHA" ]] || { echo "::error::Release notes digest mismatch in sign-manifest"; exit 1; }
+
+          if [ -z "${ZONDA_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::error::Refusing to publish unsigned release: configure the ZONDA_UPDATE_SIGNING_KEY secret."
+            exit 1
+          fi
+          if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then
+            echo "::error::Refusing to publish release without pinned ZONDA_UPDATE_PUBLIC_KEYS repository variable."
+            exit 1
+          fi
+
+          python3 scripts/sign-update-manifest.py build \
+            --version "$VERSION" \
+            --channel stable \
+            --sequence "$GITHUB_RUN_ID" \
+            --target "linux-x64-zst=release/zonda-$VERSION-linux-x64.tar.zst" \
+            --target "linux-x64-appimage=release/Zonda-$VERSION-x86_64.AppImage" \
+            --notes-file "$notes" \
+            --key-env ZONDA_UPDATE_SIGNING_KEY \
+            --require-signature \
+            -o release/latest.json
+
+          latest_sha="$(sha256sum release/latest.json | awk '{ print $1 }')"
+          echo "latest_sha256=$latest_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zonda-update-manifest
+          path: release/latest.json
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-stable:
+    name: Publish stable GitHub release
+    needs: [verify-rc, sign-manifest]
+    if: >-
+      ${{ needs.verify-rc.result == 'success' &&
+          needs.sign-manifest.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release scripts only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /scripts/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rc-verified-assets
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-update-manifest
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rc-release-notes
+          path: ${{ runner.temp }}/notes
+      - name: Re-verify all digests, verify latest.json signature, and publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RC_TAG: ${{ needs.verify-rc.outputs.rc_tag }}
+          RC_COMMIT: ${{ needs.verify-rc.outputs.rc_commit }}
+          VERSION: ${{ needs.verify-rc.outputs.version }}
+          EXPECTED_LINUX_TAR_SHA: ${{ needs.verify-rc.outputs.linux_tar_sha256 }}
+          EXPECTED_LINUX_APPIMAGE_SHA: ${{ needs.verify-rc.outputs.linux_appimage_sha256 }}
+          EXPECTED_MACOS_ARCHIVE_SHA: ${{ needs.verify-rc.outputs.macos_archive_sha256 }}
+          EXPECTED_MACOS_DMG_SHA: ${{ needs.verify-rc.outputs.macos_dmg_sha256 }}
+          EXPECTED_WINDOWS_ZIP_SHA: ${{ needs.verify-rc.outputs.windows_zip_sha256 }}
+          EXPECTED_WINDOWS_INST_SHA: ${{ needs.verify-rc.outputs.windows_installer_sha256 }}
+          EXPECTED_INSTALL_SH_SHA: ${{ needs.verify-rc.outputs.install_sh_sha256 }}
+          EXPECTED_LICENSES_SHA: ${{ needs.verify-rc.outputs.licenses_manifest_sha256 }}
+          EXPECTED_FFMPEG_INFO_SHA: ${{ needs.verify-rc.outputs.ffmpeg_info_sha256 }}
+          EXPECTED_SUMS_SHA: ${{ needs.verify-rc.outputs.sums_sha256 }}
+          EXPECTED_LATEST_SHA: ${{ needs.sign-manifest.outputs.latest_sha256 }}
+          EXPECTED_NOTES_SHA: ${{ needs.verify-rc.outputs.notes_sha256 }}
+          ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
+        run: |
+          set -euo pipefail
+
+          verify_sha() {
+            local file="$1" expected="$2" label="$3"
+            local actual
+            actual="$(sha256sum "$file" | awk '{ print $1 }')"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Digest mismatch for $label ($file): expected $expected, got $actual"
+              exit 1
+            fi
+          }
+
+          verify_sha "release/zonda-$VERSION-linux-x64.tar.zst" "$EXPECTED_LINUX_TAR_SHA" "Linux tarball"
+          verify_sha "release/Zonda-$VERSION-x86_64.AppImage" "$EXPECTED_LINUX_APPIMAGE_SHA" "Linux AppImage"
+          verify_sha "release/zonda-$VERSION-macos-arm64.tar.zst" "$EXPECTED_MACOS_ARCHIVE_SHA" "macOS archive"
+          verify_sha "release/Zonda-$VERSION-arm64.dmg" "$EXPECTED_MACOS_DMG_SHA" "macOS DMG"
+          verify_sha "release/zonda-$VERSION-windows-x64.zip" "$EXPECTED_WINDOWS_ZIP_SHA" "Windows zip"
+          verify_sha "release/Zonda-$VERSION-windows-x64-setup.exe" "$EXPECTED_WINDOWS_INST_SHA" "Windows installer"
+          verify_sha "release/install-linux.sh" "$EXPECTED_INSTALL_SH_SHA" "Linux installer script"
+          verify_sha "release/LICENSES-MANIFEST.md" "$EXPECTED_LICENSES_SHA" "licenses manifest"
+          verify_sha "release/FFMPEG-BUILD-INFO.txt" "$EXPECTED_FFMPEG_INFO_SHA" "FFmpeg build info"
+          verify_sha "release/latest.json" "$EXPECTED_LATEST_SHA" "update manifest"
+          verify_sha "$RUNNER_TEMP/notes/notes.md" "$EXPECTED_NOTES_SHA" "release notes"
+
+          RELEASED="$(scripts/release-published "$VERSION")"
+          if [ "$RELEASED" = yes ]; then
+            echo "::error::Stable release v$VERSION was published concurrently; refusing to overwrite."
+            exit 1
+          fi
+
+          if tag_err=$(gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" 2>&1 > /dev/null); then
+            echo "::error::Git tag v$VERSION already exists; refusing to bind stable release to a pre-existing tag."
+            exit 1
+          elif [[ "$tag_err" != *"(HTTP 404)"* ]]; then
+            echo "::error::Could not verify absence of Git tag v$VERSION: $tag_err"
+            exit 1
+          fi
+
+          if latest_out=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>&1); then
+            python3 scripts/release-rc.py check-newer "$VERSION" "$latest_out"
+          elif [[ "$latest_out" == *"(HTTP 404)"* ]]; then
+            echo "No prior stable release found (HTTP 404); allowing initial stable release v$VERSION."
+          else
+            echo "::error::Could not query current latest release: $latest_out"
+            exit 1
+          fi
+
+          if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then
+            echo "::error::Refusing to publish release without pinned ZONDA_UPDATE_PUBLIC_KEYS repository variable."
+            exit 1
+          fi
+          python3 scripts/sign-update-manifest.py verify \
+            --public-key "$ZONDA_UPDATE_PUBLIC_KEYS" \
+            --assets-dir release \
+            release/latest.json
+
+          mapfile -t RC_ASSETS < <(python3 scripts/release-rc.py expected-assets "$VERSION")
+          mapfile -t RELEASE_ASSETS < <(printf '%s\n' "${RC_ASSETS[@]}" "latest.json" | LC_ALL=C sort)
+
+          (
+            cd release
+            actual_files="$(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
+            expected_files="$(printf '%s\n' "${RELEASE_ASSETS[@]}" | LC_ALL=C sort)"
+            if [ "$actual_files" != "$expected_files" ]; then
+              echo "::error::Unexpected or missing files in release/:"
+              diff -u <(printf '%s\n' "$expected_files") <(printf '%s\n' "$actual_files") || true
+              exit 1
+            fi
+            sha256sum -- "${RELEASE_ASSETS[@]}" > "$RUNNER_TEMP/SHA256SUMS.txt"
+            mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          cat release/SHA256SUMS.txt
+
+          cp "$RUNNER_TEMP/notes/notes.md" "$RUNNER_TEMP/release-notes.md"
+          cat >> "$RUNNER_TEMP/release-notes.md" <<EOF
+
+          ## Install
+
+          ### Windows (x64)
+          - **Installer (recommended):** Download and run \`Zonda-${VERSION}-windows-x64-setup.exe\` (installs per-user by default, creates Start Menu/Desktop shortcuts, adds \`zonda\` to \`PATH\`, and registers \`zonda://\`).
+            - *Unsigned builds:* If Windows SmartScreen warns about an unrecognized app, click **More info** → **Run anyway**.
+          - **Portable archive:** Download and extract \`zonda-${VERSION}-windows-x64.zip\`, then launch \`bin\\zonda-ui.exe\`.
+
+          ### macOS (Apple Silicon / arm64)
+          - **Disk image (recommended):** Download \`Zonda-${VERSION}-arm64.dmg\`, open it, and drag **Zonda.app** into **Applications**.
+            - *Unsigned / ad-hoc builds:* On first launch, Control-click (right-click) **Zonda.app** → **Open** → **Open**, or run \`xattr -cr /Applications/Zonda.app\`.
+          - **Tarball:** Download and extract \`zonda-${VERSION}-macos-arm64.tar.zst\`.
+
+          ### Linux (x64)
+          - **AppImage:** Download \`Zonda-${VERSION}-x86_64.AppImage\`, make it executable (\`chmod +x Zonda-${VERSION}-x86_64.AppImage\`), and run it.
+          - **Per-user installer:** Run \`curl -fsSL https://github.com/nicolasLuduena/zonda/releases/download/v${VERSION}/install-linux.sh | bash\` (installs into \`~/.local/lib/zonda-ui\`, links \`zonda-ui\`/\`zonda\` into \`~/.local/bin\`, and registers desktop entries).
+
+          ### Verify checksums
+          Download \`SHA256SUMS.txt\` alongside your asset and verify:
+          - **Linux:** \`sha256sum --ignore-missing --check SHA256SUMS.txt\`
+          - **macOS:** \`shasum -a 256 -c SHA256SUMS.txt --ignore-missing\`
+          - **Windows (PowerShell):** \`Get-FileHash Zonda-${VERSION}-windows-x64-setup.exe -Algorithm SHA256\`
+
+          ---
+          Promoted without rebuilding from verified pre-release \`${RC_TAG}\` (\`${RC_COMMIT}\`).
+          EOF
+
+          RELEASE_PATHS=("release/SHA256SUMS.txt")
+          for asset in "${RELEASE_ASSETS[@]}"; do
+            RELEASE_PATHS+=("release/$asset")
+          done
+          gh release create "v$VERSION" \
+            --target "$RC_COMMIT" \
+            --title "Zonda v$VERSION" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --latest \
+            "${RELEASE_PATHS[@]}"
+
+          {
+            echo "## Promoted stable release: \`v$VERSION\`"
+            echo ""
+            echo "- Source RC: \`$RC_TAG\` (\`$RC_COMMIT\`)"
+            echo "- Verified RC \`SHA256SUMS.txt\` SHA-256: \`$EXPECTED_SUMS_SHA\`"
+            echo "- Signed manifest: \`latest.json\` (SHA-256: \`$EXPECTED_LATEST_SHA\`)"
+          } >> "$GITHUB_STEP_SUMMARY"

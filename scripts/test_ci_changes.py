@@ -33,7 +33,7 @@ class CiChangesTest(unittest.TestCase):
 
     def test_workflow_only_runs_workflows_check(self) -> None:
         jobs = ci_changes.compute_affected_jobs(
-            [".github/workflows/release-changeset.yml"],
+            [".github/workflows/nightly.yml"],
             REPO_ROOT,
         )
         self.assertTrue(jobs["workflows"])
@@ -41,16 +41,19 @@ class CiChangesTest(unittest.TestCase):
             if k != "workflows":
                 self.assertFalse(v, f"expected {k} to be skipped")
 
-    def test_release_bundle_workflow_triggers_workflows_and_programs(self) -> None:
-        jobs = ci_changes.compute_affected_jobs(
-            [".github/workflows/release-bundle.yml"],
-            REPO_ROOT,
-        )
-        self.assertTrue(jobs["workflows"])
-        self.assertTrue(jobs["programs"])
-        for k, v in jobs.items():
-            if k not in ("workflows", "programs"):
-                self.assertFalse(v, f"expected {k} to be skipped")
+    def test_release_workflows_trigger_workflows_and_programs(self) -> None:
+        for workflow in (
+            ".github/workflows/release-bundle.yml",
+            ".github/workflows/release-changeset.yml",
+            ".github/workflows/promote-release.yml",
+        ):
+            with self.subTest(workflow=workflow):
+                jobs = ci_changes.compute_affected_jobs([workflow], REPO_ROOT)
+                self.assertTrue(jobs["workflows"])
+                self.assertTrue(jobs["programs"])
+                for k, v in jobs.items():
+                    if k not in ("workflows", "programs"):
+                        self.assertFalse(v, f"expected {k} to be skipped")
 
     def test_ui_only_skips_pure_media_and_daemon_cli(self) -> None:
         jobs = ci_changes.compute_affected_jobs(["apps/zonda_ui/main.blood"], REPO_ROOT)
