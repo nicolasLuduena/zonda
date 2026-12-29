@@ -194,6 +194,13 @@ priv fn build_rich_reel_project(
                             },
                         ],
                     },
+                    Track {
+                        id: "track-captions-secret",
+                        name: "Private Captions",
+                        kind: .Caption,
+                        visible: true,
+                        clips: [],
+                    },
                 ],
             },
         },
@@ -282,8 +289,16 @@ priv fn build_rich_reel_project(
         project.ext.insert(MOTION_EXT_NAMESPACE.clone(), move mv)
     }
 
-    // Custom ext / secret marker that MUST NOT leak into template.json.
+    // Custom ext / shader effects / secret marker that MUST NOT leak into template.json.
     project.ext.insert("zonda.custom_secret_ext", "{\"api_key\":\"sk-never-leak-me\"}")
+    let shader_ext = AppliedShaderEffectsExt.default()
+    shader_ext.shaders.insert("sh-custom-secret", ShaderAsset {
+        id: "sh-custom-secret",
+        name: "Secret Shader",
+        kind: .Filter,
+        source: .Inline { wgsl: "@fragment fn secret_shader_pass() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" },
+    })
+    write_shader_effects_ext(mut project, shader_ext)?
 
     let _ = save_project_dir(proj_dir, project)?
     let (ph_w, ph_h) = template_placeholder_dimensions(540u32, 960u32)
@@ -413,6 +428,7 @@ test "template_export writes clean folder with zero guide audio, zero replaceabl
             "secret_viral_song_guide", "atrack-guide", "guide_track_id",
             "comp-other-secret", "Confidential Client Deck", "deliv-secret",
             "sk-never-leak-me", "custom_secret_ext", "my-secret-project",
+            "track-captions-secret", "Private Captions", "shader_effects", "secret_shader_pass",
         ] {
             assert !combined.contains(forbidden)
         }
@@ -470,12 +486,88 @@ test "template_export refuses saving inside project dir, non-empty out_dir, or s
         std.sys.write_text(std.path.join_in(flavor, non_empty, "existing.txt"), "keep me")?
         assert (try write_template_export_folder(proj_dir, non_empty, plan, ph_png.view_of())).is_err()
 
-        // 3. Symlinked output dir refused.
+        // 3. Symlinked output dir (bare, trailing `/`, trailing `/.`) and parent symlinks refused.
         let real_empty = std.path.join_in(flavor, td.path(), "real-empty")
         std.sys.Fs.make_dir_all(real_empty)?
         let link_out = std.path.join_in(flavor, td.path(), "link-out")
         if te_try_symlink(real_empty, link_out)? {
             assert (try write_template_export_folder(proj_dir, link_out, plan, ph_png.view_of())).is_err()
+            assert (try write_template_export_folder(proj_dir, "$link_out/", plan, ph_png.view_of())).is_err()
+            assert (try write_template_export_folder(proj_dir, "$link_out/.", plan, ph_png.view_of())).is_err()
+            let under_link = std.path.join_in(flavor, link_out, "new-sub")
+            assert (try write_template_export_folder(proj_dir, under_link, plan, ph_png.view_of())).is_err()
+            assert std.sys.Fs.list(real_empty)?.is_empty()
         }
+
+        // 4. Cancellation via `stopped` aborts and leaves zero files behind.
+        let cancel_out = std.path.join_in(flavor, td.path(), "cancel-out")
+        assert (try write_template_export_folder_cancellable(proj_dir, cancel_out, plan, ph_png.view_of(), .None, || true)).is_err()
+        assert !std.sys.Fs.exists(cancel_out)?
+    }
+}
+
+test "template_export prefers guide clip source_in over stale Song.start and resolves text_variable" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_te_song_var_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (_, project, ph_png) = build_rich_reel_project(td.path())?
+
+        // Stale Song.start = 0:10 while guide clip source_in = 0:42 -> guide clip must win!
+        let .Some(se) = read_sound_ext(project)? else { assert false; return () }
+        se.set_song("comp-reel", Song {
+            title: "Midnight Pulse",
+            artist: "Aria",
+            page: "https://open.spotify.com/track/abc123",
+            start: .Some(te_ms(10_000)),
+        })
+        write_sound_ext(mut project, se)?
+
+        // Bind timed text to a brand variable so export resolves the rendered copy before stripping `text_variable`.
+        let var_id = VariableId.new("v-hook")?
+        project.variables.insert("v-hook", Variable {
+            id: var_id,
+            name: .Some("Hook Copy"),
+            value: .String("Resolved Brand Hook"),
+        })
+        let texts = project.timed_texts_for("comp-reel")
+        texts[0].text = "Stale Fallback"
+        texts[0].text_variable = .Some("v-hook")
+        project.timed_texts.insert("comp-reel", move texts)
+
+        let insp = inspect_template_export(project, "comp-reel")?
+        assert insp.song.start == .Some(te_ms(42_000))
+
+        let spec = TemplateExportSpec {
+            title: "Song Priority",
+            keywords_en: ["song"],
+            keywords_es: ["cancion"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: "2026-12-28",
+        }
+        let plan = plan_export_template(project, "comp-reel", spec, ph_png.view_of())?
+        assert plan.template.sound is .Some(s) && s.song.start == .Some(te_ms(42_000))
+        assert plan.template.timed_texts.len() == 1u64
+        assert plan.template.timed_texts[0].text == "Resolved Brand Hook"
+        assert plan.template.timed_texts[0].text_variable is .None
+        let tslots = plan.template.text_slots()
+        assert tslots.len() == 1u64 && tslots[0].example_text == "Resolved Brand Hook"
+    }
+}
+
+test "load_project_dir_readonly loads without creating .zonda directory" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zonda_te_ro_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let proj_dir = std.path.join_in(flavor, td.path(), "ro-proj")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let p = Project.new("RO Test", "2026-12-28T00:00:00Z")?
+        std.sys.write_text(std.path.join_in(flavor, proj_dir, PROJECT_FILE_NAME), p.to_json_pretty()?)?
+
+        let internals = std.path.join_in(flavor, proj_dir, ".zonda")
+        assert !std.sys.Fs.exists(internals)?
+        let loaded = load_project_dir_readonly(proj_dir)?
+        assert loaded.title == "RO Test"
+        assert !std.sys.Fs.exists(internals)?
     }
 }

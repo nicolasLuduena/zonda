@@ -215,3 +215,100 @@ test "Command Palette exposes Save as template in EN & ES and opens dialog with 
     let rev_after = match s.app.desk.mirror { .Some(m) => m.revision, .None => 999u64 }
     assert rev_before == rev_after
 }
+
+test "Save as template dialog handles approved_by, non-ASCII title, errors, refusal, typing cleanup, and Escape guard" {
+    let s = build_save_template_stage()?
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let out = zonda_ui.Out.new()
+
+    // Open dialog.
+    on(mut s.app.panels.media, .SaveTemplate(.Open), s.app.desk, mut out, mut cmds)
+    assert s.app.panels.media.library.save_template is .Some(_)
+
+    // 1. Non-ASCII-only title rejected before folder picking.
+    on(mut s.app.panels.media, .SaveTemplate(.TitleChanged("日本語")), s.app.desk, mut out, mut cmds)
+    on(mut s.app.panels.media, .SaveTemplate(.WordsEnChanged("summer")), s.app.desk, mut out, mut cmds)
+    on(mut s.app.panels.media, .SaveTemplate(.WordsEsChanged("verano")), s.app.desk, mut out, mut cmds)
+    on(mut s.app.panels.media, .SaveTemplate(.ToggleOwnWork("m-sfx")), s.app.desk, mut out, mut cmds)
+    on(mut s.app.panels.media, .SaveTemplate(.SongArtistChanged("Aria")), s.app.desk, mut out, mut cmds)
+    on(mut s.app.panels.media, .SaveTemplate(.SongPageChanged("https://open.spotify.com/track/neon")), s.app.desk, mut out, mut cmds)
+    let _ = out.take()
+    on(mut s.app.panels.media, .SaveTemplate(.Submit), s.app.desk, mut out, mut cmds)
+    assert out.take().is_empty()
+    assert s.app.panels.media.library.save_template is .Some(p) && p.error == .Some(s.app.desk.say("save-template-err-title-slug"))
+
+    // 2. Restore ASCII title and check optional `approved_by` omitted when blank, included when filled.
+    on(mut s.app.panels.media, .SaveTemplate(.TitleChanged("Summer Reel")), s.app.desk, mut out, mut cmds)
+    let .Some(p_draft) = s.app.panels.media.library.save_template else { assert false; return () }
+    assert !build_save_template_body(p_draft, "/tmp/out/summer-reel").contains("approved_by")
+    on(mut s.app.panels.media, .SaveTemplate(.ApprovedByChanged("Nico")), s.app.desk, mut out, mut cmds)
+    let .Some(p_approved) = s.app.panels.media.library.save_template else { assert false; return () }
+    assert build_save_template_body(p_approved, "/tmp/out/summer-reel").contains("\"approved_by\":\"Nico\"")
+
+    // 3. PickFolder error routes into `save_template.error`, not `s.model.error`.
+    s.app.panels.media.model.error = .None
+    hear(mut s.app.panels.media, .Answer { tag: TAG_SAVE_TEMPLATE_DIR, result: .Err("portal busy") }, s.app.desk, mut out)
+    assert s.app.panels.media.model.error is .None
+    assert s.app.panels.media.library.save_template is .Some(p) && p.error is .Some(e) && e.contains("portal busy")
+
+    // 4. Typing inside dialog sets `.Typing(true)` and respects `search_typing`.
+    let _ = out.take()
+    on(mut s.app.panels.media, .SaveTemplate(.Typing(true)), s.app.desk, mut out, mut cmds)
+    assert out.take().any(|p| p.1 is .Typing(true))
+
+    // 5. Picking a folder sends `call_project` (project_dir: .Some(...), edits: false).
+    hear(mut s.app.panels.media, .Picked { tag: TAG_SAVE_TEMPLATE_DIR, paths: ["/tmp/zonda-library"] }, s.app.desk, mut out)
+    let save_tag = ""
+    let has_proj_dir = false
+    let is_edit = true
+    for (_, ask) in out.take() {
+        if ask is .Call { tag, route, project_dir, edits, .. } && route == "/v1/library/template/save" {
+            save_tag = tag.clone()
+            has_proj_dir = project_dir is .Some(_)
+            is_edit = edits
+        }
+    }
+    assert save_tag.starts_with(TAG_SAVE_TEMPLATE_CALL_PREFIX) && has_proj_dir && !is_edit
+
+    // 6. Escape is blocked while saving (`saving_tag is .Some(_)`).
+    let esc_cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.app.on(zonda_ui.Msg.Escape, mut esc_cmds)
+    assert s.app.panels.media.library.save_template is .Some(p) && p.saving_tag == .Some(save_tag.clone())
+
+    // 7. Malformed JSON `.Ok` reply keeps dialog open with an error (does not close with empty path).
+    hear(mut s.app.panels.media, .Answer { tag: save_tag, result: .Ok("not-valid-json") }, s.app.desk, mut out)
+    assert s.app.panels.media.library.save_template is .Some(p) && p.saving_tag is .None && p.error is .Some(_)
+
+    // 8. `.Refused` clears `saving_tag` and surfaces an error inside the dialog.
+    let _ = out.take()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_SAVE_TEMPLATE_DIR, paths: ["/tmp/zonda-library"] }, s.app.desk, mut out)
+    let refused_tag = ""
+    for (_, ask) in out.take() {
+        if ask is .Call { tag, route, .. } && route == "/v1/library/template/save" { refused_tag = tag.clone() }
+    }
+    assert !refused_tag.is_empty()
+    hear(mut s.app.panels.media, .Refused { tag: refused_tag, project_dir: "/tmp/proj" }, s.app.desk, mut out)
+    assert s.app.panels.media.library.save_template is .Some(p) && p.saving_tag is .None && p.error is .Some(_)
+
+    // 9. `.ProjectChanged` while saving + typing closes dialog, cancels in-flight call, and resets `.Typing(false)`.
+    let _ = out.take()
+    hear(mut s.app.panels.media, .Picked { tag: TAG_SAVE_TEMPLATE_DIR, paths: ["/tmp/zonda-library"] }, s.app.desk, mut out)
+    let inflight_tag = ""
+    for (_, ask) in out.take() {
+        if ask is .Call { tag, route, .. } && route == "/v1/library/template/save" { inflight_tag = tag.clone() }
+    }
+    assert !inflight_tag.is_empty()
+    hear(mut s.app.panels.media, .ProjectChanged, s.app.desk, mut out)
+    let switch_asks = out.take()
+    assert s.app.panels.media.library.save_template is .None
+    assert switch_asks.any(|p| p.1 is .CancelCall { tag } && tag == inflight_tag)
+    assert switch_asks.any(|p| p.1 is .Typing(false))
+
+    // 10. `.Disconnected` while typing resets `.Typing(false)` and closes dialog.
+    on(mut s.app.panels.media, .SaveTemplate(.Open), s.app.desk, mut out, mut cmds)
+    on(mut s.app.panels.media, .SaveTemplate(.Typing(true)), s.app.desk, mut out, mut cmds)
+    let _ = out.take()
+    hear(mut s.app.panels.media, .Disconnected, s.app.desk, mut out)
+    assert s.app.panels.media.library.save_template is .None
+    assert out.take().any(|p| p.1 is .Typing(false))
+}

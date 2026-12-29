@@ -1,6 +1,6 @@
 /// `POST /v1/library/template/save`: turns a timed composition in a project into a clean,
 /// publishable Library template folder (`item.json`, `template.json`, `assets/`) via the
-/// canonical `zonda.doc` exporter without mutating the open project.
+/// canonical `zonda.doc` exporter without mutating the open project or creating `.zonda/`.
 namespace zondad
 
 /// Strict wire request payload for `POST /v1/library/template/save`.
@@ -49,7 +49,26 @@ pub struct LibraryTemplateSaveResponse {
     pub approved: bool
 }
 
-/// Decodes and validates a bounded `POST /v1/library/template/save` JSON body.
+/// Queues a `/v1/library/template/save` request on `service_reads` with a per-request concurrency
+/// slot (`429` when saturated) and cancellation ticket cleared automatically if the client leaves.
+fn Front.save_library_template(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+    if !(request.method is .Post) { f.answer(i, Reply.error(405, "method not allowed")); return }
+    let .Some((cell, ticket)) = f.sign_ins.begin_template() else {
+        f.answer(i, Reply.error(429, "too many template requests in progress"))
+        return
+    }
+    f.clients[i].sign_in = ticket
+    f.service_reads.push(Job.Library_template_save {
+        who: f.name(i),
+        request: move request,
+        facts: f.facts(),
+        cell,
+        ticket,
+    })
+}
+
+/// Decodes and validates a bounded `POST /v1/library/template/save` JSON body, requiring absolute
+/// traversal-free paths so `zondad` never writes relative to its own working directory.
 pub fn decode_library_template_save_request(body: [u8]) -> Result<LibraryTemplateSaveRequest, LibraryError> {
     let text = match decode_library_json_body(body) {
         .Ok(s) => s,
@@ -64,15 +83,25 @@ pub fn decode_library_template_save_request(body: [u8]) -> Result<LibraryTemplat
             },
         }),
     }
+    let flavor = std.path.host_flavor()
     if (try zonda.doc.validate_no_traversal_str(req.project_dir)) is .Err(e) {
         return .Err(.InvalidRequest { reason: e.message() })
+    }
+    if !std.path.is_abs_in(flavor, req.project_dir) {
+        return .Err(.InvalidRequest { reason: "project_dir must be an absolute path" })
     }
     if (try zonda.doc.validate_no_traversal_str(req.out_dir)) is .Err(e) {
         return .Err(.InvalidRequest { reason: e.message() })
     }
+    if !std.path.is_abs_in(flavor, req.out_dir) {
+        return .Err(.InvalidRequest { reason: "out_dir must be an absolute path" })
+    }
     if req.preview_path is .Some(pv) && !zonda.doc.is_blank(pv) {
         if (try zonda.doc.validate_no_traversal_str(pv)) is .Err(e) {
             return .Err(.InvalidRequest { reason: e.message() })
+        }
+        if !std.path.is_abs_in(flavor, pv) {
+            return .Err(.InvalidRequest { reason: "preview_path must be an absolute path" })
         }
     }
     if req.keywords_en.len() > zonda.doc.MAX_LIBRARY_KEYWORDS_PER_LANG
@@ -92,20 +121,23 @@ pub fn decode_library_template_save_request(body: [u8]) -> Result<LibraryTemplat
     .Ok(move req)
 }
 
-/// Handles `POST /v1/library/template/save` (read-only on `project_dir`, runs off `EDIT_WORKERS`).
+/// Handles `POST /v1/library/template/save` (strictly read-only on `project_dir`, runs off
+/// `EDIT_WORKERS`, honors cancellation via `stopped`).
 pub fn handle_library_template_save(
     body: [u8],
-) -> Reply needs { std.sys.Clock, std.sys.Fs } {
+    stopped: || -> bool,
+) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs } {
     let req = match decode_library_template_save_request(body) {
         .Ok(r) => r,
         .Err(err) => return err.to_reply(),
     }
+    if stopped() { return LibraryError.Cancelled.to_reply() }
 
     let canon_proj = match (try zonda.doc.canonicalize_existing(req.project_dir)) {
         .Ok(p) => p,
         .Err(e) => return Reply.error(400u16, e.message()),
     }
-    let project = match (try zonda.doc.load_project_dir(canon_proj)) {
+    let project = match (try zonda.doc.load_project_dir_readonly(canon_proj)) {
         .Ok(p) => p,
         .Err(e) => return Reply.error(400u16, e.message()),
     }
@@ -121,6 +153,8 @@ pub fn handle_library_template_save(
         },
         .None => return Reply.error(404u16, "composition not found"),
     }
+    if stopped() { return LibraryError.Cancelled.to_reply() }
+
     let (ph_w, ph_h) = zonda.doc.template_placeholder_dimensions(cw, ch)
     let (pr, pg, pb, pa) = zonda.doc.TEMPLATE_PLACEHOLDER_RGBA
     let ph_png = match (try zonda.picture.encode_solid_rgba_png(ph_w, ph_h, pr, pg, pb, pa)) {
@@ -161,21 +195,34 @@ pub fn handle_library_template_save(
         .Ok(p) => p,
         .Err(e) => return Reply.error(422u16, e.message()),
     }
+    if stopped() { return LibraryError.Cancelled.to_reply() }
 
-    // Validate optional preview_path via canonical source-path firewall before writing.
+    // Validate optional preview_path via canonical source-path firewall AND container video probe
+    // so spoofed 12-byte `ftypisom` / non-video MP4 files are rejected before writing.
     if req.preview_path is .Some(pv) && !zonda.doc.is_blank(pv) {
         let check = try {
             validate_regular_source_path(pv, "preview_path")?
             check_regular_source_lstat(pv, "preview_path")?
         }
-        if check is .Err(err) {
-            return err.to_reply()
+        if check is .Err(err) { return err.to_reply() }
+        match try media_import.probe_container(pv) {
+            .Ok((found, vw, vh, dur)) => {
+                let valid_dur = dur is .Some(d) && d > zonda.time.ZERO
+                if !(found is .Video) || vw == 0u32 || vh == 0u32 || !valid_dur {
+                    return Reply.error(422u16, "preview_path must be a playable MP4 video")
+                }
+            },
+            .Err(_) => return Reply.error(422u16, "preview_path could not be opened as a playable MP4 video"),
         }
     }
+    if stopped() { return LibraryError.Cancelled.to_reply() }
 
-    let res = match (try zonda.doc.write_template_export_folder(canon_proj, req.out_dir, plan, ph_png.view_of(), req.preview_path)) {
+    let res = match (try zonda.doc.write_template_export_folder_cancellable(canon_proj, req.out_dir, plan, ph_png.view_of(), req.preview_path, stopped)) {
         .Ok(r) => r,
-        .Err(e) => return Reply.error(422u16, e.message()),
+        .Err(e) => {
+            if stopped() { return LibraryError.Cancelled.to_reply() }
+            return Reply.error(422u16, e.message())
+        },
     }
 
     let resp = LibraryTemplateSaveResponse {

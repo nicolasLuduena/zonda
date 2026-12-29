@@ -16,6 +16,7 @@ pub enum SaveTemplateMsg {
     TitleChanged(str)
     WordsEnChanged(str)
     WordsEsChanged(str)
+    ApprovedByChanged(str)
     ToggleItem(str)
     ToggleOwnWork(str)
     SongTitleChanged(str)
@@ -64,6 +65,8 @@ pub struct SaveTemplatePrompt {
     pub title: str = ""
     pub words_en: str = ""
     pub words_es: str = ""
+    /// Optional maintainer name for immediate Library approval; blank saves an unapproved draft.
+    pub approved_by: str = ""
     pub items: Vec<SaveTemplateItem> = []
     /// Non-library `SmartMedia.id`s confirmed by the user as their own work.
     pub author_own_media_ids: Set<str> = Set.new()
@@ -100,14 +103,7 @@ pub struct SaveTemplateReply {
 
 /// Splits comma-separated search words, trimming whitespace and dropping blanks.
 pub fn parse_save_template_words(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for part in raw.split(",") {
-        let trimmed = "${part.trim()}"
-        if !zonda.doc.is_blank(trimmed) {
-            out.push(move trimmed)
-        }
-    }
-    out
+    zonda.doc.split_template_keywords(raw)
 }
 
 /// Returns the deduplicated `(media_id, display_label)` list of non-Library media currently kept
@@ -140,6 +136,9 @@ pub fn SaveTemplatePrompt.requires_song(p: SaveTemplatePrompt) -> bool {
 pub fn validate_save_template_prompt(p: SaveTemplatePrompt, desk: zonda_ui.Desk) -> Option<str> {
     if zonda.doc.is_blank(p.title) {
         return .Some(desk.say("save-template-err-title"))
+    }
+    if zonda.doc.is_blank(zonda.doc.template_slug_from_title(p.title)) {
+        return .Some(desk.say("save-template-err-title-slug"))
     }
     let en = parse_save_template_words(p.words_en)
     let es = parse_save_template_words(p.words_es)
@@ -225,6 +224,9 @@ pub fn build_save_template_body(p: SaveTemplatePrompt, out_dir: str) -> str {
             w.i64(ticks.value)
         }
     }
+    if !zonda.doc.is_blank(p.approved_by) {
+        w.field_str("approved_by", "${p.approved_by.trim()}")
+    }
     w.end_object()
     w.finish()
 }
@@ -290,11 +292,13 @@ fn open_save_template_prompt(mut s: State, desk: zonda_ui.Desk, mut out: zonda_u
 /// Closes the "Save as template" dialog cleanly, cancelling any in-flight save call and
 /// releasing keyboard typing state.
 fn close_save_template_prompt(mut s: State, mut out: zonda_ui.Out) {
+    let was_typing = false
     if s.library.save_template is .Some(p) {
-        if p.typing { out.ask(.Typing(false)) }
-        if p.saving_tag is .Some(tag) { out.ask(.CancelCall(tag.clone())) }
+        was_typing = p.typing
+        if p.saving_tag is .Some(tag) { out.ask(.CancelCall { tag: tag.clone() }) }
     }
     s.library.save_template = .None
+    if was_typing { out.ask(.Typing(s.typing || s.search_typing)) }
 }
 
 /// Starts `POST /v1/library/template/save` into `<picked_dir>/<slug>` without mutating the project.
@@ -302,6 +306,7 @@ pub fn start_save_template(mut s: State, picked_dir: str, desk: zonda_ui.Desk, m
     if zonda.doc.is_blank(picked_dir) { return }
     let .Some(held) = s.library.save_template.clone() else { return }
     if held.saving_tag is .Some(_) { return }
+    if !desk.is_open(held.project_dir) { return }
     if validate_save_template_prompt(held, desk) is .Some(err) {
         let p = held
         p.error = .Some(err)
@@ -315,7 +320,7 @@ pub fn start_save_template(mut s: State, picked_dir: str, desk: zonda_ui.Desk, m
     p.saving_tag = .Some(tag.clone())
     p.error = .None
     s.library.save_template = .Some(move p)
-    out.call(tag, "/v1/library/template/save", .Some(body))
+    out.call_project(desk, tag, "/v1/library/template/save", .Some(body))
 }
 
 /// Handles `POST /v1/library/template/save` daemon reply (project mirror is never touched).
@@ -324,14 +329,19 @@ fn handle_save_template_answer(mut s: State, tag: str, result: Result<str, str>,
     if held.saving_tag != .Some(tag.clone()) { return }
     match result {
         .Ok(body) => {
-            let parsed = try std.json.decode<SaveTemplateReply>(body)
-            let saved_dir = match parsed {
-                .Ok(r) => r.out_dir,
-                .Err(_) => "",
+            match (try std.json.decode<SaveTemplateReply>(body)) {
+                .Ok(r) => {
+                    if held.typing { out.ask(.Typing(s.typing || s.search_typing)) }
+                    s.library.save_template = .None
+                    out.ask(.Say(desk.say_about("save-template-saved", "path", r.out_dir)))
+                },
+                .Err(_) => {
+                    let p = held
+                    p.saving_tag = .None
+                    p.error = .Some(desk.say_about("save-template-err-failed", "reason", desk.say("save-template-err-bad-reply")))
+                    s.library.save_template = .Some(move p)
+                },
             }
-            if held.typing { out.ask(.Typing(false)) }
-            s.library.save_template = .None
-            out.ask(.Say(desk.say_about("save-template-saved", "path", saved_dir)))
         },
         .Err(reason) => {
             let p = held
@@ -342,10 +352,19 @@ fn handle_save_template_answer(mut s: State, tag: str, result: Result<str, str>,
     }
 }
 
-fn clear_save_template_saving(mut s: State, tag: str) {
+fn handle_save_template_pick_error(mut s: State, reason: str, desk: zonda_ui.Desk) {
+    if s.library.save_template is .Some(held) {
+        let p = held.clone()
+        p.error = .Some(desk.say_about("save-template-err-failed", "reason", reason))
+        s.library.save_template = .Some(move p)
+    }
+}
+
+fn clear_save_template_saving(mut s: State, tag: str, desk: zonda_ui.Desk) {
     if s.library.save_template is .Some(held) && held.saving_tag == .Some(tag.clone()) {
         let p = held.clone()
         p.saving_tag = .None
+        p.error = .Some(desk.say_about("save-template-err-failed", "reason", desk.say("save-template-err-refused")))
         s.library.save_template = .Some(move p)
     }
 }
@@ -356,9 +375,9 @@ fn handle_template_picked(mut s: State, tag: str, paths: Vec<str>, desk: zonda_u
     else if tag == TAG_SAVE_TEMPLATE_DIR { start_save_template(mut s, paths[0], desk, mut out) }
 }
 
-fn handle_template_refused(mut s: State, tag: str) -> bool {
+fn handle_template_refused(mut s: State, tag: str, desk: zonda_ui.Desk) -> bool {
     if tag.starts_with(TAG_TEMPLATE_INSPECT_PREFIX) { handle_template_inspect_answer(mut s, tag, .Err("")); return true }
-    if tag.starts_with(TAG_SAVE_TEMPLATE_CALL_PREFIX) { clear_save_template_saving(mut s, tag); return true }
+    if tag.starts_with(TAG_SAVE_TEMPLATE_CALL_PREFIX) { clear_save_template_saving(mut s, tag, desk); return true }
     false
 }
 
@@ -393,6 +412,14 @@ fn on_save_template_msg(mut s: State, msg: SaveTemplateMsg, desk: zonda_ui.Desk,
             if s.library.save_template is .Some(held) {
                 let p = held.clone()
                 p.words_es = val.clone()
+                p.error = .None
+                s.library.save_template = .Some(move p)
+            }
+        }
+        .ApprovedByChanged(val) => {
+            if s.library.save_template is .Some(held) {
+                let p = held.clone()
+                p.approved_by = val.clone()
                 p.error = .None
                 s.library.save_template = .Some(move p)
             }
@@ -459,8 +486,8 @@ fn on_save_template_msg(mut s: State, msg: SaveTemplateMsg, desk: zonda_ui.Desk,
                 let p = held.clone()
                 p.typing = on
                 s.library.save_template = .Some(move p)
-                out.ask(.Typing(on))
             }
+            out.ask(.Typing(s.typing || s.search_typing || on))
         }
         .Submit => {
             let .Some(held) = s.library.save_template.clone() else { return }
@@ -549,6 +576,7 @@ pub fn view_save_template_dialog(mut v: ui.View<Msg>, s: State, desk: zonda_ui.D
                             save_template_field(mut v, SaveField { key: "save-template-title-input", label: desk.say("save-template-name-label"), hint: desk.say("save-template-name-hint"), value: prompt.title.clone() }, saving, t) { move val => Msg.SaveTemplate(.TitleChanged(move val)) }
                             save_template_field(mut v, SaveField { key: "save-template-words-en-input", label: desk.say("save-template-words-en-label"), hint: desk.say("save-template-words-en-hint"), value: prompt.words_en.clone() }, saving, t) { move val => Msg.SaveTemplate(.WordsEnChanged(move val)) }
                             save_template_field(mut v, SaveField { key: "save-template-words-es-input", label: desk.say("save-template-words-es-label"), hint: desk.say("save-template-words-es-hint"), value: prompt.words_es.clone() }, saving, t) { move val => Msg.SaveTemplate(.WordsEsChanged(move val)) }
+                            save_template_field(mut v, SaveField { key: "save-template-approved-by-input", label: desk.say("save-template-approved-by-label"), hint: desk.say("save-template-approved-by-hint"), value: prompt.approved_by.clone() }, saving, t) { move val => Msg.SaveTemplate(.ApprovedByChanged(move val)) }
                         }
 
                         // Checklist of clips, texts, stickers, shapes, and non-guide sounds.

@@ -61,7 +61,7 @@ priv fn build_roundtrip_reel_project(
     project.media.insert("m-guide", zonda.doc.SmartMedia {
         id: "m-guide", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/guide_song_private.mp3",
         sha256: zonda.doc.sha256_bytes(sfx_bytes.view_of()), size_bytes: sfx_bytes.len(),
-        width: 0u32, height: 0u32, duration: .Some(sfx_dur),
+        width: 0u32, height: 0u32, duration: .Some(tes_ms(60_000)),
     })
 
     // Mark `m-sticker` as coming from the Library; `m-sfx` requires author-own confirmation.
@@ -146,7 +146,7 @@ priv fn build_roundtrip_reel_project(
             id: "atrack-guide", name: "Guide", gain: 1.0f32, muted: false,
             clips: [zonda.doc.AudioClip {
                 id: "ac-guide", name: "guide_song_private", media_id: "m-guide",
-                timeline_in: tes_ms(0), duration: sfx_clip_dur, source_in: tes_ms(0),
+                timeline_in: tes_ms(0), duration: sfx_clip_dur, source_in: tes_ms(42_000),
                 playback_rate: one, gain: 1.0f32, muted: false,
             }],
         },
@@ -238,7 +238,7 @@ test "save as template -> library_publish to mock store -> apply with same files
             approved_on: .Some("2026-12-28"),
         }
         let save_body = std.json.encode<LibraryTemplateSaveRequest>(save_req)
-        let save_reply = handle_library_template_save(std.bytes.of_str(save_body).view_of())
+        let save_reply = handle_library_template_save(std.bytes.of_str(save_body).view_of(), || false)
         assert save_reply.status == 200u16
         let saved = std.json.decode<LibraryTemplateSaveResponse>(save_reply.body)?
         assert saved.item_id == "weekend-escape"
@@ -376,15 +376,118 @@ test "save as template -> library_publish to mock store -> apply with same files
     }
 }
 
-test "library template save rejects unknown JSON fields and traversal paths" {
-    provide { std.sys.Host } {
+test "library template save rejects unknown JSON fields, traversal paths, and relative paths" {
+    provide { std.sys.Host, media_import.MediaImportFfi } {
         let bad_unknown = std.bytes.of_str("{\"project_dir\":\"/tmp/a\",\"out_dir\":\"/tmp/b\",\"title\":\"T\",\"extra\":1}")
-        assert handle_library_template_save(bad_unknown.view_of()).status == 400u16
+        assert handle_library_template_save(bad_unknown.view_of(), || false).status == 400u16
 
         let bad_traversal = std.bytes.of_str("{\"project_dir\":\"/tmp/../etc\",\"out_dir\":\"/tmp/b\",\"title\":\"T\"}")
-        assert handle_library_template_save(bad_traversal.view_of()).status == 400u16
+        assert handle_library_template_save(bad_traversal.view_of(), || false).status == 400u16
 
         let bad_out = std.bytes.of_str("{\"project_dir\":\"/tmp/a\",\"out_dir\":\"/tmp/../escape\",\"title\":\"T\"}")
-        assert handle_library_template_save(bad_out.view_of()).status == 400u16
+        assert handle_library_template_save(bad_out.view_of(), || false).status == 400u16
+
+        // Relative project_dir, out_dir, or preview_path rejected with 400.
+        let rel_proj = std.bytes.of_str("{\"project_dir\":\"rel/proj\",\"out_dir\":\"/tmp/b\",\"title\":\"T\"}")
+        assert handle_library_template_save(rel_proj.view_of(), || false).status == 400u16
+
+        let rel_out = std.bytes.of_str("{\"project_dir\":\"/tmp/a\",\"out_dir\":\"rel/out\",\"title\":\"T\"}")
+        assert handle_library_template_save(rel_out.view_of(), || false).status == 400u16
+
+        let rel_pv = std.bytes.of_str("{\"project_dir\":\"/tmp/a\",\"out_dir\":\"/tmp/b\",\"title\":\"T\",\"preview_path\":\"rel/pv.mp4\"}")
+        assert handle_library_template_save(rel_pv.view_of(), || false).status == 400u16
+    }
+}
+
+test "library template save honors cancellation, preview video probing, concurrency cap, and read-only project dir" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_hardening_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (orig_proj_dir, _, _, _) = build_roundtrip_reel_project(root)?
+
+        // Remove `.zonda` if `save_project_dir` created it, to verify template save never recreates it.
+        let internals = std.path.join_in(flavor, orig_proj_dir, ".zonda")
+        if std.sys.Fs.exists(internals)? { std.sys.Fs.remove_tree(internals)? }
+        assert !std.sys.Fs.exists(internals)?
+
+        // 1. Cancelled request returns 409 and writes nothing.
+        let cancel_dir = std.path.join_in(flavor, root, "cancelled-out")
+        let cancel_req = LibraryTemplateSaveRequest {
+            project_dir: orig_proj_dir.clone(),
+            deliverable_id: .Some("deliv-reel"),
+            out_dir: cancel_dir.clone(),
+            title: "Cancel Me",
+            keywords_en: ["cancel"],
+            keywords_es: ["cancelar"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: .Some("2026-12-28"),
+        }
+        let cancel_reply = handle_library_template_save(std.bytes.of_str(std.json.encode<LibraryTemplateSaveRequest>(cancel_req)).view_of(), || true)
+        assert cancel_reply.status == 409u16
+        assert !std.sys.Fs.exists(cancel_dir)?
+
+        // 2. Spoofed 12-byte `ftypisom` MP4 preview_path is rejected with 422.
+        let fake_mp4 = std.path.join_in(flavor, root, "spoof.mp4")
+        std.sys.Fs.write(fake_mp4, [0u8, 0u8, 0u8, 12u8, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'])?
+        let spoof_dir = std.path.join_in(flavor, root, "spoof-out")
+        let spoof_req = LibraryTemplateSaveRequest {
+            project_dir: orig_proj_dir.clone(),
+            deliverable_id: .Some("deliv-reel"),
+            out_dir: spoof_dir.clone(),
+            title: "Spoof Preview",
+            keywords_en: ["spoof"],
+            keywords_es: ["falso"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: .Some("2026-12-28"),
+            approved_by: .Some("Nico"),
+            preview_path: .Some(fake_mp4),
+        }
+        let spoof_reply = handle_library_template_save(std.bytes.of_str(std.json.encode<LibraryTemplateSaveRequest>(spoof_req)).view_of(), || false)
+        assert spoof_reply.status == 422u16
+        assert !std.sys.Fs.exists(spoof_dir)?
+
+        // 3. Real MP4 preview_path succeeds, sets has_preview == true, passes `library_publish.check_content`,
+        //    and does NOT create `.zonda/` in `orig_proj_dir`!
+        let real_mp4 = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+        let content_root = std.path.join_in(flavor, root, "preview-content")
+        let ok_dir = std.path.join_in(flavor, content_root, "with-preview")
+        let ok_req = LibraryTemplateSaveRequest {
+            project_dir: orig_proj_dir.clone(),
+            deliverable_id: .Some("deliv-reel"),
+            out_dir: ok_dir.clone(),
+            title: "With Preview",
+            keywords_en: ["preview"],
+            keywords_es: ["vista"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: .Some("2026-12-28"),
+            approved_by: .Some("Nico"),
+            preview_path: .Some(real_mp4),
+        }
+        let ok_reply = handle_library_template_save(std.bytes.of_str(std.json.encode<LibraryTemplateSaveRequest>(ok_req)).view_of(), || false)
+        assert ok_reply.status == 200u16
+        let saved = std.json.decode<LibraryTemplateSaveResponse>(ok_reply.body)?
+        assert saved.has_preview
+        assert !std.sys.Fs.exists(internals)?
+
+        let checked = library_publish.check_content(content_root)?
+        assert checked.problems == []
+        assert checked.index.items.len() == 1u64
+        assert checked.index.items[0].preview is .Some(_)
+
+        // 4. Template concurrency cap (`SignIns.begin_template`) saturates after TEMPLATE_SLOTS tickets.
+        let sign_ins = SignIns {}
+        let tickets: Vec<(u64, u64)> = []
+        for _ in 0u64..TEMPLATE_SLOTS {
+            let .Some(pair) = sign_ins.begin_template() else { assert false; return () }
+            tickets.push(pair)
+        }
+        assert sign_ins.begin_template() is .None
+        sign_ins.drop_ticket(tickets[0].1)
+        assert sign_ins.begin_template() is .Some(_)
     }
 }
