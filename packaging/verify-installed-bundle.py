@@ -276,14 +276,16 @@ class WindowsJobObject:
 
     def __init__(self) -> None:
         self._handle: int = 0
+        self._k32: ctypes.WinDLL | None = None
         if not is_windows():
             return
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._k32 = k32
         k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
         k32.CreateJobObjectW.restype = ctypes.c_void_p
         handle = k32.CreateJobObjectW(None, None)
         if not handle:
-            raise VerifyError("CreateJobObjectW failed")
+            raise VerifyError(f"CreateJobObjectW failed (Win32 error {ctypes.get_last_error()})")
         self._handle = int(handle)
         # Set JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000) via JobObjectExtendedLimitInformation (9).
         class _BasicLimitInfo(ctypes.Structure):
@@ -317,22 +319,23 @@ class WindowsJobObject:
         k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
         k32.SetInformationJobObject.restype = ctypes.c_int
         if not k32.SetInformationJobObject(ctypes.c_void_p(self._handle), 9, ctypes.byref(info), ctypes.sizeof(info)):
+            err = ctypes.get_last_error()
             self.close()
-            raise VerifyError("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed")
+            raise VerifyError(f"SetInformationJobObject(KILL_ON_JOB_CLOSE) failed (Win32 error {err})")
 
     def assign(self, proc: subprocess.Popen[str]) -> None:
-        if not self._handle:
+        if not self._handle or self._k32 is None:
             return
-        k32 = ctypes.windll.kernel32
+        k32 = self._k32
         k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         k32.AssignProcessToJobObject.restype = ctypes.c_int
         if not k32.AssignProcessToJobObject(ctypes.c_void_p(self._handle), ctypes.c_void_p(int(proc._handle))):
-            raise VerifyError(f"AssignProcessToJobObject failed for pid={proc.pid}")
+            raise VerifyError(f"AssignProcessToJobObject failed for pid={proc.pid} (Win32 error {ctypes.get_last_error()})")
 
     def active_pids(self) -> list[int]:
-        if not self._handle:
+        if not self._handle or self._k32 is None:
             return []
-        k32 = ctypes.windll.kernel32
+        k32 = self._k32
         k32.QueryInformationJobObject.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int,
@@ -356,29 +359,33 @@ class WindowsJobObject:
             ctypes.c_void_p(self._handle), 3, ctypes.byref(buf), ctypes.sizeof(buf), ctypes.byref(ret_len)
         )
         if not ok:
+            err = ctypes.get_last_error()
             # ERROR_MORE_DATA (234) still fills buf with active PIDs.
-            if ctypes.GetLastError() != 234:
-                return []
+            if err != 234:
+                raise RuntimeError(f"QueryInformationJobObject(JobObjectBasicProcessIdList) failed with Win32 error {err}")
         count = min(int(buf.NumberOfProcessIdsInList), 64)
         return [int(buf.ProcessIdList[i]) for i in range(count)]
 
     def terminate(self) -> None:
-        if not self._handle:
+        if not self._handle or self._k32 is None:
             return
-        k32 = ctypes.windll.kernel32
+        k32 = self._k32
         k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         k32.TerminateJobObject.restype = ctypes.c_int
         k32.TerminateJobObject(ctypes.c_void_p(self._handle), 1)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            if not self.active_pids():
+            try:
+                if not self.active_pids():
+                    break
+            except RuntimeError:
                 break
             time.sleep(0.05)
 
     def close(self) -> None:
-        if not self._handle:
+        if not self._handle or self._k32 is None:
             return
-        k32 = ctypes.windll.kernel32
+        k32 = self._k32
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
         k32.CloseHandle.restype = ctypes.c_int
         k32.CloseHandle(ctypes.c_void_p(self._handle))
@@ -976,11 +983,14 @@ def verify_clean_shutdown(
     pid_to_check = daemon_proc.pid if daemon_pid is None else daemon_pid
     if is_windows():
         if win_job is not None:
-            deadline = time.monotonic() + 2.0
-            remaining = win_job.active_pids()
-            while remaining and time.monotonic() < deadline:
-                time.sleep(0.05)
+            try:
+                deadline = time.monotonic() + 2.0
                 remaining = win_job.active_pids()
+                while remaining and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    remaining = win_job.active_pids()
+            except RuntimeError as exc:
+                raise VerifyError(f"failed to query Windows Job Object descendants: {exc}") from exc
             if remaining:
                 raise VerifyError(f"zondad Windows Job Object still has lingering descendant process(es): {remaining}")
         pg_note = "job object empty" if win_job is not None else "daemon exited cleanly"

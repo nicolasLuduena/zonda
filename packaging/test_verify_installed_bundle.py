@@ -488,6 +488,36 @@ sys.exit(0)
                     win_job=_FakeJob([]),
                 )
 
+    def test_windows_job_object_active_pids_fails_closed_on_unexpected_win32_error(self) -> None:
+        import ctypes
+
+        job = object.__new__(vib.WindowsJobObject)
+        job._handle = 42
+
+        class _FakeK32:
+            def __init__(self, fill_pid: int | None = None) -> None:
+                self._fill_pid = fill_pid
+                self.QueryInformationJobObject = mock.MagicMock(side_effect=self._query)
+
+            def _query(self, _h, _cls, buf_ptr, _sz, _ret):
+                if self._fill_pid is not None:
+                    buf = buf_ptr._obj
+                    buf.NumberOfAssignedProcesses = 65
+                    buf.NumberOfProcessIdsInList = 1
+                    buf.ProcessIdList[0] = self._fill_pid
+                return 0
+
+        # Unexpected Win32 error (e.g. ERROR_ACCESS_DENIED=5) raises RuntimeError instead of returning [].
+        job._k32 = _FakeK32()
+        with mock.patch.object(ctypes, "get_last_error", return_value=5, create=True):
+            with self.assertRaisesRegex(RuntimeError, "Win32 error 5"):
+                job.active_pids()
+
+        # ERROR_MORE_DATA (234) returns the populated PIDs rather than failing.
+        job._k32 = _FakeK32(fill_pid=7777)
+        with mock.patch.object(ctypes, "get_last_error", return_value=234, create=True):
+            self.assertEqual(job.active_pids(), [7777])
+
 
 if __name__ == "__main__":
     unittest.main()
