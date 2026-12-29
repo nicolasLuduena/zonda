@@ -249,3 +249,66 @@ test "top-bar Keep project opens keep-only modal and closing the app never asks 
         assert !s.app.errands.any(|e| e.ask is .DiscardScratchProject { .. })
     }
 }
+
+test "Keep dialog guards typing/Ctrl+B/Ctrl+Shift+B, resets on disconnect/switch/error, shows ProjectMoveFailed notice, and intercepts NewProject/NewScratchProject" {
+    let s = scratch_stage("en")?
+
+    // 1. Open Keep modal and focus name input -> typing=true, Ctrl+B and Ctrl+Shift+B do NOT toggle panes!
+    let left_before = s.app.desk.layout.is_left_open()
+    let right_before = s.app.desk.layout.is_right_open()
+    s.play("[{\"key\": \"btn-keep-project\"}]")?
+    assert s.app.desk.overlay == .Some(.ScratchKeep)
+    s.play("[{\"key\": \"scratch-keep-name-input\"}]")?
+    assert s.app.desk.typing
+    s.play("[{\"type\": \"key\", \"name\": \"b\", \"cmd\": true}, {\"t\": 0.05, \"type\": \"key\", \"name\": \"b\", \"cmd\": true, \"shift\": true}]")?
+    assert s.app.desk.layout.is_left_open() == left_before
+    assert s.app.desk.layout.is_right_open() == right_before
+    // Escape closes modal cleanly and clears typing.
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None && !s.app.desk.typing
+
+    // 2. Leaving scratch via NewProject and NewScratchProject intercepts via status check and proceeds on Decide later (#14).
+    let used_json = "{\"project_dir\":\"/tmp/scratch/s-1\",\"temporary\":true,\"is_untouched\":false,\"deliverable_count\":1,\"chat_count\":1,\"media_count\":0,\"copy_doc_count\":0,\"agent_working\":false,\"title\":\"Launch Carousel\"}"
+    s.app.errands.clear()
+    s.play("[{\"key\": \"projects-switcher-trigger\"}, {\"t\": 0.08, \"key\": \"btn-start-without-project\"}]")?
+    assert s.app.errands.any(|e| match e.ask { .Call { tag, .. } => tag == zonda_ui.TAG_SCRATCH_LEAVE_STATUS, _ => false })
+    assert s.app.handle_scratch_answer(zonda_ui.TAG_SCRATCH_LEAVE_STATUS, .Ok(used_json))
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-scratch-decide-later\"}]")?
+    assert s.app.errands.any(|e| e.ask is .NewScratchProject { .. })
+
+    // Failed new-scratch-project clears open_chat_after_new_scratch (#11).
+    assert s.app.scratch.open_chat_after_new_scratch
+    assert !s.app.handle_scratch_answer("new-scratch-project", .Err("disk error"))
+    assert !s.app.scratch.open_chat_after_new_scratch
+
+    // 3. ProjectMoveFailed WS event displays localized error notice to user (#4).
+    s.app.take_in(.Live(.ProjectMoveFailed { project_dir: "/tmp/scratch/s-1", error: "permission denied" }))
+    assert s.app.desk.notice is .Some(n) && n.text.contains("permission denied")
+
+    // 4. Disconnected resets stale scratch modal and typing state (#11).
+    s.play("[{\"key\": \"btn-keep-project\"}]")?
+    assert s.app.desk.overlay == .Some(.ScratchKeep)
+    s.app.take_in(.Disconnected { reason: "daemon restarted" })
+    assert s.app.desk.overlay is .None && s.app.scratch.modal is .None && !s.app.desk.typing
+
+    // 5. Agent-initiated switch_project (bridge opens new project directly) never prompts or discards (AC 8).
+    s.app.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    s.app.errands.clear()
+    let other_doc = zonda.doc.Project.new("Zonda launch", "2026-12-19T10:00:00Z")?
+    let other_json = other_doc.to_json_pretty()?
+    s.app.take_in(.Opened(zonda_ui.Picture {
+        recent: s.app.desk.recent.clone()
+        mirror: .Some(zonda_ui.Mirror {
+            project_dir: "/work/zonda-launch", revision: 1u64, project: move other_doc, project_json: move other_json
+        })
+        ws_live: true
+        commands_json: ""
+        enabled_commands: []
+    }))
+    assert s.app.desk.overlay is .None
+    assert s.app.desk.project_dir() == .Some("/work/zonda-launch")
+    assert !s.app.errands.any(|e| e.ask is .DiscardScratchProject { .. })
+}

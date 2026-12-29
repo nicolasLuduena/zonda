@@ -60,6 +60,142 @@ pub fn safe_folder_name_from_title(title: str) -> str {
     "Project"
 }
 
+/// Policy controlling how [[safe_move_dir_with_mode]] treats symlinks and special files
+/// encountered during a cross-filesystem copy.
+@derive(Copy, Eq)
+pub enum MovePolicy {
+    /// Used when Keeping a scratch project: reject symlinks and non-regular files.
+    StrictKeep,
+    /// Used when Discarding to Zonda trash: skip symlinks/special files during copy (never
+    /// following them) and unlink them directly while removing the source directory.
+    DiscardTrash,
+}
+
+/// Ensures `scratch_root` exists as a real, non-symlink directory and returns its canonical path.
+pub fn ensure_checked_scratch_root(scratch_root: str) -> str needs { std.sys.Fs } fails { EditError } {
+    try { zonda.doc.validate_no_traversal_str(scratch_root)? } catch { e => fail EditError.Doc(e) }
+    let clean = tidy(scratch_root)
+    verify_no_symlink_ancestors(clean)?
+    match (try std.sys.Fs.lstat(clean)) {
+        .Ok(st) => {
+            if st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: clean }) }
+            if !(st.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: clean }) }
+        },
+        .Err(err) if err.kind is .NotFound => {
+            try { std.sys.Fs.make_dir_all(clean)? } catch { e => fail io_edit_error(clean, e.kind) }
+        },
+        .Err(err) => fail io_edit_error(clean, err.kind),
+    }
+    let canonical = try { zonda.doc.canonicalize_existing(clean)? } catch { e => fail EditError.Doc(e) }
+    let st2 = try { std.sys.Fs.lstat(canonical)? } catch { err => fail io_edit_error(canonical, err.kind) }
+    if st2.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: canonical }) }
+    if !(st2.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: canonical }) }
+    canonical
+}
+
+/// Checks that `raw_path` is a real, non-symlink direct child directory inside canonical `scratch_root`
+/// (rejecting `..`, symlinks at any level inside `scratch_root`, dangling symlinks, the root itself,
+/// or paths outside `scratch_root`) and returns its canonical path.
+pub fn validate_path_inside_scratch_root(raw_path: str, scratch_root: str) -> str needs { std.sys.Fs } fails { EditError } {
+    if zonda.doc.is_blank(raw_path) || zonda.doc.contains_nul(raw_path) {
+        fail invalid_lifecycle("project_dir must be a non-empty valid path")
+    }
+    try {
+        zonda.doc.validate_no_traversal_str(raw_path)?
+        zonda.doc.validate_no_traversal_str(scratch_root)?
+    } catch { e => fail EditError.Doc(e) }
+
+    let clean_raw = tidy(raw_path)
+    let raw_st = try { std.sys.Fs.lstat(clean_raw)? } catch { err => fail io_edit_error(clean_raw, err.kind) }
+    if raw_st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: clean_raw }) }
+    if !(raw_st.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: clean_raw }) }
+
+    let clean_root = tidy(scratch_root)
+    let root_st = try { std.sys.Fs.lstat(clean_root)? } catch {
+        err => if err.kind is .NotFound {
+            fail EditError.Refused { status: 403, message: "forced discard rejected: scratch root does not exist" }
+        } else {
+            fail io_edit_error(clean_root, err.kind)
+        },
+    }
+    if root_st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: clean_root }) }
+    if !(root_st.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: clean_root }) }
+    let canonical_root = try { zonda.doc.canonicalize_existing(clean_root)? } catch { e => fail EditError.Doc(e) }
+
+    let flavor = std.path.host_flavor()
+    let raw_parent = std.path.parent_in(flavor, clean_raw) ?? fail EditError.Refused {
+        status: 403,
+        message: "forced discard rejected: project is outside scratch directory",
+    }
+    let clean_raw_parent = tidy(raw_parent)
+    let parent_st = try { std.sys.Fs.lstat(clean_raw_parent)? } catch { err => fail io_edit_error(clean_raw_parent, err.kind) }
+    if parent_st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: clean_raw_parent }) }
+    let canonical_parent = try { zonda.doc.canonicalize_existing(clean_raw_parent)? } catch { e => fail EditError.Doc(e) }
+    if canonical_parent != canonical_root {
+        fail EditError.Refused { status: 403, message: "forced discard rejected: project is outside scratch directory" }
+    }
+
+    let canonical_target = validate_existing_project_dir_no_symlinks(raw_path)?
+    if canonical_target == canonical_root || !path_within_root(canonical_target, canonical_root) {
+        fail EditError.Refused { status: 403, message: "forced discard rejected: project is outside scratch directory" }
+    }
+    let target_parent = std.path.parent_in(flavor, canonical_target) ?? fail EditError.Refused {
+        status: 403,
+        message: "forced discard rejected: project is outside scratch directory",
+    }
+    if tidy(target_parent) != canonical_root {
+        fail EditError.Refused { status: 403, message: "forced discard rejected: project must be a direct child of scratch directory" }
+    }
+    let child_name = std.path.file_name_in(flavor, canonical_target) ?? ""
+    if child_name == "" || child_name == "." || child_name == ".." {
+        fail EditError.Refused { status: 403, message: "forced discard rejected: invalid scratch project directory name" }
+    }
+    let direct_child = std.path.join_in(flavor, canonical_root, child_name)
+    let child_st = try { std.sys.Fs.lstat(direct_child)? } catch { err => fail io_edit_error(direct_child, err.kind) }
+    if child_st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: direct_child }) }
+    let checked = try { zonda.doc.verify_existing_child_within_root(canonical_root, child_name)? } catch { e => fail EditError.Doc(e) }
+    if checked != .Some(canonical_target.clone()) {
+        fail EditError.Doc(.PathTraversal { path: direct_child })
+    }
+    canonical_target
+}
+
+/// Walks up to the nearest existing ancestor of `clean_path` and checks every existing component
+/// against symlinks so `make_dir_all` never creates directories through a symlinked ancestor.
+priv fn verify_no_symlink_ancestors(clean_path: str) needs { std.sys.Fs } fails { EditError } {
+    let flavor = std.path.host_flavor()
+    let cur = clean_path.clone()
+    for _ in 0u64..128u64 {
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => {
+                if st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: cur }) }
+                if !(st.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: cur }) }
+                let real = try { zonda.doc.canonicalize_existing(cur)? } catch { e => fail EditError.Doc(e) }
+                // Walk parents of the existing ancestor to reject any intermediate symlink too.
+                let probe = cur.clone()
+                for _ in 0u64..128u64 {
+                    if (try std.sys.Fs.lstat(probe)) is .Ok(pst) && pst.kind is .Symlink {
+                        fail EditError.Doc(.PathTraversal { path: probe })
+                    }
+                    let next_p = std.path.parent_in(flavor, probe) ?? break
+                    let next_clean = tidy(next_p)
+                    if next_clean == "" || next_clean == probe { break }
+                    probe = next_clean
+                }
+                let _ = real
+                return
+            },
+            .Err(err) if err.kind is .NotFound => {
+                let next_p = std.path.parent_in(flavor, cur) ?? return
+                let next_clean = tidy(next_p)
+                if next_clean == "" || next_clean == cur { return }
+                cur = next_clean
+            },
+            .Err(err) => fail io_edit_error(cur, err.kind),
+        }
+    }
+}
+
 /// Ensures `projects_root` exists as a real non-symlink directory and allocates a unique child
 /// folder `<root>/<base>`, appending ` 2`, ` 3`, ... if a folder or registered project already
 /// occupies that name.
@@ -70,6 +206,7 @@ pub fn allocate_kept_project_destination(
 ) -> str needs { std.sys.Fs } fails { EditError } {
     try { zonda.doc.validate_no_traversal_str(projects_root)? } catch { e => fail EditError.Doc(e) }
     let clean_root = tidy(projects_root)
+    verify_no_symlink_ancestors(clean_root)?
     match (try std.sys.Fs.lstat(clean_root)) {
         .Ok(st) => {
             if st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: clean_root }) }
@@ -120,12 +257,24 @@ pub fn allocate_kept_project_destination(
 /// 3. On any failure before verification completes, cleans up partial `dst` and leaves `src`
 ///    completely intact.
 pub fn safe_move_dir(src: str, dst: str) needs { std.sys.Fs } fails { EditError } {
-    safe_move_dir_with_mode(src, dst, false)?
+    safe_move_dir_with_mode(src, dst, false, .StrictKeep)?
+}
+
+/// Safely moves a temporary scratch directory into Zonda trash. On a cross-filesystem fallback,
+/// symlinks and special files inside `src` are never followed and are unlinked directly when
+/// removing `src`.
+pub fn safe_move_dir_for_discard(src: str, dst: str) needs { std.sys.Fs } fails { EditError } {
+    safe_move_dir_with_mode(src, dst, false, .DiscardTrash)?
 }
 
 /// Like [[safe_move_dir]]; when `force_copy` is `true`, exercises the cross-filesystem
-/// copy -> SHA-256 verify -> remove path directly (used by unit tests on single-FS hosts).
-pub fn safe_move_dir_with_mode(src: str, dst: str, force_copy: bool) needs { std.sys.Fs } fails { EditError } {
+/// streaming copy -> SHA-256 verify -> symlink-safe remove path directly.
+pub fn safe_move_dir_with_mode(
+    src: str,
+    dst: str,
+    force_copy: bool,
+    policy: MovePolicy = .StrictKeep,
+) needs { std.sys.Fs } fails { EditError } {
     try {
         zonda.doc.validate_no_traversal_str(src)?
         zonda.doc.validate_no_traversal_str(dst)?
@@ -155,15 +304,52 @@ pub fn safe_move_dir_with_mode(src: str, dst: str, force_copy: bool) needs { std
         }
     }
 
-    // Cross-filesystem path (or forced copy-verify test): copy, verify every file, then remove src.
-    let copied = try copy_dir_verified(clean_src, clean_dst)
+    // Cross-filesystem path: stream-copy, SHA-256 verify every file, then remove src without following symlinks.
+    let copied = try copy_dir_verified(clean_src, clean_dst, policy)
     if copied is .Err(e) {
-        if (try std.sys.Fs.remove_tree(clean_dst)) is .Err(_) { () }
+        if (try remove_dir_no_symlinks(clean_dst, 0u64)) is .Err(_) { () }
         fail e
     }
-    try { std.sys.Fs.remove_tree(clean_src)? } catch {
-        err => fail io_edit_error(clean_src, err.kind),
+    let removed = try remove_dir_no_symlinks(clean_src, 0u64)
+    if removed is .Err(e) {
+        // Never leave an orphaned duplicate at dst if removing src fails.
+        if (try remove_dir_no_symlinks(clean_dst, 0u64)) is .Err(_) { () }
+        fail e
     }
+}
+
+/// Depth-bounded, `lstat`-checked post-order removal that unlinks symlinks directly without ever
+/// traversing them.
+pub fn remove_dir_no_symlinks(path: str, depth: u64 = 0u64) needs { std.sys.Fs } fails { EditError } {
+    if depth > MAX_MOVE_DEPTH {
+        fail invalid_lifecycle("directory nesting exceeds maximum removal depth")
+    }
+    let clean = tidy(path)
+    let st = match (try std.sys.Fs.lstat(clean)) {
+        .Ok(s) => s,
+        .Err(err) if err.kind is .NotFound => return,
+        .Err(err) => fail io_edit_error(clean, err.kind),
+    }
+    if !(st.kind is .Dir) {
+        try { std.sys.Fs.remove(clean)? } catch { err => fail io_edit_error(clean, err.kind) }
+        return
+    }
+    let entries = try { std.sys.Fs.list(clean)? } catch { err => fail io_edit_error(clean, err.kind) }
+    let flavor = std.path.host_flavor()
+    for entry in entries {
+        let child = std.path.join_in(flavor, clean, entry.name)
+        let cst = match (try std.sys.Fs.lstat(child)) {
+            .Ok(s) => s,
+            .Err(err) if err.kind is .NotFound => continue,
+            .Err(err) => fail io_edit_error(child, err.kind),
+        }
+        if cst.kind is .Dir {
+            remove_dir_no_symlinks(child, depth + 1u64)?
+        } else {
+            try { std.sys.Fs.remove(child)? } catch { err => fail io_edit_error(child, err.kind) }
+        }
+    }
+    try { std.sys.Fs.remove(clean)? } catch { err => fail io_edit_error(clean, err.kind) }
 }
 
 @derive(Copy)
@@ -173,9 +359,9 @@ priv struct CopyStats {
     entries: u64 = 0,
 }
 
-priv fn copy_dir_verified(src: str, dst: str) needs { std.sys.Fs } fails { EditError } {
+priv fn copy_dir_verified(src: str, dst: str, policy: MovePolicy) needs { std.sys.Fs } fails { EditError } {
     let stats = CopyStats {}
-    copy_dir_recursive(src, dst, 0u64, mut stats)?
+    copy_dir_recursive(src, dst, 0u64, policy, mut stats)?
     let verify_files: u64 = 0u64
     let verify_bytes: u64 = 0u64
     count_dir_files(dst, 0u64, mut verify_files, mut verify_bytes)?
@@ -187,7 +373,7 @@ priv fn copy_dir_verified(src: str, dst: str) needs { std.sys.Fs } fails { EditE
     }
 }
 
-priv fn copy_dir_recursive(src: str, dst: str, depth: u64, mut stats: CopyStats) needs { std.sys.Fs } fails { EditError } {
+priv fn copy_dir_recursive(src: str, dst: str, depth: u64, policy: MovePolicy, mut stats: CopyStats) needs { std.sys.Fs } fails { EditError } {
     if depth > MAX_MOVE_DEPTH {
         fail invalid_lifecycle("project directory nesting exceeds maximum copy depth")
     }
@@ -203,33 +389,32 @@ priv fn copy_dir_recursive(src: str, dst: str, depth: u64, mut stats: CopyStats)
         let child_dst = std.path.join_in(flavor, dst, entry.name)
         let st = try { std.sys.Fs.lstat(child_src)? } catch { err => fail io_edit_error(child_src, err.kind) }
         match st.kind {
-            .Dir => copy_dir_recursive(child_src, child_dst, depth + 1u64, mut stats)?,
+            .Dir => copy_dir_recursive(child_src, child_dst, depth + 1u64, policy, mut stats)?,
             .File => {
                 let bytes = copy_file_verified(child_src, child_dst, st.len)?
                 stats.files += 1u64
                 stats.total_bytes += bytes
             },
-            .Symlink => fail EditError.Doc(.PathTraversal { path: child_src }),
-            _ => fail EditError.Refused { status: 400, message: "unsupported non-regular file inside project: ${child_src}" },
+            .Symlink => if policy is .StrictKeep { fail EditError.Doc(.PathTraversal { path: child_src }) },
+            _ => if policy is .StrictKeep {
+                fail EditError.Refused { status: 400, message: "unsupported non-regular file inside project: ${child_src}" }
+            },
         }
     }
 }
 
+/// Streams `src` to a newly created (`O_CREAT | O_EXCL`) `dst` in 64 KiB chunks while computing
+/// incremental SHA-256, then streams `dst` back to verify exact byte length and digest with O(1) RAM.
 priv fn copy_file_verified(src: str, dst: str, expected_len: u64) -> u64 needs { std.sys.Fs } fails { EditError } {
-    let raw = read_regular_file_all(src)?
-    if raw.len() != expected_len {
-        fail EditError.Refused { status: 500, message: "source file changed while copying: ${src}" }
-    }
-    let src_hash = std.crypto.sha256(raw.view_of())
-    try { std.sys.Fs.write(dst, raw)? } catch { err => fail io_edit_error(dst, err.kind) }
-    let written = read_regular_file_all(dst)?
-    if written.len() != raw.len() || !std.crypto.ct_eq(src_hash, std.crypto.sha256(written.view_of())) {
+    let src_hash = stream_copy_file(src, dst, expected_len)?
+    let (verify_len, dst_hash) = stream_hash_regular_file(dst)?
+    if verify_len != expected_len || !std.crypto.ct_eq(src_hash, dst_hash) {
         fail EditError.Refused { status: 500, message: "checksum mismatch verifying copied file: ${dst}" }
     }
-    raw.len()
+    expected_len
 }
 
-priv fn read_regular_file_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EditError } {
+priv fn open_regular_readonly_nofollow(path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { EditError } {
     let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
         err => {
             if err.kind is .Other { code } && code == std.os.ELOOP {
@@ -238,20 +423,59 @@ priv fn read_regular_file_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails {
             fail io_edit_error(path, err.kind)
         },
     }
-    defer std.sys.Fs.close_quiet(move fd)
-    let st = try { std.sys.Fs.stat_fd(fd)? } catch { err => fail io_edit_error(path, err.kind) }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => { std.sys.Fs.close_quiet(move fd); fail io_edit_error(path, err.kind) },
+    }
     if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
         fail EditError.Refused { status: 400, message: "expected a regular file at ${path}" }
     }
-    let cap = if st.len < COPY_CHUNK_BYTES { st.len } else { COPY_CHUNK_BYTES }
-    let buf = std.bytes.Bytes.with_capacity(cap)
+    (fd, st)
+}
+
+priv fn stream_copy_file(src: str, dst: str, expected_len: u64) -> [u8; 32] needs { std.sys.Fs } fails { EditError } {
+    let (src_fd, _) = open_regular_readonly_nofollow(src)?
+    defer std.sys.Fs.close_quiet(move src_fd)
+    let dst_fd = try { std.sys.Fs.open(dst, .CreateNew)? } catch { err => fail io_edit_error(dst, err.kind) }
+    defer std.sys.Fs.close_quiet(move dst_fd)
+
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK_BYTES)
+    let copied: u64 = 0u64
     loop {
-        let got = try { std.sys.Fs.read_some_max(fd, mut buf, COPY_CHUNK_BYTES)? } catch {
+        chunk.clear()
+        let got = try { std.sys.Fs.read_some_max(src_fd, mut chunk, COPY_CHUNK_BYTES)? } catch {
+            err => fail io_edit_error(src, err.kind),
+        }
+        if got == 0u64 { break }
+        hasher.update(chunk.view_of())
+        try { std.sys.Fs.write_all(dst_fd, chunk.view_of())? } catch { err => fail io_edit_error(dst, err.kind) }
+        copied += got
+    }
+    if copied != expected_len {
+        fail EditError.Refused { status: 500, message: "source file changed while copying: ${src}" }
+    }
+    try { std.sys.Fs.sync(dst_fd, .Stable)? } catch { err => fail io_edit_error(dst, err.kind) }
+    hasher.finish()
+}
+
+priv fn stream_hash_regular_file(path: str) -> (u64, [u8; 32]) needs { std.sys.Fs } fails { EditError } {
+    let (fd, _) = open_regular_readonly_nofollow(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK_BYTES)
+    let total: u64 = 0u64
+    loop {
+        chunk.clear()
+        let got = try { std.sys.Fs.read_some_max(fd, mut chunk, COPY_CHUNK_BYTES)? } catch {
             err => fail io_edit_error(path, err.kind),
         }
         if got == 0u64 { break }
+        hasher.update(chunk.view_of())
+        total += got
     }
-    std.bytes.Bytes.into_vec(move buf)
+    (total, hasher.finish())
 }
 
 priv fn count_dir_files(dir: str, depth: u64, mut files: u64, mut total_bytes: u64) needs { std.sys.Fs } fails { EditError } {

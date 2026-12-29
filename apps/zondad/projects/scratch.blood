@@ -87,6 +87,10 @@ pub fn project_moved_event(old_dir: str, new_dir: str) -> str {
     "{\"type\":\"project_moved\",\"old_project_dir\":${quoted(old_dir)},\"project_dir\":${quoted(new_dir)}}"
 }
 
+pub fn project_move_failed_event(project_dir: str, reason: str) -> str {
+    "{\"type\":\"project_move_failed\",\"project_dir\":${quoted(project_dir)},\"error\":${quoted(reason)}}"
+}
+
 priv fn decode_strict_json<T: std.Json>(body: [u8]) -> T fails { EditError } {
     let limits = zonda.doc.ParseLimits.default()
     if body.len > limits.max_bytes {
@@ -113,105 +117,26 @@ priv fn generate_scratch_id() -> str needs { std.sys.Random } fails { EditError 
     "scratch-${std.enc.hex_str(raw.view_of())}"
 }
 
-/// Ensures `scratch_root` exists as a real, non-symlink directory and returns its canonical path.
-pub fn ensure_checked_scratch_root(scratch_root: str) -> str needs { std.sys.Fs } fails { EditError } {
-    try { zonda.doc.validate_no_traversal_str(scratch_root)? } catch { e => fail EditError.Doc(e) }
-    let clean = tidy(scratch_root)
-    match (try std.sys.Fs.lstat(clean)) {
-        .Ok(st) => {
-            if st.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: clean }) }
-            if !(st.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: clean }) }
-        },
-        .Err(err) if err.kind is .NotFound => {
-            try { std.sys.Fs.make_dir_all(clean)? } catch { e => fail io_edit_error(clean, e.kind) }
-        },
-        .Err(err) => fail io_edit_error(clean, err.kind),
+/// Resolves the daemon's own `(config_dir, scratch_root)` for forced discard, rejecting any
+/// caller-supplied `config_dir` that does not match the daemon's own config directory so a
+/// caller can never redirect `scratch_root` or supply a forged `projects.json`.
+pub fn resolve_discard_config_and_scratch(
+    facts: Facts,
+    req_config_dir: Option<str>,
+) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { EditError } {
+    let daemon_cfg = try { resolve_effective_config_dir(facts.config_dir, .None)? } catch { e => fail EditError.Registry(e) }
+    let daemon_cfg_clean = tidy(daemon_cfg)
+    if req_config_dir is .Some(raw) {
+        try { zonda.doc.validate_no_traversal_str(raw)? } catch { e => fail EditError.Doc(e) }
+        let raw_clean = tidy(raw)
+        let canon_daemon = zonda.doc.canonicalize_existing(daemon_cfg_clean) ?? daemon_cfg_clean.clone()
+        let canon_req = zonda.doc.canonicalize_existing(raw_clean) ?? raw_clean.clone()
+        if canon_req != canon_daemon {
+            fail EditError.Refused { status: 403, message: "forced discard rejected: config_dir does not match daemon config_dir" }
+        }
     }
-    let canonical = try { zonda.doc.canonicalize_existing(clean)? } catch { e => fail EditError.Doc(e) }
-    let st2 = try { std.sys.Fs.lstat(canonical)? } catch { err => fail io_edit_error(canonical, err.kind) }
-    if st2.kind is .Symlink { fail EditError.Doc(.PathTraversal { path: canonical }) }
-    if !(st2.kind is .Dir) { fail EditError.Doc(.NotADirectory { path: canonical }) }
-    canonical
-}
-
-/// Checks that `raw_path` is a real, non-symlink direct child directory inside canonical `scratch_root`
-/// (rejecting `..`, symlinks at any level inside `scratch_root`, dangling symlinks, the root itself,
-/// or paths outside `scratch_root`) and returns its canonical path.
-pub fn validate_path_inside_scratch_root(raw_path: str, scratch_root: str) -> str needs { std.sys.Fs } fails { EditError } {
-    if zonda.doc.is_blank(raw_path) || zonda.doc.contains_nul(raw_path) {
-        fail invalid_lifecycle("project_dir must be a non-empty valid path")
-    }
-    try {
-        zonda.doc.validate_no_traversal_str(raw_path)?
-        zonda.doc.validate_no_traversal_str(scratch_root)?
-    } catch { e => fail EditError.Doc(e) }
-
-    let clean_raw = tidy(raw_path)
-    let raw_st = try { std.sys.Fs.lstat(clean_raw)? } catch { err => fail io_edit_error(clean_raw, err.kind) }
-    if raw_st.kind is .Symlink {
-        fail EditError.Doc(.PathTraversal { path: clean_raw })
-    }
-    if !(raw_st.kind is .Dir) {
-        fail EditError.Doc(.NotADirectory { path: clean_raw })
-    }
-
-    let clean_root = tidy(scratch_root)
-    let root_st = try { std.sys.Fs.lstat(clean_root)? } catch {
-        err => if err.kind is .NotFound {
-            fail EditError.Refused { status: 403, message: "forced discard rejected: scratch root does not exist" }
-        } else {
-            fail io_edit_error(clean_root, err.kind)
-        },
-    }
-    if root_st.kind is .Symlink {
-        fail EditError.Doc(.PathTraversal { path: clean_root })
-    }
-    if !(root_st.kind is .Dir) {
-        fail EditError.Doc(.NotADirectory { path: clean_root })
-    }
-    let canonical_root = try { zonda.doc.canonicalize_existing(clean_root)? } catch { e => fail EditError.Doc(e) }
-
-    // Also verify the raw parent directory is not a symlink (defeats `scratch/symlink_to_scratch/proj`).
-    let flavor = std.path.host_flavor()
-    let raw_parent = std.path.parent_in(flavor, clean_raw) ?? fail EditError.Refused {
-        status: 403,
-        message: "forced discard rejected: project is outside scratch directory",
-    }
-    let clean_raw_parent = tidy(raw_parent)
-    let parent_st = try { std.sys.Fs.lstat(clean_raw_parent)? } catch { err => fail io_edit_error(clean_raw_parent, err.kind) }
-    if parent_st.kind is .Symlink {
-        fail EditError.Doc(.PathTraversal { path: clean_raw_parent })
-    }
-    let canonical_parent = try { zonda.doc.canonicalize_existing(clean_raw_parent)? } catch { e => fail EditError.Doc(e) }
-    if canonical_parent != canonical_root {
-        fail EditError.Refused { status: 403, message: "forced discard rejected: project is outside scratch directory" }
-    }
-
-    let canonical_target = validate_existing_project_dir_no_symlinks(raw_path)?
-    if canonical_target == canonical_root || !path_within_root(canonical_target, canonical_root) {
-        fail EditError.Refused { status: 403, message: "forced discard rejected: project is outside scratch directory" }
-    }
-    let target_parent = std.path.parent_in(flavor, canonical_target) ?? fail EditError.Refused {
-        status: 403,
-        message: "forced discard rejected: project is outside scratch directory",
-    }
-    if tidy(target_parent) != canonical_root {
-        fail EditError.Refused { status: 403, message: "forced discard rejected: project must be a direct child of scratch directory" }
-    }
-    let child_name = std.path.file_name_in(flavor, canonical_target) ?? ""
-    if child_name == "" || child_name == "." || child_name == ".." {
-        fail EditError.Refused { status: 403, message: "forced discard rejected: invalid scratch project directory name" }
-    }
-    let direct_child = std.path.join_in(flavor, canonical_root, child_name)
-    let child_st = try { std.sys.Fs.lstat(direct_child)? } catch { err => fail io_edit_error(direct_child, err.kind) }
-    if child_st.kind is .Symlink {
-        fail EditError.Doc(.PathTraversal { path: direct_child })
-    }
-    let checked = try { zonda.doc.verify_existing_child_within_root(canonical_root, child_name)? } catch { e => fail EditError.Doc(e) }
-    if checked != .Some(canonical_target.clone()) {
-        fail EditError.Doc(.PathTraversal { path: direct_child })
-    }
-    canonical_target
+    let scratch_root = try { resolve_effective_scratch_dir(facts, .None)? } catch { e => fail EditError.Registry(e) }
+    (daemon_cfg, scratch_root)
 }
 
 /// Hardened preflight security gate for UI-only forced discard.
@@ -239,8 +164,7 @@ pub fn preflight_scratch_discard(
     facts: Facts,
 ) -> str needs { std.sys.Env, std.sys.Fs } fails { EditError } {
     let req = decode_strict_json<ScratchDiscardRequest>(body)?
-    let config = try { resolve_effective_config_dir(facts.config_dir, req.config_dir)? } catch { e => fail EditError.Registry(e) }
-    let scratch_root = try { resolve_effective_scratch_dir(facts, req.config_dir)? } catch { e => fail EditError.Registry(e) }
+    let (config, scratch_root) = resolve_discard_config_and_scratch(facts, req.config_dir)?
     let (canonical, _) = validate_discardable_scratch_project_readonly(req.project_dir, config, scratch_root)?
     canonical
 }
@@ -275,7 +199,7 @@ priv fn trash_scratch_project_forced(
                 let kept = registry.clone()
                 let _ = registry_remove_project(mut kept, checked_target)
                 save_project_registry(kept, config)?
-                let moved = try safe_move_dir(checked_target, dest)
+                let moved = try safe_move_dir_for_discard(checked_target, dest)
                 if moved is .Err(e) {
                     save_project_registry(registry, config)?
                     fail e
@@ -410,11 +334,13 @@ fn Desk.scratch_status(
     let auto_named = if entry is .Some(e) { e.auto_named } else { false }
 
     let chat_count: u64 = 0u64
+    let chats_clean = false
     let scan = try { zonda.chats.ChatStore.new(d.project)?.scan_threads()? }
     if scan is .Ok(found) {
         for t in found.threads {
             if t.turn_count > 0u64 { chat_count += 1u64 }
         }
+        chats_clean = found.unreadable.is_empty() && found.more_unreadable == 0u64
     }
     let agent_working = chats.with { c => c.has_active_turn_for(d.project) }
     if agent_working && chat_count == 0u64 { chat_count = 1u64 }
@@ -422,7 +348,8 @@ fn Desk.scratch_status(
     let deliverable_count = project.deliverables.len()
     let media_count = project.media.len()
     let copy_doc_count = copy_docs.len()
-    let is_untouched = deliverable_count == 0u64
+    let is_untouched = chats_clean
+        && deliverable_count == 0u64
         && project.compositions.is_empty()
         && media_count == 0u64
         && project.transcripts.is_empty()
@@ -567,17 +494,13 @@ fn Desk.keep_scratch_project(
     let now = zonda.secrets.now_rfc3339()
 
     if agent_working {
-        // Apply name and mark permanent at once; folder moves when the active turn finishes.
+        // Apply name and persist pending-keep intent; keep `temporary: true` until the folder
+        // actually moves so a failure or daemon restart never strands the project in `scratch/`.
         let title_change = d.apply_keep_title(clean_name)?
         let saved = std.sync.Shared.with_mutex<u8, Result<(), EditError>>(lock, |mut _guard: u8| -> Result<(), EditError> {
             try {
                 let reg = load_project_registry(config)?
-                let _ = registry_mark_kept(mut reg, KeepRegistryUpdate {
-                    old_path: canonical.clone(),
-                    new_path: canonical.clone(),
-                    title: clean_name.clone(),
-                    timestamp: now.clone(),
-                })
+                let _ = registry_set_pending_keep(mut reg, canonical, clean_name, req.projects_dir)
                 save_project_registry(reg, config)?
             }
         })
@@ -664,6 +587,8 @@ fn Desk.keep_scratch_project(
 }
 
 /// Finishes a deferred Keep folder move once the scratch project's running turn has ended.
+/// On failure, clears pending-keep intent while keeping `temporary: true`, reopens the session so
+/// the scratch project stays intact and usable, and broadcasts `project_move_failed`.
 fn Desk.finish_pending_keep_move(
     mut d: Desk,
     pending: PendingKeepMove,
@@ -672,7 +597,6 @@ fn Desk.finish_pending_keep_move(
     chats: std.sync.Mutex<Chats>,
 ) -> KeepOutcome needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let config = try { resolve_effective_config_dir(facts.config_dir, pending.config_dir)? } catch { e => fail EditError.Registry(e) }
-    let projects_root = resolve_keep_projects_root(facts, config, pending.projects_dir)?
     if chats.with({ c => c.has_active_turn_for(pending.old_path) }) {
         return KeepOutcome {
             reply: Reply { status: 200, body: "" },
@@ -680,27 +604,64 @@ fn Desk.finish_pending_keep_move(
             defer_move: .Some(pending.clone()),
         }
     }
-    d.session = .None
-    close_idle_chats_for_move(chats, pending.old_path)
-    let now = zonda.secrets.now_rfc3339()
-    let move_plan = KeepMovePlan {
-        old_path: pending.old_path.clone(),
-        projects_root,
-        name: pending.name.clone(),
-        config,
-        now,
+    // Honor any title rename made while the turn was still running.
+    let effective_name = pending.name.clone()
+    if d.session is .Some(s) {
+        let cur = zonda.chats.title_line(s.store.project().title, MAX_PROJECT_TITLE_CHARS)
+        if !zonda.doc.is_blank(cur) { effective_name = cur }
+    } else if (try zonda.doc.load_project_dir(pending.old_path)) is .Ok(doc) {
+        let cur = zonda.chats.title_line(doc.title, MAX_PROJECT_TITLE_CHARS)
+        if !zonda.doc.is_blank(cur) { effective_name = cur }
     }
-    let move_result = try execute_keep_folder_move(move_plan, lock)
-    end_delete(chats, pending.old_path, move_result is .Ok(_))
-    let dest = move_result?
-    let new_sess = Session.open(dest)?
-    d.project = dest.clone()
-    d.session = .Some(move new_sess)
-    let events: Vec<str> = [project_moved_event(pending.old_path, dest), PROJECTS_LIST_UPDATED.clone()]
-    KeepOutcome {
-        reply: Reply { status: 200, body: "" },
-        change: .Some(Change.project_deleted(pending.old_path, events)),
-        moved_to: .Some(dest),
+
+    let attempt = try {
+        let projects_root = resolve_keep_projects_root(facts, config, pending.projects_dir)?
+        d.session = .None
+        close_idle_chats_for_move(chats, pending.old_path)
+        let now = zonda.secrets.now_rfc3339()
+        let move_plan = KeepMovePlan {
+            old_path: pending.old_path.clone(),
+            projects_root,
+            name: effective_name.clone(),
+            config: config.clone(),
+            now,
+        }
+        let move_result = try execute_keep_folder_move(move_plan, lock)
+        end_delete(chats, pending.old_path, move_result is .Ok(_))
+        let dest = move_result?
+        let new_sess = Session.open(dest)?
+        (dest, new_sess)
+    }
+    match move attempt {
+        .Ok((dest, new_sess)) => {
+            d.project = dest.clone()
+            d.session = .Some(move new_sess)
+            let events: Vec<str> = [project_moved_event(pending.old_path, dest), PROJECTS_LIST_UPDATED.clone()]
+            KeepOutcome {
+                reply: Reply { status: 200, body: "" },
+                change: .Some(Change.project_deleted(pending.old_path, events)),
+                moved_to: .Some(dest),
+            }
+        },
+        .Err(e) => {
+            let _ = std.sync.Shared.with_mutex<u8, Result<(), EditError>>(lock, |mut _guard: u8| -> Result<(), EditError> {
+                try {
+                    let reg = load_project_registry(config)?
+                    let _ = registry_clear_pending_keep(mut reg, pending.old_path)
+                    save_project_registry(reg, config)?
+                }
+            })
+            if d.session is .None {
+                if (try Session.open(pending.old_path)) is .Ok(reopened) {
+                    d.session = .Some(move reopened)
+                }
+            }
+            let events: Vec<str> = [project_move_failed_event(pending.old_path, tool_error(e)), PROJECTS_LIST_UPDATED.clone()]
+            KeepOutcome {
+                reply: e.to_reply(),
+                change: .Some(Change.project_events(pending.old_path, events)),
+            }
+        },
     }
 }
 
@@ -759,16 +720,18 @@ fn Desk.discard_scratch_project(
     lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     chats: std.sync.Mutex<Chats>,
 ) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { EditError } {
+    let deleting_project = d.project.clone()
+    let moved_ok = false
+    defer { end_delete(chats, deleting_project, moved_ok) }
+
     let req = decode_strict_json<ScratchDiscardRequest>(body)?
-    let config = try { resolve_effective_config_dir(facts.config_dir, req.config_dir)? } catch { e => fail EditError.Registry(e) }
-    let scratch_root = try { resolve_effective_scratch_dir(facts, req.config_dir)? } catch { e => fail EditError.Registry(e) }
+    let (config, scratch_root) = resolve_discard_config_and_scratch(facts, req.config_dir)?
     let canonical = validate_path_inside_scratch_root(req.project_dir, scratch_root)?
     if canonical != d.project { fail EditError.Busy { reason: "the project moved while the request waited" } }
     // Drop open ProjectStore / SQLite handle before moving the folder.
     d.session = .None
-    let moved = try trash_scratch_project_forced(config, scratch_root, canonical, lock)
-    end_delete(chats, canonical, moved is .Ok(_))
-    let (title, trashed_to) = moved?
+    let (title, trashed_to) = trash_scratch_project_forced(config, scratch_root, canonical, lock)?
+    moved_ok = true
     let resp = ScratchDiscardResponse {
         project_dir: canonical.clone(),
         title,

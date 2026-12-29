@@ -46,6 +46,7 @@ pub struct ScratchFlowState {
 @derive(Eq, Show)
 pub enum ScratchMsg {
     NameChanged(str)
+    Typing(bool)
     ConfirmKeep
     ConfirmDiscard
     DecideLater
@@ -217,10 +218,31 @@ priv fn Shell.execute_scratch_leave_target(mut s: Shell, target: ScratchLeaveTar
     }
 }
 
+/// Resets any pending scratch leave/keep state (e.g. on disconnect or project switch)
+/// and closes `.ScratchKeep` cleanly if it was open.
+fn Shell.reset_scratch_flow(mut s: Shell) {
+    s.scratch = ScratchFlowState {}
+    if s.desk.overlay == .Some(.ScratchKeep) {
+        s.desk.typing = false
+        s.set_overlay(.None)
+    }
+}
+
+/// Runs when a different project finishes opening: clears stale scratch flow state and opens
+/// the Chat tab when this project was created via "Start without a project".
+fn Shell.on_scratch_project_opened(mut s: Shell, has_project: bool) {
+    let open_chat = std.mem.replace(mut s.scratch.open_chat_after_new_scratch, false)
+    s.reset_scratch_flow()
+    if open_chat && has_project { s.choose_tab(.Chat) }
+}
+
 /// Handles messages from the "Keep this project?" modal dialog.
 fn Shell.on_scratch_msg(mut s: Shell, msg: ScratchMsg) {
     match msg {
         .Nothing => ()
+        .Typing(yes) => {
+            if s.desk.overlay == .Some(.ScratchKeep) { s.desk.typing = yes }
+        }
         .NameChanged(text) => {
             if s.scratch.modal is .Some(m) && !m.busy {
                 let next = m.clone()
@@ -231,6 +253,7 @@ fn Shell.on_scratch_msg(mut s: Shell, msg: ScratchMsg) {
         }
         .Cancel => {
             if s.scratch.modal is .Some(m) && m.busy { return }
+            s.desk.typing = false
             s.scratch.modal = .None
             s.scratch.checking = .None
             s.set_overlay(.None)
@@ -239,6 +262,7 @@ fn Shell.on_scratch_msg(mut s: Shell, msg: ScratchMsg) {
             let .Some(m) = s.scratch.modal else { return }
             if m.busy { return }
             let target = m.target.clone()
+            s.desk.typing = false
             s.scratch.modal = .None
             s.set_overlay(.None)
             s.execute_scratch_leave_target(target)
@@ -257,6 +281,7 @@ fn Shell.on_scratch_msg(mut s: Shell, msg: ScratchMsg) {
             let next = m.clone()
             next.busy = true
             next.error = .None
+            s.desk.typing = false
             s.scratch.modal = .Some(move next)
             s.push_errand(.Projects, .KeepScratchProject { project_dir, name: trimmed })
         }
@@ -267,6 +292,7 @@ fn Shell.on_scratch_msg(mut s: Shell, msg: ScratchMsg) {
             let next = m.clone()
             next.busy = true
             next.error = .None
+            s.desk.typing = false
             s.scratch.modal = .Some(move next)
             s.push_errand(.Projects, .DiscardScratchProject { project_dir })
         }
@@ -286,6 +312,10 @@ fn Shell.handle_scratch_done(mut s: Shell, tag: str, outcome: Outcome) -> bool {
 /// Processes daemon answers for scratch status, silent discard, keep, and discard.
 /// Returns `true` when consumed by the scratch flow.
 fn Shell.handle_scratch_answer(mut s: Shell, tag: str, result: Result<str, str>) -> bool {
+    if tag == "new-scratch-project" {
+        if result is .Err(_) { s.scratch.open_chat_after_new_scratch = false }
+        return false
+    }
     if tag == TAG_SCRATCH_LEAVE_STATUS {
         let .Some((dir, target)) = std.mem.replace(mut s.scratch.checking, .None) else { return true }
         if !s.desk.is_open(dir) { return true }
@@ -353,6 +383,7 @@ fn Shell.handle_scratch_answer(mut s: Shell, tag: str, result: Result<str, str>)
         match result {
             .Ok(_) => {
                 let target = m.target.clone()
+                s.desk.typing = false
                 s.scratch.modal = .None
                 s.set_overlay(.None)
                 s.execute_scratch_leave_target(target)
@@ -371,6 +402,7 @@ fn Shell.handle_scratch_answer(mut s: Shell, tag: str, result: Result<str, str>)
         match result {
             .Ok(_) => {
                 let target = m.target.clone()
+                s.desk.typing = false
                 s.scratch.modal = .None
                 s.set_overlay(.None)
                 s.execute_scratch_leave_target(target)
@@ -421,6 +453,7 @@ pub fn view_scratch_keep_dialog(mut v: ui.View<Msg>, s: Shell) {
                 kit.TextFieldSpec { disabled: modal.busy },
                 t,
             ) { move txt => Msg.Scratch(.NameChanged(move txt)) }
+            tell_typing(mut v, Msg.Scratch(.Typing(true)), Msg.Scratch(.Typing(false)))
             v.on_key(.Enter, ui.Mods {}, Msg.Scratch(.ConfirmKeep))
             keep_undo_keys(mut v, Msg.Scratch(.Nothing))
         }
@@ -445,8 +478,5 @@ pub fn view_scratch_keep_dialog(mut v: ui.View<Msg>, s: Shell) {
                 kit.button(mut v, "btn-scratch-keep", s.desk.say("scratch-action-keep"), kit.ButtonSpec { kind: .Primary, size: .Lg, disabled: modal.busy }, t, Msg.Scratch(.ConfirmKeep))
             }
         }
-    }
-    v.stack("scratch-keep-escape", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
-        v.key(.Escape, ui.Mods {}, Msg.Scratch(.Cancel))
     }
 }

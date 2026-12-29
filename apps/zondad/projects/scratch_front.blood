@@ -20,11 +20,31 @@ fn Front.begin_pending_discard(
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     f.cancel_pending_keep_for(project)
     f.edits.deleting.push((project.clone(), 0u64))
+    f.cancel_queued_transcripts_for(project)
     f.cancel_exports_for_project(project, export_cancel)
     f.cancel_media_jobs_for_project(project)
     f.dismiss_project_subscribers(project)
     f.pending_discards.push(PendingDiscard { who, project: project.clone(), request: move request, chats_closed: false })
     f.chat_jobs.push(.ForceCloseProject { project: project.clone() })
+}
+
+/// Drops any queued (not yet started) transcription jobs for `project` immediately on discard.
+priv fn Front.cancel_queued_transcripts_for(mut f: Front, project: str) needs { std.sys.Net, std.sys.Poll } {
+    let kept: Vec<TranscriptJob> = []
+    let taken = std.mem.take(mut f.transcript_jobs)
+    for job in move taken {
+        if job.project == project {
+            if f.edits.listening.find_index(|p| p == project) is .Some(i) { let _ = f.edits.listening.remove(i) ?? "" }
+            if f.find(job.work.who) is .Some(ci) {
+                f.answer(ci, Reply.error(409, "project was discarded before transcription started"))
+                f.settle(ci)
+            }
+            f.edits.open -= 1
+        } else {
+            kept.push(move job)
+        }
+    }
+    f.transcript_jobs = move kept
 }
 
 /// Marks a project's chats as closed and advances any waiting forced discard.
@@ -84,6 +104,28 @@ fn Front.enqueue_auto_rename(mut f: Front, project: str, title: str) {
 /// Drops any pending deferred keep move for `project` (for example if discarded before finishing).
 fn Front.cancel_pending_keep_for(mut f: Front, project: str) {
     f.pending_keep_moves.retain(|p| p.old_path != project)
+}
+
+/// On daemon startup, resumes any scratch project whose deferred Keep was persisted in
+/// `projects.json` before a restart so no kept project is ever stranded in `scratch/`.
+fn Front.recover_pending_keep_moves(mut f: Front) needs { std.sys.Fs } {
+    let .Some(cfg) = f.default_config_dir else { return }
+    if cfg == "" { return }
+    let loaded = try ProjectRegistry.load(cfg)
+    let .Ok(reg) = move loaded else { return }
+    for entry in reg.projects {
+        if entry.temporary && entry.pending_keep_name is .Some(name) {
+            if !(std.sys.Fs.exists(entry.path) ?? false) { continue }
+            let path = entry.path.clone()
+            f.pending_keep_moves.push(PendingKeepMove {
+                old_path: path.clone(),
+                name: name.clone(),
+                projects_dir: entry.pending_keep_dir.clone(),
+                config_dir: .None,
+            })
+            f.advance_pending_keep_moves(path)
+        }
+    }
 }
 
 /// Enqueues deferred Keep folder moves for any project whose active chat turns have all ended.
