@@ -1,0 +1,238 @@
+// Crash-recovery and concurrent-genesis tests for `zonda.snapshots`.
+namespace zonda.snapshots;
+
+test "genesis_temp_dir resolves parent directory for both Windows and POSIX paths" {
+    assert genesis_temp_dir(.Windows, "C:\\proj\\.zonda\\history.db") == .Some("C:\\proj\\.zonda")
+    assert genesis_temp_dir(.Posix, "/proj/.zonda/history.db") == .Some("/proj/.zonda")
+    assert genesis_temp_dir(.Windows, "history.db") is .None
+    assert genesis_temp_dir(.Posix, "history.db") is .None
+    let win_dir = genesis_temp_dir(.Windows, "C:\\proj\\.zonda\\history.db") ?? ""
+    assert std.path.join_in(.Windows, win_dir, ".history.db.init.1.2.0") == "C:\\proj\\.zonda\\.history.db.init.1.2.0"
+    let posix_dir = genesis_temp_dir(.Posix, "/proj/.zonda/history.db") ?? ""
+    assert std.path.join_in(.Posix, posix_dir, ".history.db.init.1.2.0") == "/proj/.zonda/.history.db.init.1.2.0"
+}
+
+test "list_snapshots recovers armed hot rollback journal left by crashed writer without losing snapshots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-hot-read-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "hot-journal-read")?
+        let empty_docs: Map<str, str> = Map.new()
+        let empty_tr: Map<str, str> = Map.new()
+        let limits = ParseLimits.default()
+        let proj = make_basic_project_json("Hot Journal Studio", "2026-12-29T10:00:00Z", "Poster", 1)
+
+        let s1 = create_snapshot(dir, proj, empty_docs, empty_tr, 0, "Committed Base", .Named, "2026-12-29T10:01:00Z", limits)?
+        let db_path = "${dir}/.zonda/history.db"
+        let journal_path = "${db_path}-journal"
+        let original_db = std.sys.Fs.read(db_path)?
+        assert original_db.len() >= 4096
+
+        // Plant an armed hot rollback journal containing the original valid page 1,
+        // simulating a writer killed mid-commit before deleting the journal.
+        std.sys.Fs.write(journal_path, make_armed_single_page_journal(original_db.view_of(), 0x11223344u32))?
+        assert std.sys.Fs.exists(journal_path)?
+
+        // Reading snapshots settles the hot journal under lock and returns the committed snapshot intact.
+        let listed = list_snapshots(dir)?
+        assert listed.len() == 1
+        assert listed[0] == s1
+        assert !std.sys.Fs.exists(journal_path)?
+    }
+}
+
+test "atomic genesis leaves no zero-byte history.db when .zonda is read-only" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-ro-gen-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "ro-genesis")?
+        let zonda_dir = "${dir}/.zonda"
+        let db_path = "${zonda_dir}/history.db"
+        let empty_docs: Map<str, str> = Map.new()
+        let empty_tr: Map<str, str> = Map.new()
+        let limits = ParseLimits.default()
+        let proj = make_basic_project_json("RO Genesis", "2026-12-29T10:00:00Z", "Poster", 1)
+
+        let fd = std.sys.Fs.open(zonda_dir, .Read)?
+        defer {
+            let _ = try std.sys.set_file_mode(fd, 0o755u32)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        std.sys.set_file_mode(fd, 0o555u32)?
+
+        let res = try create_snapshot(dir, proj, empty_docs, empty_tr, 0, "Should Fail", .Named, "2026-12-29T10:01:00Z", limits)
+        assert res.is_err()
+        assert !std.sys.Fs.exists(db_path)?
+        assert list_snapshots(dir)?.is_empty()
+    }
+}
+
+priv fn run_same_pid_worker(dir: str, label: str) -> Result<str, SnapshotError> needs { std.sys.Clock, std.sys.Fs } {
+    let empty_docs: Map<str, str> = Map.new()
+    let empty_tr: Map<str, str> = Map.new()
+    let proj = make_basic_project_json("Concurrent Same PID", "2026-12-29T10:00:00Z", "Poster", 1)
+    let res = try create_snapshot(dir, proj, empty_docs, empty_tr, 0, label, .Named, "2026-12-29T10:01:00Z", ParseLimits.default())
+    match res {
+        .Ok(meta) => .Ok(meta.snapshot_id),
+        .Err(e) => .Err(move e),
+    }
+}
+
+test "same-PID multi-threaded concurrent first-snapshot creation never collides or leaks temp files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-samepid-")?
+        defer close_tmp(move tmp)
+        for round in 0..8u64 {
+            let dir = make_test_project_dir(tmp, "round-${round}")?
+            let d1 = dir.clone()
+            let d2 = dir.clone()
+            let d3 = dir.clone()
+            let d4 = dir.clone()
+            let ok_count = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move ok_count)
+            scope {
+                let t1 = fork {
+                    if run_same_pid_worker(d1, "Thread 1") is .Ok(_) {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                }
+                let t2 = fork {
+                    if run_same_pid_worker(d2, "Thread 2") is .Ok(_) {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                }
+                let t3 = fork {
+                    if run_same_pid_worker(d3, "Thread 3") is .Ok(_) {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                }
+                let t4 = fork {
+                    if run_same_pid_worker(d4, "Thread 4") is .Ok(_) {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                        })
+                    }
+                }
+                std.tasks.Task.join_ok(move t1)
+                std.tasks.Task.join_ok(move t2)
+                std.tasks.Task.join_ok(move t3)
+                std.tasks.Task.join_ok(move t4)
+            }
+            let succeeded = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ok_count, |a| -> u64 {
+                std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+            })
+            assert succeeded == 4u64
+            let listed = list_snapshots(dir)?
+            assert listed.len() == 4u64
+            for entry in std.sys.Fs.list("${dir}/.zonda")? {
+                assert !entry.name.starts_with(".history.db.init.")
+            }
+        }
+    }
+}
+
+/// Fault-injecting `std.sys.Fs` layer that returns `ENOTSUP` from `link_os`,
+/// simulating filesystems that do not support hard links.
+priv layer NoHardLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let _ = r#from
+        fail std.sys.io_of(std.os.ENOTSUP, to.display_safe())
+    }
+    ..
+}
+
+test "concurrent first-snapshot creation succeeds cleanly on no-hardlink filesystems without overwriting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-nolink-")?
+        defer close_tmp(move tmp)
+        for round in 0..4u64 {
+            let dir = make_test_project_dir(tmp, "nolink-${round}")?
+            let d1 = dir.clone()
+            let d2 = dir.clone()
+            let d3 = dir.clone()
+            let d4 = dir.clone()
+            let ok_count = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic(move ok_count)
+            provide { NoHardLinks } {
+                scope {
+                    let t1 = fork {
+                        if run_same_pid_worker(d1, "NoLink 1") is .Ok(_) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                                let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                            })
+                        }
+                    }
+                    let t2 = fork {
+                        if run_same_pid_worker(d2, "NoLink 2") is .Ok(_) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                                let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                            })
+                        }
+                    }
+                    let t3 = fork {
+                        if run_same_pid_worker(d3, "NoLink 3") is .Ok(_) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                                let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                            })
+                        }
+                    }
+                    let t4 = fork {
+                        if run_same_pid_worker(d4, "NoLink 4") is .Ok(_) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ok_count, |a| -> () {
+                                let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst)
+                            })
+                        }
+                    }
+                    std.tasks.Task.join_ok(move t1)
+                    std.tasks.Task.join_ok(move t2)
+                    std.tasks.Task.join_ok(move t3)
+                    std.tasks.Task.join_ok(move t4)
+                }
+            }
+            let succeeded = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ok_count, |a| -> u64 {
+                std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+            })
+            assert succeeded == 4u64
+            let listed = list_snapshots(dir)?
+            assert listed.len() == 4u64
+            for entry in std.sys.Fs.list("${dir}/.zonda")? {
+                assert !entry.name.starts_with(".history.db.init.")
+            }
+        }
+    }
+}
+
+test "stale .history.db.init.lock on disk does not block first-snapshot creation on no-hardlink filesystems" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-stalelock-")?
+        defer close_tmp(move tmp)
+        let dir = make_test_project_dir(tmp, "stale-lock")?
+        let zonda_dir = "${dir}/.zonda"
+        let lock_path = "${zonda_dir}/.history.db.init.lock"
+        // Simulate a prior process killed by SIGKILL while holding the genesis lock.
+        std.sys.Fs.write(lock_path, std.bytes.of_str("stale"))?
+        assert std.sys.Fs.exists(lock_path)?
+
+        let empty_docs: Map<str, str> = Map.new()
+        let empty_tr: Map<str, str> = Map.new()
+        let proj = make_basic_project_json("Stale Lock Recovery", "2026-12-29T10:00:00Z", "Poster", 1)
+        let meta = provide { NoHardLinks } {
+            create_snapshot(dir, proj, empty_docs, empty_tr, 0, "Recovered First", .Named, "2026-12-29T10:01:00Z", ParseLimits.default())?
+        }
+        assert meta.label == "Recovered First"
+        let listed = list_snapshots(dir)?
+        assert listed.len() == 1u64
+        assert listed[0] == meta
+        assert !std.sys.Fs.exists(lock_path)?
+        for entry in std.sys.Fs.list(zonda_dir)? {
+            assert !entry.name.starts_with(".history.db.init.")
+        }
+    }
+}

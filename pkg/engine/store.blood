@@ -23,13 +23,17 @@ pub fn ProjectStore.open_with_limits(
     project_dir: str,
     limits: zonda.doc.ParseLimits,
 ) -> ProjectStore needs { std.sys.Fs } fails { EngineError } {
-    let project = try {
-        zonda.doc.load_project_dir_with_limits(project_dir, limits)?
+    let canonical_dir = try {
+        zonda.doc.validate_no_traversal_str(project_dir)?
+        zonda.doc.canonicalize_existing(project_dir)?
     } catch {
         e => fail .Doc(e),
     }
-    let canonical_dir = try {
-        zonda.doc.canonicalize_existing(project_dir)?
+    if engine_path_is_dir(canonical_dir) {
+        recover_pending_commit_journal(canonical_dir, limits)?
+    }
+    let project = try {
+        zonda.doc.load_project_dir_with_limits(canonical_dir, limits)?
     } catch {
         e => fail .Doc(e),
     }
@@ -221,6 +225,7 @@ pub fn ProjectStore.set_project_title_without_undo(
 
 /// The files that a staged change writes and removes.
 priv struct WritePlan {
+    project_json: str
     history_json: str
     copy_docs_to_write: Vec<str>
     copy_docs_to_remove: Vec<str>
@@ -322,7 +327,13 @@ priv fn ProjectStore.plan_writes(
         transcript_restores,
         store.limits,
     )?
-    WritePlan { history_json, copy_docs_to_write: to_write, copy_docs_to_remove: to_remove, transcript_writes }
+    WritePlan {
+        project_json: move project_json,
+        history_json,
+        copy_docs_to_write: to_write,
+        copy_docs_to_remove: to_remove,
+        transcript_writes,
+    }
 }
 
 priv fn ProjectStore.persist_and_swap(
@@ -332,17 +343,30 @@ priv fn ProjectStore.persist_and_swap(
     transcript_restores: Vec<RemovedTranscriptRestore>,
 ) needs { std.sys.Fs } fails { EngineError } {
     let plan = store.plan_writes(mut staged, min_undo_entries, transcript_restores)?
-    let WritePlan { history_json, copy_docs_to_write: to_write, copy_docs_to_remove: to_remove, transcript_writes } = move plan
+    let WritePlan { project_json, history_json, copy_docs_to_write: to_write, copy_docs_to_remove: to_remove, transcript_writes } = move plan
     let prev_copy_docs = store.bus.copy_docs()
     let next_copy_docs = staged.copy_docs()
 
-    // Changed and new Copy Docs go first, then transcripts. From here on every failure puts back what was written.
+    // Single atomic commit point: persist the full redo journal before mutating any live file.
+    let journal = build_commit_journal(
+        project_json,
+        history_json,
+        to_write,
+        next_copy_docs,
+        to_remove,
+        transcript_writes,
+    )?
+    save_commit_journal(store.project_dir, journal)?
+
+    // Changed and new Copy Docs go first, then transcripts. From here on every failure puts back what was written,
+    // and `.zonda/commit.journal.json` is removed ONLY when every single rollback step succeeds.
     let written: Vec<str> = []
     for path in to_write {
         let content = next_copy_docs.lookup(path) ?? ""
         let res = try zonda.doc.write_copy_doc_atomic(store.project_dir, path, content)
         if res is .Err(e) {
-            rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            let docs_restored = rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            if docs_restored { let _ = remove_commit_journal_quiet(store.project_dir) }
             fail .Doc(e)
         }
         written.push(path.clone())
@@ -352,8 +376,9 @@ priv fn ProjectStore.persist_and_swap(
     for write in transcript_writes {
         let res = try save_transcript_file(store.project_dir, write)
         if res is .Err(e) {
-            rollback_transcript_writes(store.project_dir, written_transcripts, true)
-            rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            let tr_restored = rollback_transcript_writes(store.project_dir, written_transcripts, true)
+            let docs_restored = rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            if tr_restored && docs_restored { let _ = remove_commit_journal_quiet(store.project_dir) }
             fail .Doc(e)
         }
         written_transcripts.push(write.clone())
@@ -361,8 +386,9 @@ priv fn ProjectStore.persist_and_swap(
 
     let project_res = try zonda.doc.save_project_dir(store.project_dir, staged.project())
     if project_res is .Err(e) {
-        rollback_transcript_writes(store.project_dir, written_transcripts, true)
-        rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+        let tr_restored = rollback_transcript_writes(store.project_dir, written_transcripts, true)
+        let docs_restored = rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+        if tr_restored && docs_restored { let _ = remove_commit_journal_quiet(store.project_dir) }
         fail .Doc(e)
     }
 
@@ -372,8 +398,9 @@ priv fn ProjectStore.persist_and_swap(
         .Err(err) => {
             // Best-effort restore of zonda.json, transcripts and Copy Docs if persisting undo history fails.
             let restored = restore_project_quiet(store.project_dir, store.bus.project())
-            rollback_transcript_writes(store.project_dir, written_transcripts, restored)
-            rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            let tr_restored = rollback_transcript_writes(store.project_dir, written_transcripts, restored)
+            let docs_restored = rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            if restored && tr_restored && docs_restored { let _ = remove_commit_journal_quiet(store.project_dir) }
             fail err
         },
     }
@@ -383,19 +410,28 @@ priv fn ProjectStore.persist_and_swap(
     for path in to_remove {
         let res = try zonda.doc.remove_copy_doc_file(store.project_dir, path)
         if res is .Err(e) {
+            let removed_restored = true
             for gone in removed {
-                let _ = write_copy_doc_quiet(store.project_dir, gone, prev_copy_docs.lookup(gone) ?? "")
+                if !write_copy_doc_quiet(store.project_dir, gone, prev_copy_docs.lookup(gone) ?? "") {
+                    removed_restored = false
+                }
             }
             let restored = restore_project_quiet(store.project_dir, store.bus.project())
-            let _ = restore_history_quiet(store.project_dir, store.bus)
-            rollback_transcript_writes(store.project_dir, written_transcripts, restored)
-            rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            let hist_restored = restore_history_quiet(store.project_dir, store.bus)
+            let tr_restored = rollback_transcript_writes(store.project_dir, written_transcripts, restored)
+            let docs_restored = rollback_copy_doc_writes(store.project_dir, written, prev_copy_docs)
+            if removed_restored && restored && hist_restored && tr_restored && docs_restored {
+                let _ = remove_commit_journal_quiet(store.project_dir)
+            }
             fail .Doc(e)
         }
         removed.push(path.clone())
     }
 
+    // All live files are now at AFTER; update in-memory state first so it matches disk even if
+    // removing the completed journal fails, and propagate any journal-removal error to the caller.
     store.bus = move staged
+    remove_commit_journal(store.project_dir)?
 }
 
 /// Checks, before anything is written, that every Copy Doc path is safe and that no new one would
@@ -442,19 +478,23 @@ priv fn load_project_copy_docs(
 }
 
 /// Puts back the Copy Docs in `written`, newest first: the old content, or no file if it was new.
+/// Returns `true` only when every single rollback step succeeded.
 priv fn rollback_copy_doc_writes(
     project_dir: str,
     written: Vec<str>,
     prev_copy_docs: Map<str, str>,
-) needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs } {
+    let all_ok = true
     let i = written.len()
     while i > 0 {
         i -= 1
-        let _ = match prev_copy_docs.lookup(written[i]) {
+        let ok = match prev_copy_docs.lookup(written[i]) {
             .Some(content) => write_copy_doc_quiet(project_dir, written[i], content),
             .None => remove_copy_doc_quiet(project_dir, written[i]),
         }
+        if !ok { all_ok = false }
     }
+    all_ok
 }
 
 priv fn write_copy_doc_quiet(dir: str, path: str, content: str) -> bool needs { std.sys.Fs } {

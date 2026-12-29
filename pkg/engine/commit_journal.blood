@@ -1,0 +1,389 @@
+// Crash-safe redo commit journal stored at `<project>/.zonda/commit.journal.json`.
+//
+// `ProjectStore.persist_and_swap` atomically writes this journal before touching any live
+// project file (`docs/**/*.md`, `assets/transcripts/*.json`, `zonda.json`, `.zonda/undo_history.json`).
+// A crash before the journal's atomic rename leaves the exact BEFORE state on disk; a crash at any
+// point after the rename is replayed idempotently on the next `ProjectStore.open` to converge to
+// the exact AFTER state before the journal is removed.
+namespace zonda.engine
+
+/// Filename of the transactional redo journal under `<project>/.zonda/`.
+pub const COMMIT_JOURNAL_FILE_NAME: str = "commit.journal.json"
+
+/// Current schema version of `.zonda/commit.journal.json`.
+pub const COMMIT_JOURNAL_SCHEMA_VERSION: u32 = 1
+
+/// Hard upper bound on `.zonda/commit.journal.json` bytes regardless of caller limits (64 MiB).
+pub const MAX_COMMIT_JOURNAL_BYTES: u64 = 64 * 1024 * 1024
+
+/// Maximum transcript file writes permitted in a single commit journal.
+pub const MAX_COMMIT_JOURNAL_TRANSCRIPTS: u64 = 256
+
+/// One Copy Doc write recorded in a pending commit journal.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JournalCopyDocWrite {
+    path: str
+    content: str
+}
+
+/// One transcript JSON write recorded in a pending commit journal.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JournalTranscriptWrite {
+    file_name: str
+    json: str
+}
+
+/// Complete target payload for one multi-file `ProjectStore` commit.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CommitJournal {
+    schema_version: u32
+    project_json: str
+    history_json: str
+    copy_docs_to_write: Vec<JournalCopyDocWrite> = []
+    copy_docs_to_remove: Vec<str> = []
+    transcript_writes: Vec<JournalTranscriptWrite> = []
+}
+
+/// Builds a serializable `CommitJournal` for a validated `WritePlan`.
+priv fn build_commit_journal(
+    project_json: str,
+    history_json: str,
+    to_write: Vec<str>,
+    next_copy_docs: Map<str, str>,
+    to_remove: Vec<str>,
+    transcript_writes: Vec<TranscriptWrite>,
+) -> CommitJournal fails { EngineError } {
+    let doc_writes: Vec<JournalCopyDocWrite> = Vec.with_capacity(to_write.len())
+    for path in to_write {
+        doc_writes.push(JournalCopyDocWrite {
+            path: path.clone(),
+            content: next_copy_docs.lookup(path) ?? "",
+        })
+    }
+    let tr_writes: Vec<JournalTranscriptWrite> = Vec.with_capacity(transcript_writes.len())
+    for write in transcript_writes {
+        let json = try { write.doc.to_json_pretty()? } catch { e => fail .Doc(e) }
+        tr_writes.push(JournalTranscriptWrite {
+            file_name: write.file_name.clone(),
+            json: move json,
+        })
+    }
+    CommitJournal {
+        schema_version: COMMIT_JOURNAL_SCHEMA_VERSION,
+        project_json: project_json.clone(),
+        history_json: history_json.clone(),
+        copy_docs_to_write: move doc_writes,
+        copy_docs_to_remove: to_remove.clone(),
+        transcript_writes: move tr_writes,
+    }
+}
+
+/// Rejects any symlink (including intra-`.zonda/` symlinks) or non-regular file at `raw_path`,
+/// returning `true` when a regular file currently stands there.
+priv fn check_journal_lstat(raw_path: str) -> bool needs { std.sys.Fs } fails { EngineError } {
+    match (try std.sys.Fs.lstat(raw_path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail .Doc(.PathTraversal { path: raw_path.clone() })
+            }
+            if !(st.kind is .File) {
+                fail .CorruptHistory { reason: "commit.journal.json is not a regular file" }
+            }
+            true
+        },
+        .Err(std.sys.IoError { kind, .. }) if kind is .NotFound => false,
+        .Err(e) => fail .Doc(zonda.doc.io_error(raw_path, e)),
+    }
+}
+
+/// Verifies `.zonda/commit.journal.json` (if present) is neither a symlink nor escaping `.zonda/`
+/// and is a regular file.
+priv fn verify_commit_journal_slot(canonical_project_dir: str) -> (str, Option<str>) needs { std.sys.Fs } fails { EngineError } {
+    let internals_dir = verified_internals_dir(canonical_project_dir)?
+    let raw_candidate = zonda.doc.join_path(internals_dir, COMMIT_JOURNAL_FILE_NAME)
+    let exists = check_journal_lstat(raw_candidate)?
+    if !exists {
+        return (internals_dir, .None)
+    }
+    let maybe = try {
+        zonda.doc.verify_existing_child_within_root(internals_dir, COMMIT_JOURNAL_FILE_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if maybe is .Some(existing) && !engine_path_is_file(existing) {
+        fail .CorruptHistory { reason: "commit.journal.json is not a regular file" }
+    }
+    (internals_dir, maybe)
+}
+
+/// Atomically writes `<canonical_project_dir>/.zonda/commit.journal.json`.
+/// Refuses to overwrite an existing unrecovered journal so callers must reopen and recover first.
+priv fn save_commit_journal(
+    canonical_project_dir: str,
+    journal: CommitJournal,
+) needs { std.sys.Fs } fails { EngineError } {
+    let (internals_dir, existing) = verify_commit_journal_slot(canonical_project_dir)?
+    if existing is .Some(_) {
+        fail .CorruptHistory {
+            reason: "pending commit journal must be recovered before committing",
+        }
+    }
+    let encoded = std.json.encode(journal)
+    try {
+        let _ = zonda.doc.write_atomic(internals_dir, COMMIT_JOURNAL_FILE_NAME, encoded)?
+    } catch {
+        e => fail .Doc(e),
+    }
+}
+
+/// Removes `<canonical_project_dir>/.zonda/commit.journal.json`, propagating any I/O or
+/// symlink-escape failure rather than silently swallowing it.
+priv fn remove_commit_journal(canonical_project_dir: str) needs { std.sys.Fs } fails { EngineError } {
+    let (_, maybe) = verify_commit_journal_slot(canonical_project_dir)?
+    if maybe is .Some(path) {
+        remove_if_present(path)?
+    }
+}
+
+/// Best-effort removal of `<canonical_project_dir>/.zonda/commit.journal.json`.
+priv fn remove_commit_journal_quiet(canonical_project_dir: str) -> bool needs { std.sys.Fs } {
+    let res = try {
+        let (_, maybe) = verify_commit_journal_slot(canonical_project_dir)?
+        if maybe is .Some(path) {
+            remove_if_present(path)?
+        }
+    }
+    res.is_ok()
+}
+
+priv fn remove_if_present(path: str) needs { std.sys.Fs } fails { EngineError } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind, .. }) if kind is .NotFound => {},
+        .Err(e) => fail EngineError.Doc(zonda.doc.io_error(path, e)),
+    }
+}
+
+/// Maximum byte budget for reading `.zonda/commit.journal.json` during crash recovery.
+/// Scales proportionally to `limits.max_bytes` so tight custom limits cannot be bypassed.
+priv fn commit_journal_read_limits(limits: zonda.doc.ParseLimits) -> zonda.doc.ParseLimits {
+    let scaled = saturating_mul_u64(limits.max_bytes, 4u64)
+    let cap = std.num.min(scaled, MAX_COMMIT_JOURNAL_BYTES)
+    zonda.doc.ParseLimits {
+        max_bytes: cap,
+        max_depth: saturating_add_u64(limits.max_depth, 8u64),
+    }
+}
+
+/// Returns `true` only when `<canonical_project_dir>/zonda.json` already exists as a regular
+/// non-symlink file inside `canonical_project_dir`, preventing journal replay from materializing
+/// project files inside an unrelated directory.
+priv fn has_existing_project_file(canonical_project_dir: str) -> bool needs { std.sys.Fs } fails { EngineError } {
+    let raw_doc = zonda.doc.join_path(canonical_project_dir, zonda.doc.PROJECT_FILE_NAME)
+    match (try std.sys.Fs.lstat(raw_doc)) {
+        .Ok(st) => {
+            if !(st.kind is .File) { return false }
+        },
+        .Err(std.sys.IoError { kind, .. }) if kind is .NotFound => return false,
+        .Err(e) => fail .Doc(zonda.doc.io_error(raw_doc, e)),
+    }
+    let checked = try {
+        zonda.doc.verify_existing_child_within_root(canonical_project_dir, zonda.doc.PROJECT_FILE_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    match checked {
+        .Some(doc_path) => engine_path_is_file(doc_path),
+        .None => false,
+    }
+}
+
+/// Pre-validates existing `assets/`, `assets/transcripts/`, and target transcript file slots
+/// without creating directories or writing files.
+priv fn preflight_transcript_slot(
+    canonical_project_dir: str,
+    file_name: str,
+) needs { std.sys.Fs } fails { EngineError } {
+    let clean_name = try { zonda.doc.validate_asset_file_name(file_name)? } catch { e => fail .Doc(e) }
+    if clean_name != file_name {
+        fail .CorruptHistory { reason: "invalid transcript filename in commit.journal.json" }
+    }
+    let rel_path = "${zonda.doc.ASSETS_DIR_NAME}/${zonda.doc.TRANSCRIPTS_DIR_NAME}/${clean_name}"
+    let _ = try { zonda.doc.validate_relative_transcript_asset_path(rel_path)? } catch { e => fail .Doc(e) }
+
+    let assets_opt = try {
+        zonda.doc.verify_existing_child_within_root(canonical_project_dir, zonda.doc.ASSETS_DIR_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let .Some(assets_dir) = assets_opt else { return }
+    if !engine_path_is_dir(assets_dir) {
+        fail .Doc(.NotADirectory { path: assets_dir })
+    }
+    let transcripts_opt = try {
+        zonda.doc.verify_existing_child_within_root(assets_dir, zonda.doc.TRANSCRIPTS_DIR_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let .Some(transcripts_dir) = transcripts_opt else { return }
+    if !engine_path_is_dir(transcripts_dir) {
+        fail .Doc(.NotADirectory { path: transcripts_dir })
+    }
+    let target_opt = try {
+        zonda.doc.verify_existing_child_within_root(transcripts_dir, clean_name)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    if target_opt is .Some(existing) && !engine_path_is_file(existing) {
+        fail .Doc(.InvalidField {
+            field: "transcript.asset_path",
+            reason: "existing transcript target is not a regular file",
+        })
+    }
+}
+
+/// If `<canonical_project_dir>/.zonda/commit.journal.json` is present after a crash, validates
+/// its full payload and idempotently finishes applying every write and removal before removing the journal.
+priv fn recover_pending_commit_journal(
+    canonical_project_dir: str,
+    limits: zonda.doc.ParseLimits,
+) needs { std.sys.Fs } fails { EngineError } {
+    if !has_existing_project_file(canonical_project_dir)? { return }
+
+    let maybe_internals = try {
+        zonda.doc.verify_existing_child_within_root(canonical_project_dir, zonda.doc.INTERNALS_DIR_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let .Some(internals_dir) = maybe_internals else { return }
+    if !engine_path_is_dir(internals_dir) { return }
+
+    let raw_journal = zonda.doc.join_path(internals_dir, COMMIT_JOURNAL_FILE_NAME)
+    if !check_journal_lstat(raw_journal)? { return }
+
+    let maybe_journal = try {
+        zonda.doc.verify_existing_child_within_root(internals_dir, COMMIT_JOURNAL_FILE_NAME)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let .Some(journal_path) = maybe_journal else { return }
+    if !engine_path_is_file(journal_path) {
+        fail .CorruptHistory { reason: "commit.journal.json is not a regular file" }
+    }
+
+    let jlimits = commit_journal_read_limits(limits)
+    let raw_bytes = try {
+        zonda.doc.read_bounded_file(journal_path, jlimits)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    try { zonda.doc.validate_json_depth(raw_bytes, jlimits.max_depth)? } catch { e => fail .Doc(e) }
+    let text = try {
+        std.text.from_utf8_slice(raw_bytes)?
+    } catch {
+        std.Malformed { .. } => fail .CorruptHistory {
+            reason: "commit.journal.json contains invalid UTF-8",
+        },
+    }
+    let journal: CommitJournal = try {
+        std.json.decode<CommitJournal>(text)?
+    } catch {
+        _ => fail .CorruptHistory {
+            reason: "commit.journal.json is malformed",
+        },
+    }
+    if journal.schema_version != COMMIT_JOURNAL_SCHEMA_VERSION {
+        fail .CorruptHistory {
+            reason: "unsupported commit.journal.json schema_version ${journal.schema_version}",
+        }
+    }
+    if journal.copy_docs_to_write.len() > zonda.doc.MAX_COPY_DOCS_PER_PROJECT {
+        fail .CorruptHistory {
+            reason: "commit.journal.json exceeds maximum allowed Copy Doc writes",
+        }
+    }
+    if journal.copy_docs_to_remove.len() > zonda.doc.MAX_COPY_DOCS_PER_PROJECT {
+        fail .CorruptHistory {
+            reason: "commit.journal.json exceeds maximum allowed Copy Doc removals",
+        }
+    }
+    if journal.transcript_writes.len() > MAX_COMMIT_JOURNAL_TRANSCRIPTS {
+        fail .CorruptHistory {
+            reason: "commit.journal.json exceeds maximum allowed transcript writes",
+        }
+    }
+
+    // Validate every target payload and filesystem slot completely before writing anything to disk.
+    let target_project = try {
+        zonda.doc.Project.from_json_bytes_with_limits(journal.project_json, limits)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let _ = PersistedHistory.from_json_bytes_with_limits(journal.history_json, limits)?
+    let _ = verify_history_write_target(canonical_project_dir)?
+
+    for doc_write in journal.copy_docs_to_write {
+        try {
+            let _ = zonda.doc.validate_copy_doc_path(doc_write.path)?
+            zonda.doc.validate_copy_doc_content(doc_write.content)?
+            let _ = zonda.doc.resolve_copy_doc_path(canonical_project_dir, doc_write.path)?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    for del_path in journal.copy_docs_to_remove {
+        try {
+            let _ = zonda.doc.resolve_copy_doc_path(canonical_project_dir, del_path)?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+
+    let tr_limits = transcript_parse_limits(limits)
+    let parsed_transcripts: Vec<(str, zonda.doc.TranscriptDocument)> = Vec.with_capacity(journal.transcript_writes.len())
+    for tw in journal.transcript_writes {
+        preflight_transcript_slot(canonical_project_dir, tw.file_name)?
+        let doc = try {
+            zonda.doc.TranscriptDocument.from_json_bytes_with_limits(tw.json, tr_limits)?
+        } catch {
+            e => fail .Doc(e),
+        }
+        parsed_transcripts.push((tw.file_name.clone(), move doc))
+    }
+
+    // Idempotently apply every write and removal from the committed journal.
+    for doc_write in journal.copy_docs_to_write {
+        try {
+            let _ = zonda.doc.write_copy_doc_atomic(canonical_project_dir, doc_write.path, doc_write.content)?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    for (file_name, doc) in parsed_transcripts {
+        try {
+            let _ = zonda.doc.save_transcript_asset(canonical_project_dir, doc, .Some(file_name.clone()))?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    try {
+        let _ = zonda.doc.save_project_dir(canonical_project_dir, target_project)?
+    } catch {
+        e => fail .Doc(e),
+    }
+    let _ = save_history_file(canonical_project_dir, journal.history_json)?
+    for del_path in journal.copy_docs_to_remove {
+        try {
+            zonda.doc.remove_copy_doc_file(canonical_project_dir, del_path)?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    // Re-check lstat right before unlinking so a concurrent symlink swap can never delete a sibling.
+    if check_journal_lstat(raw_journal)? {
+        remove_if_present(raw_journal)?
+    }
+}

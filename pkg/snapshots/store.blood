@@ -416,11 +416,16 @@ priv fn refine_notadb(db_path: str, move e: SnapshotError) -> SnapshotError need
 
 /// Opens a read-only `bsqlite.Database` if `.zonda/history.db` exists, and validates its schema. Neither
 /// this nor what is read from it waits for the lock: the caller starts again from here, see [[LockWait]].
+/// If a crashed writer left a hot rollback journal (`history.db-journal`), attempts locked journal
+/// settlement first so readers never see half-written pages after a `SIGKILL`.
 fn open_readonly_if_exists(
     canonical_project_dir: str,
 ) -> Option<bsqlite.Database> needs { std.sys.Fs } fails { SnapshotError } {
     let .Some(db_path) = verified_db_path(canonical_project_dir, true)? else {
         return .None
+    }
+    if (try std.sys.Fs.lstat("${db_path}-journal")) is .Ok(st) && st.kind is .File {
+        recover_after_failed_write(db_path, 0)
     }
     let db = try {
         bsqlite.Database.open(db_path)?
@@ -491,8 +496,150 @@ priv fn try_open_or_init_once(db_path: str) -> bsqlite.Database needs { std.sys.
     move db
 }
 
+priv fn remove_genesis_temp_quiet(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Resolves the host-flavor parent directory for atomic `history.db` genesis temp files,
+/// returning `.None` when `db_path` has no non-empty parent segment.
+priv fn genesis_temp_dir(flavor: std.path.PathFlavor, db_path: str) -> Option<str> {
+    let dir = try {
+        std.path.parent_in(flavor, db_path)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if dir.is_empty() { .None } else { .Some(dir) }
+}
+
+/// Atomically initializes a brand-new `history.db` in a unique sibling temp file and publishes it via
+/// no-replace hard link (falling back to rename on filesystems without hard links), so a `SIGKILL`
+/// or `ENOSPC` during first-snapshot schema genesis never leaves a 0-byte or half-initialized `history.db`.
+priv fn publish_fresh_history_db_if_missing(
+    db_path: str,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    match (try std.sys.Fs.lstat(db_path)) {
+        .Ok(_) => return,
+        .Err(e) if e.kind is .NotFound => (),
+        .Err(_) => return,
+    }
+    let flavor = std.path.host_flavor()
+    let .Some(dir) = genesis_temp_dir(flavor, db_path) else { return }
+    let (pid, seed) = std.sys.Fs.temp_seed("history.db")
+    let tmp_path = ""
+    for attempt: u64 in 0..64 {
+        let candidate = std.path.join_in(flavor, dir, ".history.db.init.${pid}.${seed}.${attempt}")
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, 384u32)
+        match opened {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                tmp_path = move candidate
+                break
+            },
+            .Err(e) => {
+                if e.kind is .Exists { continue }
+                fail SnapshotError.Doc(zonda.doc.io_error(candidate, e))
+            },
+        }
+    }
+    if tmp_path.is_empty() { return }
+    let init_res = try try_open_or_init_once(tmp_path)
+    match move init_res {
+        .Ok(db) => bsqlite.Database.close(move db),
+        .Err(e) => {
+            let _ = remove_genesis_temp_quiet("${tmp_path}-journal")
+            let _ = remove_genesis_temp_quiet(tmp_path)
+            fail move e
+        },
+    }
+    let linked = try std.sys.Fs.link_os(
+        std.path.OsPath.from_str(tmp_path),
+        std.path.OsPath.from_str(db_path),
+    )
+    match linked {
+        .Ok(_) => {
+            let _ = remove_genesis_temp_quiet(tmp_path)
+        },
+        .Err(err) if err.kind is .Exists => {
+            let _ = remove_genesis_temp_quiet(tmp_path)
+        },
+        .Err(err) => {
+            let no_links = match err.kind {
+                .Invalid | .NotPermitted => true,
+                .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS,
+                _ => false,
+            }
+            if !no_links {
+                let _ = remove_genesis_temp_quiet(tmp_path)
+                fail SnapshotError.Doc(zonda.doc.io_error(db_path, err))
+            }
+            // No-hardlink fallback: accept an already-published DB, or serialize rename with a
+            // kernel-managed advisory file lock (automatically released on SIGKILL).
+            match (try std.sys.Fs.lstat(db_path)) {
+                .Ok(_) => {
+                    let _ = remove_genesis_temp_quiet(tmp_path)
+                    return
+                },
+                .Err(ne) if ne.kind is .NotFound => (),
+                .Err(ne) => {
+                    let _ = remove_genesis_temp_quiet(tmp_path)
+                    fail SnapshotError.Doc(zonda.doc.io_error(db_path, ne))
+                },
+            }
+            let lock_path = std.path.join_in(flavor, dir, ".history.db.init.lock")
+            let opened = try std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(lock_path),
+                .ReadWriteCreateNoFollow,
+                384u32,
+            )
+            let lfd = match opened {
+                .Ok(fd) => move fd,
+                .Err(le) => {
+                    let _ = remove_genesis_temp_quiet(tmp_path)
+                    fail SnapshotError.Doc(zonda.doc.io_error(lock_path, le))
+                },
+            }
+            let lock_res = try std.sys.Fs.lock(lfd, .ExclusiveNonBlocking)
+            if lock_res is .Err(le) {
+                std.sys.Fs.close_quiet(move lfd)
+                let _ = remove_genesis_temp_quiet(tmp_path)
+                if le.kind is .WouldBlock || le.kind is .Denied {
+                    fail SnapshotError.SnapshotDb { code: SQLITE_BUSY, detail: "database is locked" }
+                }
+                fail SnapshotError.Doc(zonda.doc.io_error(lock_path, le))
+            }
+            let publish_res = try {
+                match (try std.sys.Fs.lstat(db_path)) {
+                    .Ok(_) => {
+                        let _ = remove_genesis_temp_quiet(tmp_path)
+                    },
+                    .Err(ne) if ne.kind is .NotFound => {
+                        try { std.sys.Fs.rename(tmp_path, db_path)? } catch {
+                            re => {
+                                let _ = remove_genesis_temp_quiet(tmp_path)
+                                fail SnapshotError.Doc(zonda.doc.io_error(db_path, re))
+                            },
+                        }
+                    },
+                    .Err(ne) => {
+                        let _ = remove_genesis_temp_quiet(tmp_path)
+                        fail SnapshotError.Doc(zonda.doc.io_error(db_path, ne))
+                    },
+                }
+            }
+            std.sys.Fs.close_quiet(move lfd)
+            if publish_res is .Ok(_) {
+                let _ = remove_genesis_temp_quiet(lock_path)
+            }
+            publish_res?
+        },
+    }
+}
+
 /// Opens or initializes `<canonical_project_dir>/.zonda/history.db`, retrying the ENTIRE
-/// `open_or_init` sequence (including `bsqlite`'s O_EXCL genesis publication in `COMMIT`) on
+/// `open_or_init` sequence (including atomic genesis publication and `COMMIT`) on
 /// `SQLITE_BUSY` while `wait` lasts (M1), and triggering rollback-journal recovery
 /// if a non-busy write/commit error leaves a journal behind (M2).
 priv fn open_or_init(
@@ -506,7 +653,10 @@ priv fn open_or_init(
                 reason: "unable to resolve history.db target path",
             }
         }
-        let res = try try_open_or_init_once(db_path)
+        let res = try {
+            publish_fresh_history_db_if_missing(db_path)?
+            try_open_or_init_once(db_path)?
+        }
         match move res {
             .Ok(db) => return (db_path, move db),
             .Err(e) => {
