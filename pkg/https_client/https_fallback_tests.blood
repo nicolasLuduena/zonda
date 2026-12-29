@@ -9,6 +9,7 @@ priv struct FallbackHarness {
     bad_ip_http: str
     port_fallback: u16
     port_lh_fallback: u16
+    port_slow_tls: u16
     port_tls_nofb: u16
     port_http_nofb: u16
     tls_hits_path: str
@@ -68,9 +69,11 @@ def bind_sock(ip, port):
     s.bind((ip, port))
     s.listen(32)
     return s
-def serve(srv, tls_ctx, status_code, hits_file):
+def serve(srv, tls_ctx, status_code, hits_file, pre_tls_delay_s=0.0):
     def handle(raw):
         try:
+            if pre_tls_delay_s > 0.0:
+                time.sleep(pre_tls_delay_s)
             conn = tls_ctx.wrap_socket(raw, server_side=True)
             buf = b''
             while b'\r\n\r\n' not in buf:
@@ -175,6 +178,9 @@ serve(s_tls_good, ctx_ok, 200, tls_hits)
 bad_ip_http, p_http, s_http_err, s_http_good = bind_pair()
 serve(s_http_err, ctx_ok, 503, None)
 serve(s_http_good, ctx_ok, 200, http_hits)
+s_slow_tls = bind_sock('127.0.0.1', 0)
+p_slow_tls = s_slow_tls.getsockname()[1]
+serve(s_slow_tls, ctx_ok, 200, None, pre_tls_delay_s=0.35)
 info = {
     'ca_crt': ca_crt,
     'closed_ip': '::1',
@@ -182,6 +188,7 @@ info = {
     'bad_ip_http': bad_ip_http,
     'p_fb': str(p_fb),
     'p_lh_fb': str(p_lh_fb),
+    'p_slow_tls': str(p_slow_tls),
     'p_tls': str(p_tls),
     'p_http': str(p_http),
     'tls_hits': tls_hits,
@@ -207,6 +214,7 @@ priv fn parse_fallback_harness(line: str, tmp_dir: str) -> FallbackHarness needs
         bad_ip_http: require_json_str(info, "bad_ip_http")?,
         port_fallback: parse_u16_or_zero(require_json_str(info, "p_fb")?),
         port_lh_fallback: parse_u16_or_zero(require_json_str(info, "p_lh_fb")?),
+        port_slow_tls: parse_u16_or_zero(require_json_str(info, "p_slow_tls")?),
         port_tls_nofb: parse_u16_or_zero(require_json_str(info, "p_tls")?),
         port_http_nofb: parse_u16_or_zero(require_json_str(info, "p_http")?),
         tls_hits_path: require_json_str(info, "tls_hits")?,
@@ -319,6 +327,13 @@ test "validate_and_order_resolved_ips alternates address families caps candidate
     assert remaining_budget_ms(1001u64, 1000u64) == 0u64
     assert remaining_budget_ms(1000u64, 1001u64) == 1u64
     assert remaining_budget_ms(0u64, 2_500_000u64) == 3u64
+
+    // Shared-deadline budget strictly deducts candidate-0 elapsed time before candidate 1.
+    let dl = deadline_after_left_ms(10_000_000_000u64, 5_000u64)
+    assert remaining_budget_ms(10_000_000_000u64, dl) == 5_000u64
+    assert remaining_budget_ms(11_200_000_000u64, dl) == 3_800u64
+    assert remaining_budget_ms(14_999_500_000u64, dl) == 1u64
+    assert remaining_budget_ms(15_000_000_000u64, dl) == 0u64
 
     // 6. Per-attempt connect timeout cap prevents blackholed IPv6 from starving IPv4.
     assert attempt_connect_timeout_ms(10_000u64, 0u64, 2u64) == 3_000u64
@@ -595,5 +610,36 @@ test "multi-IP fallback succeeds over real TLS while TLS failures HTTP errors an
         )
         assert r_exhausted is .Err(.Timeout { timeout_ms: 250 })
         assert std.sys.Fs.read_text(h.http_hits_path)?.is_empty()
+        // 5. Delayed valid TLS handshake (350 ms > connect_timeout_ms = 150 ms, < timeout_ms = 3000 ms)
+        //    MUST SUCCEED: the short connect cap applies strictly before TCP connect completes.
+        //    Also proves live shared-deadline deduction across real elapsed network time.
+        let b_start = HttpsFfi.now_ns()
+        let b_deadline = deadline_after_left_ms(b_start, 5_000u64)
+        let empty: Vec<u8> = []
+        let slow_tls_attempt = attempt_pinned_request(
+            true,
+            std.bytes.of_str("pinned.zonda.test").view_of(),
+            h.port_slow_tls,
+            "127.0.0.1",
+            std.bytes.of_str("/ok").view_of(),
+            HTTPS_METHOD_GET,
+            empty.view_of(),
+            empty.view_of(),
+            0u32,
+            150u64,
+            3_000u64,
+            4096u64,
+            std.bytes.of_str(h.ca_pem).view_of(),
+            || false,
+        )
+        match slow_tls_attempt {
+            .Done(resp) => {
+                assert resp.status == 200u16
+                assert std.bytes.to_str(resp.body.view_of())? == "{\"ok\":true,\"fallback\":\"v4\"}"
+            },
+            _ => assert false,
+        }
+        let b_after = remaining_budget_ms(HttpsFfi.now_ns(), b_deadline)
+        assert b_after < 5_000u64 && b_after <= 4_750u64
     }
 }

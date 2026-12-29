@@ -408,13 +408,8 @@ static void *dns_thread(void *arg) {
 #endif
 
 int32_t zonda_https_dns_start(
-    const uint8_t *host_ptr,
-    size_t host_len,
-    uint16_t port,
-    uint64_t timeout_ms,
-    uint64_t *out_handle,
-    uint8_t *err_ptr,
-    size_t err_cap
+    const uint8_t *host_ptr, size_t host_len, uint16_t port, uint64_t timeout_ms,
+    uint64_t *out_handle, uint8_t *err_ptr, size_t err_cap
 ) {
     if (out_handle) *out_handle = 0;
     if (!ensure_curl_init()) {
@@ -473,15 +468,9 @@ int32_t zonda_https_dns_start(
 // Waits up to `wait_ms` for the lookup. Once `*out_done` is 1 the answer says how it ended, and
 // `*out_left_ms` (at least 1) what is left of its `timeout_ms` for the request itself.
 int32_t zonda_https_dns_poll(
-    uint64_t handle,
-    uint32_t wait_ms,
-    uint32_t *out_done,
-    uint64_t *out_left_ms,
-    uint8_t *out_ips_ptr,
-    size_t out_ips_cap,
-    uint64_t *out_ips_len,
-    uint8_t *err_ptr,
-    size_t err_cap
+    uint64_t handle, uint32_t wait_ms, uint32_t *out_done, uint64_t *out_left_ms,
+    uint8_t *out_ips_ptr, size_t out_ips_cap, uint64_t *out_ips_len,
+    uint8_t *err_ptr, size_t err_cap
 ) {
     if (out_done) *out_done = 0;
     if (out_left_ms) *out_left_ms = 0;
@@ -548,6 +537,7 @@ typedef struct {
     int pinned_af;
     uint8_t pinned_addr[16];
     uint16_t pinned_port_net;
+    curl_socket_t pinned_sock;
 
     // Request body ownership (zeroed before free).
     uint8_t *req_body;
@@ -566,8 +556,9 @@ typedef struct {
     size_t header_cap;
     size_t header_bytes_total;
 
-    // Wall-clock deadline.
+    // Wall-clock deadline and optional pre-TCP-connect cap deadline.
     uint64_t deadline_ns;
+    uint64_t connect_deadline_ns;
 
     // Outcome flags set by callbacks.
     bool is_https;
@@ -575,6 +566,7 @@ typedef struct {
     bool body_overflow;
     bool header_overflow;
     bool timed_out;
+    bool connect_timed_out;
     bool ssrf_socket_mismatch;
     bool dns_attempted;
     bool socket_opened_pinned;
@@ -596,15 +588,42 @@ static void clear_captured_headers(HttpsReqCtx *ctx) {
         free(ctx->headers[i].value);
     }
     ctx->header_count = 0;
-    // Note: `header_bytes_total` is intentionally monotonic across 1xx interim blocks
-    // to prevent infinite interim-header flood DoS.
+}
+
+static bool ctx_tcp_connected(HttpsReqCtx *ctx) {
+    if (ctx->tcp_connected) return true;
+    if (ctx->response_started || ctx->req_body_pos > 0) { ctx->tcp_connected = true; return true; }
+    if (ctx->socket_opened_pinned && ctx->pinned_sock != CURL_SOCKET_BAD) {
+        struct sockaddr_storage peer;
+#if defined(_WIN32)
+        int peer_len = (int)sizeof(peer);
+#else
+        socklen_t peer_len = (socklen_t)sizeof(peer);
+#endif
+        if (getpeername(ctx->pinned_sock, (struct sockaddr *)&peer, &peer_len) == 0) {
+            ctx->tcp_connected = true;
+            return true;
+        }
+    }
+    if (!ctx->easy) return false;
+    curl_off_t conn_us = 0, pre_us = 0;
+    bool ok_conn = (curl_easy_getinfo(ctx->easy, CURLINFO_CONNECT_TIME_T, &conn_us) == CURLE_OK);
+    bool ok_pre = (curl_easy_getinfo(ctx->easy, CURLINFO_PRETRANSFER_TIME_T, &pre_us) == CURLE_OK);
+    if ((ok_conn && conn_us > 0) || (ok_pre && pre_us > 0)) { ctx->tcp_connected = true; return true; }
+    return false;
 }
 
 static bool ctx_check_abort(HttpsReqCtx *ctx) {
-    if (ctx->deadline_ns > 0) {
-        uint64_t now = monotonic_now_ns();
-        if (now >= ctx->deadline_ns) {
-            ctx->timed_out = true;
+    uint64_t now = monotonic_now_ns();
+    if (ctx->deadline_ns > 0 && now >= ctx->deadline_ns) {
+        ctx->timed_out = true;
+        return true;
+    }
+    if (ctx->has_connect_cap) {
+        if (ctx_tcp_connected(ctx)) {
+            ctx->has_connect_cap = false;
+        } else if (ctx->connect_deadline_ns > 0 && now >= ctx->connect_deadline_ns) {
+            ctx->connect_timed_out = true;
             return true;
         }
     }
@@ -691,8 +710,19 @@ static curl_socket_t zonda_pinned_opensocket(
 #endif
     if (sock != CURL_SOCKET_BAD) {
         ctx->socket_opened_pinned = true;
+        ctx->pinned_sock = sock;
     }
     return sock;
+}
+
+static int zonda_pinned_closesocket(void *clientp, curl_socket_t item) {
+    HttpsReqCtx *ctx = (HttpsReqCtx *)clientp;
+    if (ctx && ctx->pinned_sock == item) ctx->pinned_sock = CURL_SOCKET_BAD;
+#if defined(_WIN32)
+    return closesocket((SOCKET)item) == 0 ? 0 : 1;
+#else
+    return close(item) == 0 ? 0 : 1;
+#endif
 }
 
 static int zonda_xferinfo_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
@@ -913,9 +943,9 @@ static int32_t classify_curl_result(HttpsReqCtx *ctx, CURLcode code, uint8_t *er
         set_err(err_ptr, err_cap, "out of memory while reading HTTP response");
         return HTTPS_ERR_OOM;
     }
-    if (code == CURLE_OPERATION_TIMEDOUT && !ctx->timed_out && !ctx->response_started &&
-        !ctx->dns_attempted && ctx->has_connect_cap && !ctx->tcp_connected) {
-        const char *detail = ctx->curl_err[0] != '\0' ? ctx->curl_err : curl_easy_strerror(code);
+    if ((ctx->connect_timed_out || code == CURLE_OPERATION_TIMEDOUT) && !ctx->timed_out &&
+        !ctx->response_started && !ctx->dns_attempted && ctx->has_connect_cap && !ctx->tcp_connected) {
+        const char *detail = ctx->curl_err[0] != '\0' ? ctx->curl_err : curl_easy_strerror(CURLE_OPERATION_TIMEDOUT);
         char msg[512];
         snprintf(msg, sizeof(msg), "%s connect timed out: %s", ctx->is_https ? "HTTPS" : "HTTP", detail);
         set_err(err_ptr, err_cap, msg);
@@ -1003,6 +1033,7 @@ int32_t zonda_https_req_start(
 
     ctx->is_https = (is_https != 0);
     ctx->max_response_bytes = (size_t)max_response_bytes;
+    ctx->pinned_sock = CURL_SOCKET_BAD;
 
     // Parse and store the exact validated IP address.
     bool pinned_is_v6 = false;
@@ -1168,6 +1199,8 @@ int32_t zonda_https_req_start(
     SETOPT(CURLOPT_RESOLVER_START_DATA, ctx);
     SETOPT(CURLOPT_OPENSOCKETFUNCTION, zonda_pinned_opensocket);
     SETOPT(CURLOPT_OPENSOCKETDATA, ctx);
+    SETOPT(CURLOPT_CLOSESOCKETFUNCTION, zonda_pinned_closesocket);
+    SETOPT(CURLOPT_CLOSESOCKETDATA, ctx);
 
     // Strict TLS certificate & hostname verification.
     if (ctx->is_https) {
@@ -1201,12 +1234,12 @@ int32_t zonda_https_req_start(
         }
     }
 
-    // Timeouts (per-attempt connect cap + overall monotonic deadline).
+    // Timeouts: keep CURLOPT_CONNECTTIMEOUT_MS at the full remaining budget so slow TLS handshakes
+    // after TCP connect are never truncated; enforce `connect_timeout_ms` strictly before TCP connect.
     uint64_t eff_connect_ms = connect_timeout_ms > timeout_ms ? timeout_ms : connect_timeout_ms;
     ctx->has_connect_cap = (eff_connect_ms < timeout_ms);
-    long curl_connect_ms = eff_connect_ms > (uint64_t)LONG_MAX ? LONG_MAX : (long)eff_connect_ms;
     long curl_timeout_ms = timeout_ms > (uint64_t)LONG_MAX ? LONG_MAX : (long)timeout_ms;
-    SETOPT(CURLOPT_CONNECTTIMEOUT_MS, curl_connect_ms);
+    SETOPT(CURLOPT_CONNECTTIMEOUT_MS, curl_timeout_ms);
     SETOPT(CURLOPT_TIMEOUT_MS, curl_timeout_ms);
 
     // Progress / cancellation / write / header callbacks.
@@ -1241,8 +1274,9 @@ int32_t zonda_https_req_start(
     free(url);
     url = NULL;
 
-    // Set monotonic deadline right before adding to multi handle.
+    // Set monotonic deadlines right before adding to multi handle.
     ctx->deadline_ns = deadline_after_ms(timeout_ms);
+    ctx->connect_deadline_ns = ctx->has_connect_cap ? deadline_after_ms(eff_connect_ms) : 0;
 
     CURLMcode mc = curl_multi_add_handle(ctx->multi, ctx->easy);
     if (mc != CURLM_OK) {
@@ -1266,109 +1300,75 @@ opt_err:
     return HTTPS_ERR_TRANSPORT;
 }
 
-int32_t zonda_https_req_poll(
-    uint64_t handle,
-    uint32_t wait_ms,
-    uint32_t *out_done,
-    uint8_t *err_ptr,
-    size_t err_cap
-) {
+int32_t zonda_https_req_poll(uint64_t handle, uint32_t wait_ms, uint32_t *out_done, uint8_t *err_ptr, size_t err_cap) {
     if (out_done) *out_done = 0;
-    if (handle == 0 || !out_done) {
-        set_err(err_ptr, err_cap, "invalid HTTPS request handle");
-        return HTTPS_ERR_INVALID_ARG;
-    }
+    if (handle == 0 || !out_done) { set_err(err_ptr, err_cap, "invalid HTTPS request handle"); return HTTPS_ERR_INVALID_ARG; }
     HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)handle;
-    if (ctx->done) {
-        *out_done = 1;
-        return HTTPS_OK;
-    }
+    if (ctx->done) { *out_done = 1; return HTTPS_OK; }
     if (ctx_check_abort(ctx)) {
-        ctx->done = true;
-        *out_done = 1;
+        ctx->done = true; *out_done = 1;
         return classify_curl_result(ctx, CURLE_ABORTED_BY_CALLBACK, err_ptr, err_cap);
     }
 
     int running = 0;
     CURLMcode mc = curl_multi_perform(ctx->multi, &running);
-    if (mc != CURLM_OK) {
-        ctx->done = true;
-        *out_done = 1;
-        set_err(err_ptr, err_cap, curl_multi_strerror(mc));
-        return HTTPS_ERR_TRANSPORT;
-    }
+    if (mc != CURLM_OK) { ctx->done = true; *out_done = 1; set_err(err_ptr, err_cap, curl_multi_strerror(mc)); return HTTPS_ERR_TRANSPORT; }
 
     if (running > 0) {
         if (ctx_check_abort(ctx)) {
-            ctx->done = true;
-            *out_done = 1;
+            ctx->done = true; *out_done = 1;
             return classify_curl_result(ctx, CURLE_ABORTED_BY_CALLBACK, err_ptr, err_cap);
         }
-        // Bound poll wait by remaining monotonic deadline.
+        // Bound poll wait by min(overall deadline, active pre-TCP-connect deadline).
         uint64_t now = monotonic_now_ns();
         int effective_wait = (int)(wait_ms > 1000 ? 1000 : wait_ms);
-        if (ctx->deadline_ns > 0) {
-            if (now >= ctx->deadline_ns) {
-                ctx->timed_out = true;
-                ctx->done = true;
-                *out_done = 1;
-                return classify_curl_result(ctx, CURLE_OPERATION_TIMEDOUT, err_ptr, err_cap);
+        uint64_t cap_ns = ctx->deadline_ns;
+        if (ctx->has_connect_cap && ctx->connect_deadline_ns > 0 && (cap_ns == 0 || ctx->connect_deadline_ns < cap_ns)) {
+            cap_ns = ctx->connect_deadline_ns;
+        }
+        if (cap_ns > 0) {
+            if (now >= cap_ns) {
+                if (ctx_check_abort(ctx)) {
+                    ctx->done = true; *out_done = 1;
+                    return classify_curl_result(ctx, CURLE_OPERATION_TIMEDOUT, err_ptr, err_cap);
+                }
+                cap_ns = ctx->deadline_ns;
             }
-            uint64_t rem_ms = (ctx->deadline_ns - now + 999999ULL) / 1000000ULL;
-            if (rem_ms < (uint64_t)effective_wait) {
-                effective_wait = (int)rem_ms;
+            if (cap_ns > now) {
+                uint64_t rem_ms = (cap_ns - now + 999999ULL) / 1000000ULL;
+                if (rem_ms < (uint64_t)effective_wait) effective_wait = (int)rem_ms;
             }
         }
         if (effective_wait > 0) {
             mc = curl_multi_poll(ctx->multi, NULL, 0, effective_wait, NULL);
-            if (mc != CURLM_OK) {
-                ctx->done = true;
-                *out_done = 1;
-                set_err(err_ptr, err_cap, curl_multi_strerror(mc));
-                return HTTPS_ERR_TRANSPORT;
-            }
+            if (mc != CURLM_OK) { ctx->done = true; *out_done = 1; set_err(err_ptr, err_cap, curl_multi_strerror(mc)); return HTTPS_ERR_TRANSPORT; }
         }
-        // Drive state machine once more after wakeup.
         mc = curl_multi_perform(ctx->multi, &running);
-        if (mc != CURLM_OK) {
-            ctx->done = true;
-            *out_done = 1;
-            set_err(err_ptr, err_cap, curl_multi_strerror(mc));
-            return HTTPS_ERR_TRANSPORT;
-        }
+        if (mc != CURLM_OK) { ctx->done = true; *out_done = 1; set_err(err_ptr, err_cap, curl_multi_strerror(mc)); return HTTPS_ERR_TRANSPORT; }
     }
 
     if (running > 0) {
         if (ctx_check_abort(ctx)) {
-            ctx->done = true;
-            *out_done = 1;
+            ctx->done = true; *out_done = 1;
             return classify_curl_result(ctx, CURLE_ABORTED_BY_CALLBACK, err_ptr, err_cap);
         }
         return HTTPS_OK; // Still in progress (`*out_done == 0`).
     }
 
-    // Transfer finished: inspect CURLcode and HTTP status.
     ctx->done = true;
     *out_done = 1;
     CURLcode result = CURLE_OK;
     int msgs_left = 0;
     CURLMsg *msg = NULL;
     while ((msg = curl_multi_info_read(ctx->multi, &msgs_left)) != NULL) {
-        if (msg->msg == CURLMSG_DONE && msg->easy_handle == ctx->easy) {
-            result = msg->data.result;
-        }
+        if (msg->msg == CURLMSG_DONE && msg->easy_handle == ctx->easy) result = msg->data.result;
     }
     if (result == CURLE_OK) {
         long code = 0;
-        if (curl_easy_getinfo(ctx->easy, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK) {
-            ctx->http_status = code;
-        }
+        if (curl_easy_getinfo(ctx->easy, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK) ctx->http_status = code;
     } else if (result == CURLE_OPERATION_TIMEDOUT) {
         (void)ctx_check_abort(ctx);
-        curl_off_t conn_us = 0, pre_us = 0;
-        bool ok_conn = (curl_easy_getinfo(ctx->easy, CURLINFO_CONNECT_TIME_T, &conn_us) == CURLE_OK);
-        bool ok_pre = (curl_easy_getinfo(ctx->easy, CURLINFO_PRETRANSFER_TIME_T, &pre_us) == CURLE_OK);
-        ctx->tcp_connected = !ok_conn || conn_us > 0 || (ok_pre && pre_us > 0) || ctx->req_body_pos > 0;
+        (void)ctx_tcp_connected(ctx);
     }
     return classify_curl_result(ctx, result, err_ptr, err_cap);
 }
@@ -1396,14 +1396,8 @@ uint64_t zonda_https_req_header_count(uint64_t handle) {
 }
 
 int32_t zonda_https_req_copy_header(
-    uint64_t handle,
-    uint64_t idx,
-    uint8_t *name_ptr,
-    size_t name_cap,
-    uint8_t *val_ptr,
-    size_t val_cap,
-    uint64_t *out_name_len,
-    uint64_t *out_val_len
+    uint64_t handle, uint64_t idx, uint8_t *name_ptr, size_t name_cap,
+    uint8_t *val_ptr, size_t val_cap, uint64_t *out_name_len, uint64_t *out_val_len
 ) {
     if (out_name_len) *out_name_len = 0;
     if (out_val_len) *out_val_len = 0;
@@ -1421,7 +1415,5 @@ int32_t zonda_https_req_copy_header(
 }
 
 void zonda_https_req_destroy(uint64_t handle) {
-    if (handle == 0) return;
-    HttpsReqCtx *ctx = (HttpsReqCtx *)(uintptr_t)handle;
-    destroy_ctx(ctx);
+    if (handle != 0) destroy_ctx((HttpsReqCtx *)(uintptr_t)handle);
 }

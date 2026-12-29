@@ -284,7 +284,9 @@ static int test_classify_curl_result(void) {
         HttpsReqCtx ctx = { 0 };
         ctx.is_https = true;
         ctx.has_connect_cap = true;
+        ctx.connect_timed_out = true;
         ctx.tcp_connected = false;
+        CHECK(classify_curl_result(&ctx, CURLE_ABORTED_BY_CALLBACK, err, sizeof(err)) == HTTPS_ERR_CONNECT);
         CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_CONNECT);
     }
     {
@@ -305,7 +307,9 @@ static int test_classify_curl_result(void) {
         HttpsReqCtx ctx = { 0 };
         ctx.is_https = true;
         ctx.has_connect_cap = true;
+        ctx.connect_timed_out = true;
         ctx.timed_out = true;
+        CHECK(classify_curl_result(&ctx, CURLE_ABORTED_BY_CALLBACK, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
         CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
     }
     {
@@ -321,6 +325,31 @@ static int test_classify_curl_result(void) {
         ctx.has_connect_cap = true;
         ctx.dns_attempted = true;
         CHECK(classify_curl_result(&ctx, CURLE_OPERATION_TIMEDOUT, err, sizeof(err)) == HTTPS_ERR_TIMEOUT);
+    }
+    // (i) ctx_check_abort enforces connect_deadline_ns ONLY before TCP connects; once tcp_connected,
+    //     it clears has_connect_cap and lets TLS/transfer continue until deadline_ns.
+    {
+        uint64_t now = monotonic_now_ns();
+        HttpsReqCtx ctx = { 0 };
+        ctx.has_connect_cap = true;
+        ctx.connect_deadline_ns = now - 1000ULL;
+        ctx.deadline_ns = now + 60000000000ULL;
+        ctx.tcp_connected = false;
+        CHECK(ctx_check_abort(&ctx) == true);
+        CHECK(ctx.connect_timed_out == true);
+        CHECK(ctx.timed_out == false);
+    }
+    {
+        uint64_t now = monotonic_now_ns();
+        HttpsReqCtx ctx = { 0 };
+        ctx.has_connect_cap = true;
+        ctx.connect_deadline_ns = now - 1000ULL;
+        ctx.deadline_ns = now + 60000000000ULL;
+        ctx.tcp_connected = true;
+        CHECK(ctx_check_abort(&ctx) == false);
+        CHECK(ctx.has_connect_cap == false);
+        CHECK(ctx.connect_timed_out == false);
+        CHECK(ctx.timed_out == false);
     }
 
     return 0;
@@ -412,7 +441,8 @@ static int test_connect_error_and_ipv6_pinning(uint16_t live_port) {
     CHECK(ctx->socket_opened_pinned == true);
     zonda_https_req_destroy(req_h);
 
-    // 1b. Post-connect timeout on a capped attempt (/slow) returns HTTPS_ERR_TIMEOUT, never HTTPS_ERR_CONNECT.
+    // 1b. Post-connect timeout on a capped attempt (/slow) clears has_connect_cap once TCP connects
+    //     and returns HTTPS_ERR_TIMEOUT, never HTTPS_ERR_CONNECT.
     uint64_t slow_cap_h = 0;
     CHECK(zonda_https_req_start(
         0u, (const uint8_t *)"pinned.zonda.test", 17, live_port,
@@ -420,6 +450,7 @@ static int test_connect_error_and_ipv6_pinning(uint16_t live_port) {
         HTTPS_METHOD_GET, NULL, 0, NULL, 0, 0u,
         100u, 180u, 1024u, NULL, 0, &slow_cap_h, err, sizeof(err)
     ) == HTTPS_OK);
+    CHECK(((HttpsReqCtx *)(uintptr_t)slow_cap_h)->has_connect_cap == true);
     done = 0;
     poll_rc = HTTPS_OK;
     for (int i = 0; i < 200 && !done; i++) {
@@ -427,7 +458,8 @@ static int test_connect_error_and_ipv6_pinning(uint16_t live_port) {
     }
     CHECK(done == 1u);
     CHECK(poll_rc == HTTPS_ERR_TIMEOUT);
-    CHECK(((HttpsReqCtx *)(uintptr_t)slow_cap_h)->has_connect_cap == true);
+    CHECK(((HttpsReqCtx *)(uintptr_t)slow_cap_h)->tcp_connected == true);
+    CHECK(((HttpsReqCtx *)(uintptr_t)slow_cap_h)->has_connect_cap == false);
     zonda_https_req_destroy(slow_cap_h);
 
     // 2. IPv6 candidate pinning formats bracketed permanent CURLOPT_RESOLVE and sets pinned_af == AF_INET6.
