@@ -103,9 +103,7 @@ priv fn base64_encode_with(bytes: [u8], alphabet: [u8; 64], pad: bool) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
-/// Returns standard Base64 and URL-safe Base64 (padded and unpadded) variants of `s`
-/// when `s.len() >= MIN_SCRUBBED_SECRET_BYTES`.
-pub fn base64_encoded_variants(s: str) -> Vec<str> {
+priv fn base64_full_variants(s: str) -> Vec<str> {
     let out: Vec<str> = []
     if s.len() < MIN_SCRUBBED_SECRET_BYTES { return out }
     let raw = std.bytes.of_str(s)
@@ -120,6 +118,74 @@ pub fn base64_encoded_variants(s: str) -> Vec<str> {
         }
     }
     out
+}
+
+priv fn base64_interior_aligned_variants(s: str, include_zero_offset: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.len() < 9u64 { return out }
+    let raw = std.bytes.of_str(s)
+    let offsets: Vec<u64> = if include_zero_offset { [0u64, 1u64, 2u64] } else { [1u64, 2u64] }
+    for offset in offsets {
+        let aligned_len = ((raw.len() - offset) / 3u64) * 3u64
+        if aligned_len >= 6u64 {
+            let slice = raw[offset..offset + aligned_len]
+            let std_sub = base64_encode_with(slice, B64_STD, false)
+            if !std_sub.is_empty() && std_sub != s && !out.contains(std_sub) {
+                out.push(std_sub)
+            }
+            let url_sub = base64_encode_with(slice, B64_URL, false)
+            if !url_sub.is_empty() && url_sub != s && !out.contains(url_sub) {
+                out.push(url_sub)
+            }
+        }
+    }
+    out
+}
+
+/// Returns standard Base64 and URL-safe Base64 (padded and unpadded) variants of `s`
+/// when `s.len() >= MIN_SCRUBBED_SECRET_BYTES`. For secrets of at least 9 bytes, also emits
+/// the three interior 3-byte-aligned Base64 substrings (offsets 0, 1, and 2) so secrets embedded
+/// inside larger Base64 payloads (such as HTTP Basic Auth `base64("user:" + secret)` or
+/// suffix-shifted `base64(secret + "x")`) cannot escape redaction.
+pub fn base64_encoded_variants(s: str) -> Vec<str> {
+    let out = base64_full_variants(s)
+    for sub in base64_interior_aligned_variants(s, true) {
+        if !out.contains(sub) { out.push(sub.clone()) }
+    }
+    out
+}
+
+/// Expands `secrets` with standalone prefix-matchable variants (literal, JSON-escaped,
+/// URL-encoded, and full offset-0 Base64/Base64URL) suitable for 1-byte excerpt cutoff stripping
+/// without matching arbitrary single letters from shifted Base64 interior slices.
+pub fn expand_secrets_for_prefix_drop(secrets: Vec<str>) -> Vec<str> {
+    if secrets.is_empty() { return [] }
+    let expanded: Vec<str> = []
+    for s in secrets {
+        if s.is_empty() { continue }
+        expanded.push(s.clone())
+        if json_escaped_variant(s) is .Some(esc) && !esc.is_empty() {
+            expanded.push(esc)
+        }
+        if s.len() >= MIN_SCRUBBED_SECRET_BYTES {
+            for u in url_encoded_variants(s) { expanded.push(u.clone()) }
+            for b in base64_full_variants(s) { expanded.push(b.clone()) }
+        }
+    }
+    normalize_secret_list(expanded)
+}
+
+/// Returns ONLY the non-zero-offset (offsets 1 and 2) interior Base64 substrings for `secrets`,
+/// suitable for multi-byte (`>= 4`) excerpt cutoff stripping.
+pub fn base64_shifted_variants(secrets: Vec<str>) -> Vec<str> {
+    if secrets.is_empty() { return [] }
+    let out: Vec<str> = []
+    for s in secrets {
+        for sub in base64_interior_aligned_variants(s, false) {
+            out.push(sub.clone())
+        }
+    }
+    normalize_secret_list(out)
 }
 
 /// Expands `secrets` with every distinct JSON-escaped, RFC 3986 URL-encoded, and Base64 / Base64URL

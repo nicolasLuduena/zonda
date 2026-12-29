@@ -207,3 +207,49 @@ test "a secret is found with and without the blanks around it" {
     let (text, _) = read_stderr("a b", [" ", "\n"], 7)
     assert text == "a b"
 }
+
+priv fn env_entry_bytes(k: str, v: str) -> std.sys.EnvEntryBytes {
+    let kb = std.bytes.Bytes.new()
+    kb.push_str(k)
+    let vb = std.bytes.Bytes.new()
+    vb.push_str(v)
+    std.sys.EnvEntryBytes { key: move kb, value: move vb }
+}
+
+test "guarded media tool isolates LD_LIBRARY_PATH from zondad --become-agent and restores it for the tool" {
+    if !(std.os.target() is .Linux) { return }
+    // Unit-level staging & restore round-trip.
+    let staged = stage_guarded_env(["PATH=/usr/bin", "LD_LIBRARY_PATH=/opt/sidecar/lib", "JOB_KEY=ok"])
+    assert !staged.contains("LD_LIBRARY_PATH=/opt/sidecar/lib")
+    assert staged.contains("${AGENT_LD_LIBRARY_PATH_ENV}=/opt/sidecar/lib")
+    let raw_entries: Vec<std.sys.EnvEntryBytes> = [
+        env_entry_bytes("PATH", "/usr/bin"),
+        env_entry_bytes(AGENT_LD_LIBRARY_PATH_ENV, "/opt/sidecar/lib"),
+        env_entry_bytes("JOB_KEY", "ok"),
+    ]
+    let restored = restore_guarded_env(raw_entries)
+    let saw_ld = false
+    let saw_staged = false
+    for e in restored {
+        let k = std.text.from_utf8_lossy(e.key.view_of())
+        let v = std.text.from_utf8_lossy(e.value.view_of())
+        if k == "LD_LIBRARY_PATH" && v == "/opt/sidecar/lib" { saw_ld = true }
+        if k == AGENT_LD_LIBRARY_PATH_ENV { saw_staged = true }
+    }
+    assert saw_ld
+    assert !saw_staged
+
+    // Live execution through `zondad --become-agent`: child receives restored LD_LIBRARY_PATH
+    // and never sees the staging env var.
+    provide { std.sys.Host } {
+        let zondad = cm_daemon_bin()
+        if zondad == "" { std.sys.Stdio.eprintln("skipped, no zondad: build out/zondad or set ZONDA_DAEMON_BIN"); return }
+        let p = py("import os; print(os.environ.get('LD_LIBRARY_PATH',''), 'STAGED=' + str('ZONDA_AGENT_LD_LIBRARY_PATH' in os.environ))", [])
+        p.env = ["PATH=/usr/bin:/bin", "LD_LIBRARY_PATH=/tmp/zonda-sidecar-lib", "JOB_KEY=${JOB_SECRET}"]
+        p.guard = zondad
+        let res = run_py(p, false)
+        let .Ok(.Some(bytes)) = res else { assert false; return }
+        let out = std.text.from_utf8_slice(bytes.view_of())?.trim()
+        assert out == "/tmp/zonda-sidecar-lib STAGED=False"
+    }
+}

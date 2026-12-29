@@ -8,6 +8,8 @@ pub struct Reply {
     stops: bool = false,
     /// The methods that a refused one is not among, or `""`.
     allow: str = "",
+    /// True when the reply body has already been structurally scrubbed (e.g. chat replies).
+    scrubbed: bool = false,
 }
 
 @derive(std.Json)
@@ -36,12 +38,16 @@ pub fn Reply.write(r: Reply, date: [u8], mut tx: std.bytes.Bytes) {
     http.write_bytes_response(mut tx, r.status, "application/json", std.bytes.of_str(r.body), date, true)
 }
 
-/// Scrubs every known active or retired secret (literal, JSON-escaped, URL-encoded, and Base64)
-/// from an outgoing JSON HTTP reply body or WebSocket event payload.
-pub fn scrub_egress(body: str, cache: SecretCache) -> str {
-    if body.is_empty() { return body.clone() }
-    let known = cache.all_secrets()
-    if known.is_empty() { return body.clone() }
-    let forms = zonda.redact.expand_secrets_with_encodings(secret_forms(known))
-    zonda.redact.scrub_string(body, forms)
+/// Scrubs every pre-expanded secret form from an outgoing JSON HTTP reply body or WebSocket
+/// event payload. Parses JSON and scrubs ONLY JSON string leaves (and object keys) so secrets
+/// containing quotes or matching JSON literals (`false`, `true`, `null`, numbers) never corrupt
+/// JSON syntax; falls back to fail-closed raw byte scrubbing only when JSON parsing fails.
+pub fn scrub_egress(body: str, forms: Vec<str>) -> str {
+    if body.is_empty() || forms.is_empty() { return body.clone() }
+    match (try std.json.Value.parse(body)) {
+        .Ok(val) => zonda.redact.scrub_json_value(val, forms).encode(),
+        .Err(_) => std.text.from_utf8_lossy(
+            zonda.redact.scrub_raw_bytes_fail_closed_preexpanded(std.bytes.of_str(body), forms).view_of(),
+        ),
+    }
 }

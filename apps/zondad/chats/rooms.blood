@@ -103,9 +103,10 @@ linear struct Chats {
     /// Clients whose requests are being worked on, and those of them that have gone.
     asking: Vec<u64>,
     left: Vec<u64>,
-    /// Every secret of the user this daemon has seen, removed ones too.
+    /// Raw (unexpanded) secrets seen by this daemon, and their cached single-pass expanded forms.
+    raw_secrets: Vec<str>,
     secrets: Vec<str>,
-    /// Monotonic generation incremented whenever `secrets` grows so `Front` syncs without races.
+    /// Monotonic generation incremented whenever `raw_secrets` grows so `Front` syncs without races.
     secrets_gen: u64,
     names: Vec<SessionName>,
     rooms_so_far: u64,
@@ -124,7 +125,7 @@ linear struct Chats {
 const MAX_CONCURRENT_SEARCHES: u64 = 4
 
 fn Chats.new() -> Chats {
-    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], logs: [], files: [], asking: [], left: [], secrets: [], secrets_gen: 0, names: [], rooms_so_far: 0, deleting: [], clearing: [], active_searches: 0, paid_approvals: Set.new(), closed: false }
+    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], logs: [], files: [], asking: [], left: [], raw_secrets: [], secrets: [], secrets_gen: 0, names: [], rooms_so_far: 0, deleting: [], clearing: [], active_searches: 0, paid_approvals: Set.new(), closed: false }
 }
 
 fn Chats.try_begin_search(mut c: Chats) -> bool {
@@ -603,17 +604,19 @@ fn Chats.keep_unsaved(mut c: Chats, project: str, thread: str, move unsaved: Opt
     c.prune(i)
 }
 
-/// Adds secrets that must not be shown or saved from now on, in running turns too.
+/// Adds raw secrets that must not be shown or saved from now on, expanding each new raw secret
+/// once into `c.secrets` and pushing pre-expanded forms into live turns without re-expansion.
 fn Chats.learn(mut c: Chats, secrets: Vec<str>) {
     if secrets.is_empty() { return }
-    let expanded = zonda.redact.expand_secrets_with_encodings(secrets)
-    let all = zonda.redact.merge_secret_lists(c.secrets, expanded)
-    if all == c.secrets { return }
-    c.secrets = all
+    let added: Vec<str> = [s.clone() for s in zonda.redact.normalize_secret_list(secrets) if !c.raw_secrets.contains(s)]
+    if added.is_empty() { return }
+    let expanded = secret_forms(added)
+    c.raw_secrets = zonda.redact.merge_secret_lists(c.raw_secrets, added)
+    c.secrets = zonda.redact.merge_secret_lists(c.secrets, expanded)
     c.secrets_gen += 1
     for i in 0..c.rooms.len() {
         let .Some(live) = std.mem.replace(mut c.rooms[i].live, .None) else { continue }
-        live.redactor.add_secrets(expanded)
+        live.redactor.add_secrets(expanded, true)
         c.rooms[i].live = .Some(move live)
     }
 }
@@ -626,7 +629,6 @@ fn Chats.live_turn(c: Chats, id: u64) -> Option<str> {
 }
 
 /// Takes the record of what the turn's tools changed out of the room, to work on it.
-/// The snapshots that the running turns of a project began with.
 fn Chats.snapshots_in_use(c: Chats, project: str) -> Vec<str> {
     [room.changes.snapshot.clone() for room in c.rooms if room.project == project && room.changes.snapshot != ""]
 }
@@ -714,10 +716,8 @@ fn Chats.begin_move_idle(mut c: Chats, project: str) -> bool {
     true
 }
 
-/// Immediately blocks all chat activity for `project`, revokes all MCP tokens, marks every room
-/// as `discarding` (no disk writes), cancels/detaches starting turns, and orders every keeper
-/// to kill its agent process immediately. Returns `(asker, setter, had_live_turn)` tuples for
-/// detached starting rooms so callers can answer waiting clients.
+/// Blocks chat activity for `project`, revokes MCP tokens, marks rooms `discarding`, cancels
+/// starting turns, and orders keepers to kill agents. Returns `(asker, setter, had_live_turn)`.
 fn Chats.begin_force_discard_project(mut c: Chats, project: str) -> Vec<(u64, u64, bool)> {
     if !c.deleting.contains(project) { c.deleting.push(project.clone()) }
     let stopped_starts: Vec<(u64, u64, bool)> = []
@@ -762,8 +762,7 @@ fn Chats.holds_files_of(c: Chats, project: str) -> bool {
     false
 }
 
-/// Keeps the chats of `project` from beginning any work until [[end_delete]]. Answers why the
-/// project has to stay, or `None` when it may go.
+/// Keeps the chats of `project` from beginning work until [[end_delete]].
 fn begin_delete(chats: std.sync.Mutex<Chats>, project: str) -> Option<str> needs { std.sys.Clock } {
     let used = chats.with { mut c => if c.has_active_session_or_turn(project) { true } else { c.deleting.push(project.clone()); false } }
     if used { return .Some("project has an active chat turn or ACP session") }

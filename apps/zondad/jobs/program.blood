@@ -26,7 +26,7 @@ pub struct JobProgram {
 /// group is gone: one left behind could still change the artifact after we checked it. A process
 /// that calls `setsid` leaves the group and lives on, which is why
 /// [[check_imported]] looks at the copy too.
-pub fn run_job_program(p: JobProgram, stopped: || -> bool, report: |f32| -> ()) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Process } fails { JobError } {
+priv fn run_job_program(p: JobProgram, stopped: || -> bool, report: |f32| -> ()) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Process } fails { JobError } {
     run_job_program_with_spawn(p, stopped, report, |_pid: u32| ())?
 }
 
@@ -50,7 +50,7 @@ priv fn run_job_program_with_spawn(
     } else {
         cmd.args = p.args.clone()
     }
-    cmd.env = .Some(p.env.clone())
+    cmd.env = .Some(if use_guard && std.os.target() is .Linux { stage_guarded_env(p.env) } else { p.env.clone() })
     cmd.timeout_ns = timeout_ns
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
@@ -116,6 +116,8 @@ fn still_open(got: Result<u64, std.sys.IoError>, program: str) -> bool fails { J
 /// to explain a failure.
 pub struct JobStderr {
     priv secrets: Vec<str>,
+    priv prefix_secrets: Vec<str>,
+    priv shifted_b64: Vec<str>,
     priv line: std.bytes.Bytes,
     /// Whether bytes of this line were dropped.
     priv cut: bool,
@@ -125,7 +127,16 @@ pub struct JobStderr {
 }
 
 pub fn JobStderr.new(secrets: Vec<str>) -> JobStderr {
-    JobStderr { secrets: secret_forms(secrets), line: std.bytes.Bytes.new(), cut: false, kept: std.bytes.Bytes.new(), full: false }
+    let base = raw_secret_lines(secrets)
+    JobStderr {
+        secrets: zonda.redact.expand_secrets_with_encodings(base),
+        prefix_secrets: zonda.redact.expand_secrets_for_prefix_drop(base),
+        shifted_b64: zonda.redact.base64_shifted_variants(base),
+        line: std.bytes.Bytes.new(),
+        cut: false,
+        kept: std.bytes.Bytes.new(),
+        full: false,
+    }
 }
 
 pub fn JobStderr.take(mut s: JobStderr, bytes: [u8], report: |f32| -> ()) {
@@ -147,11 +158,17 @@ fn JobStderr.end_line(mut s: JobStderr, report: |f32| -> ()) {
     if announced_progress(text) is .Some(value) { report(value) } else if !s.full {
         let room = MAX_JOB_STDERR_CAPTURE_BYTES - s.kept.len()
         s.kept.push_bytes(s.line.view_range(0, std.num.min<u64>(room, s.line.len())))
-        if s.cut || s.line.len() > room { zonda.redact.drop_partial_secret(mut s.kept, s.secrets) }
+        if s.cut || s.line.len() > room {
+            zonda.redact.drop_partial_secret(mut s.kept, s.prefix_secrets)
+            zonda.redact.drop_partial_secret_min(mut s.kept, s.shifted_b64, zonda.redact.MIN_PARTIAL_SECRET_BYTES)
+        }
         if s.line.len() < room { s.kept.push_str("\n") }
         s.full = s.line.len() + 1 >= room
         // A secret of several lines may go on in what is dropped from here on.
-        if s.full { zonda.redact.drop_partial_secret(mut s.kept, s.secrets) }
+        if s.full {
+            zonda.redact.drop_partial_secret(mut s.kept, s.prefix_secrets)
+            zonda.redact.drop_partial_secret_min(mut s.kept, s.shifted_b64, zonda.redact.MIN_PARTIAL_SECRET_BYTES)
+        }
     }
     s.line.clear()
     s.cut = false
@@ -168,9 +185,7 @@ pub fn JobStderr.finish(mut s: JobStderr, report: |f32| -> ()) -> str {
 /// A shorter line of a secret says little, and its text may well occur elsewhere.
 const MIN_SECRET_LINE_BYTES: u64 = 8
 
-/// Everything to look for so that `secrets` don't show: each one as it is, without the blanks
-/// around it, line by line, and in JSON-escaped, URL-encoded, and Base64 forms.
-pub fn secret_forms(secrets: Vec<str>) -> Vec<str> {
+priv fn raw_secret_lines(secrets: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for secret in secrets {
         if secret.trim().is_empty() { continue }
@@ -178,7 +193,13 @@ pub fn secret_forms(secrets: Vec<str>) -> Vec<str> {
         out.push("${secret.trim()}")
         for line in secret.trim().split("\n") { if line.trim().len() >= MIN_SECRET_LINE_BYTES { out.push("${line.trim()}") } }
     }
-    zonda.redact.expand_secrets_with_encodings(out)
+    out
+}
+
+/// Everything to look for so that `secrets` don't show: each one as it is, without the blanks
+/// around it, line by line, and in JSON-escaped, URL-encoded, and Base64 forms.
+pub fn secret_forms(secrets: Vec<str>) -> Vec<str> {
+    zonda.redact.expand_secrets_with_encodings(raw_secret_lines(secrets))
 }
 
 /// The number in a `ZONDA_PROGRESS:0.5` line.

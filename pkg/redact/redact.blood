@@ -325,11 +325,8 @@ pub fn expand_secrets_with_json_escaped(secrets: Vec<str>) -> Vec<str> {
     normalize_secret_list(expanded)
 }
 
-/// Fail-closed redaction over raw JSON or byte payloads when structured parsing fails
-/// (e.g., excessive JSON nesting depth or wire drift). Scrubs literal, JSON-escaped,
-/// URL-encoded, and Base64-encoded forms of every secret in `secrets`.
-pub fn scrub_raw_bytes_fail_closed(payload: [u8], secrets: Vec<str>) -> Vec<u8> {
-    let expanded = expand_secrets_with_encodings(secrets)
+/// Fail-closed redaction over raw JSON or byte payloads using an already-expanded secret form list.
+pub fn scrub_raw_bytes_fail_closed_preexpanded(payload: [u8], expanded: Vec<str>) -> Vec<u8> {
     if expanded.is_empty() || payload.len == 0 {
         let copy = std.bytes.Bytes.with_capacity(payload.len)
         copy.push_bytes(payload)
@@ -348,6 +345,13 @@ pub fn scrub_raw_bytes_fail_closed(payload: [u8], secrets: Vec<str>) -> Vec<u8> 
     redact_bytes_secrets(payload, byte_secrets)
 }
 
+/// Fail-closed redaction over raw JSON or byte payloads when structured parsing fails
+/// (e.g., excessive JSON nesting depth or wire drift). Scrubs literal, JSON-escaped,
+/// URL-encoded, and Base64-encoded forms of every secret in `secrets`.
+pub fn scrub_raw_bytes_fail_closed(payload: [u8], secrets: Vec<str>) -> Vec<u8> {
+    scrub_raw_bytes_fail_closed_preexpanded(payload, expand_secrets_with_encodings(secrets))
+}
+
 /// Stateful streaming scrubber for UTF-8 text chunks.
 ///
 /// Guarantees the S5b critical invariant: any configured secret split across ANY boundary
@@ -358,10 +362,16 @@ pub struct StreamScrubber {
     priv pending: str = ""
 }
 
-/// Creates a [[StreamScrubber]] for `secrets`. Automatically adds distinct JSON-escaped,
-/// URL-encoded, and Base64-encoded variants so encoded secrets split across chunks are also caught.
-pub fn StreamScrubber.new(secrets: Vec<str>) -> StreamScrubber {
-    StreamScrubber { secrets: expand_secrets_with_encodings(secrets), pending: "" }
+/// Creates a [[StreamScrubber]] for `secrets`. When `preexpanded` is `false` (default), adds
+/// distinct JSON-escaped variants; pass `preexpanded: true` with [[expand_secrets_with_encodings]]
+/// to scrub URL-encoded and Base64-encoded variants across chunk boundaries without re-expanding.
+pub fn StreamScrubber.new(secrets: Vec<str>, preexpanded: bool = false) -> StreamScrubber {
+    let forms = if preexpanded {
+        normalize_secret_list(secrets)
+    } else {
+        expand_secrets_with_json_escaped(secrets)
+    }
+    StreamScrubber { secrets: forms, pending: "" }
 }
 
 /// Feeds the next UTF-8 chunk and returns the portion that is provably safe to emit right now
@@ -388,9 +398,10 @@ pub fn StreamScrubber.finish(mut s: StreamScrubber) -> str {
 
 /// Adds new secrets to a live [[StreamScrubber]] without dropping or prematurely flushing
 /// any already-buffered pending bytes (preserving split-secret detection across rotation).
-pub fn StreamScrubber.add_secrets(mut s: StreamScrubber, extra: Vec<str>) {
+pub fn StreamScrubber.add_secrets(mut s: StreamScrubber, extra: Vec<str>, preexpanded: bool = false) {
     if extra.is_empty() { return }
-    s.secrets = merge_secret_lists(s.secrets, expand_secrets_with_encodings(extra))
+    let forms = if preexpanded { extra.clone() } else { expand_secrets_with_json_escaped(extra) }
+    s.secrets = merge_secret_lists(s.secrets, forms)
 }
 
 // ---- Raw byte-level single-pass redaction ----
@@ -475,12 +486,18 @@ pub fn redact_bytes_secrets(input: [u8], secrets: Vec<Vec<u8>>) -> Vec<u8> {
 /// whole secrets and would leave it standing. Goes on while the new end is one as well: the cut may
 /// have gone through a whole secret that ran into the partial one.
 pub fn drop_partial_secret(mut text: std.bytes.Bytes, secrets: Vec<str>) {
+    drop_partial_secret_min(mut text, secrets, 1u64)
+}
+
+/// Like [[drop_partial_secret]], requiring at least `min_bytes` of prefix match before truncating.
+pub fn drop_partial_secret_min(mut text: std.bytes.Bytes, secrets: Vec<str>, min_bytes: u64) {
+    let floor = if min_bytes == 0u64 { 1u64 } else { min_bytes }
     loop {
         let longest: u64 = 0
         for secret in secrets {
             let bytes = std.bytes.of_str(secret)
             let n = std.num.min<u64>(text.len(), bytes.len())
-            while n > longest {
+            while n >= floor && n > longest {
                 if std.bytes.eq(text.view_range(text.len() - n, text.len()), bytes[0..n]) { longest = n }
                 n -= 1
             }

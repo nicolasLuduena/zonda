@@ -5,7 +5,7 @@ namespace zonda.redact
 const ENCODE_ATTACK_SECRET: str = "sk-zonda/key+val=99:abc \"end"
 
 priv fn stream_all_chunks(chunks: Vec<str>, secrets: Vec<str>) -> str {
-    let scrubber = StreamScrubber.new(secrets)
+    let scrubber = StreamScrubber.new(expand_secrets_with_encodings(secrets), true)
     let out: str = ""
     for c in chunks {
         out.push(scrubber.push(c))
@@ -97,6 +97,31 @@ test "drop_partial_secret strips URL-encoded and Base64-encoded prefixes cut at 
             excerpt.push_str(sample[0..cut])
             drop_partial_secret(mut excerpt, forms)
             assert excerpt.to_str()? == "err="
+        }
+    }
+}
+
+test "base64_encoded_variants catches HTTP Basic Auth and shifted Base64 alignments" {
+    let secret = "sk-live-998877665544332211"
+    let forms = expand_secrets_with_encodings([secret.clone()])
+    // Alignment 2 (`"user:".len() % 3 == 2`), alignment 1 (`"x".len() % 3 == 1`),
+    // and alignment 0 with suffix (`secret + "x"`).
+    let basic_auth = base64_encode_with(std.bytes.of_str("user:${secret}").view_of(), B64_STD, true)
+    let shifted_1 = base64_encode_with(std.bytes.of_str("x${secret}").view_of(), B64_STD, true)
+    let suffixed = base64_encode_with(std.bytes.of_str("${secret}x").view_of(), B64_STD, true)
+    let basic_url = base64_encode_with(std.bytes.of_str("user:${secret}").view_of(), B64_URL, false)
+
+    for payload in [basic_auth, shifted_1, suffixed, basic_url] {
+        let header = "Authorization: Basic ${payload}"
+        let cleaned = scrub_string(header, forms)
+        assert cleaned.contains(REDACTED_VALUE)
+        assert !cleaned.contains(payload)
+
+        // Streaming split across every byte boundary also redacts the shifted Base64 payload.
+        for split in 0..(header.len() + 1) {
+            let streamed = stream_all_chunks(["${header[0..split]}", "${header[split..header.len()]}"], [secret.clone()])
+            assert streamed.contains(REDACTED_VALUE)
+            assert !streamed.contains(payload)
         }
     }
 }

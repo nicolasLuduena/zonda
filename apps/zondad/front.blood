@@ -63,81 +63,6 @@ fn queue_for_blood_request(group: str, path: str) -> JobQueue {
     .General
 }
 
-/// Monotonic secret-cache tracker preventing out-of-order refreshes from overwriting newer state
-/// and preserving the last known good secret list across transient disk/parse errors.
-/// Also accumulates retired (deleted or rotated) secrets in memory for the daemon's lifetime so
-/// older chats and post-turn `/v1/chats/get` responses stay redacted.
-pub struct SecretCache {
-    pub secrets: Vec<str> = []
-    pub retired: Vec<str> = []
-    pub next_gen: u64 = 0
-    pub applied_gen: u64 = 0
-}
-
-pub fn SecretCache.new(initial: Vec<str>) -> SecretCache {
-    SecretCache {
-        secrets: zonda.redact.normalize_secret_list(initial),
-        retired: [],
-        next_gen: 0,
-        applied_gen: 0,
-    }
-}
-
-pub fn SecretCache.next_refresh_gen(mut c: SecretCache) -> u64 {
-    c.next_gen += 1
-    c.next_gen
-}
-
-/// Returns the union of current store secrets and every retired secret seen during this daemon's
-/// lifetime, normalized longest-first and deduplicated.
-pub fn SecretCache.all_secrets(c: SecretCache) -> Vec<str> {
-    zonda.redact.merge_secret_lists(c.secrets, c.retired)
-}
-
-/// Eagerly adds newly written active secrets (e.g. immediately after Blood-answered
-/// `/v1/secrets/set`) before the queued `RefreshSecrets` job finishes, closing any race window.
-pub fn SecretCache.remember_active(mut c: SecretCache, extra: Vec<str>) {
-    if extra.is_empty() { return }
-    c.secrets = zonda.redact.merge_secret_lists(c.secrets, extra)
-}
-
-pub fn SecretCache.apply(mut c: SecretCache, gen: u64, outcome: zonda.redact.SecretLoadOutcome) -> bool {
-    if gen <= c.applied_gen {
-        // Even if a stale refresh arrived out of order, remember any secrets it observed as
-        // retired so a secret set-then-deleted during an overlapping refresh stays scrubbed.
-        if outcome is .Loaded { secrets } && !secrets.is_empty() {
-            let stale_retired: Vec<str> = []
-            for s in secrets {
-                if !s.is_empty() && !c.secrets.contains(s) {
-                    stale_retired.push(s.clone())
-                }
-            }
-            if !stale_retired.is_empty() {
-                c.retired = zonda.redact.merge_secret_lists(c.retired, stale_retired)
-            }
-        }
-        return false
-    }
-    c.applied_gen = gen
-    match outcome {
-        .Loaded { secrets } => {
-            let next_secrets = zonda.redact.normalize_secret_list(secrets)
-            let newly_retired: Vec<str> = []
-            for old in c.secrets {
-                if !old.is_empty() && !next_secrets.contains(old) {
-                    newly_retired.push(old.clone())
-                }
-            }
-            if !newly_retired.is_empty() {
-                c.retired = zonda.redact.merge_secret_lists(c.retired, newly_retired)
-            }
-            c.secrets = next_secrets
-            true
-        },
-        .TransientError { .. } => false,
-    }
-}
-
 /// Work for a worker, and what comes back. `who` is a client's [[Front.name]].
 enum Job {
     /// Where `path` really is, so that two names of a project share a queue and a feed.
@@ -526,7 +451,9 @@ fn Front.answer(mut f: Front, i: u64, reply: Reply) needs { std.sys.Net, std.sys
     if f.clients[i].conn.tx.len() == 0 {
         let call = f.clients[i].call_id.clone()
         let out = if call == "" { reply.clone() } else { tool_shaped(call, reply) }
-        out.body = scrub_egress(out.body, f.secret_cache)
+        if call != "" || !out.scrubbed {
+            out.body = scrub_egress(out.body, f.secret_cache.expanded_forms())
+        }
         out.write(f.now.date, mut f.clients[i].conn.tx)
     }
     if reply.stops { f.stopping = true }
@@ -680,13 +607,13 @@ fn Front.sync_chat_secrets(mut f: Front, chats: std.sync.Mutex<Chats>) {
         if c.secrets_gen == f.chat_secrets_gen {
             .None
         } else {
-            .Some((c.secrets_gen, c.secrets.clone()))
+            .Some((c.secrets_gen, c.raw_secrets.clone()))
         }
     }
-    if update is .Some((gen, secrets)) {
+    if update is .Some((gen, raw_secrets)) {
         f.chat_secrets_gen = gen
-        if !secrets.is_empty() {
-            f.secret_cache.remember_active(secrets)
+        if !raw_secrets.is_empty() {
+            f.secret_cache.remember_active(raw_secrets)
         }
     }
 }
