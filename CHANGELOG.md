@@ -2,6 +2,26 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.12.0] - 2026-12-29
+
+### Features
+
+- Added 1-click Bloodshot install and update in Settings -> Connected Services (with cryptographic Ed25519 / notarized codesign verification, atomic swap/rollback, and en/es localization), live managed tool resolution, MCP `list_plugins` Bloodshot availability reporting, and ask-before-substituting agent guidance when Bloodshot is not installed.
+- Added rich clipboard paste in the Chat composer: paste screenshots (`PNG`, `JPEG`, `WebP`, `GIF`), copied files (`text/uri-list`), and multi-line text directly into a prompt, with automatic resizing to stay within 4 MiB, content-addressed staging in `.zonda/chat-attachments/`, rich-text paste protection, and compact thumbnail previews on attachment chips.
+- Added instant next-frame optimistic chat message rendering with seamless daemon reconciliation, clean failed-send rollback with preserved drafts/attachments and inline Retry, and a polished icon-first chat composer with localized labels, tooltips, and shortcut hint.
+- Persist left and right sidebar collapsed state across restarts, ignore `Ctrl+B` while typing in text inputs, and auto-expand the left sidebar from Command Palette section commands.
+- Extended blend modes, track mattes, and explicit z-order interleaving to timed shapes and timed text layers across document evaluation, GPU rendering, live playback, MP4 export, `inspect_project`, and the Inspector, and added Timeline track z-order reorder controls wired to `ReorderTrack`.
+- Added `search_library`, `add_library_item`, and `apply_library_template` MCP tools so AI assistants can search Zonda's ready-made Library, add items by Library ID with full licence provenance, and build filled reels from templates in one undoable turn (returning the song to add and where it starts).
+- Added the circular top-bar Project bubble and switcher menu (hover, click, and keyboard accessible) listing the 5 most recent Projects, an All projects palette search view with bubbles, folder paths, last-opened dates, and cross-project `Needs approval` attention indicators.
+- Added "Save as template" from the Command Bar and `zonda template save` in the CLI: choose which main-track clips and timed texts are replaceable, confirm author-owned files for any kept non-Library media, validate required title, bilingual search words, and song details, and export a clean publishable template folder (`item.json`, `template.json`, `assets/`) with no guide audio, replaceable footage, personal paths, or edits to the open project.
+- Added media-place Templates to the Library: pick a template, choose your videos and photos in "Add your clips", open the song page with "Listen", and create an editable beat-cut reel with the song card ready in a single undoable step.
+- Added editable text places and movement to Library templates: "Add your clips" now shows localized text fields (`en` and `es`) with instant live canvas preview, automatic shrink-to-fit and overflow warnings, Brand Kit color and font application where the template allows it, full movement parity with template previews, and "Example text" markers with a one-time non-blocking warning in the Export panel when skipped text remains.
+
+### Fixes & Improvements
+
+- Added an on-demand, SHA-256-verified LGPL-only Linux x86_64 FFmpeg 8 sidecar runtime for Zonda-managed Bloodshot installs (scoped strictly to managed Bloodshot invocations via `LD_LIBRARY_PATH`, with a reproducible build script and CI workflow) and surfaced sanitized missing shared-library basenames in EN/ES Bloodshot status and install error messages.
+- Fixed Windows HTTPS downloads failing with `unexpected secondary DNS lookup blocked by SSRF pinning` under libcurl builds compiled with `USE_HTTPSRR=ON` by disabling TLS ALPN on HTTP/1.1-only requests, pinning `CURLOPT_IPRESOLVE` and permanent `CURLOPT_RESOLVE` entries, and verifying socket-level IP pinning in `classify_curl_result`.
+
 ## [0.11.0] - 2026-12-28
 
 ### Features
