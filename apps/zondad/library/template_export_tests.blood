@@ -1,0 +1,493 @@
+/// End-to-end Save -> `library_publish` check/publish to mock store -> Apply round-trip tests
+/// and wire-security tests for `POST /v1/library/template/save`.
+namespace zondad
+
+priv fn tes_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600i64) }
+
+/// Builds a reel project with real media files (2 main-track photos, 1 Library overlay sticker,
+/// 1 author-owned audio SFX, 1 guide audio track + beats + song, 1 timed shape, 1 timed text,
+/// and movement on clip & text) plus a second confidential static composition that must not leak.
+priv fn build_roundtrip_reel_project(
+    root: str,
+) -> (str, str, str, zonda.doc.Project) needs { std.sys.Fs, media_import.MediaImportFfi } fails {
+    std.sys.IoError, zonda.doc.DocError, zonda.picture.PictureError, zonda.time.TimeError, media_import.MediaError
+} {
+    let flavor = std.path.host_flavor()
+    let proj_dir = std.path.join_in(flavor, root, "original-reel-project")
+    let assets_dir = std.path.join_in(flavor, proj_dir, "assets")
+    let user_files = std.path.join_in(flavor, root, "user-camera-roll")
+    std.sys.Fs.make_dir_all(assets_dir)?
+    std.sys.Fs.make_dir_all(user_files)?
+
+    let photo1_bytes = zonda.picture.encode_solid_rgba_png(540u32, 960u32, 220u8, 60u8, 40u8, 255u8)?
+    let photo2_bytes = zonda.picture.encode_solid_rgba_png(540u32, 960u32, 40u8, 180u8, 220u8, 255u8)?
+    let sticker_bytes = zonda.picture.encode_solid_rgba_png(128u32, 128u32, 250u8, 210u8, 30u8, 255u8)?
+    let sfx_src = std.sys.Fs.resolve("tests/fixtures/media_cover.mp3")?
+    let sfx_bytes = std.sys.Fs.read(sfx_src)?
+    let (_, _, _, sfx_dur_opt) = media_import.probe_container(sfx_src)?
+    let sfx_dur = sfx_dur_opt ?? tes_ms(1_000)
+
+    let photo1_path = std.path.join_in(flavor, user_files, "alice_personal_shot_1.png")
+    let photo2_path = std.path.join_in(flavor, user_files, "alice_personal_shot_2.png")
+    std.sys.Fs.write(photo1_path, photo1_bytes)?
+    std.sys.Fs.write(photo2_path, photo2_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "shot1.png"), photo1_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "shot2.png"), photo2_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "sticker.png"), sticker_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "whoosh.mp3"), sfx_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "guide_song_private.mp3"), sfx_bytes)?
+
+    let project = zonda.doc.Project.new("Alice Original Reel", "2026-12-28T00:00:00Z")?
+    project.media.insert("m-shot-1", zonda.doc.SmartMedia {
+        id: "m-shot-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/shot1.png",
+        sha256: zonda.doc.sha256_bytes(photo1_bytes.view_of()), size_bytes: photo1_bytes.len(),
+        width: 540u32, height: 960u32,
+    })
+    project.media.insert("m-shot-2", zonda.doc.SmartMedia {
+        id: "m-shot-2", kind: .Image, storage: .CopiedAsset, asset_path: "assets/shot2.png",
+        sha256: zonda.doc.sha256_bytes(photo2_bytes.view_of()), size_bytes: photo2_bytes.len(),
+        width: 540u32, height: 960u32,
+    })
+    project.media.insert("m-sticker", zonda.doc.SmartMedia {
+        id: "m-sticker", kind: .Image, storage: .CopiedAsset, asset_path: "assets/sticker.png",
+        sha256: zonda.doc.sha256_bytes(sticker_bytes.view_of()), size_bytes: sticker_bytes.len(),
+        width: 128u32, height: 128u32,
+    })
+    project.media.insert("m-sfx", zonda.doc.SmartMedia {
+        id: "m-sfx", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/whoosh.mp3",
+        sha256: zonda.doc.sha256_bytes(sfx_bytes.view_of()), size_bytes: sfx_bytes.len(),
+        width: 0u32, height: 0u32, duration: .Some(sfx_dur),
+    })
+    project.media.insert("m-guide", zonda.doc.SmartMedia {
+        id: "m-guide", kind: .Audio, storage: .CopiedAsset, asset_path: "assets/guide_song_private.mp3",
+        sha256: zonda.doc.sha256_bytes(sfx_bytes.view_of()), size_bytes: sfx_bytes.len(),
+        width: 0u32, height: 0u32, duration: .Some(tes_ms(60_000)),
+    })
+
+    // Mark `m-sticker` as coming from the Library; `m-sfx` requires author-own confirmation.
+    let lib_ext = zonda.doc.LibraryExt {}.with_record("m-sticker", zonda.doc.LibraryLicenceRecord {
+        item_id: "sun-sticker",
+        title: "Sun Sticker",
+        author: "Zonda",
+        source_page: "https://example.org/stickers/sun",
+        licence: "CC0-1.0",
+        licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+        date_checked: "2026-12-20",
+    })
+    project.ext.insert(zonda.doc.LIBRARY_EXT_NAMESPACE.clone(), lib_ext.to_ext_value()?)
+
+    let one = zonda.time.Rational.new(1, 1)?
+    let full_tr = zonda.doc.Transform2D { x: 270.0f32, y: 480.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+    let sticker_tr = zonda.doc.Transform2D { x: 420.0f32, y: 140.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+    let sfx_clip_dur = if sfx_dur < tes_ms(1_000) { sfx_dur } else { tes_ms(1_000) }
+
+    project.compositions.insert("comp-reel", zonda.doc.Composition {
+        id: "comp-reel",
+        name: "Original Beat Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 540u32,
+                height: 960u32,
+                background: zonda.doc.ColorRgba.from_u8(14u8, 18u8, 26u8, 255u8),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                duration: tes_ms(3_000),
+                tracks: [
+                    zonda.doc.Track {
+                        id: "track-main", name: "Video", kind: .Video, visible: true,
+                        clips: [
+                            zonda.doc.Clip {
+                                id: "c-orig-1", name: "alice_personal_shot_1", media_id: "m-shot-1",
+                                timeline_in: tes_ms(0), duration: tes_ms(1_500), source_in: zonda.time.ZERO,
+                                playback_rate: one, opacity: 1.0f32, transform: full_tr,
+                            },
+                            zonda.doc.Clip {
+                                id: "c-orig-2", name: "alice_personal_shot_2", media_id: "m-shot-2",
+                                timeline_in: tes_ms(1_500), duration: tes_ms(1_500), source_in: zonda.time.ZERO,
+                                playback_rate: one, opacity: 0.85f32, transform: full_tr,
+                            },
+                        ],
+                    },
+                    zonda.doc.Track {
+                        id: "track-ov", name: "Overlay", kind: .Overlay, visible: true,
+                        clips: [
+                            zonda.doc.Clip {
+                                id: "c-sticker", name: "Sun", media_id: "m-sticker",
+                                timeline_in: tes_ms(200), duration: tes_ms(2_200), source_in: zonda.time.ZERO,
+                                playback_rate: one, opacity: 0.9f32, transform: sticker_tr,
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    })
+    // Confidential sibling output that MUST NOT appear in the saved template.
+    project.compositions.insert("comp-private-draft", zonda.doc.Composition {
+        id: "comp-private-draft",
+        name: "Private Unreleased Client Pitch",
+        body: .Static {
+            pages: [zonda.doc.Page {
+                id: "p-priv", name: "Private", width: 1080u32, height: 1080u32,
+                background: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), layers: [],
+            }],
+        },
+    })
+    project.deliverables.insert("deliv-reel", zonda.doc.Deliverable {
+        id: "deliv-reel", name: "Original Beat Reel", composition_id: "comp-reel",
+        format: .Mp4, width: 540u32, height: 960u32, copy_docs: [],
+    })
+    project.deliverables.insert("deliv-private", zonda.doc.Deliverable {
+        id: "deliv-private", name: "Private Unreleased Client Pitch", composition_id: "comp-private-draft",
+        format: .Png, width: 1080u32, height: 1080u32, copy_docs: [],
+    })
+
+    project.audio_tracks.insert("comp-reel", [
+        zonda.doc.AudioTrack {
+            id: "atrack-guide", name: "Guide", gain: 1.0f32, muted: false,
+            clips: [zonda.doc.AudioClip {
+                id: "ac-guide", name: "guide_song_private", media_id: "m-guide",
+                timeline_in: tes_ms(0), duration: sfx_clip_dur, source_in: tes_ms(42_000),
+                playback_rate: one, gain: 1.0f32, muted: false,
+            }],
+        },
+        zonda.doc.AudioTrack {
+            id: "atrack-sfx", name: "SFX", gain: 0.75f32, muted: false,
+            clips: [zonda.doc.AudioClip {
+                id: "ac-sfx", name: "Whoosh", media_id: "m-sfx",
+                timeline_in: tes_ms(1_500), duration: sfx_clip_dur, source_in: zonda.time.ZERO,
+                playback_rate: one, gain: 0.75f32, muted: false,
+            }],
+        },
+    ])
+
+    project.timed_shapes.insert("comp-reel", [zonda.doc.TimedShapeLayer {
+        id: "sh-accent", name: "Accent", timeline_in: tes_ms(0), duration: tes_ms(3_000),
+        visible: true, opacity: 1.0f32,
+        shape: zonda.doc.ShapeLayer {
+            geometry: .Rect { width: 320.0f32, height: 10.0f32, corner_radius: 5.0f32 },
+            fill: .Solid(zonda.doc.ColorRgba.from_u8(245u8, 130u8, 40u8, 255u8)),
+        },
+        transform: zonda.doc.Transform2D { x: 270.0f32, y: 820.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+    }])
+    project.timed_texts.insert("comp-reel", [zonda.doc.TimedTextLayer {
+        id: "tx-title", name: "Headline", text: "Weekend Escape", language: "en",
+        style: zonda.doc.TextStyle {
+            font_family: "Inter", font_size: 48.0f32, font_weight: 700u16,
+            color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8), alignment: .Center,
+        },
+        timeline_in: tes_ms(0), duration: tes_ms(2_000), visible: true, opacity: 1.0f32,
+        transform: zonda.doc.Transform2D { x: 270.0f32, y: 200.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+    }])
+
+    let sound_ext = zonda.doc.SoundExt {}
+    sound_ext.set_guide_track("comp-reel", .Some("atrack-guide"))
+    sound_ext.set_beats("comp-reel", [tes_ms(0), tes_ms(1_500)])
+    sound_ext.set_song("comp-reel", zonda.doc.Song {
+        title: "Neon Horizon",
+        artist: "Sol",
+        page: "https://open.spotify.com/track/neonhorizon",
+        start: .Some(tes_ms(42_000)),
+    })
+    zonda.doc.write_sound_ext(mut project, sound_ext)?
+
+    let motion_ext = zonda.doc.AppliedMotionExt {}
+    motion_ext.set("comp-reel", .clip("c-orig-1"), .Some(zonda.doc.ItemMotion {
+        hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.08f32 }),
+    }))
+    motion_ext.set("comp-reel", .text("tx-title"), .Some(zonda.doc.ItemMotion {
+        enter: .Some(zonda.doc.EdgeMotion { kind: .Pop, length: zonda.doc.DEFAULT_EDGE_LENGTH }),
+    }))
+    if motion_ext.to_ext_value()? is .Some(mv) {
+        project.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), move mv)
+    }
+
+    let _ = zonda.doc.save_project_dir(proj_dir, project)?
+    (proj_dir, photo1_path, photo2_path, project)
+}
+
+test "save as template -> library_publish to mock store -> apply with same files reproduces original reel" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_roundtrip_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (child, srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move child) }
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        // 1. Build the original reel project and snapshot its zonda.json bytes.
+        let (orig_proj_dir, photo1_path, photo2_path, orig_project) = build_roundtrip_reel_project(root)?
+        let orig_json_before = std.sys.Fs.read(std.path.join_in(flavor, orig_proj_dir, zonda.doc.PROJECT_FILE_NAME))?
+
+        // 2. Save as template via daemon handler into `content/weekend-escape`.
+        let content_root = std.path.join_in(flavor, root, "content")
+        let tpl_out_dir = std.path.join_in(flavor, content_root, "weekend-escape")
+        let save_req = LibraryTemplateSaveRequest {
+            project_dir: orig_proj_dir.clone(),
+            deliverable_id: .Some("deliv-reel"),
+            out_dir: tpl_out_dir.clone(),
+            title: "Weekend Escape",
+            keywords_en: ["weekend", "travel", "beat"],
+            keywords_es: ["fin de semana", "viaje", "ritmo"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: .Some("2026-12-28"),
+            approved_by: .Some("Nico"),
+            approved_on: .Some("2026-12-28"),
+        }
+        let save_body = std.json.encode<LibraryTemplateSaveRequest>(save_req)
+        let save_reply = handle_library_template_save(std.bytes.of_str(save_body).view_of(), || false)
+        assert save_reply.status == 200u16
+        let saved = std.json.decode<LibraryTemplateSaveResponse>(save_reply.body)?
+        assert saved.item_id == "weekend-escape"
+        assert saved.media_slot_count == 2u64
+        assert saved.text_slot_count == 1u64
+        assert saved.kept_asset_count == 2u64
+        assert saved.has_song
+        assert saved.approved
+
+        // Open project was NOT mutated.
+        let orig_json_after = std.sys.Fs.read(std.path.join_in(flavor, orig_proj_dir, zonda.doc.PROJECT_FILE_NAME))?
+        assert orig_json_before == orig_json_after
+
+        // 3. Check & publish the saved template folder to the mock store via `apps/library_publish`.
+        let checked = library_publish.check_content(content_root)?
+        assert checked.problems == []
+        assert checked.index.items.len() == 1u64
+        assert checked.index.items[0].id == "weekend-escape"
+        assert checked.index.items[0].assets.len() == 2u64 // sticker + sfx ONLY (no replaceable photos, no guide track!)
+
+        let store = library_publish.Store {
+            url: "${srv.base_url}/library",
+            key: library_publish.AccessKey { id: "id", secret: "secret" },
+            policy,
+        }
+        let uploaded = library_publish.publish(store, checked, store.published()?)?
+        assert uploaded >= 4u64
+
+        // 4. Refresh Library index from the mock store and apply the published template onto a
+        //    fresh empty project with the EXACT same two photo files.
+        let facts = lib_facts(root)
+        let base: Option<str> = .Some(srv.base_url.clone())
+        let idx_reply = handle_library_index(facts, policy, || false, base)
+        assert idx_reply.status == 200u16
+        assert idx_reply.body.contains("\"weekend-escape\"")
+
+        let target_proj_dir = std.path.join_in(flavor, root, "applied-project")
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, target_proj_dir, "assets"))?
+        let fresh_proj = zonda.doc.Project.new("Fresh Project", "2026-12-28T00:00:00Z")?
+        let _ = zonda.doc.save_project_dir(target_proj_dir, fresh_proj)?
+
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("project_dir", target_proj_dir)
+        w.field_str("item_id", "weekend-escape")
+        w.key("file_paths")
+        w.begin_array()
+        w.str(photo1_path)
+        w.str(photo2_path)
+        w.end_array()
+        w.end_object()
+        let prepared = match prepare_template_apply(std.bytes.of_str(w.finish()).view_of(), facts, policy, || false, base) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return () },
+        }
+        let desk = Desk { project: target_proj_dir.clone(), session: .None }
+        let (apply_reply, _) = desk.commit_prepared_template_apply(prepared, || false)?
+        assert apply_reply.status == 200u16
+
+        // 5. Compare the applied reel against the original reel!
+        let applied_proj = zonda.doc.load_project_dir(target_proj_dir)?
+        assert applied_proj.deliverables.len() == 1u64
+        let applied_comp_id = zonda.doc.sorted_keys(applied_proj.compositions)[0]
+        let .Some(applied_comp) = applied_proj.compositions.get_view(applied_comp_id) else { assert false; return () }
+        let .Timed { timeline: applied_tl } = applied_comp.body else { assert false; return () }
+        let .Some(orig_comp) = orig_project.compositions.get_view("comp-reel") else { assert false; return () }
+        let .Timed { timeline: orig_tl } = orig_comp.body else { assert false; return () }
+
+        assert (applied_tl.width, applied_tl.height) == (orig_tl.width, orig_tl.height)
+        assert applied_tl.frame_rate == orig_tl.frame_rate
+        assert applied_tl.duration == orig_tl.duration
+        assert applied_tl.background == orig_tl.background
+        assert applied_tl.tracks.len() == orig_tl.tracks.len()
+
+        // Main track clips: same timing, opacity, transform, and exact same media SHA-256!
+        assert applied_tl.tracks[0].clips.len() == 2u64
+        for ci in 0u64..2u64 {
+            let ac = applied_tl.tracks[0].clips[ci]
+            let oc = orig_tl.tracks[0].clips[ci]
+            assert ac.timeline_in == oc.timeline_in
+            assert ac.duration == oc.duration
+            assert ac.opacity == oc.opacity
+            assert ac.transform == oc.transform
+            let a_sha = match applied_proj.media.get_view(ac.media_id) { .Some(m) => m.sha256.clone(), .None => "" }
+            let o_sha = match orig_project.media.get_view(oc.media_id) { .Some(m) => m.sha256.clone(), .None => "" }
+            assert a_sha == o_sha
+        }
+
+        // Overlay track sticker preserved with exact same media SHA-256, timing, transform, opacity!
+        assert applied_tl.tracks[1].clips.len() == 1u64
+        let a_ov = applied_tl.tracks[1].clips[0]
+        let o_ov = orig_tl.tracks[1].clips[0]
+        assert a_ov.timeline_in == o_ov.timeline_in && a_ov.duration == o_ov.duration && a_ov.opacity == o_ov.opacity && a_ov.transform == o_ov.transform
+        let a_ov_sha = match applied_proj.media.get_view(a_ov.media_id) { .Some(m) => m.sha256.clone(), .None => "" }
+        let o_ov_sha = match orig_project.media.get_view(o_ov.media_id) { .Some(m) => m.sha256.clone(), .None => "" }
+        assert a_ov_sha == o_ov_sha
+
+        // Non-guide audio preserved (and guide audio track is GONE!).
+        let applied_audio = applied_proj.audio_tracks_for(applied_comp_id)
+        assert applied_audio.len() == 1u64
+        assert applied_audio[0].clips.len() == 1u64
+        assert applied_audio[0].clips[0].timeline_in == tes_ms(1_500)
+
+        // Timed shape & timed text preserved identically.
+        let applied_shapes = applied_proj.timed_shapes_for(applied_comp_id)
+        assert applied_shapes.len() == 1u64
+        assert applied_shapes[0].shape == orig_project.timed_shapes_for("comp-reel")[0].shape
+        assert applied_shapes[0].transform == orig_project.timed_shapes_for("comp-reel")[0].transform
+
+        let applied_texts = applied_proj.timed_texts_for(applied_comp_id)
+        assert applied_texts.len() == 1u64
+        assert applied_texts[0].text == "Weekend Escape"
+        assert applied_texts[0].style == orig_project.timed_texts_for("comp-reel")[0].style
+        assert applied_texts[0].transform == orig_project.timed_texts_for("comp-reel")[0].transform
+
+        // Beats & song preserved (with no guide_track_id!).
+        let .Some(applied_sound) = zonda.doc.read_sound_ext(applied_proj)? else { assert false; return () }
+        assert applied_sound.guide_track(applied_comp_id) is .None
+        assert applied_sound.beats(applied_comp_id) == [tes_ms(0), tes_ms(1_500)]
+        assert applied_sound.song(applied_comp_id) == zonda.doc.Song {
+            title: "Neon Horizon",
+            artist: "Sol",
+            page: "https://open.spotify.com/track/neonhorizon",
+            start: .Some(tes_ms(42_000)),
+        }
+
+        // Motion on clip 1 and timed text preserved!
+        let .Some(applied_motion) = zonda.doc.read_motion_ext(applied_proj)? else { assert false; return () }
+        assert applied_motion.of(applied_comp_id, .clip(applied_tl.tracks[0].clips[0].id)) == .Some(zonda.doc.ItemMotion {
+            hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.08f32 }),
+        })
+        assert applied_motion.of(applied_comp_id, .text(applied_texts[0].id)) == .Some(zonda.doc.ItemMotion {
+            enter: .Some(zonda.doc.EdgeMotion { kind: .Pop, length: zonda.doc.DEFAULT_EDGE_LENGTH }),
+        })
+    }
+}
+
+test "library template save rejects unknown JSON fields, traversal paths, and relative paths" {
+    provide { std.sys.Host, media_import.MediaImportFfi } {
+        let bad_unknown = std.bytes.of_str("{\"project_dir\":\"/tmp/a\",\"out_dir\":\"/tmp/b\",\"title\":\"T\",\"extra\":1}")
+        assert handle_library_template_save(bad_unknown.view_of(), || false).status == 400u16
+
+        let bad_traversal = std.bytes.of_str("{\"project_dir\":\"/tmp/../etc\",\"out_dir\":\"/tmp/b\",\"title\":\"T\"}")
+        assert handle_library_template_save(bad_traversal.view_of(), || false).status == 400u16
+
+        let bad_out = std.bytes.of_str("{\"project_dir\":\"/tmp/a\",\"out_dir\":\"/tmp/../escape\",\"title\":\"T\"}")
+        assert handle_library_template_save(bad_out.view_of(), || false).status == 400u16
+
+        // Relative project_dir, out_dir, or preview_path rejected with 400.
+        let rel_proj = std.bytes.of_str("{\"project_dir\":\"rel/proj\",\"out_dir\":\"/tmp/b\",\"title\":\"T\"}")
+        assert handle_library_template_save(rel_proj.view_of(), || false).status == 400u16
+
+        let rel_out = std.bytes.of_str("{\"project_dir\":\"/tmp/a\",\"out_dir\":\"rel/out\",\"title\":\"T\"}")
+        assert handle_library_template_save(rel_out.view_of(), || false).status == 400u16
+
+        let rel_pv = std.bytes.of_str("{\"project_dir\":\"/tmp/a\",\"out_dir\":\"/tmp/b\",\"title\":\"T\",\"preview_path\":\"rel/pv.mp4\"}")
+        assert handle_library_template_save(rel_pv.view_of(), || false).status == 400u16
+    }
+}
+
+test "library template save honors cancellation, preview video probing, concurrency cap, and read-only project dir" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_hardening_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (orig_proj_dir, _, _, _) = build_roundtrip_reel_project(root)?
+
+        // Remove `.zonda` if `save_project_dir` created it, to verify template save never recreates it.
+        let internals = std.path.join_in(flavor, orig_proj_dir, ".zonda")
+        if std.sys.Fs.exists(internals)? { std.sys.Fs.remove_tree(internals)? }
+        assert !std.sys.Fs.exists(internals)?
+
+        // 1. Cancelled request returns 409 and writes nothing.
+        let cancel_dir = std.path.join_in(flavor, root, "cancelled-out")
+        let cancel_req = LibraryTemplateSaveRequest {
+            project_dir: orig_proj_dir.clone(),
+            deliverable_id: .Some("deliv-reel"),
+            out_dir: cancel_dir.clone(),
+            title: "Cancel Me",
+            keywords_en: ["cancel"],
+            keywords_es: ["cancelar"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: .Some("2026-12-28"),
+        }
+        let cancel_reply = handle_library_template_save(std.bytes.of_str(std.json.encode<LibraryTemplateSaveRequest>(cancel_req)).view_of(), || true)
+        assert cancel_reply.status == 409u16
+        assert !std.sys.Fs.exists(cancel_dir)?
+
+        // 2. Spoofed 12-byte `ftypisom` MP4 preview_path is rejected with 422.
+        let fake_mp4 = std.path.join_in(flavor, root, "spoof.mp4")
+        std.sys.Fs.write(fake_mp4, [0u8, 0u8, 0u8, 12u8, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'])?
+        let spoof_dir = std.path.join_in(flavor, root, "spoof-out")
+        let spoof_req = LibraryTemplateSaveRequest {
+            project_dir: orig_proj_dir.clone(),
+            deliverable_id: .Some("deliv-reel"),
+            out_dir: spoof_dir.clone(),
+            title: "Spoof Preview",
+            keywords_en: ["spoof"],
+            keywords_es: ["falso"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: .Some("2026-12-28"),
+            approved_by: .Some("Nico"),
+            preview_path: .Some(fake_mp4),
+        }
+        let spoof_reply = handle_library_template_save(std.bytes.of_str(std.json.encode<LibraryTemplateSaveRequest>(spoof_req)).view_of(), || false)
+        assert spoof_reply.status == 422u16
+        assert !std.sys.Fs.exists(spoof_dir)?
+
+        // 3. Real MP4 preview_path succeeds, sets has_preview == true, passes `library_publish.check_content`,
+        //    and does NOT create `.zonda/` in `orig_proj_dir`!
+        let real_mp4 = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+        let content_root = std.path.join_in(flavor, root, "preview-content")
+        let ok_dir = std.path.join_in(flavor, content_root, "with-preview")
+        let ok_req = LibraryTemplateSaveRequest {
+            project_dir: orig_proj_dir.clone(),
+            deliverable_id: .Some("deliv-reel"),
+            out_dir: ok_dir.clone(),
+            title: "With Preview",
+            keywords_en: ["preview"],
+            keywords_es: ["vista"],
+            author_own_media_ids: ["m-sfx"],
+            date_checked: .Some("2026-12-28"),
+            approved_by: .Some("Nico"),
+            preview_path: .Some(real_mp4),
+        }
+        let ok_reply = handle_library_template_save(std.bytes.of_str(std.json.encode<LibraryTemplateSaveRequest>(ok_req)).view_of(), || false)
+        assert ok_reply.status == 200u16
+        let saved = std.json.decode<LibraryTemplateSaveResponse>(ok_reply.body)?
+        assert saved.has_preview
+        assert !std.sys.Fs.exists(internals)?
+
+        let checked = library_publish.check_content(content_root)?
+        assert checked.problems == []
+        assert checked.index.items.len() == 1u64
+        assert checked.index.items[0].preview is .Some(_)
+
+        // 4. Template concurrency cap (`SignIns.begin_template`) saturates after TEMPLATE_SLOTS tickets.
+        let sign_ins = SignIns {}
+        let tickets: Vec<(u64, u64)> = []
+        for _ in 0u64..TEMPLATE_SLOTS {
+            let .Some(pair) = sign_ins.begin_template() else { assert false; return () }
+            tickets.push(pair)
+        }
+        assert sign_ins.begin_template() is .None
+        sign_ins.drop_ticket(tickets[0].1)
+        assert sign_ins.begin_template() is .Some(_)
+    }
+}
