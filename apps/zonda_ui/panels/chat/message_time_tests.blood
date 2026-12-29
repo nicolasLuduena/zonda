@@ -169,6 +169,18 @@ test "hover reveals only the hovered message timestamp for user, completed, lega
     assert has(mut s, "chat-turn-prompt-time-0")
     hover_at(mut s, 2.0, 2.0)?
     assert !has_any_msg_time(mut s)
+
+    // Failed assistant error and interrupted banner both reveal the turn's assistant timestamp on hover.
+    let failed = make_timed_turn("t-fail", 1u64, "Run export", "", .Failed, "2026-12-16T15:10:00Z", .Some("2026-12-16T15:12:00Z"))
+    failed.error = .Some("Export failed: disk full")
+    let interrupted = make_timed_turn("t-int", 2u64, "Generate reel", "", .Failed, "2026-12-16T15:20:00Z", .Some("2026-12-16T15:21:00Z"))
+    interrupted.error = .Some("Zonda stopped before this turn finished")
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-errors", [move failed, move interrupted]))
+    follow_frame(mut s)
+    hover_widget(mut s, "chat-turn-error-0")?
+    assert s.get("chat-turn-reply-time-0")?.label == .Some("Replied 15:12")
+    hover_widget(mut s, "chat-turn-error-1")?
+    assert s.get("chat-turn-reply-time-1")?.label == .Some("Replied 15:21")
 }
 
 test "hover timestamp causes zero layout shift in both short (<= 64) and virtualized (> 64) threads" {
@@ -292,7 +304,7 @@ test "hover timestamp coexists cleanly with selectable text drag-copy, step togg
 }
 
 test "hover timestamp clears cleanly on scroll (short and virtualized), thread switch, project switch, and pane collapse" {
-    // 1. Short thread scroll clears hover and keeps it dismissed until pointer moves.
+    // 1. Short thread scroll clears hover on the live redraw path (only invalidating when follow / follow_chat requests it).
     let short = make_stage("en")?
     short.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
     let short_turns: Vec<zonda.chats.ChatTurn> = [
@@ -303,8 +315,22 @@ test "hover timestamp clears cleanly on scroll (short and virtualized), thread s
     follow_frame(mut short)
     hover_widget(mut short, "chat-turn-prompt-text-0")?
     assert has(mut short, "chat-turn-prompt-time-0")
-    short.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": -240}]")?
-    follow_frame(mut short)
+    // Mirror `main.blood`'s `refresh_window_timed`: only invalidate when `follow` or `follow_chat` returns true.
+    let sc_rect = short.get("slot-chat-content")?.rect
+    let sh = ui.FakeShell {}
+    short.scene.input(mut short.app, ui.Input.Wheel {
+        x: (sc_rect[0] + sc_rect[2] * 0.5).to_f32(),
+        y: (sc_rect[1] + sc_rect[3] * 0.5).to_f32(),
+        dx: 0.0, dy: 240.0, precise: true,
+    })
+    let _ = short.app.note_scene(on_screen(short, short.scene.hovered()), on_screen(short, short.scene.focused()))
+    if short.app.follow(probe.Under.of(short.scene, zonda_ui.watched())) { short.scene.invalidate() }
+    let kind1 = short.scene.step(short.app, mut sh, ui.OutlineText {})
+    assert !(kind1 is .Idle)
+    let chat_dirty = short.app.follow_chat(mut short.scene)
+    assert chat_dirty
+    if chat_dirty { short.scene.invalidate() }
+    let _ = short.scene.step(short.app, mut sh, ui.OutlineText {})
     assert !has_any_msg_time(mut short)
 
     // 2. Virtualized (> 64) thread scroll clears hover cleanly.
@@ -415,4 +441,35 @@ test "hovered message timestamp meets >= 4.5:1 WCAG contrast and strict layout l
             assert chip_findings == 0u64
         }
     }
+}
+
+test "virtualized long-thread hover matches visible bottom turns in tall 2160px windows before first scroll" {
+    let s = make_stage_of("en", zonda_ui.WINDOW_W, 2160.0)?
+    s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+    let turns: Vec<zonda.chats.ChatTurn> = [
+        make_timed_turn(
+            "tall-$i", i + 1u64, "Prompt $i", "Reply $i", .Completed,
+            "2026-12-16T10:15:00Z", .Some("2026-12-16T10:16:00Z"),
+        )
+        for i in 0u64..80u64
+    ]
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-tall", move turns))
+    assert s.app.panels.chat.turn_viewport_h == 520.0
+    follow_frame(mut s)
+
+    // Pick the deepest visible turn rendered in the 2160px window before any scroll occurs.
+    let deepest: Option<u64> = .None
+    let tree = s.tree()
+    for i in 12u64..80u64 {
+        let key = "chat-turn-prompt-text-$i"
+        if tree.find(key) is .Some(el) && tree.seen(el) is .Some(_) {
+            deepest = .Some(i)
+        }
+    }
+    let .Some(idx) = deepest else { assert false; return }
+    assert idx >= 15u64
+    hover_widget(mut s, "chat-turn-prompt-text-$idx")?
+    assert s.get("chat-turn-prompt-time-$idx")?.label == .Some("Sent 10:15")
+    hover_widget(mut s, "chat-turn-markdown-$idx")?
+    assert s.get("chat-turn-reply-time-$idx")?.label == .Some("Replied 10:16")
 }

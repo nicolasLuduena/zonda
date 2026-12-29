@@ -31,10 +31,20 @@ pub struct MessageHover {
     pub last_x: f32 = -1.0
     pub last_y: f32 = -1.0
     pub last_scroll_y: Option<f32> = .None
+    /// Set when `pointed` is cleared outside `follow_message` (e.g. short-thread scroll) so the frame invalidates immediately.
+    pub dirty: bool = false
+}
+
+/// Consumes and clears the redraw-needed flag set by out-of-band hover dismissal.
+pub fn MessageHover.take_dirty(mut h: MessageHover) -> bool {
+    let was = h.dirty
+    h.dirty = false
+    was
 }
 
 /// Clears active hover state completely (thread switch, project switch, pane collapse, overlay).
 pub fn MessageHover.clear(mut h: MessageHover) {
+    if h.pointed is .Some(_) { h.dirty = true }
     h.pointed = .None
     h.dismissed_at = .None
     h.last_scroll_y = .None
@@ -42,6 +52,7 @@ pub fn MessageHover.clear(mut h: MessageHover) {
 
 /// Dismisses hover when the chat list scrolls so no stale timestamp lags behind scrolled content.
 pub fn MessageHover.dismiss_on_scroll(mut h: MessageHover) {
+    if h.pointed is .Some(_) { h.dirty = true }
     h.pointed = .None
     if h.last_x >= 0.0 && h.last_y >= 0.0 {
         h.dismissed_at = .Some((h.last_x, h.last_y))
@@ -108,9 +119,7 @@ pub fn turn_message_timestamp(
     desk: zonda_ui.Desk,
 ) -> Option<(str, str)> {
     let .Some(raw) = turn_message_timestamp_raw(turn, kind) else { return .None }
-    let .Some(time_text) = zonda_ui.message_time(raw, desk) else { return .None }
-    let .Some(at_s) = zonda_ui.seconds_of(raw) else { return .None }
-    .Some((move time_text, zonda_ui.exact_time(at_s, desk)))
+    zonda_ui.message_time(raw, desk)
 }
 
 /// Passive hover target attached to message containers (`chat-turn-prompt-<idx>` and
@@ -203,7 +212,7 @@ priv fn match_turn_message(
     .None
 }
 
-priv fn message_at(s: State, over: ui.Id) -> Option<MessageHit> {
+priv fn message_at(s: State, over: ui.Id, clip_h: f32) -> Option<MessageHit> {
     if over.is_none() { return .None }
     let .Some(thread) = s.pane.active_thread_val else { return .None }
     if thread.turns.is_empty() { return .None }
@@ -213,7 +222,7 @@ priv fn message_at(s: State, over: ui.Id) -> Option<MessageHit> {
         .child("slot-chat-acp-body")
         .child("chat-thread-messages")
     if is_long_thread(thread) {
-        let view_h = std.num.max<f32>(s.turn_viewport_h, zonda_ui.WINDOW_H)
+        let view_h = std.num.max<f32>(s.turn_viewport_h, std.num.max<f32>(clip_h, zonda_ui.WINDOW_H))
         let at = compute_virtual_turn_window(thread.turns.view_of(), s.pane, s.turn_scroll_y, view_h, 600.0)
         for turn_idx in at.first..at.end {
             let root = msgs.child("vturn-${turn_idx}").child("chat-turn-${turn_idx}")
@@ -235,6 +244,7 @@ priv fn message_at(s: State, over: ui.Id) -> Option<MessageHit> {
 /// Updates hovered chat message timestamp state from `Shell.follow` (`probe.Under`).
 /// Returns `true` when the overlay needs a redraw.
 pub fn State.follow_message(mut s: State, desk: zonda_ui.Desk, under: probe.Under) -> bool {
+    let was_dirty = s.msg_hover.take_dirty()
     let moved = std.f32.abs(under.x - s.msg_hover.last_x) >= 0.5
         || std.f32.abs(under.y - s.msg_hover.last_y) >= 0.5
     s.msg_hover.last_x = under.x
@@ -252,19 +262,23 @@ pub fn State.follow_message(mut s: State, desk: zonda_ui.Desk, under: probe.Unde
         && !has_open_popover(s)
     if !allowed || under.over.is_none() {
         s.msg_hover.dismissed_at = .None
-        return s.msg_hover.set_pointed(.None)
+        return s.msg_hover.set_pointed(.None) || was_dirty
     }
-    let .Some(hit) = message_at(s, under.over) else {
+    let clip_h = std.num.max<f32>(
+        if under.over_clip is .Some(c) { c.h } else { 0.0 },
+        if under.over_parent_clip is .Some(c) { c.h } else { 0.0 },
+    )
+    let .Some(hit) = message_at(s, under.over, clip_h) else {
         s.msg_hover.dismissed_at = .None
-        return s.msg_hover.set_pointed(.None)
+        return s.msg_hover.set_pointed(.None) || was_dirty
     }
     if s.msg_hover.dismissed_at is .Some(_) {
-        return s.msg_hover.set_pointed(.None)
+        return s.msg_hover.set_pointed(.None) || was_dirty
     }
     let anchor_opt = if hit.use_parent { under.over_parent_rect } else { under.over_rect }
     let clip_opt = if hit.use_parent { under.over_parent_clip } else { under.over_clip }
-    let .Some(anchor) = anchor_opt else { return s.msg_hover.set_pointed(.None) }
-    let .Some(clip) = clip_opt else { return s.msg_hover.set_pointed(.None) }
+    let .Some(anchor) = anchor_opt else { return s.msg_hover.set_pointed(.None) || was_dirty }
+    let .Some(clip) = clip_opt else { return s.msg_hover.set_pointed(.None) || was_dirty }
     if !moved && s.msg_hover.pointed is .Some(prev)
         && prev.thread_id == hit.thread_id
         && prev.turn_idx == hit.turn_idx
@@ -273,7 +287,7 @@ pub fn State.follow_message(mut s: State, desk: zonda_ui.Desk, under: probe.Unde
         && std.f32.abs(anchor.y - prev.anchor.y) > 0.5
     {
         s.msg_hover.dismissed_at = .Some((under.x, under.y))
-        return s.msg_hover.set_pointed(.None)
+        return s.msg_hover.set_pointed(.None) || was_dirty
     }
     let next = PointedMessage {
         thread_id: hit.thread_id,
@@ -285,7 +299,7 @@ pub fn State.follow_message(mut s: State, desk: zonda_ui.Desk, under: probe.Unde
         clip,
         text_inset: hit.text_inset,
     }
-    s.msg_hover.set_pointed(.Some(move next))
+    s.msg_hover.set_pointed(.Some(move next)) || was_dirty
 }
 
 /// Computes `(x, y)` in viewport coordinates for the floating timestamp chip, clamped inside `clip`.
