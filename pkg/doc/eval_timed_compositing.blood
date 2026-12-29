@@ -1,0 +1,216 @@
+/// Z-order interleaving and unified track-matte evaluation for timed tracks, timed shapes, and timed texts.
+namespace zonda.doc
+
+@derive(Copy, Eq)
+priv enum TimedVisualKind {
+    Track
+    Shape
+    Text
+}
+
+@derive(Copy)
+priv struct TimedVisualSlot {
+    z: i64
+    tier: u8
+    index: u64
+    kind: TimedVisualKind
+}
+
+/// Orders all visual sources of a timed composition in back-to-front painter's order:
+/// - Tracks occupy slots `0 .. tracks.len()` at tier 2.
+/// - Timed shapes / texts with explicit `z_order = Some(z)` sit at `(z, tier 0 / 1)` — so `z = 1` sits
+///   cleanly between track 0 and track 1, and `z = 0` sits behind track 0.
+/// - Timed shapes / texts with `z_order = None` keep the legacy default above all tracks
+///   (shapes at `(tracks.len(), 3)`, texts at `(tracks.len(), 4)`).
+priv fn ordered_timed_visual_slots(
+    tracks: Vec<Track>,
+    shapes: Vec<TimedShapeLayer>,
+    texts: Vec<TimedTextLayer>,
+) -> Vec<TimedVisualSlot> {
+    let n = tracks.len().cast_signed()
+    let slots: Vec<TimedVisualSlot> = Vec.with_capacity(tracks.len() + shapes.len() + texts.len())
+    for i in 0..tracks.len() {
+        slots.push(TimedVisualSlot { z: i.cast_signed(), tier: 2u8, index: i, kind: .Track })
+    }
+    for i in 0..shapes.len() {
+        match shapes[i].z_order {
+            .Some(z) => slots.push(TimedVisualSlot { z: z.to_i64(), tier: 0u8, index: i, kind: .Shape }),
+            .None => slots.push(TimedVisualSlot { z: n, tier: 3u8, index: i, kind: .Shape }),
+        }
+    }
+    for i in 0..texts.len() {
+        match texts[i].z_order {
+            .Some(z) => slots.push(TimedVisualSlot { z: z.to_i64(), tier: 1u8, index: i, kind: .Text }),
+            .None => slots.push(TimedVisualSlot { z: n, tier: 4u8, index: i, kind: .Text }),
+        }
+    }
+    slots.sort_by(|a, b| {
+        match a.z.cmp(b.z) {
+            .Equal => match a.tier.cmp(b.tier) {
+                .Equal => a.index.cmp(b.index),
+                ord => ord,
+            },
+            ord => ord,
+        }
+    })
+    slots
+}
+
+/// Evaluates one `TimedShapeLayer` at exact tick `t` (without checking `visible` or `timeline_range`,
+/// so matte sources can evaluate even when hidden).
+priv fn eval_timed_shape_layer(
+    project: Project,
+    composition_id: str,
+    timeline: Timeline,
+    kept_shape: TimedShapeLayer,
+    motion_ext: Option<AppliedMotionExt>,
+    camera_ext: Option<AppliedCameraExt>,
+    t: zonda.time.Ticks,
+) -> EvaluatedLayer fails { DocError } {
+    // Movement comes on top of where the keyframes have the shape.
+    let timed_shape = kept_shape.at_tick(t)?
+    let resolved_shape = timed_shape.shape.clone()
+    if timed_shape.fill_variable is .Some(fill_var_id) {
+        let color = resolve_color_variable_str(project, fill_var_id)?
+        resolved_shape.fill = .Solid(color)
+    }
+    if timed_shape.stroke_variable is .Some(stroke_var_id) {
+        let color = resolve_color_variable_str(project, stroke_var_id)?
+        if resolved_shape.stroke is .Some(st) {
+            resolved_shape.stroke = .Some(ShapeStroke { color, width: st.width })
+        }
+    }
+    resolved_shape.validate()?
+    let pose = shape_pose(timeline, composition_id, timed_shape, motion_ext, camera_ext, t)? ?? MotionPose {}
+    .Shape(EvaluatedShapeLayer {
+        layer_id: timed_shape.id.clone(),
+        shape: move resolved_shape,
+        transform: pose.of(timed_shape.transform),
+        opacity: timed_shape.opacity * pose.opacity,
+    })
+}
+
+/// Evaluates one `TimedTextLayer` at exact tick `t` (without checking `visible` or `timeline_range`).
+priv fn eval_timed_text_layer(
+    project: Project,
+    composition_id: str,
+    timeline: Timeline,
+    timed_text: TimedTextLayer,
+    motion_ext: Option<AppliedMotionExt>,
+    camera_ext: Option<AppliedCameraExt>,
+    t: zonda.time.Ticks,
+) -> EvaluatedLayer fails { DocError } {
+    let (text, style) = timed_text.resolve(project.variables)?
+    let pose = text_pose(timeline, composition_id, timed_text, text, style, motion_ext, camera_ext, t)? ?? MotionPose {}
+    .Text(EvaluatedTextLayer {
+        layer_id: timed_text.id.clone(),
+        text,
+        language: timed_text.language.clone(),
+        style,
+        transform: pose.of(timed_text.transform),
+        opacity: timed_text.opacity * pose.opacity,
+    })
+}
+
+/// Records blend mode and matte compositing for a timed shape or timed text emitted at `place`.
+priv fn note_timed_item_compositing(
+    project: Project,
+    composition_id: str,
+    timeline: Timeline,
+    shapes: Vec<TimedShapeLayer>,
+    texts: Vec<TimedTextLayer>,
+    blend_mode: BlendMode,
+    track_matte: Option<TrackMatte>,
+    t: zonda.time.Ticks,
+    place: u64,
+    caption_styles_ext: Option<AppliedCaptionStylesExt>,
+    shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    motion_ext: Option<AppliedMotionExt>,
+    camera_ext: Option<AppliedCameraExt>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+    mut mattes: TimedMattes,
+    mut compositing: Vec<LayerCompositing>,
+) fails { DocError } {
+    let matte = eval_timed_matte(
+        project, composition_id, timeline, shapes, texts, track_matte, t,
+        caption_styles_ext, shader_effects_ext, motion_ext, camera_ext, policy, mut skipped, mut mattes,
+    )?
+    if blend_mode != .Normal || matte is .Some(_) {
+        compositing.push(LayerCompositing { layer: place, blend_mode, matte })
+    }
+}
+
+/// Evaluates a matte on a timed shape or timed text; its source may be a track, timed shape, or timed text.
+priv fn eval_timed_matte(
+    project: Project,
+    composition_id: str,
+    timeline: Timeline,
+    shapes: Vec<TimedShapeLayer>,
+    texts: Vec<TimedTextLayer>,
+    track_matte: Option<TrackMatte>,
+    t: zonda.time.Ticks,
+    caption_styles_ext: Option<AppliedCaptionStylesExt>,
+    shader_effects_ext: Option<AppliedShaderEffectsExt>,
+    motion_ext: Option<AppliedMotionExt>,
+    camera_ext: Option<AppliedCameraExt>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+    mut mattes: TimedMattes,
+) -> Option<EvaluatedMatte> fails { DocError } {
+    let .Some(matte) = track_matte else { return .None }
+    let (src_kind, src_idx) = resolve_timed_matte_source(timeline, shapes, texts, matte.source_id, "track_matte")?
+    let cache_key = timed_node_key(src_kind, matte.source_id)
+    if mattes.places.lookup(cache_key) is .Some(known) {
+        return .Some(EvaluatedMatte { mode: matte.mode, source: known })
+    }
+    let place: Option<u64> = match src_kind {
+        .Track => {
+            let track = timeline.tracks[src_idx]
+            let unseen: Vec<SkippedEffect> = []
+            let found = eval_track_source(project, composition_id, timeline, track, t, caption_styles_ext, shader_effects_ext, motion_ext, camera_ext, policy, mut unseen)?
+            if !track.visible { for one in unseen { skipped.push(one.clone()) } }
+            match move found {
+                .Some((layer, clip_idx)) => {
+                    let own = eval_clip_matte(
+                        project, composition_id, timeline, track.clips[clip_idx], t,
+                        caption_styles_ext, shader_effects_ext, motion_ext, camera_ext, policy, mut skipped, mut mattes,
+                    )?
+                    mattes.sources.push(EvaluatedMatteSource { layer: move layer, matte: own })
+                    .Some(mattes.sources.len() - 1)
+                },
+                .None => .None,
+            }
+        },
+        .TimedShape => {
+            let src_shape = shapes[src_idx]
+            if !src_shape.timeline_range()?.contains(t) {
+                .None
+            } else {
+                let layer = eval_timed_shape_layer(project, composition_id, timeline, src_shape, motion_ext, camera_ext, t)?
+                let own = eval_timed_matte(
+                    project, composition_id, timeline, shapes, texts, src_shape.track_matte, t,
+                    caption_styles_ext, shader_effects_ext, motion_ext, camera_ext, policy, mut skipped, mut mattes,
+                )?
+                mattes.sources.push(EvaluatedMatteSource { layer: move layer, matte: own })
+                .Some(mattes.sources.len() - 1)
+            }
+        },
+        .TimedText => {
+            let src_text = texts[src_idx]
+            if !src_text.timeline_range()?.contains(t) {
+                .None
+            } else {
+                let layer = eval_timed_text_layer(project, composition_id, timeline, src_text, motion_ext, camera_ext, t)?
+                let own = eval_timed_matte(
+                    project, composition_id, timeline, shapes, texts, src_text.track_matte, t,
+                    caption_styles_ext, shader_effects_ext, motion_ext, camera_ext, policy, mut skipped, mut mattes,
+                )?
+                mattes.sources.push(EvaluatedMatteSource { layer: move layer, matte: own })
+                .Some(mattes.sources.len() - 1)
+            }
+        },
+    }
+    mattes.places.insert(move cache_key, place)
+    .Some(EvaluatedMatte { mode: matte.mode, source: place })
+}

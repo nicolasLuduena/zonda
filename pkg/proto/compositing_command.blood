@@ -1,0 +1,227 @@
+/// Compositing (`TrackMatteUpdate`, `ZOrderUpdate`) command payloads, validation, and JSON codecs
+/// shared across `UpdateLayer`, `UpdateClip`, `UpdateTimedShape`, and `UpdateTimedText`.
+namespace zonda.proto
+
+/// Explicit track matte mutation payload for `Command.UpdateLayer`, `Command.UpdateClip`,
+/// `Command.UpdateTimedShape`, and `Command.UpdateTimedText`.
+@derive(Eq, Show)
+pub enum TrackMatteUpdate {
+    Set { matte: zonda.doc.TrackMatte }
+    Clear
+}
+
+pub fn TrackMatteUpdate.validate(upd: TrackMatteUpdate, target_id: str) fails { ProtoError } {
+    if upd is .Set { matte } {
+        try { matte.validate()? } catch { e => fail .Doc(e) }
+        if matte.source_id == target_id {
+            fail .InvalidField { field: "command.track_matte.source_id", reason: "nothing can be its own track matte" }
+        }
+    }
+}
+
+/// The matte a layer, clip, timed shape, or timed text has after `upd`: what it had when there is no update.
+pub fn updated_track_matte(old: Option<zonda.doc.TrackMatte>, upd: Option<TrackMatteUpdate>) -> Option<zonda.doc.TrackMatte> {
+    match upd {
+        .Some(.Set { matte }) => .Some(matte.clone()),
+        .Some(.Clear) => .None,
+        .None => old.clone(),
+    }
+}
+
+/// Explicit z-order mutation payload for `Command.UpdateTimedShape` and `Command.UpdateTimedText`.
+@derive(Copy, Eq, Show)
+pub enum ZOrderUpdate {
+    Set { z_order: i32 }
+    Clear
+}
+
+pub fn ZOrderUpdate.validate(upd: ZOrderUpdate) fails { ProtoError } {
+    if upd is .Set { z_order } {
+        try { zonda.doc.validate_z_order(z_order, "command.z_order")? } catch { e => fail .Doc(e) }
+    }
+}
+
+/// The z-order a timed shape or timed text has after `upd`: what it had when there is no update.
+pub fn updated_z_order(old: Option<i32>, upd: Option<ZOrderUpdate>) -> Option<i32> {
+    match upd {
+        .Some(.Set { z_order }) => .Some(z_order),
+        .Some(.Clear) => .None,
+        .None => old,
+    }
+}
+
+/// Validates optional `track_matte` and `z_order` updates on a timed shape or timed text update command.
+fn validate_timed_compositing_updates(
+    target_id: str,
+    track_matte: Option<TrackMatteUpdate>,
+    z_order: Option<ZOrderUpdate>,
+) fails { ProtoError } {
+    if track_matte is .Some(tm) { tm.validate(target_id)? }
+    if z_order is .Some(zo) { zo.validate()? }
+}
+
+/// Validates `Command.UpdateTimedShape` fields.
+fn validate_update_timed_shape(
+    composition_id: str,
+    shape_id: str,
+    name: Option<str>,
+    timeline_in: Option<zonda.time.Ticks>,
+    duration: Option<zonda.time.Ticks>,
+    opacity: Option<f32>,
+    transform: Option<zonda.doc.Transform2D>,
+    geometry: Option<zonda.doc.ShapeGeometry>,
+    fill: Option<zonda.doc.ShapeFill>,
+    stroke: Option<ShapeStrokeUpdate>,
+    corner_radius: Option<f32>,
+    fill_variable: Option<VariableBindingUpdate>,
+    stroke_variable: Option<VariableBindingUpdate>,
+    track_matte: Option<TrackMatteUpdate>,
+    z_order: Option<ZOrderUpdate>,
+) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(composition_id, "command.composition_id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(shape_id, "command.shape_id")? } catch { e => fail .Doc(e) }
+    if name is .Some(n) { try { zonda.doc.validate_label(n, "command.name")? } catch { e => fail .Doc(e) } }
+    if timeline_in is .Some(t_in) { validate_non_negative_ticks(t_in, "command.timeline_in")? }
+    if duration is .Some(dur) { validate_positive_ticks(dur, "command.duration")? }
+    if opacity is .Some(op) { validate_opacity_proto(op, "command.opacity")? }
+    if transform is .Some(tr) { try { tr.validate()? } catch { e => fail .Doc(e) } }
+    if geometry is .Some(geom) { try { geom.validate()? } catch { e => fail .Doc(e) } }
+    if fill is .Some(f) { try { f.validate()? } catch { e => fail .Doc(e) } }
+    if stroke is .Some(stroke_upd) { stroke_upd.validate()? }
+    if corner_radius is .Some(r) { validate_corner_radius_proto(r, "command.corner_radius")? }
+    if fill_variable is .Some(fv) { fv.validate("command.fill_variable")? }
+    if stroke_variable is .Some(sv) { sv.validate("command.stroke_variable")? }
+    validate_timed_compositing_updates(shape_id, track_matte, z_order)?
+}
+
+pub fn parse_raw_opt_z_order_update_c(raw: str) -> Option<ZOrderUpdate> fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    if r.peek() == .Some('n') {
+        try { r.skip_any_value()?; r.expect_eof()? } catch { e => fail .Doc(e) }
+        return .None
+    }
+    try { r.begin_object()? } catch { e => fail .Doc(e) }
+    let action: Option<str> = .None
+    let z_order: Option<i32> = .None
+    let first = true
+    while (try { r.next_key(first)? } catch { e => fail .Doc(e) }) is .Some(key) {
+        first = false
+        match key {
+            "action" => {
+                if action is .Some(_) { fail proto_malformed(.Data, "duplicate field `action`") }
+                action = .Some(try { r.read_str()? } catch { e => fail .Doc(e) })
+            },
+            "z_order" => {
+                if z_order is .Some(_) { fail proto_malformed(.Data, "duplicate field `z_order`") }
+                let raw_i = try { r.read_i64()? } catch { e => fail .Doc(e) }
+                if raw_i < zonda.doc.MIN_Z_ORDER.to_i64() || raw_i > zonda.doc.MAX_Z_ORDER.to_i64() {
+                    fail proto_malformed(.Data, "z_order `$raw_i` out of range")
+                }
+                z_order = .Some(raw_i.to_i32())
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    try { r.expect_eof()? } catch { e => fail .Doc(e) }
+    let .Some(verb) = action else { fail proto_malformed(.Data, "missing field `action`") }
+    match verb {
+        "set" => {
+            let .Some(zv) = z_order else { fail proto_malformed(.Data, "missing field `z_order`") }
+            .Some(.Set { z_order: zv })
+        },
+        "clear" => {
+            if z_order is .Some(_) { fail proto_malformed(.Data, "unknown field `z_order`") }
+            .Some(.Clear)
+        },
+        _ => fail proto_malformed(.Data, "unknown ZOrderUpdate variant `$verb`"),
+    }
+}
+
+pub fn write_z_order_update(upd: ZOrderUpdate, mut w: std.json.Writer) {
+    w.begin_object()
+    match upd {
+        .Set { z_order } => {
+            w.field_str("action", "set")
+            w.field_i64("z_order", z_order.to_i64())
+        },
+        .Clear => w.field_str("action", "clear"),
+    }
+    w.end_object()
+}
+
+fn write_timed_compositing_updates(
+    blend_mode: Option<zonda.doc.BlendMode>,
+    track_matte: Option<TrackMatteUpdate>,
+    z_order: Option<ZOrderUpdate>,
+    mut w: std.json.Writer,
+) {
+    if blend_mode is .Some(bm) { w.field_str("blend_mode", bm.as_str()) }
+    if track_matte is .Some(tm) { w.key("track_matte"); write_track_matte_update(tm, mut w) }
+    if z_order is .Some(zo) { w.key("z_order"); write_z_order_update(zo, mut w) }
+}
+
+fn decode_update_timed_shape(fields: Vec<(str, str)>) -> Command fails { ProtoError } {
+    let seen: Set<str> = Set.new()
+    let composition_id: Option<str> = .None
+    let shape_id: Option<str> = .None
+    let name: Option<str> = .None
+    let timeline_in: Option<zonda.time.Ticks> = .None
+    let duration: Option<zonda.time.Ticks> = .None
+    let visible: Option<bool> = .None
+    let opacity: Option<f32> = .None
+    let transform: Option<zonda.doc.Transform2D> = .None
+    let geometry: Option<zonda.doc.ShapeGeometry> = .None
+    let fill: Option<zonda.doc.ShapeFill> = .None
+    let stroke: Option<ShapeStrokeUpdate> = .None
+    let corner_radius: Option<f32> = .None
+    let fill_variable: Option<VariableBindingUpdate> = .None
+    let stroke_variable: Option<VariableBindingUpdate> = .None
+    let blend_mode: Option<zonda.doc.BlendMode> = .None
+    let track_matte: Option<TrackMatteUpdate> = .None
+    let z_order: Option<ZOrderUpdate> = .None
+    for (key, raw) in fields {
+        if !seen.insert(key.clone()) { fail proto_malformed(.Data, "duplicate field `$key`") }
+        match key {
+            "type" => {},
+            "composition_id" => composition_id = .Some(parse_raw_str_c(raw)?),
+            "shape_id" => shape_id = .Some(parse_raw_str_c(raw)?),
+            "name" => name = parse_raw_opt_str_c(raw)?,
+            "timeline_in" => timeline_in = parse_raw_opt_ticks_c(raw)?,
+            "duration" => duration = parse_raw_opt_ticks_c(raw)?,
+            "visible" => visible = parse_raw_opt_bool_c(raw)?,
+            "opacity" => opacity = parse_raw_opt_f32_c(raw)?,
+            "transform" => transform = parse_raw_opt_transform_c(raw)?,
+            "geometry" => geometry = parse_raw_opt_shape_geometry_c(raw)?,
+            "fill" => fill = parse_raw_opt_shape_fill_c(raw)?,
+            "stroke" => stroke = parse_raw_opt_stroke_update_c(raw)?,
+            "corner_radius" => corner_radius = parse_raw_opt_f32_c(raw)?,
+            "fill_variable" => fill_variable = parse_raw_opt_variable_binding_update_c(raw)?,
+            "stroke_variable" => stroke_variable = parse_raw_opt_variable_binding_update_c(raw)?,
+            "blend_mode" => blend_mode = parse_raw_opt_blend_mode_c(raw)?,
+            "track_matte" => track_matte = parse_raw_opt_track_matte_update_c(raw)?,
+            "z_order" => z_order = parse_raw_opt_z_order_update_c(raw)?,
+            other => fail proto_malformed(.Data, "unknown field `$other`"),
+        }
+    }
+    let .Some(cid) = composition_id else { fail proto_malformed(.Data, "missing field `composition_id`") }
+    let .Some(sid) = shape_id else { fail proto_malformed(.Data, "missing field `shape_id`") }
+    Command.UpdateTimedShape {
+        composition_id: move cid,
+        shape_id: move sid,
+        name: move name,
+        timeline_in,
+        duration,
+        visible,
+        opacity,
+        transform,
+        geometry: move geometry,
+        fill: move fill,
+        stroke: move stroke,
+        corner_radius,
+        fill_variable: move fill_variable,
+        stroke_variable: move stroke_variable,
+        blend_mode,
+        track_matte: move track_matte,
+        z_order,
+    }
+}

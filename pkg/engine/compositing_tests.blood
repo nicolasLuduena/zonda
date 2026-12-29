@@ -164,3 +164,199 @@ test "taking a source away takes the matte off what it cut, and undo brings both
     assert bus.ce_tracks().len() == 2 && bus.ce_tracks()[0].clips[0].track_matte is .None && bus.ce_tracks()[0].clips[0].blend_mode == .Overlay
     assert bus.ce_there_and_back(first)?
 }
+
+test "timed shapes and timed texts support blend_mode, track_matte, z_order, cycle refusal, and source-removal cleanup with undo/redo" {
+    let bus = ce_bus()?
+    let first = bus.project().to_json_pretty()?
+    let shape = zonda.doc.TimedShapeLayer {
+        id: "flare", name: "Flare", timeline_in: zonda.time.ZERO, duration: ce_ms(2_000), visible: true, opacity: 1.0f32, transform: CE_PLACE
+        shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 8.0f32, height: 8.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(255, 180, 50, 255)), stroke: .None }
+    }
+    let title = zonda.doc.TimedTextLayer {
+        id: "title", name: "Title", timeline_in: zonda.time.ZERO, duration: ce_ms(2_000), visible: true, opacity: 1.0f32, transform: CE_PLACE
+        text: "Hello", language: "en"
+        style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 24.0f32, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .None }
+    }
+    bus.ce_do(.AddTimedShape { composition_id: "film", shape_layer: move shape })?
+    bus.ce_do(.AddTimedText { composition_id: "film", text_layer: move title })?
+    bus.ce_do(.UpdateTimedShape {
+        composition_id: "film", shape_id: "flare", blend_mode: .Some(.Add)
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "m" } })
+        z_order: .Some(.Set { z_order: 1 })
+    })?
+    bus.ce_do(.UpdateTimedText {
+        composition_id: "film", text_id: "title", blend_mode: .Some(.Screen)
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .Alpha, source_id: "flare" } })
+        z_order: .Some(.Set { z_order: 1 })
+    })?
+    let sh = bus.project().timed_shapes_for("film")[0]
+    let tx = bus.project().timed_texts_for("film")[0]
+    assert sh.blend_mode == .Add && sh.z_order == .Some(1) && sh.track_matte == .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "m" })
+    assert tx.blend_mode == .Screen && tx.z_order == .Some(1) && tx.track_matte == .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "flare" })
+
+    // Cycle flare -> title -> flare is refused and leaves project unchanged.
+    let before = bus.project().to_json_pretty()?
+    assert bus.ce_refuses(.UpdateTimedShape {
+        composition_id: "film", shape_id: "flare"
+        track_matte: .Some(.Set { matte: zonda.doc.TrackMatte { mode: .Alpha, source_id: "title" } })
+    })?
+    assert bus.project().to_json_pretty()? == before
+
+    // Removing track `m` clears flare's matte; removing `flare` clears title's matte; undo restores both.
+    bus.ce_do(.RemoveTrack { composition_id: "film", track_id: "m" })?
+    assert bus.project().timed_shapes_for("film")[0].track_matte is .None
+    bus.ce_do(.RemoveTimedShape { composition_id: "film", shape_id: "flare" })?
+    assert bus.project().timed_texts_for("film")[0].track_matte is .None
+    assert bus.ce_there_and_back(first)?
+}
+
+priv fn ce_shape(id: str, start_ms: i64, dur_ms: i64, matte: Option<zonda.doc.TrackMatte> = .None, locked: bool = false) -> zonda.doc.TimedShapeLayer {
+    zonda.doc.TimedShapeLayer {
+        id: id.clone(), name: id.clone(), timeline_in: ce_ms(start_ms), duration: ce_ms(dur_ms), visible: true, opacity: 1.0f32, transform: CE_PLACE, locked
+        shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 8.0f32, height: 8.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(255, 180, 50, 255)), stroke: .None }
+        track_matte: matte.clone()
+    }
+}
+
+priv fn ce_text(id: str, start_ms: i64, dur_ms: i64, matte: Option<zonda.doc.TrackMatte> = .None, locked: bool = false) -> zonda.doc.TimedTextLayer {
+    zonda.doc.TimedTextLayer {
+        id: id.clone(), name: id.clone(), timeline_in: ce_ms(start_ms), duration: ce_ms(dur_ms), visible: true, opacity: 1.0f32, transform: CE_PLACE, locked
+        text: "Title", language: "en"
+        style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 24.0f32, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .None }
+        track_matte: matte.clone()
+    }
+}
+
+test "RemoveTimedShape does not strip clip matte when a surviving track shares the shape id" {
+    let bus = ce_bus()?
+    let first = bus.project().to_json_pretty()?
+    bus.ce_do(ce_cut_clip("v", "one", "m"))?
+    bus.ce_do(.AddTimedShape { composition_id: "film", shape_layer: ce_shape("m", 0, 2_000) })?
+    bus.ce_do(.RemoveTimedShape { composition_id: "film", shape_id: "m" })?
+    assert bus.ce_tracks()[0].clips[0].track_matte == .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "m" })
+    assert bus.ce_there_and_back(first)?
+}
+
+test "multi-command transactions and plan_apply_template may add matted shapes/texts before their matte source" {
+    let bus = ce_bus()?
+    let first = bus.project().to_json_pretty()?
+    // Add matted flare BEFORE its target track `fg`, and matted title BEFORE its target shape `flare`, in one tx.
+    let tx = zonda.proto.Transaction.new("Add matted stack", [
+        .AddTimedText { composition_id: "film", text_layer: ce_text("title", 0, 2_000, .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "flare" })) },
+        .AddTimedShape { composition_id: "film", shape_layer: ce_shape("flare", 0, 2_000, .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "fg" })) },
+        .AddTrack { composition_id: "film", track: zonda.doc.Track { id: "fg", name: "FG", kind: .Video, visible: true, clips: [] }, index: .None },
+    ])?
+    let _ = bus.commit(tx, CE_AT)?
+    assert bus.project().timed_shapes_for("film")[0].track_matte == .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "fg" })
+    assert bus.project().timed_texts_for("film")[0].track_matte == .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "flare" })
+    assert bus.ce_there_and_back(first)?
+
+    // Single-command invalid matte is still rejected atomically at transaction end.
+    assert bus.ce_refuses(.AddTimedShape {
+        composition_id: "film",
+        shape_layer: ce_shape("bad", 0, 2_000, .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "nope" })),
+    })?
+
+    // plan_apply_template where timed_shapes[0] mattes timed_shapes[1].
+    let ph = zonda.doc.SmartMedia {
+        id: "ph", kind: .Image, storage: .CopiedAsset, asset_path: "assets/ph.png", sha256: "b".repeat(64), size_bytes: 512, width: 20, height: 20, duration: .None
+    }
+    let tpl_media: Map<str, zonda.doc.SmartMedia> = Map.new()
+    tpl_media.insert("ph", ph.clone())
+    let tpl = zonda.doc.TemplateDocument {
+        required_features: ["text_slots"],
+        name: "MatteOrderTpl",
+        composition: zonda.doc.Composition {
+            id: "tc", name: "TC",
+            body: .Timed { timeline: zonda.doc.Timeline {
+                width: 20, height: 20, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: ce_ms(4_000),
+                tracks: [zonda.doc.Track { id: "tv", name: "TV", kind: .Video, visible: true, clips: [
+                    zonda.doc.Clip { id: "c1", name: "c1", media_id: "ph", timeline_in: zonda.time.ZERO, duration: ce_ms(4_000), source_in: zonda.time.ZERO, playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32, transform: CE_PLACE },
+                ] }],
+            } }
+        },
+        media: move tpl_media,
+        timed_shapes: [
+            ce_shape("s0", 0, 2_000, .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "s1" })),
+            ce_shape("s1", 0, 2_000),
+        ],
+        timed_texts: [
+            ce_text("tt0", 0, 2_000, .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "s0" })),
+        ],
+        slots: [zonda.doc.TemplateSlot { id: "slot-1", name: "Main", kind: .Media, track_id: "tv", clip_ids: ["c1"] }],
+    }
+    let picked = zonda.proto.TemplatePickedMedia {
+        media: bus.project().media.lookup("photo") ?? ph,
+        display_name: "Photo",
+        already_in_project: true,
+    }
+    let plan = zonda.proto.plan_apply_template(bus.project(), zonda.proto.TemplateApplyInput { template: move tpl, picked: [move picked] })?
+    let _ = bus.commit(plan.transaction, CE_AT)?
+    let applied = bus.project().timed_shapes_for(plan.composition_id)
+    let applied_texts = bus.project().timed_texts_for(plan.composition_id)
+    assert applied.len() == 2 && applied[0].track_matte == .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: applied[1].id.clone() })
+    assert applied_texts.len() == 1 && applied_texts[0].track_matte == .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: applied[0].id.clone() })
+    assert bus.ce_there_and_back(first)?
+}
+
+test "RippleDelete cutting a timed shape or text matte source clears surviving mattes with locked guard and lossless undo" {
+    let bus = ce_bus()?
+    let first = bus.project().to_json_pretty()?
+    // Cut range [2000ms, 4000ms]: removes `s-src` [2000..4000] and `t-src` [2500..3500].
+    // Survivors: `s-before` [0..1500] (unmoved, mattes t-src), `t-after` [5000..7000] (shifted, mattes s-src), `s-keep` [0..1500] (mattes track `m`).
+    bus.ce_do(.AddTimedShape { composition_id: "film", shape_layer: ce_shape("s-src", 2_000, 2_000) })?
+    bus.ce_do(.AddTimedText { composition_id: "film", text_layer: ce_text("t-src", 2_500, 1_000) })?
+    bus.ce_do(.AddTimedShape { composition_id: "film", shape_layer: ce_shape("s-before", 0, 1_500, .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "t-src" })) })?
+    bus.ce_do(.AddTimedShape { composition_id: "film", shape_layer: ce_shape("s-keep", 0, 1_500, .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "m" })) })?
+    bus.ce_do(.AddTimedText { composition_id: "film", text_layer: ce_text("t-after", 5_000, 2_000, .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "s-src" })) })?
+
+    // Locking `s-before` blocks the cut because its matte would have to be cleared.
+    bus.ce_do(.SetTimedShapeLock { composition_id: "film", shape_id: "s-before", locked: true })?
+    let cut_range = zonda.time.TimeRange.new(ce_ms(2_000), ce_ms(4_000))?
+    let blocked = try { bus.ce_do(.RippleDelete { composition_id: "film", target: .Range { track_id: .None, range: cut_range } })?; false } catch {
+        EngineError.LayerLocked { layer_id: "s-before" } => true,
+        _ => ?,
+    }
+    assert blocked
+    bus.ce_do(.SetTimedShapeLock { composition_id: "film", shape_id: "s-before", locked: false })?
+
+    bus.ce_do(.RippleDelete { composition_id: "film", target: .Range { track_id: .None, range: cut_range } })?
+    let shapes = bus.project().timed_shapes_for("film")
+    let texts = bus.project().timed_texts_for("film")
+    assert shapes.len() == 2 && shapes[0].id == "s-before" && shapes[0].track_matte is .None
+    assert shapes[1].id == "s-keep" && shapes[1].track_matte == .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "m" })
+    assert texts.len() == 1 && texts[0].id == "t-after" && texts[0].timeline_in == ce_ms(3_000) && texts[0].track_matte is .None
+    assert bus.ce_there_and_back(first)?
+}
+
+test "TranscriptCut cutting a timed shape or text matte source clears surviving mattes and undoes cleanly" {
+    let doc = tc_doc("tr-matte", "en", [("one", 0, 1_000), ("two", 1_000, 2_000), ("three", 2_000, 3_000)])
+    let asset = tc_asset(doc)?
+    let p = zonda.doc.Project.new("TrMatte", "2026-12-26T10:00:00Z")?
+    p.media.insert("media-video", tc_media("media-video", .Video, "assets/v.mp4", .Some(5_000)))
+    p.transcripts.insert("tr-matte", move asset)
+    p.compositions.insert("film", zonda.doc.Composition {
+        id: "film", name: "Film",
+        body: .Timed { timeline: zonda.doc.Timeline {
+            width: 1080, height: 1920, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+            frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: ce_ms(3_000),
+            tracks: [tc_track("v1", .Video, [tc_clip("vc1", "media-video", 0, 3_000, 0)?])],
+        } }
+    })
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    docs.insert("tr-matte", move doc)
+    let bus = CommandBus.new_with_assets(move p, Map.new(), move docs)?
+    let first = bus.project().to_json_pretty()?
+    // Word 1 spans [1000..2000]: removing it removes `s-src` [1000..2000] and clears `t-keep` [0..800]'s matte.
+    bus.ce_do(.AddTimedShape { composition_id: "film", shape_layer: ce_shape("s-src", 1_000, 1_000) })?
+    bus.ce_do(.AddTimedText { composition_id: "film", text_layer: ce_text("t-keep", 0, 800, .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "s-src" })) })?
+    bus.ce_do(.TranscriptCut {
+        composition_id: "film", transcript_id: "tr-matte", mode: .DeleteSpans,
+        spans: [.Words { start_index: 1, end_index: 1 }], timeline_offset: .None,
+    })?
+    assert bus.project().timed_shapes_for("film").is_empty()
+    let texts = bus.project().timed_texts_for("film")
+    assert texts.len() == 1 && texts[0].id == "t-keep" && texts[0].track_matte is .None
+    assert bus.ce_there_and_back(first)?
+}
