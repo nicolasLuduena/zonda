@@ -1,0 +1,313 @@
+/// Compositing, track mattes, and z-order interleaving for `TimedShapeLayer` and `TimedTextLayer`.
+namespace zonda.doc
+
+priv fn ct_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
+
+priv const CT_PLACE: Transform2D = Transform2D { x: 10.0f32, y: 10.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+
+priv fn ct_shape(
+    id: str,
+    blend_mode: BlendMode = .Normal,
+    track_matte: Option<TrackMatte> = .None,
+    z_order: Option<i32> = .None,
+    visible: bool = true,
+) -> TimedShapeLayer {
+    TimedShapeLayer {
+        id: id.clone(), name: id.clone(), timeline_in: zonda.time.ZERO, duration: ct_ms(2_000), visible, opacity: 1.0f32, transform: CT_PLACE
+        shape: ShapeLayer { geometry: .Rect { width: 8.0f32, height: 8.0f32, corner_radius: 0.0f32 }, fill: .Solid(ColorRgba.from_u8(255, 180, 40, 255)), stroke: .None }
+        blend_mode, track_matte: track_matte.clone(), z_order
+    }
+}
+
+priv fn ct_text(
+    id: str,
+    blend_mode: BlendMode = .Normal,
+    track_matte: Option<TrackMatte> = .None,
+    z_order: Option<i32> = .None,
+    visible: bool = true,
+) -> TimedTextLayer {
+    TimedTextLayer {
+        id: id.clone(), name: id.clone(), timeline_in: zonda.time.ZERO, duration: ct_ms(2_000), visible, opacity: 1.0f32, transform: CT_PLACE
+        text: "Title", language: "en"
+        style: TextStyle { font_family: "Liberation Sans", font_size: 24.0f32, font_weight: 700, color: ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .None }
+        blend_mode, track_matte: track_matte.clone(), z_order
+    }
+}
+
+priv fn ct_clip(id: str, media: str = "photo") -> Clip fails { zonda.time.TimeError } {
+    Clip {
+        id: id.clone(), name: id.clone(), media_id: media.clone(), timeline_in: zonda.time.ZERO, duration: ct_ms(2_000), source_in: zonda.time.ZERO
+        playback_rate: zonda.time.Rational.new(1, 1)?, opacity: 1.0f32, transform: CT_PLACE
+    }
+}
+
+priv fn ct_project(move tracks: Vec<Track>, move shapes: Vec<TimedShapeLayer>, move texts: Vec<TimedTextLayer>) -> Project fails { DocError, zonda.time.TimeError } {
+    let p = Project.new("TimedComp", "2026-12-28T10:00:00Z")?
+    p.media.insert("photo", SmartMedia {
+        id: "photo", kind: .Image, storage: .CopiedAsset, asset_path: "assets/photo.png", sha256: "a".repeat(64), size_bytes: 512, width: 20, height: 20, duration: .None
+    })
+    p.compositions.insert("c", Composition { id: "c", name: "C", body: .Timed { timeline: Timeline {
+        width: 20, height: 20, background: ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: ct_ms(5_000), tracks
+    } } })
+    if !shapes.is_empty() { p.timed_shapes.insert("c", move shapes) }
+    if !texts.is_empty() { p.timed_texts.insert("c", move texts) }
+    p
+}
+
+test "timed shapes and texts default cleanly and round-trip blend_mode, track_matte, and z_order" {
+    let plain = ct_project([Track { id: "bg", name: "BG", kind: .Video, visible: true, clips: [ct_clip("c-bg")?] }], [ct_shape("s1")], [ct_text("t1")])?
+    let plain_json = plain.to_json_pretty()?
+    assert !plain_json.contains("blend_mode") && !plain_json.contains("track_matte") && !plain_json.contains("z_order")
+    assert Project.from_json_str(plain_json)?.to_json_pretty()? == plain_json
+
+    let rich = ct_project(
+        [Track { id: "bg", name: "BG", kind: .Video, visible: true, clips: [ct_clip("c-bg")?] }, Track { id: "fg", name: "FG", kind: .Video, visible: true, clips: [ct_clip("c-fg")?] }],
+        [ct_shape("flare", .Add, .Some(TrackMatte { mode: .AlphaInverted, source_id: "fg" }), .Some(1))],
+        [ct_text("title", .Screen, .Some(TrackMatte { mode: .Alpha, source_id: "flare" }), .Some(1))],
+    )?
+    let written = rich.to_json_pretty()?
+    assert written.contains("\"blend_mode\": \"add\"") && written.contains("\"z_order\": 1")
+    let decoded = Project.from_json_str(written)?
+    assert decoded.to_json_pretty()? == written
+}
+
+test "timed shape and text JSON rejects unknown fields, duplicate fields, and out-of-range z_order" {
+    let base_s = ""
+    let ws = std.json.Writer.new()
+    write_timed_shape_layer(ct_shape("s1"), mut ws)
+    base_s = ws.finish()
+    let open_s = "${base_s[..base_s.len() - 1]}"
+    let wt = std.json.Writer.new()
+    write_timed_text_layer(ct_text("t1"), mut wt)
+    let base_t = wt.finish()
+    let open_t = "${base_t[..base_t.len() - 1]}"
+    for bad in [
+        "\"blend_mode\":\"dodge\"",
+        "\"blend_mode\":\"add\",\"blend_mode\":\"add\"",
+        "\"track_matte\":{\"mode\":\"alpha\"}",
+        "\"track_matte\":null,\"track_matte\":null",
+        "\"z_order\":99999",
+        "\"z_order\":-99999",
+        "\"z_order\":1,\"z_order\":2",
+        "\"z_order\":\"1\"",
+    ] {
+        let rs = JsonReader.new("$open_s,$bad}")
+        assert (try decode_timed_shape_layer(mut rs)) is .Err(_)
+        let rt = JsonReader.new("$open_t,$bad}")
+        assert (try decode_timed_text_layer(mut rt)) is .Err(_)
+    }
+    // Null z_order and track_matte decode to None.
+    let ok_s = JsonReader.new("$open_s,\"z_order\":null,\"track_matte\":null}")
+    assert decode_timed_shape_layer(mut ok_s)? == ct_shape("s1")
+    let ok_t = JsonReader.new("$open_t,\"z_order\":null,\"track_matte\":null}")
+    assert decode_timed_text_layer(mut ok_t)? == ct_text("t1")
+}
+
+test "timed matte validation rejects self-mattes, missing sources, cycles, ambiguity, and over-long chains" {
+    // Self matte on timed shape and timed text.
+    assert (try ct_project([], [ct_shape("s1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "s1" }))], [])?.validate()) is .Err(.InvalidField { field: "timed_shape.track_matte", .. })
+    assert (try ct_project([], [], [ct_text("t1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "t1" }))])?.validate()) is .Err(.InvalidField { field: "timed_text.track_matte", .. })
+    // Missing matte source.
+    assert (try ct_project([], [ct_shape("s1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "gone" }))], [])?.validate()) is .Err(.MissingReference { id: "gone", .. })
+    // Cross-kind cycle: shape -> text -> shape.
+    let cyc = ct_project(
+        [],
+        [ct_shape("s1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "t1" }))],
+        [ct_text("t1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "s1" }))],
+    )?
+    assert (try cyc.validate()) is .Err(.InvalidField { field: "track_matte", .. })
+    // Ambiguous source_id matching both a track and a shape.
+    let amb = ct_project(
+        [Track { id: "dup", name: "Dup", kind: .Video, visible: true, clips: [] }],
+        [ct_shape("dup")],
+        [ct_text("t1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "dup" }))],
+    )?
+    assert (try amb.validate()) is .Err(.InvalidField { field: "timed_text.track_matte", .. })
+    // Chain exceeding MAX_MATTE_CHAIN.
+    let chain: Vec<TimedShapeLayer> = [ct_shape("s0")]
+    for i in 0..MAX_MATTE_CHAIN + 1 {
+        chain.push(ct_shape("s${i + 1}", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "s$i" })))
+    }
+    assert (try ct_project([], move chain, [])?.validate()) is .Err(.InvalidField { field: "track_matte", .. })
+}
+
+test "eval_timed interleaves timed shapes and texts between tracks by z_order and preserves default order" {
+    let p = ct_project(
+        [
+            Track { id: "bg", name: "BG", kind: .Video, visible: true, clips: [ct_clip("c-bg")?] },
+            Track { id: "fg", name: "FG", kind: .Video, visible: true, clips: [ct_clip("c-fg")?] },
+        ],
+        [
+            ct_shape("s-top"),
+            ct_shape("s-mid", .Add, .None, .Some(1)),
+            ct_shape("s-back", .Screen, .None, .Some(0)),
+        ],
+        [
+            ct_text("t-top"),
+            ct_text("t-mid", .Overlay, .None, .Some(1)),
+        ],
+    )?
+    let frame = eval(p, "c", ct_ms(500))?
+    assert frame.layers.len() == 7
+    let ids: Vec<str> = []
+    for l in frame.layers {
+        match l {
+            .Image(i) => ids.push(i.layer_id.clone()),
+            .Shape(s) => ids.push(s.layer_id.clone()),
+            .Text(t) => ids.push(t.layer_id.clone()),
+            _ => assert false,
+        }
+    }
+    // Order: s-back (z=0, tier=0) -> c-bg (z=0, tier=2) -> s-mid (z=1, tier=0) -> t-mid (z=1, tier=1) -> c-fg (z=1, tier=2) -> s-top (default) -> t-top (default)
+    assert ids == ["s-back", "c-bg", "s-mid", "t-mid", "c-fg", "s-top", "t-top"]
+    assert frame.compositing == [
+        LayerCompositing { layer: 0, blend_mode: .Screen, matte: .None },
+        LayerCompositing { layer: 2, blend_mode: .Add, matte: .None },
+        LayerCompositing { layer: 3, blend_mode: .Overlay, matte: .None },
+    ]
+}
+
+test "eval_timed resolves timed shape and text mattes from hidden tracks and shapes with deduplication" {
+    let p = ct_project(
+        [
+            Track { id: "bg", name: "BG", kind: .Video, visible: true, clips: [ct_clip("c-bg")?] },
+            Track { id: "fg-mask", name: "Mask", kind: .Video, visible: false, clips: [ct_clip("c-mask")?] },
+        ],
+        [
+            ct_shape("flare", .Add, .Some(TrackMatte { mode: .AlphaInverted, source_id: "fg-mask" }), .Some(1)),
+        ],
+        [
+            ct_text("title", .Screen, .Some(TrackMatte { mode: .AlphaInverted, source_id: "fg-mask" }), .Some(1)),
+        ],
+    )?
+    let frame = eval(p, "c", ct_ms(500))?
+    // bg, flare, title (fg-mask is hidden, only in matte_sources once).
+    assert frame.layers.len() == 3
+    assert frame.matte_sources.len() == 1
+    assert frame.matte_sources[0].layer is .Image(EvaluatedImageLayer { layer_id: "c-mask", .. })
+    assert frame.compositing == [
+        LayerCompositing { layer: 1, blend_mode: .Add, matte: .Some(EvaluatedMatte { mode: .AlphaInverted, source: .Some(0) }) },
+        LayerCompositing { layer: 2, blend_mode: .Screen, matte: .Some(EvaluatedMatte { mode: .AlphaInverted, source: .Some(0) }) },
+    ]
+    // Candidates and cleanup helpers cover timed shapes and texts too, scoped by TimedMatteTarget kind.
+    assert p.is_timed_matte_source("c", .Track, "fg-mask")
+    assert !p.is_timed_matte_source("c", .TimedShape, "fg-mask")
+    let cleaned = p.without_timed_matte_source("c", .Track, "fg-mask")
+    assert !cleaned.is_timed_matte_source("c", .Track, "fg-mask")
+    assert cleaned.timed_shapes_for("c")[0].track_matte is .None
+    assert cleaned.timed_texts_for("c")[0].track_matte is .None
+}
+
+test "missing clip track matte source reports raw missing track id without internal prefix" {
+    let bad_clip = Clip { track_matte: .Some(TrackMatte { mode: .Alpha, source_id: "missing-track" }), ..ct_clip("c1")? }
+    let p = ct_project([Track { id: "v1", name: "V1", kind: .Video, visible: true, clips: [move bad_clip] }], [], [])?
+    let res = try p.validate_timed_mattes("c")
+    assert res is .Err(.MissingReference { id: "missing-track", .. })
+}
+
+test "kind-scoped matte cleanup preserves clip track matte when a timed shape shares the track id" {
+    let matted_clip = Clip { track_matte: .Some(TrackMatte { mode: .Alpha, source_id: "m" }), ..ct_clip("c1")? }
+    let p = ct_project(
+        [
+            Track { id: "v", name: "V", kind: .Video, visible: true, clips: [move matted_clip] },
+            Track { id: "m", name: "M", kind: .Video, visible: true, clips: [ct_clip("c2")?] },
+        ],
+        [ct_shape("m")],
+        [],
+    )?
+    assert p.is_timed_matte_source("c", .Track, "m")
+    assert !p.is_timed_matte_source("c", .TimedShape, "m")
+    let after_shape = p.without_timed_matte_source("c", .TimedShape, "m")
+    let .Some(comp) = after_shape.compositions.get_view("c") else { assert false }
+    let .Timed { timeline } = comp.body else { assert false }
+    assert timeline.tracks[0].clips[0].track_matte == .Some(TrackMatte { mode: .Alpha, source_id: "m" })
+}
+
+test "TemplateDocument.validate and from_json_bytes enforce unified timed matte graph invariants" {
+    let make_tpl: fn(Vec<Track>, Vec<TimedShapeLayer>) -> TemplateDocument = { tracks, shapes =>
+        let media: Map<str, SmartMedia> = Map.new()
+        media.insert("ph", SmartMedia {
+            id: "ph", kind: .Image, storage: .CopiedAsset, asset_path: "assets/ph.png", sha256: "b".repeat(64), size_bytes: 512, width: 20, height: 20, duration: .None
+        })
+        TemplateDocument {
+            name: "MatteTpl",
+            composition: Composition {
+                id: "tpl-c", name: "Tpl",
+                body: .Timed { timeline: Timeline {
+                    width: 20, height: 20, background: ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate { num: 30, den: 1 }, duration: ct_ms(4_000), tracks: tracks.clone()
+                } }
+            },
+            media: move media,
+            timed_shapes: shapes.clone(),
+            slots: [TemplateSlot { id: "slot-1", name: "Main", kind: .Media, track_id: "v", clip_ids: ["c1"] }],
+        }
+    }
+    let track_v = Track { id: "v", name: "V", kind: .Video, visible: true, clips: [ct_clip("c1", "ph")?] }
+    // Valid template: shape[0] mattes shape[1], shape[1] mattes track v.
+    let valid = make_tpl(
+        [track_v.clone()],
+        [
+            ct_shape("s0", .Add, .Some(TrackMatte { mode: .Alpha, source_id: "s1" })),
+            ct_shape("s1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "v" })),
+        ],
+    )
+    let json = valid.to_json_str()?
+    assert TemplateDocument.from_json_bytes(json)? == valid
+
+    // Helper to build untrusted template.json bytes with arbitrary timed_shapes without calling to_json_str's validate().
+    let base_tpl = make_tpl([track_v.clone()], [])
+    let base_json = base_tpl.to_json_str()?
+    let open_tpl = "${base_json[..base_json.len() - 1]}"
+    let with_shapes: fn(str, Vec<TimedShapeLayer>) -> str = { open, shapes =>
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for sh in shapes { write_timed_shape_layer(sh, mut w) }
+        w.end_array()
+        "$open,\"timed_shapes\":${w.finish()}}"
+    }
+
+    // Self-matte rejected on untrusted template.json.
+    let self_json = with_shapes(open_tpl, [ct_shape("s0", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "s0" }))])
+    assert (try TemplateDocument.from_json_bytes(self_json)) is .Err(.InvalidField { field: "timed_shape.track_matte", .. })
+    // Shape-to-shape cycle rejected.
+    let cyc_json = with_shapes(open_tpl, [
+        ct_shape("s0", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "s1" })),
+        ct_shape("s1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "s0" })),
+    ])
+    assert (try TemplateDocument.from_json_bytes(cyc_json)) is .Err(.InvalidField { field: "track_matte", .. })
+    // Dangling source_id rejected.
+    let miss_json = with_shapes(open_tpl, [ct_shape("s0", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "gone" }))])
+    assert (try TemplateDocument.from_json_bytes(miss_json)) is .Err(.MissingReference { id: "gone", .. })
+    // Ambiguous cross-kind id rejected.
+    let amb_json = with_shapes(open_tpl, [
+        ct_shape("v"),
+        ct_shape("s1", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "v" })),
+    ])
+    assert (try TemplateDocument.from_json_bytes(amb_json)) is .Err(.InvalidField { field: "timed_shape.track_matte", .. })
+    // Chain > MAX_MATTE_CHAIN rejected.
+    let chain: Vec<TimedShapeLayer> = [ct_shape("c0")]
+    for i in 0..MAX_MATTE_CHAIN + 1 {
+        chain.push(ct_shape("c${i + 1}", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "c$i" })))
+    }
+    let long_json = with_shapes(open_tpl, chain)
+    assert (try TemplateDocument.from_json_bytes(long_json)) is .Err(.InvalidField { field: "track_matte", .. })
+
+    // Timed texts in TemplateDocument also participate in unified matte graph validation (cycle & dangling).
+    let wt_cyc = std.json.Writer.new()
+    wt_cyc.begin_array()
+    write_timed_text_layer(ct_text("t0", .Screen, .Some(TrackMatte { mode: .Alpha, source_id: "s0" })), mut wt_cyc)
+    wt_cyc.end_array()
+    let ws_cyc = std.json.Writer.new()
+    ws_cyc.begin_array()
+    write_timed_shape_layer(ct_shape("s0", .Add, .Some(TrackMatte { mode: .Alpha, source_id: "t0" })), mut ws_cyc)
+    ws_cyc.end_array()
+    let text_shape_cyc = "$open_tpl,\"timed_shapes\":${ws_cyc.finish()},\"timed_texts\":${wt_cyc.finish()}}"
+    assert (try TemplateDocument.from_json_bytes(text_shape_cyc)) is .Err(.InvalidField { field: "track_matte", .. })
+    let wt_miss = std.json.Writer.new()
+    wt_miss.begin_array()
+    write_timed_text_layer(ct_text("t0", .Normal, .Some(TrackMatte { mode: .Alpha, source_id: "gone-text-src" })), mut wt_miss)
+    wt_miss.end_array()
+    let text_miss_json = "$open_tpl,\"timed_texts\":${wt_miss.finish()}}"
+    assert (try TemplateDocument.from_json_bytes(text_miss_json)) is .Err(.MissingReference { id: "gone-text-src", .. })
+}

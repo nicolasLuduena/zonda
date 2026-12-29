@@ -227,7 +227,32 @@ priv fn eval_timed_timeline(
         }
     }
 
-    for track in timeline.tracks {
+    let timed_shapes = project.timed_shapes_for(composition_id)
+    let timed_texts = project.timed_texts_for(composition_id)
+    let visual_slots = ordered_timed_visual_slots(timeline.tracks, timed_shapes, timed_texts)
+
+    for slot in visual_slots {
+        if slot.kind is .Shape {
+            let kept_shape = timed_shapes[slot.index]
+            if !kept_shape.visible || !kept_shape.timeline_range()?.contains(t) { continue }
+            note_timed_item_compositing(
+                project, composition_id, timeline, timed_shapes, timed_texts, kept_shape.blend_mode, kept_shape.track_matte, t, evaluated_layers.len(),
+                caption_styles_ext, shader_effects_ext, motion_ext, camera_ext, policy, mut skipped, mut mattes, mut compositing,
+            )?
+            evaluated_layers.push(eval_timed_shape_layer(project, composition_id, timeline, kept_shape, motion_ext, camera_ext, t)?)
+            continue
+        }
+        if slot.kind is .Text {
+            let timed_text = timed_texts[slot.index]
+            if !timed_text.visible || !timed_text.timeline_range()?.contains(t) { continue }
+            note_timed_item_compositing(
+                project, composition_id, timeline, timed_shapes, timed_texts, timed_text.blend_mode, timed_text.track_matte, t, evaluated_layers.len(),
+                caption_styles_ext, shader_effects_ext, motion_ext, camera_ext, policy, mut skipped, mut mattes, mut compositing,
+            )?
+            evaluated_layers.push(eval_timed_text_layer(project, composition_id, timeline, timed_text, motion_ext, camera_ext, t)?)
+            continue
+        }
+        let track = timeline.tracks[slot.index]
         if !track.visible { continue }
 
         if track.kind is .Caption {
@@ -374,55 +399,6 @@ priv fn eval_timed_timeline(
         }
     }
 
-    // Evaluate active visible timed Shape overlays in author order on top of tracks.
-    for kept_shape in project.timed_shapes_for(composition_id) {
-        if !kept_shape.visible { continue }
-        let range = kept_shape.timeline_range()?
-        if !range.contains(t) { continue }
-        // Movement comes on top of where the keyframes have the shape.
-        let timed_shape = kept_shape.at_tick(t)?
-
-        let resolved_shape = timed_shape.shape.clone()
-        if timed_shape.fill_variable is .Some(fill_var_id) {
-            let color = resolve_color_variable_str(project, fill_var_id)?
-            resolved_shape.fill = .Solid(color)
-        }
-        if timed_shape.stroke_variable is .Some(stroke_var_id) {
-            let color = resolve_color_variable_str(project, stroke_var_id)?
-            if resolved_shape.stroke is .Some(st) {
-                resolved_shape.stroke = .Some(ShapeStroke {
-                    color,
-                    width: st.width,
-                })
-            }
-        }
-        resolved_shape.validate()?
-        let pose = shape_pose(timeline, composition_id, timed_shape, motion_ext, camera_ext, t)? ?? MotionPose {}
-
-        evaluated_layers.push(.Shape(EvaluatedShapeLayer {
-            layer_id: timed_shape.id.clone(),
-            shape: move resolved_shape,
-            transform: pose.of(timed_shape.transform),
-            opacity: timed_shape.opacity * pose.opacity,
-        }))
-    }
-
-    // Timed text goes over the shapes, so a title can stand on a panel. The order is the author's here too.
-    for timed_text in project.timed_texts_for(composition_id) {
-        if !timed_text.visible { continue }
-        if !timed_text.timeline_range()?.contains(t) { continue }
-        let (text, style) = timed_text.resolve(project.variables)?
-        let pose = text_pose(timeline, composition_id, timed_text, text, style, motion_ext, camera_ext, t)? ?? MotionPose {}
-        evaluated_layers.push(.Text(EvaluatedTextLayer {
-            layer_id: timed_text.id.clone(),
-            text,
-            language: timed_text.language.clone(),
-            style,
-            transform: pose.of(timed_text.transform),
-            opacity: timed_text.opacity * pose.opacity,
-        }))
-    }
-
     // Evaluate active unmuted audio clips on explicit AudioTracks for this timed Composition.
     for audio_track in project.audio_tracks_for(composition_id) {
         if audio_track.muted { continue }
@@ -535,7 +511,8 @@ priv fn eval_clip_matte(
     mut mattes: TimedMattes,
 ) -> Option<EvaluatedMatte> fails { DocError } {
     let .Some(matte) = clip.track_matte else { return .None }
-    if mattes.places.lookup(matte.source_id) is .Some(known) {
+    let cache_key = timed_node_key(.Track, matte.source_id)
+    if mattes.places.lookup(cache_key) is .Some(known) {
         return .Some(EvaluatedMatte { mode: matte.mode, source: known })
     }
     if mattes.tracks.is_empty() {
@@ -560,7 +537,7 @@ priv fn eval_clip_matte(
         },
         .None => .None,
     }
-    mattes.places.insert(matte.source_id.clone(), place)
+    mattes.places.insert(move cache_key, place)
     .Some(EvaluatedMatte { mode: matte.mode, source: place })
 }
 

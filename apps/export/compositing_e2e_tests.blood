@@ -1,0 +1,161 @@
+/// End-to-end compositing parity (#234): all six blend modes (`Normal`, `Add`, `Screen`, `Multiply`,
+/// `Overlay`, `SoftLight`), `TimedTextLayer` compositing, and track/video mattes match across
+/// `render_frame` and MP4 export without tinting foreground silhouettes.
+namespace export
+
+priv fn make_mountain_cutout_png(w: u32, h: u32) -> Vec<u8> fails { render.RenderError } {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for _x in 0u32..w {
+            if y >= h / 2u32 {
+                // Opaque foreground mountain silhouette (dark green).
+                px.push(30u8); px.push(80u8); px.push(40u8); px.push(255u8)
+            } else {
+                // Transparent sky region above the mountain ridge.
+                px.push(0u8); px.push(0u8); px.push(0u8); px.push(0u8)
+            }
+        }
+    }
+    render.encode_png_rgba8_bytes(render.RgbaImageBuffer.new(w, h, move px)?)?
+}
+
+priv fn make_solid_bg_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> fails { render.RenderError } {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for _i in 0u64..(w.to_u64() * h.to_u64()) {
+        px.push(rgba[0]); px.push(rgba[1]); px.push(rgba[2]); px.push(rgba[3])
+    }
+    render.encode_png_rgba8_bytes(render.RgbaImageBuffer.new(w, h, move px)?)?
+}
+
+priv fn px_rgba(img: render.RgbaImageBuffer, x: u32, y: u32) -> [u8; 4] {
+    let at = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+    [img.pixels[at], img.pixels[at + 1], img.pixels[at + 2], img.pixels[at + 3]]
+}
+
+priv fn channel_near(got: [u8; 4], want: [u8; 4], tol: u8) -> bool {
+    for i in 0u64..4u64 {
+        let diff = if got[i] >= want[i] { got[i] - want[i] } else { want[i] - got[i] }
+        if diff > tol { return false }
+    }
+    true
+}
+
+test "compositing e2e: all 6 blend modes, TimedTextLayer, and video/alpha mattes match across render_frame and MP4 export" {
+    provide {
+        NoopExportControl(), ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi
+        render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let dir = std.r#test.TempDir.with_prefix("zonda_234_export")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (canon, proj) = make_test_project(std.path.join(dir.path(), "proj"), "SunFlare234")?
+        let assets = std.path.join(canon, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+
+        let bg_bytes = make_solid_bg_png(128u32, 96u32, [60u8, 100u8, 140u8, 255u8])?
+        let fg_bytes = make_mountain_cutout_png(128u32, 96u32)?
+        std.sys.Fs.write(std.path.join(assets, "sky.png"), bg_bytes)?
+        std.sys.Fs.write(std.path.join(assets, "mountains.png"), fg_bytes)?
+        proj.media.insert("sky", zonda.doc.SmartMedia {
+            id: "sky", kind: .Image, storage: .CopiedAsset, asset_path: "assets/sky.png"
+            sha256: zonda.doc.sha256_bytes(bg_bytes.view_of()), size_bytes: bg_bytes.len(), width: 128u32, height: 96u32, duration: .None
+        })
+        proj.media.insert("mountains", zonda.doc.SmartMedia {
+            id: "mountains", kind: .Image, storage: .CopiedAsset, asset_path: "assets/mountains.png"
+            sha256: zonda.doc.sha256_bytes(fg_bytes.view_of()), size_bytes: fg_bytes.len(), width: 128u32, height: 96u32, duration: .None
+        })
+        let vid_media = make_video_media(canon, std.sys.Fs.resolve("tests/fixtures/v1_bt709_quads.mp4")?, "quads", 128u32, 96u32, zonda.time.Ticks.from_seconds(1)?)?
+        proj.media.insert("quads", move vid_media)
+
+        let dur = zonda.time.Ticks.from_millis(500)?
+        let one = zonda.time.Rational.new(1, 1)?
+        let center = zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+        let sky_clip = zonda.doc.Clip { id: "c-sky", name: "Sky", media_id: "sky", timeline_in: zonda.time.ZERO, duration: dur, source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: center }
+        let fg_clip = zonda.doc.Clip { id: "c-fg", name: "Mountains", media_id: "mountains", timeline_in: zonda.time.ZERO, duration: dur, source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: center }
+        let vid_clip = zonda.doc.Clip { id: "c-vid", name: "Quads", media_id: "quads", timeline_in: zonda.time.ZERO, duration: dur, source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: center }
+
+        // All 6 specified blend modes sandwiched at z_order=1 between sky (track 0) and foreground cutout (track 1).
+        let mode_cases: [(str, zonda.doc.BlendMode, [u8; 4]); 6] = [
+            ("mode-normal", .Normal, [170u8, 70u8, 90u8, 255u8]),
+            ("mode-add", .Add, [230u8, 170u8, 230u8, 255u8]),
+            ("mode-screen", .Screen, [190u8, 143u8, 181u8, 255u8]),
+            ("mode-multiply", .Multiply, [40u8, 27u8, 49u8, 255u8]),
+            ("mode-overlay", .Overlay, [80u8, 55u8, 106u8, 255u8]),
+            ("mode-soft-light", .SoftLight, [81u8, 73u8, 121u8, 255u8]),
+        ]
+        for (cid, mode, _) in mode_cases {
+            proj.compositions.insert(cid.clone(), zonda.doc.Composition {
+                id: cid.clone(), name: cid.clone(), body: .Timed { timeline: zonda.doc.Timeline {
+                    width: 128, height: 96, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: dur
+                    tracks: [
+                        zonda.doc.Track { id: "track-bg", name: "Sky", kind: .Video, visible: true, clips: [sky_clip.clone()] },
+                        zonda.doc.Track { id: "track-fg", name: "Mountains", kind: .Video, visible: true, clips: [fg_clip.clone()] },
+                    ]
+                } }
+            })
+            proj.timed_shapes.insert(cid.clone(), [zonda.doc.TimedShapeLayer {
+                id: "sun-flare", name: "Sun Flare", timeline_in: zonda.time.ZERO, duration: dur, visible: true, opacity: 1.0f32, transform: center
+                shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 128.0f32, height: 96.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(170, 70, 90, 255)), stroke: .None }
+                blend_mode: mode, track_matte: .None, z_order: .Some(1)
+            }])
+        }
+
+        // Hidden cutout AlphaInverted track matte + TimedTextLayer with Add blend & z_order=1 behind mountains + hidden .Video Luma matte.
+        proj.compositions.insert("matte-text-video", zonda.doc.Composition {
+            id: "matte-text-video", name: "Matte Text Video", body: .Timed { timeline: zonda.doc.Timeline {
+                width: 128, height: 96, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: dur
+                tracks: [
+                    zonda.doc.Track { id: "track-bg", name: "Sky", kind: .Video, visible: true, clips: [sky_clip.clone()] },
+                    zonda.doc.Track { id: "track-fg-vis", name: "Mountains", kind: .Video, visible: true, clips: [zonda.doc.Clip { id: "c-fg-vis", ..fg_clip.clone() }] },
+                    zonda.doc.Track { id: "track-fg-mask", name: "Mask", kind: .Video, visible: false, clips: [zonda.doc.Clip { id: "c-fg-mask", ..fg_clip.clone() }] },
+                    zonda.doc.Track { id: "track-vid-matte", name: "Video Matte", kind: .Video, visible: false, clips: [vid_clip.clone()] },
+                ]
+            } }
+        })
+        proj.timed_shapes.insert("matte-text-video", [zonda.doc.TimedShapeLayer {
+            id: "flare-vid-matte", name: "Video Matted Glow", timeline_in: zonda.time.ZERO, duration: dur, visible: true, opacity: 1.0f32, transform: center
+            shape: zonda.doc.ShapeLayer { geometry: .Rect { width: 128.0f32, height: 96.0f32, corner_radius: 0.0f32 }, fill: .Solid(zonda.doc.ColorRgba.from_u8(170, 70, 90, 255)), stroke: .None }
+            blend_mode: .Screen, track_matte: .Some(zonda.doc.TrackMatte { mode: .Luma, source_id: "track-vid-matte" }), z_order: .Some(1)
+        }])
+        proj.timed_texts.insert("matte-text-video", [zonda.doc.TimedTextLayer {
+            id: "hero-title", name: "Hero Title", timeline_in: zonda.time.ZERO, duration: dur, visible: true, opacity: 1.0f32
+            transform: zonda.doc.Transform2D { x: 64.0f32, y: 24.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+            text: "SUN", language: "en"
+            style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 28.0f32, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(160, 120, 40, 255), alignment: .Center, max_width: .None }
+            blend_mode: .Add, track_matte: .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "track-fg-mask" }), z_order: .None
+        }])
+
+        let _ = zonda.doc.save_project_dir(canon, proj)?
+        let gpu = render.OffscreenGpu.new()?
+        defer gpu.close()
+
+        let at = zonda.time.Ticks.new(5i64 * 23_520_000)
+        for (comp_id, _, want_sky) in mode_cases {
+            let rendered = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: .Some(comp_id.clone()), time: at })?
+            assert channel_near(px_rgba(rendered.image, 64u32, 16u32), want_sky, 2u8)
+            assert channel_near(px_rgba(rendered.image, 64u32, 72u32), [30u8, 80u8, 40u8, 255u8], 1u8)
+
+            let req = TimedMp4ExportRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: comp_id.clone(), output_width: 128, output_height: 96, rel_out: "$comp_id.mp4" }
+            let .Completed(done) = run_timed_mp4_export(mut gpu, req)? else { assert false; return }
+            let decoded = frames.decode_frame_at(done.encode_report.output_path, at)?
+            let mp4_img = render.RgbaImageBuffer.new(decoded.width, decoded.height, decoded.to_rgba8()?)?
+            let parity = render.compare_rgba_images(rendered.image, mp4_img)?
+            assert parity.psnr_db >= 35.0
+            assert channel_near(px_rgba(mp4_img, 64u32, 72u32), [30u8, 80u8, 40u8, 255u8], 6u8)
+            assert channel_near(px_rgba(mp4_img, 64u32, 16u32), want_sky, 8u8)
+        }
+
+        // Verify TimedTextLayer + hidden .Video Luma matte parity across render_frame and MP4 export.
+        let rendered_mv = render_project_frame(mut gpu, FrameRenderRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: .Some("matte-text-video"), time: at })?
+        // Foreground mountain silhouette remains pure dark green (zero glow/text bleed).
+        assert channel_near(px_rgba(rendered_mv.image, 64u32, 72u32), [30u8, 80u8, 40u8, 255u8], 1u8)
+        // Left vs right upper quadrants of v1_bt709_quads.mp4 have distinct luma, modulating the Screen glow differently.
+        assert px_rgba(rendered_mv.image, 16u32, 12u32) != px_rgba(rendered_mv.image, 112u32, 12u32)
+        let req_mv = TimedMp4ExportRequest { project_dir: canon.clone(), project: proj.clone(), composition_id: "matte-text-video", output_width: 128, output_height: 96, rel_out: "matte-text-video.mp4" }
+        let .Completed(done_mv) = run_timed_mp4_export(mut gpu, req_mv)? else { assert false; return }
+        let dec_mv = frames.decode_frame_at(done_mv.encode_report.output_path, at)?
+        let mp4_mv = render.RgbaImageBuffer.new(dec_mv.width, dec_mv.height, dec_mv.to_rgba8()?)?
+        assert render.compare_rgba_images(rendered_mv.image, mp4_mv)?.psnr_db >= 32.0
+        assert channel_near(px_rgba(mp4_mv, 64u32, 72u32), [30u8, 80u8, 40u8, 255u8], 6u8)
+    }
+}

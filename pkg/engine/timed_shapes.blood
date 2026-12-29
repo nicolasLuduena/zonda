@@ -66,6 +66,9 @@ pub fn apply_timed_shapes_command(
             corner_radius,
             fill_variable,
             stroke_variable,
+            blend_mode,
+            track_matte,
+            z_order,
         } => {
             let tl_duration = e4_timeline_duration(project, composition_id)?
             let shapes = project.timed_shapes_for(composition_id)
@@ -108,8 +111,14 @@ pub fn apply_timed_shapes_command(
                     .Clear => new_shape.stroke_variable = .None,
                 }
             }
+            if blend_mode is .Some(bm) { new_shape.blend_mode = bm }
+            new_shape.track_matte = zonda.proto.updated_track_matte(new_shape.track_matte, track_matte)
+            new_shape.z_order = zonda.proto.updated_z_order(new_shape.z_order, z_order)
             try { let _ = new_shape.validate(tl_duration, project.variables)? } catch { e => fail .Doc(e) }
             shapes[shape_index] = new_shape.clone()
+            let check_proj = project.clone()
+            check_proj.timed_shapes.insert(composition_id.clone(), shapes.clone())
+            try { check_proj.validate_timed_mattes(composition_id)? } catch { e => fail .Doc(e) }
             project.timed_shapes.insert(composition_id.clone(), move shapes)
             (
                 zonda.proto.DiffOp.TimedShapeUpdated {
@@ -135,24 +144,35 @@ pub fn apply_timed_shapes_command(
             if shapes[index].locked {
                 fail .LayerLocked { layer_id: shape_id.clone() }
             }
-            let (removed, remaining) = vec_remove_at(shapes, index)
+            let before: Option<zonda.doc.Project> = if project.is_timed_matte_source(composition_id, .TimedShape, shape_id) { .Some(project.clone()) } else { .None }
+            let cleaned = project.without_timed_matte_source(composition_id, .TimedShape, shape_id)
+            let cleaned_shapes = cleaned.timed_shapes_for(composition_id)
+            let (removed, remaining) = vec_remove_at(cleaned_shapes, index)
+            project = move cleaned
             if remaining.is_empty() {
                 let _ = project.timed_shapes.remove(composition_id)
             } else {
                 project.timed_shapes.insert(composition_id.clone(), move remaining)
             }
-            (
-                zonda.proto.DiffOp.TimedShapeRemoved {
-                    composition_id: composition_id.clone(),
-                    index,
-                    shape_layer: removed.clone(),
+            let fwd = zonda.proto.DiffOp.TimedShapeRemoved {
+                composition_id: composition_id.clone(),
+                index,
+                shape_layer: removed.clone(),
+            }
+            let inv = match before {
+                .Some(prev) => zonda.proto.DiffOp.DocumentReplaced {
+                    previous: project.clone(),
+                    next: move prev,
+                    previous_copy_docs: Map.new(),
+                    next_copy_docs: Map.new(),
                 },
-                zonda.proto.DiffOp.TimedShapeAdded {
+                .None => zonda.proto.DiffOp.TimedShapeAdded {
                     composition_id: composition_id.clone(),
                     index,
                     shape_layer: removed,
                 },
-            )
+            }
+            (move fwd, move inv)
         },
         .SetTimedShapeLock { composition_id, shape_id, locked } => {
             let _ = e4_timeline_duration(project, composition_id)?
@@ -183,5 +203,88 @@ pub fn apply_timed_shapes_command(
         other => fail .Unsupported {
             reason: "command `${other.tag_name()}` is not yet supported",
         },
+    }
+}
+
+/// Clears `track_matte` on surviving timed shapes and timed texts whose matte source was removed
+/// by a ripple delete or transcript cut, folding the clear into their transitions for lossless undo.
+/// Fails with `EngineError.LayerLocked` if a locked surviving item would have to lose its matte.
+fn clear_cut_timed_mattes(
+    timeline: zonda.doc.Timeline,
+    orig_shapes: Vec<zonda.doc.TimedShapeLayer>,
+    orig_texts: Vec<zonda.doc.TimedTextLayer>,
+    mut next_shapes: Vec<zonda.doc.TimedShapeLayer>,
+    mut shape_transitions: Vec<zonda.proto.TimedShapeTransition>,
+    mut next_texts: Vec<zonda.doc.TimedTextLayer>,
+    mut text_transitions: Vec<zonda.proto.TimedTextTransition>,
+) fails { EngineError } {
+    let removed_shapes: Set<str> = Set.new()
+    for tr in shape_transitions {
+        if tr is .Removed { shape_layer, .. } { let _ = removed_shapes.insert(shape_layer.id.clone()) }
+    }
+    let removed_texts: Set<str> = Set.new()
+    for tr in text_transitions {
+        if tr is .Removed { text_layer, .. } { let _ = removed_texts.insert(text_layer.id.clone()) }
+    }
+    if removed_shapes.is_empty() && removed_texts.is_empty() { return }
+
+    for i in 0..next_shapes.len() {
+        let .Some(m) = next_shapes[i].track_matte else { continue }
+        if !matte_source_removed(timeline, orig_shapes, orig_texts, removed_shapes, removed_texts, m.source_id) { continue }
+        if next_shapes[i].locked { fail .LayerLocked { layer_id: next_shapes[i].id.clone() } }
+    }
+    for i in 0..next_texts.len() {
+        let .Some(m) = next_texts[i].track_matte else { continue }
+        if !matte_source_removed(timeline, orig_shapes, orig_texts, removed_shapes, removed_texts, m.source_id) { continue }
+        if next_texts[i].locked { fail .LayerLocked { layer_id: next_texts[i].id.clone() } }
+    }
+
+    for i in 0..next_shapes.len() {
+        let .Some(m) = next_shapes[i].track_matte else { continue }
+        if !matte_source_removed(timeline, orig_shapes, orig_texts, removed_shapes, removed_texts, m.source_id) { continue }
+        let before = next_shapes[i].clone()
+        next_shapes[i].track_matte = .None
+        let after = next_shapes[i].clone()
+        let merged = for ti in 0..shape_transitions.len() {
+            if shape_transitions[ti] is .Updated { old_shape, new_shape } && new_shape.id == after.id {
+                shape_transitions[ti] = .Updated { old_shape: old_shape.clone(), new_shape: after.clone() }
+                break true
+            }
+        } else { false }
+        if !merged {
+            shape_transitions.push(.Updated { old_shape: move before, new_shape: move after })
+        }
+    }
+
+    for i in 0..next_texts.len() {
+        let .Some(m) = next_texts[i].track_matte else { continue }
+        if !matte_source_removed(timeline, orig_shapes, orig_texts, removed_shapes, removed_texts, m.source_id) { continue }
+        let before = next_texts[i].clone()
+        next_texts[i].track_matte = .None
+        let after = next_texts[i].clone()
+        let merged = for ti in 0..text_transitions.len() {
+            if text_transitions[ti] is .Updated { old_text, new_text } && new_text.id == after.id {
+                text_transitions[ti] = .Updated { old_text: old_text.clone(), new_text: after.clone() }
+                break true
+            }
+        } else { false }
+        if !merged {
+            text_transitions.push(.Updated { old_text: move before, new_text: move after })
+        }
+    }
+}
+
+priv fn matte_source_removed(
+    timeline: zonda.doc.Timeline,
+    orig_shapes: Vec<zonda.doc.TimedShapeLayer>,
+    orig_texts: Vec<zonda.doc.TimedTextLayer>,
+    removed_shapes: Set<str>,
+    removed_texts: Set<str>,
+    source_id: str,
+) -> bool {
+    match (try zonda.doc.resolve_timed_matte_source(timeline, orig_shapes, orig_texts, source_id, "track_matte")) {
+        .Ok((.TimedShape, _)) => removed_shapes.contains(source_id),
+        .Ok((.TimedText, _)) => removed_texts.contains(source_id),
+        _ => false,
     }
 }
