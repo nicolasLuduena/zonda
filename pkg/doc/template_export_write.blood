@@ -198,13 +198,33 @@ priv fn normalize_dir_for_lstat(raw: str) -> str {
     }
 }
 
-/// Walks ancestors of `clean_out` upward to find the deepest existing directory, rejecting any
-/// symlink at `clean_out` or in any existing ancestor component. Returns `(existing_base,
-/// missing_tail_segments)` in top-down order.
-priv fn check_ancestors_no_symlink(clean_out: str, orig_out: str) -> (str, Vec<str>) needs { std.sys.Fs } fails { DocError } {
+/// Anchors a normalized output directory against `base_dir` (usually canonical `"."`) when relative.
+fn anchor_output_dir(clean_out: str, base_dir: str) -> str {
     let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, clean_out) {
+        return clean_out.clone()
+    }
+    if clean_out == "." {
+        return normalize_dir_for_lstat(base_dir)
+    }
+    normalize_dir_for_lstat(std.path.join_in(flavor, base_dir, clean_out))
+}
+
+/// Walks ancestors of `clean_out` upward to find the deepest existing directory, rejecting any
+/// symlink at `clean_out` or in any existing ancestor component. Relative paths are anchored at
+/// canonical `"."` so non-existent single- or multi-segment relative paths (e.g. `my-template`,
+/// `sub/my-template`) work cleanly while still rejecting any relative symlink component.
+/// Returns `(existing_base, missing_tail_segments)` in top-down order.
+fn check_ancestors_no_symlink(clean_out: str, orig_out: str) -> (str, Vec<str>) needs { std.sys.Fs } fails { DocError } {
+    let flavor = std.path.host_flavor()
+    let anchored = if std.path.is_abs_in(flavor, clean_out) {
+        clean_out.clone()
+    } else {
+        let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail io_error(".", e) }
+        anchor_output_dir(clean_out, cwd)
+    }
     let missing_rev: Vec<str> = []
-    let cur = clean_out.clone()
+    let cur = anchored
     let existing_root = ""
 
     loop {
@@ -220,11 +240,14 @@ priv fn check_ancestors_no_symlink(clean_out: str, orig_out: str) -> (str, Vec<s
                 let seg = try { std.path.file_name_in(flavor, cur)? } catch { _ => fail .PathTraversal { path: orig_out.clone() } }
                 if seg.is_empty() || seg == "." || seg == ".." { fail .PathTraversal { path: orig_out.clone() } }
                 missing_rev.push(seg)
-                let parent = match (try std.path.parent_in(flavor, cur)) {
-                    .Ok(p) => p,
-                    .Err(_) => fail io_error(cur, err),
+                let next_parent = match (try std.path.parent_in(flavor, cur)) {
+                    .Ok(p) => normalize_dir_for_lstat(p),
+                    .Err(_) => "",
                 }
-                let next_parent = normalize_dir_for_lstat(parent)
+                if next_parent.is_empty() && !std.path.is_abs_in(flavor, cur) && cur != "." {
+                    cur = "."
+                    continue
+                }
                 if next_parent == cur || next_parent.is_empty() { fail io_error(cur, err) }
                 cur = next_parent
             },
@@ -288,6 +311,21 @@ pub fn write_template_export_folder_cancellable(
     preview_path: Option<str>,
     stopped: || -> bool,
 ) -> TemplateExportResult needs { std.sys.Fs } fails { DocError } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail io_error(".", e) }
+    write_template_export_folder_from(cwd, project_dir, out_dir, plan, placeholder_png, preview_path, stopped)?
+}
+
+/// Package-internal base-directory entry point so relative non-existent `--out` paths can also be
+/// verified end-to-end against an isolated temp directory without mutating process CWD.
+fn write_template_export_folder_from(
+    base_dir: str,
+    project_dir: str,
+    out_dir: str,
+    plan: TemplateExportPlan,
+    placeholder_png: [u8],
+    preview_path: Option<str>,
+    stopped: || -> bool,
+) -> TemplateExportResult needs { std.sys.Fs } fails { DocError } {
     validate_no_traversal_str(project_dir)?
     validate_no_traversal_str(out_dir)?
     if is_blank(out_dir) || contains_nul(out_dir) {
@@ -299,10 +337,11 @@ pub fn write_template_export_folder_cancellable(
     if !path_is_dir(canon_proj) { fail .NotADirectory { path: canon_proj.clone() } }
 
     let flavor = std.path.host_flavor()
-    let clean_out = normalize_dir_for_lstat(out_dir)
-    if clean_out.is_empty() {
+    let raw_clean = normalize_dir_for_lstat(out_dir)
+    if raw_clean.is_empty() {
         fail .InvalidField { field: "template.out_dir", reason: "output folder path cannot be empty" }
     }
+    let clean_out = anchor_output_dir(raw_clean, base_dir)
 
     let (existing_root, missing_segs) = check_ancestors_no_symlink(clean_out, out_dir)?
     let created_dirs: Vec<str> = []
