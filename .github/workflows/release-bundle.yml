@@ -1,32 +1,32 @@
 name: Release Bundles
 
-# Builds, signs, verifies, and (when called by release-changeset.yml with publish=true)
-# publishes the Linux, macOS, and Windows release bundles using separated trust boundaries:
+# Stage 1 of the two-stage release pipeline: builds, signs (macOS/Windows), verifies, and (when
+# publish_rc=true on main) publishes a GitHub Pre-release RC (`vX.Y.Z-rc.N`) using separated trust
+# boundaries:
 #
 #   1. Untrusted build & stage jobs (build-*-bins, bundle-*) run repository build code with
 #      ZERO signing secrets and emit exact SHA-256 digests of the staged unsigned artifacts.
-#   2. Dedicated signing jobs (sign-macos, sign-windows, sign-manifest) sparse-checkout ONLY
-#      packaging/ and scripts/ (never executing arbitrary repo build code alongside secrets),
-#      verify upstream SHA-256 digests before touching credentials, sign/notarize (falling back
-#      gracefully to unsigned/ad-hoc for macOS & Windows when signing secrets are absent), and
-#      emit signed artifact SHA-256 digests.
+#   2. Dedicated signing jobs (sign-macos, sign-windows) sparse-checkout ONLY packaging/ and
+#      scripts/ (never executing arbitrary repo build code alongside secrets), verify upstream
+#      SHA-256 digests before touching credentials, sign/notarize (falling back gracefully to
+#      unsigned/ad-hoc when signing secrets are absent), and emit signed artifact SHA-256 digests.
 #   3. Dedicated unprivileged verify jobs (verify-linux, verify-macos, verify-windows) run with
 #      ZERO signing secrets, verify signed artifact SHA-256 digests, inspect archive contents,
 #      verify signatures/notarization and Windows /DELAYLOAD tables + System32-only PATH smoke.
-#   4. Publish runs with ZERO signing secrets after all verify jobs and sign-manifest succeed,
-#      re-verifies every artifact SHA-256 and latest.json against pinned public keys, and
-#      publishes the GitHub release.
+#   4. Publish RC runs with ZERO signing secrets after all verify jobs succeed, re-verifies every
+#      artifact SHA-256, and publishes a GitHub Pre-release (`--prerelease --latest=false`)
+#      WITHOUT signing or uploading `latest.json` and WITHOUT touching stable `latest`.
+#
+# Stage 2 (`.github/workflows/promote-release.yml`) manually promotes a verified RC to stable
+# `vX.Y.Z` and signs/publishes `latest.json` without rebuilding.
 on:
   workflow_call:
     inputs:
-      publish:
-        description: Make the GitHub release, and its tag, from the commit that is built
+      publish_rc:
+        description: Publish a GitHub pre-release RC (vX.Y.Z-rc.N) without updating latest or latest.json
         type: boolean
         default: false
     secrets:
-      ZONDA_UPDATE_SIGNING_KEY:
-        description: Ed25519 signing seed for rune-update latest.json manifest
-        required: false
       MACOS_SIGNING_CERT_P12_BASE64:
         required: false
       MACOS_SIGNING_CERT_PASSWORD:
@@ -46,6 +46,11 @@ on:
       WINDOWS_SIGNING_TIMESTAMP_URL:
         required: false
   workflow_dispatch:
+    inputs:
+      publish_rc:
+        description: Publish a GitHub pre-release RC (vX.Y.Z-rc.N) without updating latest or latest.json
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -116,7 +121,7 @@ jobs:
       - name: Look for the decision on FFmpeg's licence
         id: licence
         env:
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH_RC: ${{ inputs.publish_rc }}
         run: |
           set -euo pipefail
           valid=false
@@ -131,7 +136,7 @@ jobs:
           fi
           if [ "$valid" = true ]; then
             echo "decided=true" >> "$GITHUB_OUTPUT"
-          elif [ "$PUBLISH" = true ]; then
+          elif [ "$PUBLISH_RC" = true ]; then
             echo "::error::Nothing can be published before a follow-up ADR settles FFmpeg's licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow."
             exit 1
           else
@@ -159,7 +164,7 @@ jobs:
       - id: pack
         name: Make the archive and the AppImage and record digests
         env:
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH_RC: ${{ inputs.publish_rc }}
         run: |
           set -euo pipefail
           VERSION=$(python3 scripts/release-changeset.py version)
@@ -191,7 +196,7 @@ jobs:
           appimage_sha="$(sha256sum "out/bundle/release/Zonda-$VERSION-x86_64.AppImage" | awk '{ print $1 }')"
           sums_sha="$(sha256sum "out/bundle/release/SHA256SUMS.txt" | awk '{ print $1 }')"
           notes_sha=""
-          if [ "$PUBLISH" = true ]; then
+          if [ "$PUBLISH_RC" = true ]; then
             mkdir -p out/bundle/notes
             python3 scripts/release-changeset.py notes "$VERSION" > out/bundle/notes/notes.md
             notes_sha="$(sha256sum out/bundle/notes/notes.md | awk '{ print $1 }')"
@@ -258,7 +263,7 @@ jobs:
           path: out/bundle/release/
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.licence.outputs.decided == 'true' && inputs.publish
+        if: steps.licence.outputs.decided == 'true' && inputs.publish_rc
         with:
           name: release-notes
           path: out/bundle/notes/notes.md
@@ -446,7 +451,7 @@ jobs:
       - name: Look for the decision on FFmpeg's licence
         id: licence
         env:
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH_RC: ${{ inputs.publish_rc }}
         run: |
           set -euo pipefail
           valid=false
@@ -461,7 +466,7 @@ jobs:
           fi
           if [ "$valid" = true ]; then
             echo "decided=true" >> "$GITHUB_OUTPUT"
-          elif [ "$PUBLISH" = true ]; then
+          elif [ "$PUBLISH_RC" = true ]; then
             echo "::error::Nothing can be published before a follow-up ADR settles FFmpeg's licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow."
             exit 1
           else
@@ -957,7 +962,7 @@ jobs:
         id: licence
         shell: pwsh
         env:
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH_RC: ${{ inputs.publish_rc }}
         run: |
           $ErrorActionPreference = 'Stop'
           $adr = $env:FFMPEG_LICENCE_ADR
@@ -979,7 +984,7 @@ jobs:
           }
           if ($valid) {
             Add-Content -Path $env:GITHUB_OUTPUT -Value 'decided=true'
-          } elseif ($env:PUBLISH -eq 'true') {
+          } elseif ($env:PUBLISH_RC -eq 'true') {
             Write-Output '::error::Nothing can be published before a follow-up ADR settles FFmpeg''s licence, as docs/adr/0004 asks. Then set FFMPEG_LICENCE_ADR in this workflow.'
             exit 1
           } else {
@@ -1383,110 +1388,18 @@ jobs:
           Write-Output 'Verified Windows zip, installer, /DELAYLOAD tables, and System32-only CLI smoke.'
 
   # =========================================================================
-  # Isolated update manifest signing -> Unprivileged publish
+  # Unprivileged Pre-release RC publish (NEVER updates stable latest or latest.json)
   # =========================================================================
 
-  sign-manifest:
-    name: Sign rune-update latest.json manifest
-    needs: [bundle-linux, verify-linux, verify-macos, verify-windows]
+  publish-rc:
+    name: Publish GitHub Pre-release RC
+    needs: [bundle-linux, sign-macos, sign-windows, verify-linux, verify-macos, verify-windows]
     if: >-
-      ${{ inputs.publish &&
+      ${{ inputs.publish_rc &&
+          github.ref == 'refs/heads/main' &&
           needs.verify-linux.result == 'success' &&
           needs.verify-macos.result == 'success' &&
           needs.verify-windows.result == 'success' }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      latest_sha256: ${{ steps.sign.outputs.latest_sha256 }}
-    steps:
-      - name: Check out packaging and release scripts only
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          sparse-checkout: |
-            /packaging/
-            /scripts/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Download verified Linux bundle
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: zonda-linux-x64
-          path: release
-      - name: Download release notes
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-notes
-          path: ${{ runner.temp }}/notes
-      - id: sign
-        name: Verify upstream digests and sign latest.json
-        env:
-          VERSION: ${{ needs.bundle-linux.outputs.version }}
-          EXPECTED_TAR_SHA: ${{ needs.bundle-linux.outputs.tar_sha256 }}
-          EXPECTED_APPIMAGE_SHA: ${{ needs.bundle-linux.outputs.appimage_sha256 }}
-          EXPECTED_NOTES_SHA: ${{ needs.bundle-linux.outputs.notes_sha256 }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}
-          ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
-        run: |
-          set -euo pipefail
-          tarball="release/zonda-$VERSION-linux-x64.tar.zst"
-          appimage="release/Zonda-$VERSION-x86_64.AppImage"
-          notes="$RUNNER_TEMP/notes/notes.md"
-
-          actual_tar="$(sha256sum "$tarball" | awk '{ print $1 }')"
-          actual_appimage="$(sha256sum "$appimage" | awk '{ print $1 }')"
-          actual_notes="$(sha256sum "$notes" | awk '{ print $1 }')"
-          [[ "$actual_tar" == "$EXPECTED_TAR_SHA" ]] || { echo "::error::Linux tarball digest mismatch in sign-manifest"; exit 1; }
-          [[ "$actual_appimage" == "$EXPECTED_APPIMAGE_SHA" ]] || { echo "::error::Linux AppImage digest mismatch in sign-manifest"; exit 1; }
-          [[ "$actual_notes" == "$EXPECTED_NOTES_SHA" ]] || { echo "::error::Release notes digest mismatch in sign-manifest"; exit 1; }
-
-          if [ -z "${ZONDA_UPDATE_SIGNING_KEY:-}" ]; then
-            echo "::error::Refusing to publish unsigned release: configure the ZONDA_UPDATE_SIGNING_KEY secret."
-            exit 1
-          fi
-          if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then
-            echo "::error::Refusing to publish release without pinned ZONDA_UPDATE_PUBLIC_KEYS repository variable."
-            exit 1
-          fi
-
-          case "$VERSION" in
-            *-beta*) CHANNEL=beta ;;
-            *-*) CHANNEL=dev ;;
-            *) CHANNEL=stable ;;
-          esac
-
-          python3 scripts/sign-update-manifest.py build \
-            --version "$VERSION" \
-            --channel "$CHANNEL" \
-            --sequence "$GITHUB_RUN_ID" \
-            --target "linux-x64-zst=release/zonda-$VERSION-linux-x64.tar.zst" \
-            --target "linux-x64-appimage=release/Zonda-$VERSION-x86_64.AppImage" \
-            --notes-file "$notes" \
-            --key-env ZONDA_UPDATE_SIGNING_KEY \
-            --require-signature \
-            -o release/latest.json
-
-          latest_sha="$(sha256sum release/latest.json | awk '{ print $1 }')"
-          echo "latest_sha256=$latest_sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: zonda-update-manifest
-          path: release/latest.json
-          retention-days: 1
-          if-no-files-found: error
-
-  publish:
-    name: Publish the GitHub release
-    needs: [bundle-linux, sign-macos, sign-windows, verify-linux, verify-macos, verify-windows, sign-manifest]
-    if: >-
-      ${{ inputs.publish &&
-          needs.verify-linux.result == 'success' &&
-          needs.verify-macos.result == 'success' &&
-          needs.verify-windows.result == 'success' &&
-          needs.sign-manifest.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -1515,13 +1428,9 @@ jobs:
           path: release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: zonda-update-manifest
-          path: release
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
           name: release-notes
           path: ${{ runner.temp }}/notes
-      - name: Verify all signed digests, manifest signature, and publish
+      - name: Verify all signed digests and publish Pre-release RC
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -1534,8 +1443,6 @@ jobs:
           EXPECTED_MACOS_DMG_SHA: ${{ needs.sign-macos.outputs.dmg_sha256 }}
           EXPECTED_WINDOWS_ZIP_SHA: ${{ needs.sign-windows.outputs.zip_sha256 }}
           EXPECTED_WINDOWS_INST_SHA: ${{ needs.sign-windows.outputs.installer_sha256 }}
-          EXPECTED_LATEST_SHA: ${{ needs.sign-manifest.outputs.latest_sha256 }}
-          ZONDA_UPDATE_PUBLIC_KEYS: ${{ vars.ZONDA_UPDATE_PUBLIC_KEYS }}
         run: |
           set -euo pipefail
 
@@ -1551,7 +1458,7 @@ jobs:
 
           # Verify Linux SHA256SUMS.txt (covering tarball, AppImage, install-linux.sh,
           # LICENSES-MANIFEST.md, and FFMPEG-BUILD-INFO.txt) BEFORE replacing it with the
-          # unified multi-platform SHA256SUMS.txt.
+          # unified multi-platform RC SHA256SUMS.txt.
           verify_sha "release/SHA256SUMS.txt" "$EXPECTED_LINUX_SUMS_SHA" "Linux SHA256SUMS.txt"
           (cd release && sha256sum --check SHA256SUMS.txt)
           if ! cmp -s release/install-linux.sh packaging/linux/install.sh; then
@@ -1566,80 +1473,88 @@ jobs:
           verify_sha "release/Zonda-$VERSION-arm64.dmg" "$EXPECTED_MACOS_DMG_SHA" "macOS DMG"
           verify_sha "release/zonda-$VERSION-windows-x64.zip" "$EXPECTED_WINDOWS_ZIP_SHA" "Windows zip"
           verify_sha "release/Zonda-$VERSION-windows-x64-setup.exe" "$EXPECTED_WINDOWS_INST_SHA" "Windows installer"
-          verify_sha "release/latest.json" "$EXPECTED_LATEST_SHA" "update manifest"
           verify_sha "$RUNNER_TEMP/notes/notes.md" "$EXPECTED_NOTES_SHA" "release notes"
 
           RELEASED=$(scripts/release-published "$VERSION")
           if [ "$RELEASED" = yes ]; then
-            echo "::notice::v$VERSION was published while this was being built."
+            echo "::notice::Stable release v$VERSION is already published; skipping RC creation."
             exit 0
           fi
 
-          if [ -z "${ZONDA_UPDATE_PUBLIC_KEYS:-}" ]; then
-            echo "::error::Refusing to publish release without pinned ZONDA_UPDATE_PUBLIC_KEYS repository variable."
-            exit 1
-          fi
-          python3 scripts/sign-update-manifest.py verify \
-            --public-key "$ZONDA_UPDATE_PUBLIC_KEYS" \
-            --assets-dir release \
-            release/latest.json
+          RC_TAG="$(python3 scripts/release-rc.py next-tag "$VERSION")"
+          echo "Publishing Pre-release RC tag: $RC_TAG (for v$VERSION at $GITHUB_SHA)"
 
-          RELEASE_ASSETS=(
-            "FFMPEG-BUILD-INFO.txt"
-            "LICENSES-MANIFEST.md"
-            "Zonda-$VERSION-arm64.dmg"
-            "Zonda-$VERSION-windows-x64-setup.exe"
-            "Zonda-$VERSION-x86_64.AppImage"
-            "install-linux.sh"
-            "latest.json"
-            "zonda-$VERSION-linux-x64.tar.zst"
-            "zonda-$VERSION-macos-arm64.tar.zst"
-            "zonda-$VERSION-windows-x64.zip"
-          )
+          mapfile -t RC_ASSETS < <(python3 scripts/release-rc.py expected-assets "$VERSION")
 
           (
             cd release
             actual_files="$(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
-            expected_files="$(printf '%s\n' "${RELEASE_ASSETS[@]}" | LC_ALL=C sort)"
+            expected_files="$(printf '%s\n' "${RC_ASSETS[@]}" | LC_ALL=C sort)"
             if [ "$actual_files" != "$expected_files" ]; then
               echo "::error::Unexpected or missing files in release/:"
               diff -u <(printf '%s\n' "$expected_files") <(printf '%s\n' "$actual_files") || true
               exit 1
             fi
-            sha256sum -- "${RELEASE_ASSETS[@]}" > "$RUNNER_TEMP/SHA256SUMS.txt"
+            sha256sum -- "${RC_ASSETS[@]}" > "$RUNNER_TEMP/SHA256SUMS.txt"
             mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
             sha256sum --check SHA256SUMS.txt
           )
           cat release/SHA256SUMS.txt
-          cp "$RUNNER_TEMP/notes/notes.md" "$RUNNER_TEMP/release-notes.md"
+          SUMS_SHA="$(sha256sum release/SHA256SUMS.txt | awk '{ print $1 }')"
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          > **Pre-release RC (${RC_TAG})** — For manual hardware/VM verification before promoting \`v${VERSION}\` to stable.
+          > This pre-release is **not** marked \`latest\` and does **not** publish \`latest.json\`.
+          >
+          > To promote these exact verified binaries to stable \`v${VERSION}\` without rebuilding, run the **Promote Release** workflow with:
+          > - \`rc_tag\`: \`${RC_TAG}\`
+          > - \`expected_sums_sha256\`: \`${SUMS_SHA}\`
+
+          EOF
+          cat "$RUNNER_TEMP/notes/notes.md" >> "$RUNNER_TEMP/release-notes.md"
           cat >> "$RUNNER_TEMP/release-notes.md" <<EOF
 
-          ## Install
+          ## Manual RC Verification
 
           ### Windows (x64)
-          - **Installer (recommended):** Download and run \`Zonda-${VERSION}-windows-x64-setup.exe\` (installs per-user by default, creates Start Menu/Desktop shortcuts, adds \`zonda\` to \`PATH\`, and registers \`zonda://\`).
+          - **Installer:** Download and test \`Zonda-${VERSION}-windows-x64-setup.exe\`.
             - *Unsigned builds:* If Windows SmartScreen warns about an unrecognized app, click **More info** → **Run anyway**.
           - **Portable archive:** Download and extract \`zonda-${VERSION}-windows-x64.zip\`, then launch \`bin\\zonda-ui.exe\`.
 
           ### macOS (Apple Silicon / arm64)
-          - **Disk image (recommended):** Download \`Zonda-${VERSION}-arm64.dmg\`, open it, and drag **Zonda.app** into **Applications**.
+          - **Disk image:** Download \`Zonda-${VERSION}-arm64.dmg\`, open it, and drag **Zonda.app** into **Applications**.
             - *Unsigned / ad-hoc builds:* On first launch, Control-click (right-click) **Zonda.app** → **Open** → **Open**, or run \`xattr -cr /Applications/Zonda.app\`.
           - **Tarball:** Download and extract \`zonda-${VERSION}-macos-arm64.tar.zst\`.
 
           ### Linux (x64)
           - **AppImage:** Download \`Zonda-${VERSION}-x86_64.AppImage\`, make it executable (\`chmod +x Zonda-${VERSION}-x86_64.AppImage\`), and run it.
-          - **Per-user installer:** Run \`curl -fsSL https://github.com/nicolasLuduena/zonda/releases/download/v${VERSION}/install-linux.sh | bash\` (installs into \`~/.local/lib/zonda-ui\`, links \`zonda-ui\`/\`zonda\` into \`~/.local/bin\`, and registers desktop entries).
+          - **Archive + installer:** Download \`zonda-${VERSION}-linux-x64.tar.zst\` and \`install-linux.sh\`, verify checksums below, and run \`bash install-linux.sh --archive zonda-${VERSION}-linux-x64.tar.zst\`.
 
           ### Verify checksums
-          Download \`SHA256SUMS.txt\` alongside your asset and verify:
+          Download \`SHA256SUMS.txt\` (SHA-256: \`${SUMS_SHA}\`) alongside your asset and verify:
           - **Linux:** \`sha256sum --ignore-missing --check SHA256SUMS.txt\`
           - **macOS:** \`shasum -a 256 -c SHA256SUMS.txt --ignore-missing\`
           - **Windows (PowerShell):** \`Get-FileHash Zonda-${VERSION}-windows-x64-setup.exe -Algorithm SHA256\`
           EOF
+
           RELEASE_PATHS=("release/SHA256SUMS.txt")
-          for asset in "${RELEASE_ASSETS[@]}"; do
+          for asset in "${RC_ASSETS[@]}"; do
             RELEASE_PATHS+=("release/$asset")
           done
-          ARGS=(--target "$GITHUB_SHA" --title "Zonda v$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md")
-          if [[ $VERSION == *-* ]]; then ARGS+=(--prerelease); fi
-          gh release create "v$VERSION" "${ARGS[@]}" "${RELEASE_PATHS[@]}"
+          gh release create "$RC_TAG" \
+            --target "$GITHUB_SHA" \
+            --title "Zonda $RC_TAG (Pre-release RC)" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --prerelease \
+            --latest=false \
+            "${RELEASE_PATHS[@]}"
+
+          {
+            echo "## Pre-release RC published: \`$RC_TAG\`"
+            echo ""
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Target stable version: \`v$VERSION\`"
+            echo "- \`SHA256SUMS.txt\` SHA-256: \`$SUMS_SHA\`"
+            echo ""
+            echo "After manual verification, run **Promote Release** (\`.github/workflows/promote-release.yml\`) with \`rc_tag=$RC_TAG\` and \`expected_sums_sha256=$SUMS_SHA\`."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -431,6 +431,7 @@ class SignUpdateManifestTests(unittest.TestCase):
             self.assertNotEqual(fail_build.returncode, 0)
 
     def test_release_workflows_enforce_signed_latest_json_and_pinned_public_key(self) -> None:
+        promote_wf = (REPO_ROOT / ".github" / "workflows" / "promote-release.yml").read_text(encoding="utf-8")
         bundle_wf = (REPO_ROOT / ".github" / "workflows" / "release-bundle.yml").read_text(encoding="utf-8")
         changeset_wf = (REPO_ROOT / ".github" / "workflows" / "release-changeset.yml").read_text(encoding="utf-8")
 
@@ -446,13 +447,22 @@ class SignUpdateManifestTests(unittest.TestCase):
             '"latest.json"',
             '"${RELEASE_PATHS[@]}"',
         ):
-            self.assertIn(required, bundle_wf, f"release-bundle.yml missing `{required}`")
+            self.assertIn(required, promote_wf, f"promote-release.yml missing `{required}`")
 
         # Must NEVER publish with an unvalidated `release/*` wildcard or self-verify pubkey.
-        self.assertNotIn("release/*", bundle_wf)
-        self.assertNotIn("sign-update-manifest.py pubkey", bundle_wf)
+        for name, wf in (
+            ("promote-release.yml", promote_wf),
+            ("release-bundle.yml", bundle_wf),
+        ):
+            self.assertNotIn("release/*", wf, f"{name} must not use release/* wildcard")
+            self.assertNotIn("sign-update-manifest.py pubkey", wf, f"{name} must not self-verify pubkey")
 
-        self.assertIn("ZONDA_UPDATE_SIGNING_KEY: ${{ secrets.ZONDA_UPDATE_SIGNING_KEY }}", changeset_wf)
+        # Stage 1 workflows must NEVER touch the update manifest signing key or publish latest.json.
+        self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", changeset_wf)
+        self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", bundle_wf)
+        self.assertNotIn("sign-update-manifest.py", changeset_wf)
+        self.assertNotIn("sign-update-manifest.py", bundle_wf)
+        self.assertNotIn("release/latest.json", bundle_wf)
 
 
 if __name__ == "__main__":

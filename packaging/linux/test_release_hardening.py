@@ -40,6 +40,8 @@ WIN_VC_REDIST = REPO / "packaging" / "windows" / "vc_redist.py"
 WIN_SMOKE_INSTALLER = REPO / "packaging" / "windows" / "smoke-installer.ps1"
 WIN_INNO_SCRIPT = REPO / "packaging" / "windows" / "zonda.iss"
 RELEASE_WORKFLOW = REPO / ".github" / "workflows" / "release-bundle.yml"
+CHANGESET_WORKFLOW = REPO / ".github" / "workflows" / "release-changeset.yml"
+PROMOTE_WORKFLOW = REPO / ".github" / "workflows" / "promote-release.yml"
 CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 FETCH_WIN_SDKS_TEST = REPO / "tools" / "test_fetch_win_sdks.py"
 
@@ -2201,10 +2203,10 @@ exit 0
 
 
 class ReleaseWorkflowHardeningTests(unittest.TestCase):
-    def _load_workflow(self) -> tuple[str, dict]:
+    def _load_workflow(self, path: pathlib.Path = RELEASE_WORKFLOW) -> tuple[str, dict]:
         import yaml
 
-        raw = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8")
         doc = yaml.safe_load(raw)
         self.assertIsInstance(doc, dict)
         return raw, doc
@@ -2234,14 +2236,14 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
             "build-windows-bins",
             "bundle-windows",
         ]
-        sign_jobs = ["sign-macos", "sign-windows", "sign-manifest"]
+        sign_jobs = ["sign-macos", "sign-windows"]
         verify_jobs = ["verify-linux", "verify-macos", "verify-windows"]
 
-        for name in (*build_and_stage_jobs, *sign_jobs, *verify_jobs, "publish"):
+        for name in (*build_and_stage_jobs, *sign_jobs, *verify_jobs, "publish-rc"):
             self.assertIn(name, jobs, f"missing expected job {name!r} in release-bundle.yml")
 
-        # 1. Build, stage, verify, and publish jobs must NEVER reference any signing secrets.
-        for name in (*build_and_stage_jobs, *verify_jobs, "publish"):
+        # 1. Build, stage, verify, and publish-rc jobs must NEVER reference any signing secrets.
+        for name in (*build_and_stage_jobs, *verify_jobs, "publish-rc"):
             text = self._job_text(jobs[name])
             self.assertNotIn(
                 "secrets.",
@@ -2249,7 +2251,7 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
                 f"unprivileged job {name!r} must have ZERO secret references",
             )
 
-        # 2. Signing jobs only receive their own scoped secrets.
+        # 2. Signing jobs only receive their own scoped secrets (Stage 1 never touches update manifest key).
         self.assertIn("secrets.MACOS_SIGNING_CERT_P12_BASE64", self._job_text(jobs["sign-macos"]))
         self.assertNotIn("WINDOWS_SIGNING", self._job_text(jobs["sign-macos"]))
         self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", self._job_text(jobs["sign-macos"]))
@@ -2258,12 +2260,8 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertNotIn("MACOS_SIGNING", self._job_text(jobs["sign-windows"]))
         self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", self._job_text(jobs["sign-windows"]))
 
-        self.assertIn("secrets.ZONDA_UPDATE_SIGNING_KEY", self._job_text(jobs["sign-manifest"]))
-        self.assertNotIn("MACOS_SIGNING", self._job_text(jobs["sign-manifest"]))
-        self.assertNotIn("WINDOWS_SIGNING", self._job_text(jobs["sign-manifest"]))
-
-        # 3. Every sign, verify, and publish job sparse-checkouts ONLY packaging/ and scripts/.
-        for name in (*sign_jobs, *verify_jobs, "publish"):
+        # 3. Every sign, verify, and publish-rc job sparse-checkouts ONLY packaging/ and scripts/.
+        for name in (*sign_jobs, *verify_jobs, "publish-rc"):
             checkouts = [
                 step
                 for step in jobs[name]["steps"]
@@ -2291,11 +2289,6 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("bundle-windows", self._needs_set(jobs["sign-windows"]))
         self.assertTrue({"bundle-windows", "sign-windows"}.issubset(self._needs_set(jobs["verify-windows"])))
         self.assertTrue(
-            {"bundle-linux", "verify-linux", "verify-macos", "verify-windows"}.issubset(
-                self._needs_set(jobs["sign-manifest"])
-            )
-        )
-        self.assertTrue(
             {
                 "bundle-linux",
                 "sign-macos",
@@ -2303,8 +2296,7 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
                 "verify-linux",
                 "verify-macos",
                 "verify-windows",
-                "sign-manifest",
-            }.issubset(self._needs_set(jobs["publish"]))
+            }.issubset(self._needs_set(jobs["publish-rc"]))
         )
 
         # Verify SHA-256 outputs on upstream jobs and consumption in downstream jobs.
@@ -2316,7 +2308,6 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("zip_sha256", jobs["bundle-windows"]["outputs"])
         self.assertIn("zip_sha256", jobs["sign-windows"]["outputs"])
         self.assertIn("installer_sha256", jobs["sign-windows"]["outputs"])
-        self.assertIn("latest_sha256", jobs["sign-manifest"]["outputs"])
 
         self.assertIn("needs.bundle-macos.outputs.archive_sha256", self._job_text(jobs["sign-macos"]))
         self.assertIn("needs.sign-macos.outputs.archive_sha256", self._job_text(jobs["verify-macos"]))
@@ -2325,13 +2316,12 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("needs.sign-windows.outputs.zip_sha256", self._job_text(jobs["verify-windows"]))
         self.assertIn("needs.sign-windows.outputs.installer_sha256", self._job_text(jobs["verify-windows"]))
         self.assertIn("needs.bundle-linux.outputs.tar_sha256", self._job_text(jobs["verify-linux"]))
-        self.assertIn("needs.sign-manifest.outputs.latest_sha256", self._job_text(jobs["publish"]))
 
         # 5. Minimal permissions + full 40-char SHA action pinning + persist-credentials: false.
         sha_pin_re = re.compile(r"^[^/]+/[^@]+@[0-9a-f]{40}$")
         for job_name, job in jobs.items():
             perms = job.get("permissions", {})
-            if job_name == "publish":
+            if job_name == "publish-rc":
                 self.assertEqual(perms, {"contents": "write"})
             else:
                 self.assertEqual(perms, {"contents": "read"}, f"job {job_name!r} must have contents: read")
@@ -2391,10 +2381,10 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
                             f"job {sign_job_name!r} must pin --version= on choco install",
                         )
 
-        # (c) publish verifies Linux SHA256SUMS.txt before deleting it, verifies install-linux.sh against
-        # trusted sparse-checkout, and uses explicit allowlisted RELEASE_ASSETS/RELEASE_PATHS (no release/*).
-        pub_run = "\n".join(str(s.get("run", "")) for s in jobs["publish"]["steps"])
-        pub_text = self._job_text(jobs["publish"])
+        # (c) publish-rc verifies Linux SHA256SUMS.txt before deleting it, verifies install-linux.sh against
+        # trusted sparse-checkout, and uses explicit allowlisted RC_ASSETS/RELEASE_PATHS (no release/*).
+        pub_run = "\n".join(str(s.get("run", "")) for s in jobs["publish-rc"]["steps"])
+        pub_text = self._job_text(jobs["publish-rc"])
         self.assertIn("needs.bundle-linux.outputs.sums_sha256", pub_text)
         idx_verify_sums = pub_run.index('verify_sha "release/SHA256SUMS.txt"')
         idx_check_sums = pub_run.index("sha256sum --check SHA256SUMS.txt")
@@ -2402,7 +2392,7 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertLess(idx_verify_sums, idx_rm_sums)
         self.assertLess(idx_check_sums, idx_rm_sums)
         self.assertIn("cmp -s release/install-linux.sh packaging/linux/install.sh", pub_run)
-        self.assertIn("RELEASE_ASSETS=(", pub_run)
+        self.assertIn("scripts/release-rc.py expected-assets", pub_run)
         self.assertIn('"${RELEASE_PATHS[@]}"', pub_run)
         self.assertNotIn("release/*", pub_text)
 
@@ -2470,6 +2460,178 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
                     r"if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}",
                 )
                 self.assertNotIn("unins000.exe", run_text)
+
+    def test_release_changeset_workflow_never_publishes_stable_or_latest_json(self):
+        raw, doc = self._load_workflow(CHANGESET_WORKFLOW)
+        self.assertEqual(doc.get("permissions"), {}, "release-changeset.yml top-level permissions must be empty")
+        jobs = doc["jobs"]
+
+        self.assertNotIn("publish", jobs, "release-changeset.yml must not have a direct stable publish job")
+        self.assertIn("publish-rc", jobs)
+        rc_job = jobs["publish-rc"]
+        self.assertEqual(rc_job.get("uses"), "./.github/workflows/release-bundle.yml")
+        self.assertEqual(rc_job.get("with"), {"publish_rc": True})
+        self.assertNotIn("publish", rc_job.get("with", {}))
+        self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", raw)
+        self.assertNotIn("sign-update-manifest.py", raw)
+
+        plan_run = self._job_run(jobs["plan"])
+        self.assertIn("scripts/release-published", plan_run)
+        self.assertIn("scripts/release-rc.py has-rc", plan_run)
+        self.assertIn("NEXT=publish_rc", plan_run)
+        self.assertNotIn("NEXT=publish\n", plan_run)
+
+        sha_pin_re = re.compile(r"^[^/]+/[^@]+@[0-9a-f]{40}$")
+        for job_name, job in jobs.items():
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses and not str(uses).startswith("./"):
+                    self.assertRegex(str(uses), sha_pin_re, f"release-changeset.yml job {job_name!r} uses unpinned action {uses!r}")
+                run_body = str(step.get("run", ""))
+                self.assertNotIn("${{ inputs.", run_body, f"release-changeset.yml job {job_name!r} interpolates inputs in run:")
+
+    def test_release_bundle_rc_path_publishes_prerelease_without_latest_json(self):
+        raw, doc = self._load_workflow(RELEASE_WORKFLOW)
+        jobs = doc["jobs"]
+
+        self.assertNotIn("sign-manifest", jobs, "Stage 1 release-bundle.yml must not run sign-manifest")
+        self.assertNotIn("publish", jobs, "Stage 1 release-bundle.yml must not have a stable publish job")
+        self.assertNotIn("ZONDA_UPDATE_SIGNING_KEY", raw)
+        self.assertNotIn("sign-update-manifest.py", raw)
+
+        triggers = doc.get("on") or doc.get(True)
+        self.assertIn("publish_rc", triggers["workflow_call"]["inputs"])
+        self.assertNotIn("publish", triggers["workflow_call"]["inputs"])
+        self.assertIn("publish_rc", triggers["workflow_dispatch"]["inputs"])
+
+        pub_rc = jobs["publish-rc"]
+        pub_if = str(pub_rc.get("if", ""))
+        self.assertIn("inputs.publish_rc", pub_if)
+        self.assertIn("github.ref == 'refs/heads/main'", pub_if)
+        self.assertIn("needs.verify-linux.result == 'success'", pub_if)
+        self.assertIn("needs.verify-macos.result == 'success'", pub_if)
+        self.assertIn("needs.verify-windows.result == 'success'", pub_if)
+
+        pub_run = self._job_run(pub_rc)
+        self.assertIn("scripts/release-published", pub_run)
+        self.assertIn("scripts/release-rc.py next-tag", pub_run)
+        self.assertIn("--prerelease", pub_run)
+        self.assertIn("--latest=false", pub_run)
+        self.assertNotIn("release/latest.json", pub_run)
+        self.assertNotIn('"latest.json"', pub_run)
+
+    def test_promote_release_workflow_enforces_trust_boundaries_and_provenance(self):
+        self.assertTrue(PROMOTE_WORKFLOW.is_file(), "missing .github/workflows/promote-release.yml")
+        raw, doc = self._load_workflow(PROMOTE_WORKFLOW)
+
+        # 1. Manual workflow_dispatch ONLY, empty top-level permissions, serialized concurrency.
+        triggers = doc.get("on") or doc.get(True)
+        self.assertEqual(set(triggers.keys()), {"workflow_dispatch"})
+        self.assertIn("rc_tag", triggers["workflow_dispatch"]["inputs"])
+        self.assertTrue(triggers["workflow_dispatch"]["inputs"]["rc_tag"].get("required"))
+        self.assertEqual(doc.get("permissions"), {}, "promote-release.yml top-level permissions must be empty")
+        self.assertIs(doc.get("concurrency", {}).get("cancel-in-progress"), False)
+
+        jobs = doc["jobs"]
+        self.assertEqual(set(jobs.keys()), {"verify-rc", "sign-manifest", "publish-stable"})
+
+        # 2. Pinning, minimal permissions, persist-credentials: false, and NO ${{ inputs.* }} in run:.
+        sha_pin_re = re.compile(r"^[^/]+/[^@]+@[0-9a-f]{40}$")
+        for job_name, job in jobs.items():
+            perms = job.get("permissions", {})
+            if job_name == "publish-stable":
+                self.assertEqual(perms, {"contents": "write"})
+            else:
+                self.assertEqual(perms, {"contents": "read"}, f"promote-release.yml job {job_name!r} must have contents: read")
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses and not str(uses).startswith("./"):
+                    self.assertRegex(str(uses), sha_pin_re, f"promote-release.yml job {job_name!r} uses unpinned action {uses!r}")
+                if uses and str(uses).startswith("actions/checkout@"):
+                    self.assertIs(step.get("with", {}).get("persist-credentials"), False)
+                    self.assertIs(step.get("with", {}).get("sparse-checkout-cone-mode"), False)
+                    self.assertEqual(step.get("with", {}).get("ref"), "${{ github.sha }}")
+                run_body = str(step.get("run", ""))
+                self.assertNotIn("${{ inputs.", run_body, f"promote-release.yml job {job_name!r} must pass inputs via env:")
+                self.assertNotIn("${{ needs.", run_body, f"promote-release.yml job {job_name!r} must pass needs outputs via env:")
+
+        # 3. Trust boundaries: verify-rc and publish-stable have ZERO secrets; sign-manifest has ONLY update signing key
+        #    and sparse-checkouts ONLY /scripts/ (zero repo build code, zero package managers).
+        for unpriv in ("verify-rc", "publish-stable"):
+            self.assertNotIn("secrets.", self._job_text(jobs[unpriv]), f"{unpriv} must have ZERO secret references")
+
+        sign_job = jobs["sign-manifest"]
+        sign_text = self._job_text(sign_job)
+        self.assertIn("secrets.ZONDA_UPDATE_SIGNING_KEY", sign_text)
+        self.assertNotIn("MACOS_SIGNING", sign_text)
+        self.assertNotIn("WINDOWS_SIGNING", sign_text)
+        sign_checkouts = [s for s in sign_job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual(len(sign_checkouts), 1)
+        sign_sparse = [
+            line.strip().strip("/")
+            for line in str(sign_checkouts[0]["with"].get("sparse-checkout", "")).splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(sign_sparse, ["scripts"], f"sign-manifest must sparse-checkout ONLY /scripts/, got {sign_sparse}")
+        self.assertNotRegex(sign_text, re.compile(r"\b(apt-get|brew|choco)\b"))
+
+        # 4. verify-rc: runs only on main, validates RC tag & provenance, checks SHA-256 digests, NEVER rebuilds.
+        verify_job = jobs["verify-rc"]
+        self.assertEqual(verify_job.get("if"), "github.ref == 'refs/heads/main'")
+        verify_run = self._job_run(verify_job)
+        self.assertIn("scripts/release-rc.py parse-tag", verify_run)
+        self.assertIn("scripts/release-published", verify_run)
+        self.assertIn("scripts/release-rc.py verify-checksums", verify_run)
+        self.assertIn('meta.get("prerelease") is not True', verify_run)
+        self.assertIn('meta.get("draft") is not False', verify_run)
+        self.assertIn("pkg/proto/version.blood", verify_run)
+        self.assertIn("packaging/linux/install.sh", verify_run)
+        self.assertIn("compare/${RC_COMMIT}...main", verify_run)
+        for forbidden_build in ("tools/blood", "stage-bundle", "build-appimage", "ISCC", "codesign"):
+            self.assertNotIn(forbidden_build, raw, f"promote-release.yml must never rebuild ({forbidden_build})")
+
+        # 5. sign-manifest verifies upstream digests BEFORE signing latest.json for channel=stable.
+        self.assertIn("verify-rc", self._needs_set(sign_job))
+        sign_run = self._job_run(sign_job)
+        self.assertIn("needs.verify-rc.outputs.linux_tar_sha256", sign_text)
+        self.assertIn("needs.verify-rc.outputs.linux_appimage_sha256", sign_text)
+        self.assertIn("needs.verify-rc.outputs.notes_sha256", sign_text)
+        self.assertIn("latest_sha256", sign_job["outputs"])
+        idx_tar_check = sign_run.index('"$actual_tar" == "$EXPECTED_TAR_SHA"')
+        idx_sign_cmd = sign_run.index("scripts/sign-update-manifest.py build")
+        self.assertLess(idx_tar_check, idx_sign_cmd)
+        self.assertIn("--channel stable", sign_run)
+        self.assertIn("--require-signature", sign_run)
+        self.assertIn("-o release/latest.json", sign_run)
+
+        # 6. publish-stable re-verifies every RC asset + latest.json signature against pinned pubkeys and publishes --latest.
+        pub_job = jobs["publish-stable"]
+        self.assertEqual(self._needs_set(pub_job), {"verify-rc", "sign-manifest"})
+        pub_text = self._job_text(pub_job)
+        pub_run = self._job_run(pub_job)
+        for expected_out in (
+            "needs.verify-rc.outputs.linux_tar_sha256",
+            "needs.verify-rc.outputs.linux_appimage_sha256",
+            "needs.verify-rc.outputs.macos_archive_sha256",
+            "needs.verify-rc.outputs.macos_dmg_sha256",
+            "needs.verify-rc.outputs.windows_zip_sha256",
+            "needs.verify-rc.outputs.windows_installer_sha256",
+            "needs.verify-rc.outputs.install_sh_sha256",
+            "needs.verify-rc.outputs.licenses_manifest_sha256",
+            "needs.verify-rc.outputs.ffmpeg_info_sha256",
+            "needs.verify-rc.outputs.notes_sha256",
+            "needs.sign-manifest.outputs.latest_sha256",
+        ):
+            self.assertIn(expected_out, pub_text)
+        self.assertIn("scripts/sign-update-manifest.py verify", pub_run)
+        self.assertIn('--public-key "$ZONDA_UPDATE_PUBLIC_KEYS"', pub_run)
+        self.assertIn("RELEASE_ASSETS=(", pub_run)
+        self.assertIn('"latest.json"', pub_run)
+        self.assertIn('"${RELEASE_PATHS[@]}"', pub_run)
+        self.assertNotIn("release/*", pub_text)
+        self.assertIn("--latest", pub_run)
+        self.assertIn('--target "$RC_COMMIT"', pub_run)
+        self.assertNotIn("--prerelease", pub_run)
 
 
 if __name__ == "__main__":
