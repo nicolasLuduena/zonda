@@ -26,6 +26,9 @@ pub struct ChatPaneState {
     priv expanded_steps: Map<str, f32> = Map.new()
     /// Precomputed full-thread unique step keys for the active thread (O(1) lookup while scrolling).
     priv step_keys_val: Vec<Vec<StepRenderKeys>> = []
+    /// Maps `(thread_id, turn_id)` to the `PendingChatPrompt.tag` that created a local optimistic turn,
+    /// so a stale failure from a superseded send cannot roll back a newer send's turn.
+    priv optimistic_turn_owners: Map<TurnSeqKey, str> = Map.new()
     priv last_sequences: Map<TurnSeqKey, u64> = Map.new()
     /// What the pane shows of the active thread may differ from what the daemon has: a turn ended
     /// or an event went missing.
@@ -64,7 +67,7 @@ priv fn new_chat_pane(initial_profile: zonda.chats.AgentProfileKind) -> ChatPane
 priv fn pane_revision(s: ChatPaneState) -> u64 { s.rev }
 
 @overflow(wrap)
-priv fn ChatPaneState.bump_revision(mut s: ChatPaneState) {
+fn ChatPaneState.bump_revision(mut s: ChatPaneState) {
     s.rev = s.rev + 1u64
 }
 
@@ -725,7 +728,7 @@ priv fn pane_step_keys(s: ChatPaneState) -> [Vec<StepRenderKeys>] {
     s.step_keys_val.view_of()
 }
 
-priv fn ChatPaneState.rebuild_step_keys(mut s: ChatPaneState) {
+fn ChatPaneState.rebuild_step_keys(mut s: ChatPaneState) {
     s.step_keys_val = match s.active_thread_val {
         .Some(th) => compute_unique_step_keys(th.turns.view_of()),
         .None => [],
@@ -743,6 +746,7 @@ fn ChatPaneState.reset_for_project(mut s: ChatPaneState) {
     s.active_skills_val.clear()
     s.expanded_steps = Map.new()
     s.step_keys_val.clear()
+    s.optimistic_turn_owners = Map.new()
     s.last_sequences = Map.new()
     s.pending_permissions.clear()
     s.held_permissions.clear()
@@ -762,6 +766,7 @@ fn ChatPaneState.mark_disconnected(mut s: ChatPaneState, reason: Option<str>) {
     s.continues_with = .None
     s.continues_after = 0
     s.cancel_requested_val = false
+    s.optimistic_turn_owners = Map.new()
     s.last_sequences = Map.new()
     s.pending_permissions.clear()
     s.held_permissions.clear()
@@ -794,6 +799,7 @@ fn ChatPaneState.clear_active_thread(mut s: ChatPaneState) {
     s.thread_session_config = .None
     s.expanded_steps = Map.new()
     s.step_keys_val.clear()
+    s.optimistic_turn_owners = Map.new()
     s.cancel_requested_val = false
     s.chat_error_val = .None
     s.bump_revision()
@@ -804,6 +810,7 @@ fn ChatPaneState.select_loaded_thread(mut s: ChatPaneState, move thread: zonda.c
     let was_preferred_thread = s.preferred_thread_id_val == .Some(thread.id.clone())
     if !same_thread {
         s.expanded_steps = Map.new()
+        s.optimistic_turn_owners = Map.new()
         s.cancel_requested_val = false
     }
     // What another conversation, or another AI, offers to choose from is not what this one does.
@@ -1116,7 +1123,7 @@ fn ChatPaneState.apply_agent_event(
     }
     let .Some(active) = s.active_thread_val else { return false }
     if active.id != thread_id { return false }
-    if sequence == 0u64 { return false }
+    if sequence == 0u64 || turn_id.is_empty() { return false }
 
     let known_idx: Option<u64> = .None
     for i in 0..active.turns.len() {

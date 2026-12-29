@@ -6,6 +6,14 @@ namespace zondad
 /// none yet.
 struct EditJob { project: str, session: Option<Session>, work: EditWork }
 
+/// Metadata for MCP Library edit tools (`add_library_item`, `apply_library_template`) running
+/// through the canonical two-stage Library pipeline (`service_reads` -> `work_edits`).
+@derive(Copy, Eq, Show)
+pub struct McpLibraryMeta {
+    pub room: u64 = 0,
+    pub include_diff: bool = false,
+}
+
 /// A client's request, and what it asks for when it is a call of a tool. `turn` tells it from every
 /// other. `agent` is the token of the agent that one of our job workers makes the request for, or
 /// `""`. `heard` is what a transcription found, when only its captions are still to be added.
@@ -14,10 +22,12 @@ struct EditWork {
     heard: Option<HeardTranscript> = .None,
     /// What the project's media files hold now, when that is what the work is about.
     found: Option<FilesFound> = .None,
-    /// Prepared Library photo ready for fast local import + atomic commit.
+    /// Prepared Library item ready for fast local import + atomic commit.
     library_add: Option<PreparedLibraryAdd> = .None,
     /// Prepared Library template ready for atomic apply on the edit worker.
     library_template_apply: Option<PreparedTemplateApply> = .None,
+    /// Present when `library_add` or `library_template_apply` originated from an MCP tool call.
+    mcp_library: Option<McpLibraryMeta> = .None,
 }
 
 /// What comes back, the session too. `folder` is the project that this belongs to: another one than
@@ -84,18 +94,33 @@ fn work_edits(
             let added = try desk.add_transcript(h)
             transcript_answer(tool, move added)
         } else if library_add is .Some(prepared) {
-            let committed = try desk.commit_prepared_library_add(prepared)
-            match move committed { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
+            if late {
+                prepared.discard_staged()
+                (Reply.error(409, "the chat ended before its edit was made"), .None)
+            } else {
+                let cell = prepared.cancel_cell
+                let ticket = prepared.cancel_ticket
+                let committed = try desk.commit_prepared_library_add(
+                    prepared,
+                    || -> bool { (ticket != 0 && agent_cell(cells, cell) != ticket) || agent_cell(cells, STOP_CELL) != 0 },
+                )
+                match move committed { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
+            }
         } else if library_template_apply is .Some(prepared) {
-            let cell = prepared.cancel_cell
-            let ticket = prepared.cancel_ticket
-            let copy_policy = preferences_or_default(facts.config_dir).import_policy()
-            let committed = try desk.commit_prepared_template_apply(
-                prepared,
-                || -> bool { (ticket != 0 && agent_cell(cells, cell) != ticket) || agent_cell(cells, STOP_CELL) != 0 },
-                copy_policy,
-            )
-            match move committed { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
+            if late {
+                prepared.discard_staged()
+                (Reply.error(409, "the chat ended before its edit was made"), .None)
+            } else {
+                let cell = prepared.cancel_cell
+                let ticket = prepared.cancel_ticket
+                let copy_policy = preferences_or_default(facts.config_dir).import_policy()
+                let committed = try desk.commit_prepared_template_apply(
+                    prepared,
+                    || -> bool { (ticket != 0 && agent_cell(cells, cell) != ticket) || agent_cell(cells, STOP_CELL) != 0 },
+                    copy_policy,
+                )
+                match move committed { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
+            }
         } else {
             match tool {
                 .Some(call) => if late { (transcript_refusal(tool, EditError.Refused { status: 409, message: "the chat ended before its edit was made" }), .None) } else { desk.use_tool(call, facts, registry_lock, plugin_cache, chats) },
@@ -131,11 +156,13 @@ fn may_keep_state(path: str, tool: Option<ToolCall>) -> bool {
 /// What an agent is refused that it has not seen. A transcription has been worked out on the project as it is.
 fn EditWork.refuses(w: EditWork) -> Refuses {
     if w.tool is .Some(_) { return if w.heard is .None { .Everything } else { .Nothing } }
+    if w.mcp_library is .Some(_) { return .Everything }
     if w.agent != "" && w.request.path == "/v1/projects/tx" { .Placed } else { .Nothing }
 }
 
 /// The chat room whose agent the work is done for, if it may change the project, or 0.
 fn EditWork.room(w: EditWork, c: Chats) -> u64 {
+    if w.mcp_library is .Some(meta) { return meta.room }
     match w.tool {
         .Some(call) => if call.work.edits() { call.room } else { 0 },
         // Looking at a change is not one: no snapshot is taken for the turn.

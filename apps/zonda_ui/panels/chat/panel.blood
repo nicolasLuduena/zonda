@@ -53,6 +53,11 @@ pub struct PendingChatPrompt {
     has_left: bool = false
     /// The person pressed Cancel while it was on its way, and no turn was found to be cancelled yet.
     wants_cancel: bool = false
+    /// Optimistic turn id currently displayed in the active thread while awaiting daemon ack.
+    pub optimistic_turn_id: Option<str> = .None
+    /// Turn count of the active thread right before this optimistic turn was appended
+    /// (`.None` when sent in the background for a thread that was not active on screen).
+    pub base_turn_count: Option<u64> = .None
 }
 
 /// A skill that the next message asks for.
@@ -133,6 +138,8 @@ pub struct State {
     pub sending: Vec<PendingChatPrompt> = []
     /// Messages that could not be sent, and why, until their chats are open again.
     pub unsent: Vec<(PendingChatPrompt, str)> = []
+    /// Most recent failed send on the active thread, enabling inline Retry.
+    pub failed_send: Option<FailedSend> = .None
     pub messages_so_far: u64 = 0
     /// The chats that this window made or was told to open. Another window's can have the id of a new one.
     pub own_chats: Vec<str> = []
@@ -247,6 +254,8 @@ pub enum Msg {
     /// The composer's field got the keyboard, or lost it.
     Typing(bool)
     SubmitComposer
+    RetryFailedSend
+    DismissError
     ToggleModelPicker
     ToggleModelPickerAt(ui.Rect)
     ToggleEffortPicker
@@ -288,7 +297,7 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
     h = (h ^ preview_cache_revision(s.preview_cache)) * 0x1000_0000_01B3u64
     h = (h ^ s.preview_upload_rev) * 0x1000_0000_01B3u64
     h = mix_str_hash(h, desk.i18n.resolved_locale())
-    if s.being_sent() is .Some(message) { h = mix_str_hash(h, message.tag) }
+    h = s.sending_memo_hash(h)
     // "Today" is another day tomorrow.
     h = (h ^ ((desk.now_s + desk.zone.ahead(desk.now_s)) / 86_400).cast_unsigned()) * 0x1000_0000_01B3u64
     if s.heard_turn { h = mix_str_hash(h, "${desk.pointed_at}") }
@@ -555,13 +564,6 @@ fn State.is_sending(s: State) -> bool {
     s.sending.any(|p| !p.is_lost && !p.is_cancelled && s.is_here(p.project_dir) && p.thread_id == shown)
 }
 
-/// The message of the chat on screen whose chat is still being made. In any other it is a turn at once.
-fn State.being_sent(s: State) -> Option<PendingChatPrompt> {
-    let shown = s.shown_chat()
-    for p in s.sending { if p.tag.starts_with(TAG_PROMPT_START) && !p.is_lost && !p.is_cancelled && s.is_here(p.project_dir) && p.thread_id == shown { return .Some(p.clone()) } }
-    .None
-}
-
 priv fn State.new_message_tag(mut s: State, kind: str) -> str {
     s.messages_so_far += 1
     "${kind}:${s.messages_so_far}"
@@ -594,7 +596,7 @@ priv fn config_tag_profile(tag: str) -> Option<zonda.chats.AgentProfileKind> {
 }
 
 @overflow(wrap)
-priv fn mix_str_hash(seed: u64, text: str) -> u64 {
+fn mix_str_hash(seed: u64, text: str) -> u64 {
     let h: u64 = seed
     let data: [u8] = text
     for i in 0..data.len {
@@ -635,7 +637,7 @@ priv fn thread_id_entropy(s: State, desk: zonda_ui.Desk) -> (u64, u64) {
 }
 
 /// Reads the thread on screen from the daemon again, deduplicating in-flight refreshes.
-priv fn request_refresh(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+fn request_refresh(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(dir) = desk.project_dir() else { return }
     let .Some(active) = s.pane.active_thread() else { return }
     if s.refresh_pending == .Some(active.id.clone()) { return }
@@ -726,7 +728,7 @@ priv fn scroll_turns(mut s: State, dy: f32, view_h: f32) {
 
 /// Updates `s.followed_turn` and snaps `s.turn_scroll_y` when a running or just-sent turn
 /// needs to be brought into view.
-priv fn apply_follow_running_chat_turn(mut s: State, desk: zonda_ui.Desk) {
+fn apply_follow_running_chat_turn(mut s: State, desk: zonda_ui.Desk) {
     let on_screen = desk.layout.is_right_open() && desk.layout.selection.active_chat_tab == .Chat
     if follow_running_chat_turn(mut s, on_screen) {
         s.turn_scroll_y = scroll_y_for_followed_turn(s)
@@ -757,7 +759,7 @@ priv fn State.learn_choices(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui
 fn is_offline(desk: zonda_ui.Desk) -> bool { desk.mirror is .Some(_) && !desk.is_connected() }
 
 /// Any request brings the daemon back, and nothing else does once somebody stopped it. This one changes nothing.
-priv fn State.reconnect(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+fn State.reconnect(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(dir) = desk.project_dir() else { return }
     if s.is_reconnecting || desk.is_connected() { return }
     s.is_reconnecting = true
@@ -1002,6 +1004,7 @@ fn send_message(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, chat: 
     // A text or a shape over a film is a layer to the agent: it is on no track.
     if over_film && clip is .Some(c) { workspace_context.selected_layer_id = .Some(c.clip_id.clone()) }
     let attachments: Vec<ChatAttachmentInput> = [chat_attachment_input(a) for a in staged]
+    s.failed_send = .None
     s.pane.set_chat_error(.None)
     let id = if chat is .Some(known) { known.clone() } else {
         let (entropy, pid_mix) = thread_id_entropy(s, desk)
@@ -1025,14 +1028,20 @@ fn send_message(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, chat: 
 /// Sends the message, and shows it already if its chat is on screen.
 priv fn send_prompt(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, dir: str, thread_id: str, move pending: PendingChatPrompt) {
     let body = chat_prompt_request_body(dir, thread_id, pending.prompt, pending.attachments.view_of(), .Some(pending.profile), .Some(pending.workspace_context.clone()))
-    if s.pane.active_thread() is .Some(shown) && shown.id == thread_id {
-        // The daemon numbers turns like this. If it does not, its answer has the thread read again.
-        let index: u64 = if shown.turns.is_empty() { 1 } else { shown.turns[shown.turns.len() - 1].turn_index + 1 }
-        show_sent(mut s, desk, thread_id, "turn-${index}", index, pending)
-    }
     pending.thread_id = .Some(thread_id.clone())
     pending.is_lost = false
     pending.tag = s.new_message_tag(TAG_PROMPT)
+    if s.pane.active_thread() is .Some(shown) && shown.id == thread_id {
+        // The daemon numbers turns like this. If it does not, its answer reconciles in place.
+        let index: u64 = if shown.turns.is_empty() { 1 } else { shown.turns[shown.turns.len() - 1].turn_index + 1 }
+        let opt_id = "turn-${index}"
+        pending.base_turn_count = .Some(shown.turns.len())
+        pending.optimistic_turn_id = .Some(opt_id.clone())
+        show_sent(mut s, desk, thread_id, opt_id, index, pending)
+    } else {
+        pending.base_turn_count = .None
+        pending.optimistic_turn_id = .None
+    }
     out.call_project_edit(desk, pending.tag, "/v1/chats/prompt", .Some(move body))
     s.sending.push(move pending)
 }
@@ -1075,15 +1084,6 @@ pub fn State.wants_end(mut s: State, left: f32, y: f32) -> bool {
     scrolls
 }
 
-/// Shows a message that was sent as a running turn, in the thread on screen.
-priv fn show_sent(mut s: State, desk: zonda_ui.Desk, thread_id: str, turn_id: str, turn_index: u64, sent: PendingChatPrompt) {
-    s.pane.begin_optimistic_turn(thread_id, turn_id, turn_index, sent.prompt, "")
-    s.turn_just_sent = true
-    apply_follow_running_chat_turn(mut s, desk)
-    let records: Vec<zonda.chats.ChatAttachmentRecord> = [optimistic_attachment_record(a) for a in sent.staged]
-    let _ = s.pane.fill_optimistic_turn_attachments(turn_id, move records)
-}
-
 priv fn is_taken(reason: str) -> bool { reason.contains("409") || reason.contains("already exists") }
 
 /// Has the next new chat get another id, because `id` is another window's chat.
@@ -1092,36 +1092,8 @@ priv fn State.give_up_id(mut s: State, id: Option<str>) {
     for r in mut s.waiting.requests { if r.thread_id == id { r.thread_id = .None } }
 }
 
-/// Puts a message that was not sent back where it was written: into the message box while its chat is on
-/// screen. Elsewhere it has no business, so it waits for its own chat, or for the next new one if its own
-/// was not made. In a project that was left it becomes a part of the draft there if it has no chat.
-/// Without a `reason` nothing is said about it.
-fn come_back(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, move pending: PendingChatPrompt, reason: str) {
-    if pending.is_cancelled { return }
-    let has_no_chat = pending.tag.starts_with(TAG_PROMPT_START)
-    if !desk.is_open(pending.project_dir) {
-        if has_no_chat { s.waiting.lay_down(pending.project_dir, pending.written, pending.skill, pending.staged) }
-        else { s.unsent.push((move pending, reason.clone())) }
-        return
-    }
-    let is_free = has_no_chat && (pending.has_left || s.pane.active_thread_val is .None)
-    if pending.thread_id != s.shown_chat() && !is_free {
-        s.unsent.push((move pending, reason.clone()))
-        return
-    }
-    if reason != "" { request_chat_agent_check_for(mut s, pending.profile, desk, mut out, true) }
-    // While another message of this chat is on its way, the early turn is that one's.
-    if !s.is_sending() { s.pane.fail_running_turns(if reason == "" { .None } else { .Some(reason.clone()) }, true) }
-    request_refresh(mut s, desk, mut out)
-    s.take_back(pending.written, pending.skill)
-    s.pane.restore_pending_attachments(pending.staged)
-    // A newer message of this chat may be on its way or answered, and Cancel was pressed for that one.
-    if !s.is_sending() && !pane_is_turn_running(s.pane) { s.pane.set_cancel_requested(false) }
-    if reason != "" { s.pane.set_chat_error(.Some(what_failed(desk, reason))) }
-}
-
 /// What the pane says when something went wrong.
-priv fn what_failed(desk: zonda_ui.Desk, reason: str) -> str {
+fn what_failed(desk: zonda_ui.Desk, reason: str) -> str {
     if zonda.client.is_connection_trouble(reason) { return desk.say("chat-problem-lost") }
     desk.say_about("chat-action-failed", "reason", reason)
 }
@@ -1229,6 +1201,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             request_chat_agent_check(mut s, desk, mut out, false)
         }
         .SelectThread(thread_id) => {
+            s.failed_send = .None
             s.turn_scroll_y = 0.0
             s.scrolled_by_hand = false
             s.close_list(mut out)
@@ -1236,6 +1209,8 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             request_thread(desk, mut out, thread_id)
         }
         .NewThread => {
+            s.failed_send = .None
+            s.pane.set_chat_error(.None)
             s.close_list(mut out)
             s.naming = .None
             s.invalidate_pending_pastes()
@@ -1368,6 +1343,8 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ComposerInput(txt) => s.set_draft(txt)
         // What is written stays in the box until somebody is there to take it.
         .SubmitComposer => if is_offline(desk) { s.reconnect(desk, mut out) } else if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
+        .RetryFailedSend => s.retry_failed_send(desk, mut out)
+        .DismissError => { s.failed_send = .None; s.pane.set_chat_error(.None) }
         .ToggleModelPicker => toggle_overlay_at(mut s, .ModelPicker, .None)
         .ToggleModelPickerAt(rect) => toggle_overlay_at(mut s, .ModelPicker, s.anchor_of_choice(rect))
         .ToggleEffortPicker => toggle_overlay_at(mut s, .EffortPicker, .None)
@@ -1431,6 +1408,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.invalidate_pending_pastes()
             s.retire_all_attach_thumbs()
             s.refresh_pending = .None
+            s.failed_send = .None
             s.composer_ui.close_all()
             for one in mut s.sending { one.has_left = true }
             s.pending_config = .None
@@ -1560,6 +1538,9 @@ priv fn handle_ws_event(
             if !desk.is_open(project_dir) { return }
             let parsed = try zonda.acp.AgentEvent.decode_json(event_json)
             if parsed is .Ok(ev) {
+                if sequence > 0u64 && !turn_id.is_empty() && !(ev is .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. }) {
+                    s.reconcile_ws_event_turn(thread_id, turn_id)
+                }
                 let was_at_end = s.is_at_long_end()
                 if s.pane.apply_agent_event(thread_id, turn_id, sequence, ev) {
                     if was_at_end { s.turn_scroll_y = max_virtual_turn_scroll(s.pane, s.turn_viewport_h) }
@@ -1807,7 +1788,7 @@ priv fn handle_answer(
                         s.waiting.is_taken(pending, ack.turn_id)
                         if desk.is_open(ack.project_dir) {
                             if s.shown_chat() == .Some(ack.thread_id.clone()) {
-                                show_sent(mut s, desk, ack.thread_id, ack.turn_id, ack.turn_index, pending)
+                                show_sent(mut s, desk, ack.thread_id, ack.turn_id, ack.turn_index, pending, true)
                                 request_thread(desk, mut out, ack.thread_id)
                             }
                             request_list(desk, mut out)
@@ -1901,6 +1882,7 @@ priv fn handle_answer(
                         s.pane.list_thread(snap.thread)
                         s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with)
                         if switched {
+                            s.failed_send = .None
                             s.going_back = .None
                             s.learn_choices(desk, mut out)
                             s.show_end()
@@ -1913,6 +1895,7 @@ priv fn handle_answer(
                                 come_back(mut s, desk, mut out, move failed, reason)
                             }
                         }
+                        s.reattach_sending_optimistic(desk)
                         mark_pending_previews(mut s, desk)
                         apply_follow_running_chat_turn(mut s, desk)
                     }
@@ -1946,6 +1929,7 @@ priv fn handle_answer(
                 match move decoded {
                     .Ok(snap) => {
                         if snap.thread.id == refreshed_id && s.pane.refresh_active_thread(move snap) {
+                            s.reattach_sending_optimistic(desk)
                             mark_pending_previews(mut s, desk)
                             apply_follow_running_chat_turn(mut s, desk)
                         }

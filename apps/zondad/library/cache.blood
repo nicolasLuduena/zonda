@@ -8,17 +8,26 @@ const LIBRARY_INDEX_FILE: str = "index.json"
 const LIBRARY_META_FILE: str = "index_meta.json"
 const LIBRARY_TMP_DIR: str = "tmp"
 
+/// Maximum total bytes kept in the user's verified `template.json` descriptor cache (16 MiB).
+pub const LIBRARY_TEMPLATE_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024
+
 /// The folders of files that can be fetched again. Each has a limit of its own, so that a clip pushes out no pictures.
 @derive(Copy, Eq, Show)
 pub enum LibraryShelf {
     Thumbs
     /// What plays while an item is pointed at.
     Previews
+    /// Verified `template.json` descriptors cached by SHA-256 for local offline inspection/search.
+    Templates
 }
 
-priv fn LibraryShelf.dir(shelf: LibraryShelf) -> str { match shelf { .Thumbs => "thumbs", .Previews => "previews" } }
+priv fn LibraryShelf.dir(shelf: LibraryShelf) -> str {
+    match shelf { .Thumbs => "thumbs", .Previews => "previews", .Templates => "templates" }
+}
 
-priv fn LibraryShelf.ending(shelf: LibraryShelf) -> str { match shelf { .Thumbs => ".img", .Previews => ".media" } }
+priv fn LibraryShelf.ending(shelf: LibraryShelf) -> str {
+    match shelf { .Thumbs => ".img", .Previews => ".media", .Templates => ".json" }
+}
 
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
@@ -255,6 +264,53 @@ pub fn collect_cached_thumb_paths(cache_dir: str, idx: zonda.doc.LibraryIndex, m
             out.insert(sha.clone(), real)
         }
     }
+}
+
+/// Reads and validates a cached `template.json` from the local `Templates` shelf (strictly
+/// verified by symlink refusal, containment, exact byte size, exact SHA-256, and untrusted
+/// `TemplateDocument` decoding). Never touches the network.
+pub fn load_cached_template_doc(
+    cache_dir: str,
+    expected: zonda.doc.LibraryMediaFile,
+) -> Option<zonda.doc.TemplateDocument> needs { std.sys.Fs } {
+    if expected.size_bytes == 0 || expected.size_bytes > zonda.doc.MAX_TEMPLATE_JSON_BYTES { return .None }
+    let path = lookup_library_file(cache_dir, .Templates, expected) ?? return .None
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    if bytes.len() != expected.size_bytes { return .None }
+    match (try zonda.doc.TemplateDocument.from_json_bytes(bytes.view_of())) {
+        .Ok(tpl) => .Some(tpl),
+        .Err(_) => .None,
+    }
+}
+
+/// Loads a verified `TemplateDocument` from starter library, local verified `Templates` cache,
+/// or CDN (storing verified downloaded bytes in the bounded `Templates` shelf for offline/search reuse).
+pub fn load_or_fetch_template_doc(
+    item: zonda.doc.LibraryItem,
+    starter: StarterLibrary,
+    cache_dir: str,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str>,
+) -> Result<zonda.doc.TemplateDocument, LibraryError> needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi
+} {
+    if starter.bytes(.Template, item.file) is .Some(f) {
+        return match (try zonda.doc.TemplateDocument.from_json_bytes(f.bytes.view_of())) {
+            .Ok(t) => .Ok(t),
+            .Err(_) => .Err(.MalformedIndex),
+        }
+    }
+    if load_cached_template_doc(cache_dir, item.file) is .Some(cached) {
+        return .Ok(cached)
+    }
+    let fetched = fetch_hosted_bytes(.Template, item.file, zonda.doc.MAX_TEMPLATE_JSON_BYTES, policy, stopped, base_override)?
+    let tpl = match (try zonda.doc.TemplateDocument.from_json_bytes(fetched.bytes.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => return .Err(.MalformedIndex),
+    }
+    let _ = store_library_file(cache_dir, .Templates, item.file.sha256, fetched.bytes.view_of(), LIBRARY_TEMPLATE_CACHE_MAX_BYTES)
+    .Ok(tpl)
 }
 
 /// Atomically stores verified bytes on a shelf, named by their SHA-256, and enforces its byte limit by evicting the
