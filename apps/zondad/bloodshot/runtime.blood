@@ -1,0 +1,427 @@
+/// On-demand verified LGPL-only Linux x64 FFmpeg 8 sidecar runtime for Zonda-managed Bloodshot
+/// installs (#512). Downloaded ONLY when native `bloodshot --version` fails on missing FFmpeg 8
+/// SONAMEs, strictly verified by pinned SHA-256 + filename/regular-file/non-symlink guards, and
+/// exposed solely via scoped `LD_LIBRARY_PATH` when invoking Zonda's managed Bloodshot binary.
+namespace zondad
+
+pub const BLOODSHOT_RUNTIME_DIR_NAME: str = "runtime"
+pub const BLOODSHOT_FFMPEG8_DIR_NAME: str = "ffmpeg8"
+pub const BLOODSHOT_FFMPEG8_RUNTIME_REL_PATH: str = "runtime/ffmpeg8"
+pub const BLOODSHOT_FFMPEG8_MARKER_FILE: str = ".runtime-sha256"
+
+/// Upstream FFmpeg 8.x version and GitHub Release coordinates built by
+/// `tools/build-linux-ffmpeg8-sidecar.sh` and `.github/workflows/bloodshot-ffmpeg8-runtime.yml`.
+pub const BLOODSHOT_FFMPEG8_VERSION: str = "8.1.4"
+pub const BLOODSHOT_FFMPEG8_RUNTIME_TAG: str = "bloodshot-ffmpeg8-runtime-v1"
+pub const BLOODSHOT_FFMPEG8_RUNTIME_ASSET: str = "zonda-bloodshot-ffmpeg8-8.1.4-linux-x64-lgpl.tar.gz"
+pub const BLOODSHOT_FFMPEG8_RUNTIME_URL: str = "https://github.com/nicolasLuduena/zonda/releases/download/bloodshot-ffmpeg8-runtime-v1/zonda-bloodshot-ffmpeg8-8.1.4-linux-x64-lgpl.tar.gz"
+
+/// Pinned lowercase SHA-256 of the published LGPL-only Linux x64 FFmpeg 8 sidecar tarball.
+/// Intentionally empty until `.github/workflows/bloodshot-ffmpeg8-runtime.yml` publishes
+/// `BLOODSHOT_FFMPEG8_RUNTIME_TAG` and a follow-up commit pins the published `.sha256` digest.
+/// While empty, Zonda fails closed before making any network request and surfaces the missing
+/// FFmpeg 8 library name cleanly.
+pub const BLOODSHOT_FFMPEG8_RUNTIME_SHA256: str = ""
+
+/// Strict download and extraction resource bounds for the FFmpeg 8 sidecar runtime archive.
+pub const BLOODSHOT_FFMPEG8_MAX_ARCHIVE_BYTES: u64 = 67_108_864
+pub const BLOODSHOT_FFMPEG8_MAX_EXTRACTED_BYTES: u64 = 134_217_728
+pub const BLOODSHOT_FFMPEG8_MAX_SINGLE_FILE_BYTES: u64 = 67_108_864
+pub const BLOODSHOT_FFMPEG8_MAX_ENTRIES: u64 = 32
+priv const BLOODSHOT_FFMPEG8_DOWNLOAD_TIMEOUT_NS: u64 = 300_000_000_000
+priv const BLOODSHOT_FFMPEG8_MAX_MARKER_BYTES: u64 = 128
+
+/// Required FFmpeg 8 SONAME regular files that must be present in `runtime/ffmpeg8/`.
+pub const BLOODSHOT_FFMPEG8_REQUIRED_SONAMES: [str; 4] = [
+    "libavutil.so.60",
+    "libavcodec.so.62",
+    "libavformat.so.62",
+    "libswscale.so.9",
+]
+
+priv const BLOODSHOT_FFMPEG8_ALLOWED_HOSTS: [str; 3] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+]
+
+/// Returns `true` when `lib` is one of the Linux FFmpeg 8 SONAMEs linked by upstream Bloodshot.
+pub fn is_bloodshot_ffmpeg8_soname(lib: str) -> bool {
+    match lib {
+        "libswscale.so.9"
+        | "libavformat.so.62"
+        | "libavcodec.so.62"
+        | "libavutil.so.60"
+        | "libswresample.so.6" => true,
+        _ => false,
+    }
+}
+
+/// Strictly validates an entry filename inside the LGPL FFmpeg 8 sidecar tarball.
+/// Rejects paths, dotfiles, symlinks (also refused by `extract_tar_gz`), executables, and
+/// any unexpected `.so` or file.
+pub fn is_allowed_ffmpeg8_runtime_entry(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return false
+    }
+    match name {
+        "libavutil.so.60"
+        | "libavcodec.so.62"
+        | "libavformat.so.62"
+        | "libswscale.so.9"
+        | "libswresample.so.6"
+        | "LICENSE"
+        | "LICENSE.LGPLv2.1"
+        | "LICENSE.LGPLv3"
+        | "LICENSE.OpenH264"
+        | "FFMPEG-BUILD-INFO.txt" => true,
+        _ => is_allowed_openh264_soname(name),
+    }
+}
+
+priv fn is_allowed_openh264_soname(name: str) -> bool {
+    let prefix = "libopenh264.so."
+    if !name.starts_with(prefix) { return false }
+    let suffix = "${name[prefix.len()..]}"
+    if suffix.is_empty() || suffix.len() > 4u64 { return false }
+    for i in 0u64..suffix.len() {
+        let b = suffix.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn is_ffmpeg8_license_file(name: str) -> bool {
+    name == "LICENSE" || name == "LICENSE.LGPLv2.1" || name == "LICENSE.LGPLv3"
+}
+
+priv fn is_clean_ld_segment(seg: str) -> bool {
+    if seg.is_empty() || !seg.starts_with("/") { return false }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(seg) { return false }
+    for i in 0u64..seg.len() {
+        let b = seg.byte(i)
+        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 || b == ':' || b == ';' || b == '$' {
+            return false
+        }
+    }
+    true
+}
+
+/// Prepends `runtime_dir` to an optional `LD_LIBRARY_PATH` value without ever introducing empty
+/// segments, semicolon separators, relative paths, or `$` dynamic string tokens (which glibc
+/// `ld.so` interprets as CWD `.` or DST expansions like `$ORIGIN`).
+pub fn scoped_ld_library_path(runtime_dir: str, existing: Option<str>) -> Option<str> {
+    if !is_clean_ld_segment(runtime_dir) { return .None }
+    let parts: Vec<str> = [runtime_dir.clone()]
+    if existing is .Some(raw) {
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= raw.len() {
+            let at_sep = i == raw.len() || raw.byte(i) == ':' || raw.byte(i) == ';'
+            if at_sep {
+                if i > start {
+                    let seg = "${raw[start..i]}"
+                    if seg != runtime_dir && is_clean_ld_segment(seg) && !parts.contains(seg) {
+                        parts.push(seg)
+                    }
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    .Some(std.text.join(parts, ":"))
+}
+
+/// Verifies that `dir_canon` is a real non-symlink directory containing ONLY allowed regular files
+/// (no symlinks, no subdirectories, no unexpected files), all four required FFmpeg 8 SONAMEs,
+/// a license file, `LICENSE.OpenH264` whenever `libopenh264.so.*` is bundled, and
+/// `FFMPEG-BUILD-INFO.txt`.
+pub fn verify_ffmpeg8_runtime_dir_contents(dir_canon: str, allow_marker: bool) -> bool needs { std.sys.Fs } {
+    let .Ok(st_dir) = try std.sys.Fs.lstat(dir_canon) else { return false }
+    if !(st_dir.kind is .Dir) { return false }
+    let .Ok(resolved_dir) = try std.sys.Fs.resolve(dir_canon) else { return false }
+    if resolved_dir != dir_canon { return false }
+    let .Ok(entries) = try std.sys.Fs.list(dir_canon) else { return false }
+    if entries.len() > BLOODSHOT_FFMPEG8_MAX_ENTRIES + 1u64 { return false }
+
+    let seen: Vec<str> = []
+    let has_license = false
+    let has_build_info = false
+    let has_openh264 = false
+    let has_openh264_license = false
+    for entry in entries {
+        let is_marker = allow_marker && entry.name == BLOODSHOT_FFMPEG8_MARKER_FILE
+        if !is_marker && !is_allowed_ffmpeg8_runtime_entry(entry.name) {
+            return false
+        }
+        let child = bs_join(dir_canon, entry.name)
+        let .Ok(st) = try std.sys.Fs.lstat(child) else { return false }
+        if !(st.kind is .File) { return false }
+        let .Ok(child_canon) = try std.sys.Fs.resolve(child) else { return false }
+        if child_canon != child { return false }
+        if is_ffmpeg8_license_file(entry.name) { has_license = true }
+        if entry.name == "FFMPEG-BUILD-INFO.txt" { has_build_info = true }
+        if is_allowed_openh264_soname(entry.name) { has_openh264 = true }
+        if entry.name == "LICENSE.OpenH264" { has_openh264_license = true }
+        seen.push(entry.name.clone())
+    }
+    if !has_license || !has_build_info { return false }
+    if has_openh264 && !has_openh264_license { return false }
+    for req in BLOODSHOT_FFMPEG8_REQUIRED_SONAMES {
+        if !seen.contains(req) { return false }
+    }
+    true
+}
+
+/// Resolves and verifies `<config_dir>/tools/bloodshot/runtime/ffmpeg8` ONLY on Linux when
+/// `metadata.json` records `runtime_rel_path == "runtime/ffmpeg8"` and the directory passes full
+/// non-symlink containment and required-SONAME verification.
+pub fn managed_bloodshot_runtime_dir(config_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    let bs_dir = existing_managed_bloodshot_dir(config_dir) ?? return .None
+    let meta = read_bloodshot_metadata(config_dir) ?? return .None
+    if meta.runtime_rel_path != .Some(BLOODSHOT_FFMPEG8_RUNTIME_REL_PATH) { return .None }
+    existing_verified_ffmpeg8_dir(bs_dir)
+}
+
+priv fn existing_verified_ffmpeg8_dir(bs_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let rt_parent = bs_join(bs_dir, BLOODSHOT_RUNTIME_DIR_NAME)
+    let .Ok(st_p) = try std.sys.Fs.lstat(rt_parent) else { return .None }
+    if !(st_p.kind is .Dir) { return .None }
+    let .Ok(rt_parent_canon) = try std.sys.Fs.resolve(rt_parent) else { return .None }
+    if rt_parent_canon != rt_parent { return .None }
+
+    let ff_dir = bs_join(rt_parent_canon, BLOODSHOT_FFMPEG8_DIR_NAME)
+    let .Ok(st_f) = try std.sys.Fs.lstat(ff_dir) else { return .None }
+    if !(st_f.kind is .Dir) { return .None }
+    let .Ok(ff_canon) = try std.sys.Fs.resolve(ff_dir) else { return .None }
+    if ff_canon != ff_dir { return .None }
+    if !verify_ffmpeg8_runtime_dir_contents(ff_canon, true) { return .None }
+    .Some(ff_canon)
+}
+
+priv fn existing_verified_ffmpeg8_matching_sha(bs_dir: str, expected_sha256: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = existing_verified_ffmpeg8_dir(bs_dir) ?? return .None
+    let marker_path = bs_join(dir, BLOODSHOT_FFMPEG8_MARKER_FILE)
+    let bytes = read_bounded_regular_file(marker_path, BLOODSHOT_FFMPEG8_MAX_MARKER_BYTES) ?? return .None
+    let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { return .None }
+    if text.trim() != expected_sha256 { return .None }
+    .Some(dir)
+}
+
+/// Prepared FFmpeg 8 sidecar runtime ready for scoped smoke-testing and atomic commit.
+pub struct PreparedFfmpeg8Runtime {
+    /// Directory passed to `probe_bloodshot_binary_with_runtime` during staging.
+    pub probe_dir: str
+    /// Newly staged directory to swap into `<bs_dir>/runtime/ffmpeg8`, or `.None` if reusing existing.
+    pub staged_dir: Option<str> = .None
+    /// Canonical `<bs_dir>/runtime` parent directory.
+    pub runtime_parent: str
+}
+
+/// Cleans up an uncommitted staged FFmpeg 8 runtime directory, leaving any existing runtime untouched.
+pub fn discard_prepared_ffmpeg8_runtime(prep: PreparedFfmpeg8Runtime) needs { std.sys.Fs } {
+    if prep.staged_dir is .Some(dir) {
+        remove_dir_quiet(dir)
+    }
+}
+
+/// Downloads (if not already present with matching pinned SHA-256), verifies, safely extracts,
+/// and validates the LGPL-only Linux x64 FFmpeg 8 sidecar runtime into a private `0700` staging
+/// directory under `<bs_dir>/runtime/`. Does NOT mutate any existing `runtime/ffmpeg8` until
+/// `commit_prepared_ffmpeg8_runtime` is called after the scoped smoke test succeeds.
+pub fn prepare_bloodshot_ffmpeg8_runtime(
+    bs_dir: str,
+    config: BloodshotInstallConfig,
+    repair: bool,
+    missing_soname: str,
+    stamp: str,
+    stopped: || -> bool,
+) -> PreparedFfmpeg8Runtime needs { std.sys.Clock, std.sys.Fs, zonda.https_client.HttpsFfi } fails { BloodshotError } {
+    if config.ffmpeg8_runtime_url.is_empty() || !zonda.doc.is_valid_lower_sha256(config.ffmpeg8_runtime_sha256) {
+        fail .MissingPrerequisite {
+            detail: "Bloodshot requires Linux FFmpeg 8 library `$missing_soname`, and Zonda's pinned LGPL FFmpeg 8 sidecar runtime release is not yet published/pinned",
+            missing_library: .Some(missing_soname.clone()),
+        }
+    }
+
+    let rt_parent = ensure_real_child_0700_dir(bs_dir, BLOODSHOT_RUNTIME_DIR_NAME)?
+    if !repair {
+        if existing_verified_ffmpeg8_matching_sha(bs_dir, config.ffmpeg8_runtime_sha256) is .Some(existing) {
+            return PreparedFfmpeg8Runtime {
+                probe_dir: existing,
+                staged_dir: .None,
+                runtime_parent: rt_parent,
+            }
+        }
+    }
+
+    let allowed_hosts: Vec<str> = if config.allow_loopback {
+        ["127.0.0.1", "localhost"]
+    } else {
+        let hosts: Vec<str> = Vec.with_capacity(3u64)
+        for h in BLOODSHOT_FFMPEG8_ALLOWED_HOSTS { hosts.push(h.clone()) }
+        hosts
+    }
+    let dl_cfg = AgentDownloadConfig {
+        allowed_hosts,
+        allow_loopback: config.allow_loopback,
+        tls: config.tls.clone(),
+        max_redirects: MAX_DOWNLOAD_REDIRECTS,
+    }
+    let archive_bytes = try {
+        download_agent_archive_with_config_until(
+            config.ffmpeg8_runtime_url,
+            config.ffmpeg8_runtime_max_bytes,
+            BLOODSHOT_FFMPEG8_DOWNLOAD_TIMEOUT_NS,
+            dl_cfg,
+            stopped,
+        )?
+    } catch {
+        zonda.acp.AgentInstallError.DownloadFailed { detail, .. } => {
+            if detail.contains("exceeds maximum allowed size") {
+                fail .ArchiveInvalid { detail }
+            }
+            fail .Network { detail }
+        },
+        err => fail .Network { detail: err.message() },
+    }
+
+    if !zonda.acp.verify_sha256(archive_bytes.view_of(), config.ffmpeg8_runtime_sha256) {
+        fail .ChecksumMismatch {
+            detail: "downloaded FFmpeg 8 sidecar runtime SHA-256 digest does not match pinned checksum",
+        }
+    }
+
+    let staging = bs_join(rt_parent, ".staging-ffmpeg8-$stamp")
+    if (try std.sys.Fs.create_dir_mode(staging, BLOODSHOT_DIR_MODE)) is .Err(e) {
+        fail bs_io_err(staging, e)
+    }
+
+    let extract_opts = zonda.acp.ExtractOptions {
+        limits: zonda.acp.ArchiveLimits {
+            max_archive_bytes: config.ffmpeg8_runtime_max_bytes,
+            max_extracted_bytes: config.ffmpeg8_runtime_max_extracted_bytes,
+            max_entries: BLOODSHOT_FFMPEG8_MAX_ENTRIES,
+            max_single_file_bytes: std.num.min<u64>(BLOODSHOT_FFMPEG8_MAX_SINGLE_FILE_BYTES, config.ffmpeg8_runtime_max_extracted_bytes),
+            max_path_bytes: 256u64,
+        },
+        strip_components: 0u64,
+        expected_sha256: .Some(config.ffmpeg8_runtime_sha256.clone()),
+        allow_links: false,
+    }
+    if (try zonda.acp.extract_tar_gz(archive_bytes.view_of(), staging, extract_opts)) is .Err(ae) {
+        remove_dir_quiet(staging)
+        fail .ArchiveInvalid { detail: ae.message() }
+    }
+
+    let staging_canon = match (try std.sys.Fs.resolve(staging)) {
+        .Ok(c) => c,
+        .Err(e) => {
+            remove_dir_quiet(staging)
+            fail bs_io_err(staging, e)
+        }
+    }
+    if staging_canon != staging {
+        remove_dir_quiet(staging)
+        fail .SymlinkRejected { path: staging }
+    }
+    if !verify_ffmpeg8_runtime_dir_contents(staging_canon, false) {
+        remove_dir_quiet(staging)
+        fail .ArchiveInvalid {
+            detail: "FFmpeg 8 sidecar archive failed strict allowlist, regular-file, license, or SONAME validation",
+        }
+    }
+
+    // Enforce non-executable 0644 permissions on extracted regular files (defense-in-depth no-follow open).
+    if std.os.target() is .Linux {
+        let .Ok(entries) = try std.sys.Fs.list(staging_canon) else {
+            remove_dir_quiet(staging)
+            fail .Io { path: staging_canon, detail: "failed to list staged FFmpeg 8 runtime" }
+        }
+        for entry in entries {
+            let child = bs_join(staging_canon, entry.name)
+            match (try std.sys.Fs.open(child, .ReadNonBlockNoFollow)) {
+                .Ok(fd) => {
+                    let chmod = try std.sys.set_file_mode(fd, 0o644u32)
+                    std.sys.Fs.close_quiet(move fd)
+                    if chmod is .Err(ce) {
+                        remove_dir_quiet(staging)
+                        fail bs_io_err(child, ce)
+                    }
+                }
+                .Err(oe) => {
+                    remove_dir_quiet(staging)
+                    fail bs_io_err(child, oe)
+                }
+            }
+        }
+    }
+
+    // Write verified SHA-256 marker inside staging so future checks/updates can reuse cleanly.
+    let marker_path = bs_join(staging_canon, BLOODSHOT_FFMPEG8_MARKER_FILE)
+    if (try std.sys.Fs.write_atomic(marker_path, std.bytes.of_str("${config.ffmpeg8_runtime_sha256}\n"))) is .Err(we) {
+        remove_dir_quiet(staging)
+        fail bs_io_err(marker_path, we)
+    }
+
+    PreparedFfmpeg8Runtime {
+        probe_dir: staging_canon.clone(),
+        staged_dir: .Some(staging_canon),
+        runtime_parent: rt_parent,
+    }
+}
+
+/// Result of committing a staged FFmpeg 8 runtime; retains backup path for rollback if the
+/// outer Bloodshot swap or metadata write fails.
+pub struct CommittedFfmpeg8Runtime {
+    pub final_dir: str
+    pub backup_dir: Option<str> = .None
+    pub swapped: bool = false
+}
+
+pub fn commit_prepared_ffmpeg8_runtime(
+    prep: PreparedFfmpeg8Runtime,
+    stamp: str,
+) -> CommittedFfmpeg8Runtime needs { std.sys.Fs } fails { BloodshotError } {
+    let final_dir = bs_join(prep.runtime_parent, BLOODSHOT_FFMPEG8_DIR_NAME)
+    let .Some(staged) = prep.staged_dir else {
+        return CommittedFfmpeg8Runtime { final_dir, backup_dir: .None, swapped: false }
+    }
+    let backup_dir = bs_join(prep.runtime_parent, ".backup-ffmpeg8-$stamp")
+    let moved_existing = false
+    if (try std.sys.Fs.lstat(final_dir)) is .Ok(_) {
+        if (try std.sys.Fs.rename(final_dir, backup_dir)) is .Err(re) {
+            remove_dir_quiet(staged)
+            fail bs_io_err(final_dir, re)
+        }
+        moved_existing = true
+    }
+    if (try std.sys.Fs.rename(staged, final_dir)) is .Err(re) {
+        remove_dir_quiet(staged)
+        if moved_existing {
+            match (try std.sys.Fs.rename(backup_dir, final_dir)) { .Ok(_) => (), .Err(_) => () }
+        }
+        fail bs_io_err(final_dir, re)
+    }
+    CommittedFfmpeg8Runtime {
+        final_dir,
+        backup_dir: if moved_existing { .Some(backup_dir) } else { .None },
+        swapped: true,
+    }
+}
+
+pub fn rollback_committed_ffmpeg8_runtime(committed: CommittedFfmpeg8Runtime) needs { std.sys.Fs } {
+    if !committed.swapped { return }
+    remove_dir_quiet(committed.final_dir)
+    if committed.backup_dir is .Some(backup) {
+        match (try std.sys.Fs.rename(backup, committed.final_dir)) { .Ok(_) => (), .Err(_) => () }
+    }
+}
+
+pub fn finalize_committed_ffmpeg8_runtime(committed: CommittedFfmpeg8Runtime) needs { std.sys.Fs } {
+    if committed.backup_dir is .Some(backup) {
+        remove_dir_quiet(backup)
+    }
+}

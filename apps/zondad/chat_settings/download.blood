@@ -77,19 +77,36 @@ pub fn download_agent_archive_with_config(
     timeout_ns: u64,
     cfg: AgentDownloadConfig,
 ) -> Vec<u8> needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { zonda.acp.AgentInstallError } {
+    download_agent_archive_with_config_until(url, max_bytes, timeout_ns, cfg, || false)?
+}
+
+/// Cancellable variant of `download_agent_archive_with_config` accepting a `stopped` callback.
+pub fn download_agent_archive_with_config_until(
+    url: str,
+    max_bytes: u64,
+    timeout_ns: u64,
+    config: AgentDownloadConfig,
+    stopped: || -> bool,
+) -> Vec<u8> needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { zonda.acp.AgentInstallError } {
     if timeout_ns == 0u64 {
         fail zonda.acp.AgentInstallError.TimedOut { seconds: 0u64 }
     }
+    if stopped() {
+        fail download_failed_error(url, "agent archive download was cancelled")
+    }
 
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
-    let policy = download_endpoint_policy(cfg.allow_loopback)
+    let policy = download_endpoint_policy(config.allow_loopback)
 
     let current_url = url.clone()
-    let current_parsed = validate_download_target_url(current_url, cfg)?
+    let current_parsed = validate_download_target_url(current_url, config)?
     let visited: Vec<str> = [canonical_download_visit_key(current_parsed)]
     let redirects_followed: u64 = 0u64
 
     loop {
+        if stopped() {
+            fail download_failed_error(current_url, "agent archive download was cancelled")
+        }
         let hop_timeout_ms = remaining_download_timeout_ms(deadline_ns, timeout_ns)?
 
         let req = zonda.https_client.HttpRequest {
@@ -101,12 +118,12 @@ pub fn download_agent_archive_with_config(
             timeout_ms: hop_timeout_ms,
             max_response_bytes: max_bytes,
             policy,
-            tls: cfg.tls.clone(),
+            tls: config.tls.clone(),
             redactions: [],
         }
 
         let outcome = try {
-            zonda.https_client.send_http_request_raw(req)?
+            zonda.https_client.send_http_request_raw_until(req, stopped)?
         } catch {
             err => fail map_download_https_error(current_url, move err, timeout_ns),
         }
@@ -130,10 +147,10 @@ pub fn download_agent_archive_with_config(
         }
 
         if is_download_redirect_status(resp.status) {
-            if redirects_followed >= cfg.max_redirects {
+            if redirects_followed >= config.max_redirects {
                 fail download_failed_error(
                     current_url,
-                    "too many HTTP redirects (maximum ${cfg.max_redirects})",
+                    "too many HTTP redirects (maximum ${config.max_redirects})",
                 )
             }
 
@@ -142,7 +159,7 @@ pub fn download_agent_archive_with_config(
                 current_url,
                 current_parsed,
                 raw_location,
-                cfg,
+                config,
             )?
 
             let visit_key = canonical_download_visit_key(next_parsed)

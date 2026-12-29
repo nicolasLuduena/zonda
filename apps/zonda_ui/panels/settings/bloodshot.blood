@@ -17,6 +17,7 @@ pub struct BloodshotStatus {
     pub can_manage: bool = false
     pub platform_note: Option<str> = .None
     pub reason: Option<str> = .None
+    pub missing_library: Option<str> = .None
     pub ready: bool = false
 }
 
@@ -26,6 +27,7 @@ pub struct BloodshotStatus {
 struct BloodshotInstallAnswer {
     ok: bool = false
     reason: Option<str> = .None
+    missing_library: Option<str> = .None
     status: BloodshotStatus
 }
 
@@ -42,6 +44,7 @@ pub struct BloodshotState {
     pub status: Option<BloodshotStatus> = .None
     pub busy: BloodshotBusy = .Idle
     pub fault: Option<str> = .None
+    pub fault_library: Option<str> = .None
     /// Sequence counter for read-only `/status` refreshes (isolated from `action_seq`).
     pub status_seq: u64 = 0
     /// Sequence counter for in-flight `/check` and `/install` actions so `PluginsChanged`
@@ -94,6 +97,7 @@ fn BloodshotState.invalidate_for_project(mut b: BloodshotState) {
     b.status = .None
     if b.busy is .Idle {
         b.fault = .None
+        b.fault_library = .None
     } else {
         b.refresh_after_action = true
     }
@@ -120,10 +124,12 @@ fn BloodshotState.on(mut b: BloodshotState, msg: BloodshotMsg, desk: zonda_ui.De
     match msg {
         .Recheck => {
             b.fault = .None
+            b.fault_library = .None
             b.ask_status(desk, mut out)
         }
         .Check => {
             b.fault = .None
+            b.fault_library = .None
             let body = try bloodshot_request_body(desk, false, false)
             if body is .Ok(text) {
                 b.busy = .Checking
@@ -135,6 +141,7 @@ fn BloodshotState.on(mut b: BloodshotState, msg: BloodshotMsg, desk: zonda_ui.De
         }
         .Install | .Update | .Repair => {
             b.fault = .None
+            b.fault_library = .None
             let repair = msg is .Repair
             let body = try bloodshot_request_body(desk, true, repair)
             if body is .Ok(text) {
@@ -166,6 +173,7 @@ fn BloodshotState.hear_answer(mut b: BloodshotState, tag: str, result: Result<st
             b.refresh_after_action = false
             b.status = .None
             b.fault = .None
+            b.fault_library = .None
             if desk.overlay == .Some(.Settings(.Services)) { b.ask_status(desk, mut out) }
             return true
         }
@@ -173,11 +181,13 @@ fn BloodshotState.hear_answer(mut b: BloodshotState, tag: str, result: Result<st
             let parsed: Option<BloodshotStatus> = try std.json.decode<BloodshotStatus>(body)
             if move parsed is .Some(st) {
                 b.fault = if st.ready && st.reason is .Some(r) { .Some(r.clone()) } else if !st.ready && st.reason is .Some(r) && st.state != "unsupported" && st.state != "broken" { .Some(r.clone()) } else { .None }
+                b.fault_library = if b.fault == .Some("missing_prerequisite") { st.missing_library.clone() } else { .None }
                 b.status = .Some(st)
                 return true
             }
         }
         b.fault = .Some("unreachable")
+        b.fault_library = .None
         return true
     }
     if tag.starts_with(TAG_BLOODSHOT_INSTALL) {
@@ -188,12 +198,19 @@ fn BloodshotState.hear_answer(mut b: BloodshotState, tag: str, result: Result<st
             b.status = .None
             if result is .Ok(body) && body.len() <= MAX_BLOODSHOT_WIRE_BYTES {
                 let parsed: Option<BloodshotInstallAnswer> = try std.json.decode<BloodshotInstallAnswer>(body)
-                b.fault = match move parsed {
-                    .Some(ans) => if ans.ok { .None } else { .Some(ans.reason ?? "other") },
-                    .None => .Some("other"),
+                match move parsed {
+                    .Some(ans) => {
+                        b.fault = if ans.ok { .None } else { .Some(ans.reason ?? "other") }
+                        b.fault_library = if ans.ok { .None } else { ans.missing_library }
+                    }
+                    .None => {
+                        b.fault = .Some("other")
+                        b.fault_library = .None
+                    }
                 }
             } else {
                 b.fault = .Some("other")
+                b.fault_library = .None
             }
             if desk.overlay == .Some(.Settings(.Services)) { b.ask_status(desk, mut out) }
             return true
@@ -203,19 +220,27 @@ fn BloodshotState.hear_answer(mut b: BloodshotState, tag: str, result: Result<st
             if move parsed is .Some(ans) {
                 b.status = .Some(ans.status)
                 b.fault = if ans.ok { .None } else { .Some(ans.reason ?? "other") }
+                b.fault_library = if ans.ok { .None } else { ans.missing_library }
                 return true
             }
         }
         b.fault = .Some("other")
+        b.fault_library = .None
         return true
     }
     false
 }
 
-/// Maps structured Bloodshot reason codes to localized plain-language messages.
-fn bloodshot_why(desk: zonda_ui.Desk, reason: str) -> str {
+/// Maps structured Bloodshot reason codes (plus an optional sanitized missing `.so` basename)
+/// to localized plain-language messages.
+fn bloodshot_why(desk: zonda_ui.Desk, reason: str, missing_library: Option<str> = .None) -> str {
+    if reason == "missing_prerequisite" {
+        if missing_library is .Some(lib) && !lib.is_empty() {
+            return desk.say_about("service-bloodshot-why-prerequisite-lib", "library", lib)
+        }
+        return desk.say("service-bloodshot-why-prerequisite")
+    }
     let key = match reason {
-        "missing_prerequisite" => "service-bloodshot-why-prerequisite"
         "smoke_failed" => "service-bloodshot-why-smoke"
         "unreachable" => "service-bloodshot-why-unreachable"
         "signature_invalid" => "service-bloodshot-why-signature"
@@ -234,7 +259,7 @@ priv fn bloodshot_detail(desk: zonda_ui.Desk, st: BloodshotStatus) -> str {
         return desk.say(if st.platform_note == .Some("windows_not_published") { "service-bloodshot-windows" } else { "service-bloodshot-unsupported" })
     }
     if st.state == "broken" {
-        return bloodshot_why(desk, st.reason ?? "smoke_failed")
+        return bloodshot_why(desk, st.reason ?? "smoke_failed", st.missing_library)
     }
     if st.state == "update_available" {
         let args = zonda.i18n.Args.new()
@@ -325,7 +350,7 @@ fn bloodshot_card(mut v: ui.View<zonda_ui.Msg>, b: BloodshotState, desk: zonda_u
         small(mut v, "service-bloodshot-detail", bloodshot_detail(desk, st), detail_color)
         probe.name(mut v, "service-bloodshot-detail")
         if b.fault is .Some(reason) {
-            zonda_ui.banner(mut v, "service-bloodshot-fault", .Error, bloodshot_why(desk, reason), inner, desk, text_msg)
+            zonda_ui.banner(mut v, "service-bloodshot-fault", .Error, bloodshot_why(desk, reason, b.fault_library), inner, desk, text_msg)
         }
     }
 }
