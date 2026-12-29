@@ -109,11 +109,34 @@ linear struct Chats {
     deleting: Vec<str>,
     /// The projects whose cache is being cleared: no turn of theirs begins.
     clearing: Vec<str>,
+    /// Active concurrent `/v1/chats/search` tasks, capped by [[MAX_CONCURRENT_SEARCHES]].
+    active_searches: u64 = 0,
+    /// Threads currently awaiting a paid cloud job approval (`file_name(project, thread)`).
+    paid_approvals: Set<str>,
     closed: bool,
 }
 
+/// Maximum concurrent `/v1/chats/search` requests executed by the daemon at once.
+const MAX_CONCURRENT_SEARCHES: u64 = 4
+
 fn Chats.new() -> Chats {
-    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], logs: [], files: [], asking: [], left: [], secrets: [], secrets_gen: 0, names: [], rooms_so_far: 0, deleting: [], clearing: [], closed: false }
+    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], logs: [], files: [], asking: [], left: [], secrets: [], secrets_gen: 0, names: [], rooms_so_far: 0, deleting: [], clearing: [], active_searches: 0, paid_approvals: Set.new(), closed: false }
+}
+
+fn Chats.try_begin_search(mut c: Chats) -> bool {
+    if c.active_searches >= MAX_CONCURRENT_SEARCHES { return false }
+    c.active_searches += 1
+    true
+}
+
+fn Chats.end_search(mut c: Chats) {
+    if c.active_searches > 0u64 { c.active_searches -= 1 }
+}
+
+fn Chats.set_paid_approval(mut c: Chats, project: str, thread: str, pending: bool) {
+    let key = file_name(project, thread)
+    if pending { let _ = c.paid_approvals.insert(key) }
+    else { let _ = c.paid_approvals.remove(key) }
 }
 
 fn Chats.release(move c: Chats) {
@@ -286,6 +309,34 @@ fn Chats.pending_approvals_for(c: Chats, project: str) -> u64 {
     total
 }
 
+/// Live `(has_live_turn, has_pending_approval, has_unsaved_failure)` state for a single thread in `project`.
+fn Chats.thread_live_state(c: Chats, project: str, thread: str) -> (bool, bool, bool) {
+    let paid = c.paid_approvals.contains(file_name(project, thread))
+    let .Some(i) = c.find(project, thread) else { return (false, paid, false) }
+    (c.rooms[i].live is .Some(_), paid || !c.rooms[i].pending_permissions.is_empty(), c.rooms[i].unsaved is .Some(_))
+}
+
+/// Sets of `(working_thread_ids, approval_thread_ids, unsaved_thread_ids)` across all active rooms of `project`.
+fn Chats.live_thread_states(c: Chats, project: str) -> (Set<str>, Set<str>, Set<str>) {
+    let working: Set<str> = Set.new()
+    let approvals: Set<str> = Set.new()
+    let unsaved: Set<str> = Set.new()
+    let prefix = file_name(project, "")
+    for key in c.paid_approvals.items_view() {
+        if key.starts_with(prefix) {
+            let tid = "${key[prefix.len()..key.len()]}"
+            let _ = approvals.insert(tid)
+        }
+    }
+    for r in c.rooms {
+        if r.detached || r.project != project { continue }
+        if r.live is .Some(_) { let _ = working.insert(r.thread.clone()) }
+        if !r.pending_permissions.is_empty() { let _ = approvals.insert(r.thread.clone()) }
+        if r.unsaved is .Some(_) { let _ = unsaved.insert(r.thread.clone()) }
+    }
+    (move working, move approvals, move unsaved)
+}
+
 /// Records a pending permission prompt in room `id`, returning `project` if added.
 fn Chats.note_permission_asked(mut c: Chats, id: u64, request_id: str) -> Option<str> {
     let .Some(i) = c.at(id) else { return .None }
@@ -401,16 +452,17 @@ fn Chats.is_empty(c: Chats) -> bool {
 }
 
 /// A client went away. Its prompt or setting is not started, or the turn that was being started is
-/// dropped; the chat's next reader finds it interrupted. Answers the project whose turn that was.
-fn Chats.client_left(mut c: Chats, who: u64) -> Option<str> {
+/// dropped; the chat's next reader finds it interrupted. Answers `(project, thread)` whose turn that was.
+fn Chats.client_left(mut c: Chats, who: u64) -> Option<(str, str)> {
     for i in 0..c.rooms.len() {
         if (c.rooms[i].asker != who && c.rooms[i].setter != who) || c.rooms[i].detached { continue }
         c.rooms[i].asker = NO_CLIENT
         c.rooms[i].setter = NO_CLIENT
         let had_turn = std.mem.replace(mut c.rooms[i].live, .None) is .Some(_)
         let project = c.rooms[i].project.clone()
+        let thread = c.rooms[i].thread.clone()
         c.detach(i, true)
-        return if had_turn { .Some(project) } else { .None }
+        return if had_turn { .Some((project, thread)) } else { .None }
     }
     if c.asking.contains(who) && !c.left.contains(who) { c.left.push(who) }
     .None
@@ -669,5 +721,11 @@ fn end_delete(chats: std.sync.Mutex<Chats>, project: str, gone: bool) {
 
 fn Chats.deleted(mut c: Chats, project: str, gone: bool) {
     for i in 0..c.deleting.len() { if c.deleting[i] == project { let _ = c.deleting.remove(i) ?? return; break } }
-    if gone { c.rooms.retain(|r| r.project != project); c.names.retain(|n| n.project != project) }
+    if gone {
+        c.rooms.retain(|r| r.project != project)
+        c.names.retain(|n| n.project != project)
+        let prefix = file_name(project, "")
+        let stale: Vec<str> = [k.clone() for k in c.paid_approvals.items_view() if k.starts_with(prefix)]
+        for k in stale { let _ = c.paid_approvals.remove(k) }
+    }
 }

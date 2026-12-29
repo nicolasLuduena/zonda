@@ -205,3 +205,33 @@ port implements the published curve and matrices; no GPL code, such as Blender's
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
+
+---
+
+### Bundled Agent Identification Marks (`apps/kit/icons.blood`)
+
+Zonda bundles minimal single-color geometric vector marks locally in
+`apps/kit/icons.blood` (`Icon.AgentClaude`, `Icon.AgentOpenAi`, `Icon.AgentGemini`,
+`Icon.AgentOpenCode`) to identify connected ACP agent harnesses offline with zero
+runtime network fetches.
+
+- **Claude** (`Icon.AgentClaude`) — Anthropic, PBC. Reference:
+  `https://www.anthropic.com` / Anthropic brand guidelines. Proprietary trademark
+  (all rights reserved by Anthropic, PBC); bundled as a minimal single-color
+  geometric mark strictly for nominative compatibility identification.
+- **OpenAI / Codex** (`Icon.AgentOpenAi`) — OpenAI, Inc. Reference:
+  `https://openai.com/brand`. Proprietary trademark (all rights reserved by
+  OpenAI, Inc.); bundled as a minimal single-color geometric mark strictly for
+  nominative compatibility identification.
+- **Google Gemini** (`Icon.AgentGemini`) — Google LLC. Reference:
+  `https://gemini.google.com` and `https://about.google/brand-resource-center/`.
+  Proprietary trademark (all rights reserved by Google LLC); bundled as a minimal
+  single-color geometric mark strictly for nominative compatibility identification.
+- **OpenCode** (`Icon.AgentOpenCode`) — SST / Anomaly Innovations, Inc. Reference:
+  `https://github.com/anomalyco/opencode` (project licensed under the MIT License;
+  brand marks remain property of Anomaly Innovations, Inc.); bundled as a minimal
+  single-color geometric mark strictly for nominative compatibility identification.
+
+All product names, logos, and marks are property of their respective owners and
+are used nominatively solely to indicate compatibility with external ACP agents
+chosen by the user; no endorsement or trademark redistribution licence is implied.

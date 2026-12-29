@@ -1,0 +1,410 @@
+/// Permanent Chats list at the top of the left sidebar: 30px one-line rows with bundled 14px
+/// single-color agent logos, truncated titles, live status or compact age, date groups,
+/// collapsible Archived section, server-side search, and hover/focus Rename + Archive/Restore.
+namespace zonda_ui.panels.chat
+
+/// One-line sidebar chat row height in logical points.
+pub const CHAT_ROW_H: f32 = 30.0
+
+/// Minimum and maximum height of the independently scrollable Chats list in the left sidebar.
+pub const SIDEBAR_LIST_MIN_H: f32 = 72.0
+pub const SIDEBAR_LIST_MAX_H: f32 = 240.0
+
+/// Maps an ACP agent profile to its bundled single-color vector mark (`apps/kit/icons.blood`).
+pub fn agent_logo_icon(profile: zonda.chats.AgentProfileKind) -> kit.Icon {
+    match profile {
+        .ClaudeCode => .AgentClaude
+        .Codex => .AgentOpenAi
+        .GeminiCli => .AgentGemini
+        .OpenCode => .AgentOpenCode
+        .Mock => .Agent
+    }
+}
+
+/// Renders a 14px single-color (`text_secondary`) bundled agent logo with accessible label and
+/// hoverable tooltip (`probe.help_over` resolves `.Help` on interactive `.Control` nodes).
+pub fn view_agent_logo<M>(
+    mut v: ui.View<M>,
+    key: str,
+    profile: zonda.chats.AgentProfileKind,
+    desk: zonda_ui.Desk,
+    move on_click: M,
+) {
+    let name = zonda_ui.panels.connect.ai_name(desk, profile)
+    v.row(key, ui.Box { w: .Fixed { pt: kit.ICON_ROW }, h: .Fixed { pt: kit.ICON_ROW }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move on_click)
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "img")
+        probe.note(mut v, .Label, name)
+        probe.note(mut v, .Help, name)
+        v.describe(0u8, name)
+        kit.icon(mut v, "mark", agent_logo_icon(profile), kit.ICON_ROW, desk.theme.text_secondary)
+    }
+}
+
+priv fn sidebar_root_id() -> ui.Id {
+    ui.key("window").child("page").child("workspace-body").child("pane-slot-resources").child("chat_sidebar").child("chat-thread-bar")
+}
+
+priv fn sidebar_rows_id() -> ui.Id {
+    sidebar_root_id().child("chat-sidebar-scroll").child("chat-sidebar-rows")
+}
+
+/// Focus target for inline rename inside a sidebar chat row.
+pub fn sidebar_naming_field_id(thread_id: str) -> ui.Id {
+    sidebar_rows_id().child(list_row_key(thread_id)).child("chat-rename-box").child("chat-rename-input")
+}
+
+priv fn list_archive_key(thread_id: str) -> str { "chat-archive-btn-${sanitize_element_key_part(thread_id)}" }
+priv fn list_restore_key(thread_id: str) -> str { "chat-restore-btn-${sanitize_element_key_part(thread_id)}" }
+priv fn list_logo_key(thread_id: str) -> str { "chat-row-logo-${sanitize_element_key_part(thread_id)}" }
+
+/// Tracks which sidebar chat row is hovered or keyboard-focused via `Shell.follow` (zero `v.is_hovered`).
+pub fn State.note_sidebar_pointed(mut s: State, over: ui.Id, focused: ui.Id) -> bool {
+    let now: Option<str> = if s.naming is .Some(_) {
+        .None
+    } else if s.sidebar_row_at(over) is .Some(id) {
+        .Some(id)
+    } else {
+        s.sidebar_row_at(focused)
+    }
+    if s.sidebar.pointed_row == now { return false }
+    s.sidebar.pointed_row = now
+    true
+}
+
+priv fn State.sidebar_row_at(s: State, id: ui.Id) -> Option<str> {
+    if id.is_none() { return .None }
+    let rows = sidebar_rows_id()
+    let list: [zonda.chats.ChatThreadSummary] = match s.sidebar.search_results {
+        .Some(res) if !zonda.doc.is_blank(s.sidebar.search) => res.view_of()
+        _ => s.pane.threads_val.view_of()
+    }
+    for i in 0..list.len {
+        let tid = list[i].id
+        let row = rows.child(list_row_key(tid))
+        let open = row.child("open")
+        let logo = open.child(list_logo_key(tid))
+        let wrap = open.child("title-wrap")
+        if id == row
+            || id == open
+            || id == wrap
+            || id == wrap.child("title")
+            || id == open.child("status")
+            || id == logo
+            || id == logo.child("mark")
+            || id == row.child(list_rename_key(tid))
+            || id == row.child(list_archive_key(tid))
+            || id == row.child(list_restore_key(tid))
+        {
+            return .Some(tid.clone())
+        }
+    }
+    .None
+}
+
+/// Renders the permanent Chats section at the top of the left sidebar.
+pub fn view_sidebar(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, width: f32, avail_h: f32) {
+    let t = desk.theme
+    let inner_w = std.num.max<f32>(width - 2.0 * zonda_ui.PANE_PAD, 120.0)
+    let list_max_h = std.num.clamp<f32>(std.f32.floor(avail_h * 0.36), SIDEBAR_LIST_MIN_H, SIDEBAR_LIST_MAX_H)
+
+    v.col("chat-thread-bar", ui.Box {
+        w: .Fill, h: .Hug, gap: kit.SPACE_XS,
+        style: v.style(ui.Style { pad: ui.Insets { top: kit.SPACE_SM, left: zonda_ui.PANE_PAD, right: zonda_ui.PANE_PAD, bottom: kit.SPACE_SM } }),
+    }) { mut v =>
+        probe.name(mut v, "chat-thread-bar")
+        probe.note(mut v, .Label, desk.say("chat-sidebar-heading"))
+
+        // Header: "Chats" on the left, "+ New" on the right.
+        v.row("chat-sidebar-header", ui.Box { w: .Fill, h: .Fixed { pt: kit.CONTROL_SM }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            probe.name(mut v, "chat-sidebar-header")
+            let heading = desk.say("chat-sidebar-heading")
+            let hfont = kit.font_small_medium()
+            let hstyle = v.style(ui.Style { font: hfont, color: .Some(t.text_muted) })
+            v.row("heading-wrap", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: zonda_ui.WORDS_IN } }) }) { mut v =>
+                zonda_ui.unbroken(mut v, "heading", heading, hfont, hstyle)
+            }
+            kit.button(
+                mut v,
+                "chat-new-thread-btn",
+                desk.say("chat-sidebar-new"),
+                kit.ButtonSpec { kind: .Quiet, size: .Sm, tooltip: desk.say("chat-new-thread-tooltip") },
+                t,
+                Msg.NewThread,
+            )
+        }
+
+        // Search input (runs off-UI-thread in `zondad`); shown whenever the project has chats or an active query.
+        if !s.pane.threads_val.is_empty() || !zonda.doc.is_blank(s.sidebar.search) {
+            v.col("search", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                let field = zonda_ui.LineField {
+                    box_key: "chat-list-search-box",
+                    key: "chat-list-search",
+                    hint: desk.say("chat-sidebar-search"),
+                    value: s.sidebar.search.clone(),
+                }
+                zonda_ui.line_field(
+                    mut v,
+                    field,
+                    t,
+                    Msg.Nothing,
+                    Msg.Nothing,
+                    Msg.SidebarSearchTyping(true),
+                    Msg.SidebarSearchTyping(false),
+                ) { move text => Msg.SidebarSearch(move text) }
+            }
+        }
+
+        // Independently scrollable chat list with usable min/max height.
+        let searching = !zonda.doc.is_blank(s.sidebar.search)
+        v.scroll("chat-sidebar-scroll", ui.Box { w: .Fill, h: .Hug, max_h: list_max_h }) { mut v =>
+            probe.name(mut v, "chat-sidebar-scroll")
+            v.col("chat-sidebar-rows", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+                probe.name(mut v, "chat-sidebar-rows")
+                if searching {
+                    view_sidebar_search_results(mut v, s, desk, inner_w)
+                } else {
+                    view_sidebar_grouped(mut v, s, desk, inner_w)
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a search result against live `s.pane.threads_val` so renames, archive toggles,
+/// and live WS status updates appear immediately without waiting for another search round-trip.
+priv fn live_summary_for(pane: ChatPaneState, fallback: zonda.chats.ChatThreadSummary) -> zonda.chats.ChatThreadSummary {
+    for one in pane.threads_val {
+        if one.id == fallback.id { return one.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn view_sidebar_search_results(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, width: f32) {
+    let t = desk.theme
+    let results = match s.sidebar.search_results {
+        .Some(list) => list.clone()
+        .None => local_sidebar_search(s.pane.threads_val.view_of(), s.sidebar.search, desk)
+    }
+    let quiet = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted), pad: ui.Insets.xy(zonda_ui.WORDS_IN, kit.SPACE_XS) })
+    if results.is_empty() {
+        v.text_box("chat-list-none", desk.say("chat-sidebar-search-none"), .Fill, .Hug, quiet)
+        probe.name(mut v, "chat-list-none")
+        return
+    }
+    for i in 0..results.len() {
+        sidebar_row(mut v, s, live_summary_for(s.pane, results[i]), desk, width, true)
+    }
+    if s.sidebar.search_truncated && s.sidebar.search_total > results.len() {
+        let more = (s.sidebar.search_total - results.len()).cast_signed()
+        v.text_box("chat-list-more", count_words(desk, "chat-sidebar-search-more", more), .Fill, .Hug, quiet)
+        probe.name(mut v, "chat-list-more")
+    }
+}
+
+priv fn view_sidebar_grouped(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, width: f32) {
+    let t = desk.theme
+    let threads = s.pane.threads_val.view_of()
+    if threads.len == 0u64 {
+        let quiet = v.style(ui.Style { font: kit.font_small(), color: .Some(t.text_muted), pad: ui.Insets.xy(zonda_ui.WORDS_IN, kit.SPACE_XS) })
+        v.text_box("chat-list-none", desk.say("chat-list-empty"), .Fill, .Hug, quiet)
+        probe.name(mut v, "chat-list-none")
+        return
+    }
+
+    let has_today = false
+    let has_yesterday = false
+    let has_earlier = false
+    let archived_count: u64 = 0
+    for i in 0..threads.len {
+        if threads[i].archived {
+            archived_count += 1
+        } else {
+            match sidebar_date_group(threads[i].updated_at, desk) {
+                .Today => has_today = true
+                .Yesterday => has_yesterday = true
+                .Earlier => has_earlier = true
+            }
+        }
+    }
+
+    if has_today {
+        view_group_label(mut v, "chat-group-today", desk.say("chat-sidebar-group-today"), t)
+        for i in 0..threads.len {
+            if !threads[i].archived && sidebar_date_group(threads[i].updated_at, desk) == .Today {
+                sidebar_row(mut v, s, threads[i], desk, width, false)
+            }
+        }
+    }
+    if has_yesterday {
+        view_group_label(mut v, "chat-group-yesterday", desk.say("chat-sidebar-group-yesterday"), t)
+        for i in 0..threads.len {
+            if !threads[i].archived && sidebar_date_group(threads[i].updated_at, desk) == .Yesterday {
+                sidebar_row(mut v, s, threads[i], desk, width, false)
+            }
+        }
+    }
+    if has_earlier {
+        view_group_label(mut v, "chat-group-earlier", desk.say("chat-sidebar-group-earlier"), t)
+        for i in 0..threads.len {
+            if !threads[i].archived && sidebar_date_group(threads[i].updated_at, desk) == .Earlier {
+                sidebar_row(mut v, s, threads[i], desk, width, false)
+            }
+        }
+    }
+
+    if archived_count > 0u64 {
+        let args = zonda.i18n.Args.new()
+        args.number("count", archived_count.cast_signed())
+        let label = desk.say_with("chat-sidebar-archived-heading", args)
+        let look = kit.button_style(t, .Quiet)
+        look.pad = ui.Insets.xy(zonda_ui.WORDS_IN, 0.0)
+        v.row("chat-archived-toggle", ui.Box { w: .Fill, h: .Fixed { pt: kit.CONTROL_SM }, align: .Center, gap: kit.SPACE_XS, style: v.style(look) }) { mut v =>
+            v.on_click(Msg.ToggleArchivedGroup)
+            probe.name(mut v, "chat-archived-toggle")
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, label)
+            v.describe(if s.sidebar.archived_open { ui.SELECTED } else { 0u8 }, label)
+            let font = kit.font_small_medium()
+            zonda_ui.unbroken(mut v, "label", label, font, v.style(ui.Style { font, color: .Some(t.text_muted) }))
+            kit.icon(mut v, "chevron", if s.sidebar.archived_open { .Open } else { .Closed }, kit.ICON_ARROW, t.text_muted)
+        }
+        if s.sidebar.archived_open {
+            for i in 0..threads.len {
+                if threads[i].archived { sidebar_row(mut v, s, threads[i], desk, width, false) }
+            }
+        }
+    }
+}
+
+priv fn view_group_label(mut v: ui.View<Msg>, key: str, label: str, t: kit.Theme) {
+    let font = kit.sans(kit.TYPE_TINY_PT, ui.FACE_MEDIUM)
+    let st = v.style(ui.Style { font, color: .Some(t.text_muted) })
+    let row_st = v.style(ui.Style { pad: ui.Insets { top: kit.SPACE_XS, left: zonda_ui.WORDS_IN, right: zonda_ui.WORDS_IN } })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_st }) { mut v =>
+        probe.name(mut v, key)
+        zonda_ui.unbroken(mut v, "text", label, font, st)
+    }
+}
+
+/// Returns `(label, color)` for a row's right-hand status or compact age.
+pub fn row_trailing_badge(
+    s: ChatPaneState,
+    one: zonda.chats.ChatThreadSummary,
+    desk: zonda_ui.Desk,
+) -> (str, ui.Color) {
+    let t = desk.theme
+    match s.effective_row_status(one) {
+        .NeedsApproval => (desk.say("chat-sidebar-status-approval"), t.status_warn)
+        .Working => (desk.say("chat-sidebar-status-working"), t.text_secondary)
+        .Interrupted => (desk.say("chat-sidebar-status-interrupted"), t.text_secondary)
+        .Failed => (desk.say("chat-sidebar-status-failed"), t.status_error)
+        .Idle => (sidebar_age(one.updated_at, desk), t.text_muted)
+    }
+}
+
+/// Selected row style: raised fill with amber title (verified >= 4.5:1 WCAG contrast in both dark and light themes).
+priv fn sidebar_row_style(t: kit.Theme, is_selected: bool) -> ui.Style {
+    let st = kit.row_style(t, false)
+    if is_selected {
+        st.bg = .Some(t.bg_surface_raised)
+        st.hover_bg = .Some(t.bg_surface_hover)
+        st.pressed_bg = .Some(t.bg_surface_raised)
+    }
+    st.pad = ui.Insets.xy(kit.SPACE_SM, 0.0)
+    st
+}
+
+priv fn sidebar_row(
+    mut v: ui.View<Msg>,
+    s: State,
+    one: zonda.chats.ChatThreadSummary,
+    desk: zonda_ui.Desk,
+    width: f32,
+    in_search: bool,
+) {
+    let t = desk.theme
+    let key = list_row_key(one.id)
+    let is_open = s.pane.active_thread_val is .Some(open) && open.id == one.id
+    let is_pointed = s.sidebar.pointed_row == .Some(one.id.clone())
+    let name = conversation_name(one.title, desk)
+
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: CHAT_ROW_H }, align: .Center, gap: kit.SPACE_HAIR }) { mut v =>
+        if s.naming is .Some(n) && n.in_list && n.thread_id == one.id {
+            naming_field(mut v, s, n, desk)
+            return
+        }
+        let (trailing_text, trailing_ink) = if in_search && one.archived && s.pane.effective_row_status(one) is .Idle {
+            (desk.say("chat-sidebar-archived-badge"), t.text_muted)
+        } else {
+            row_trailing_badge(s.pane, one, desk)
+        }
+        let trailing_font = kit.sans(kit.TYPE_TINY_PT, ui.FACE_MEDIUM)
+        let trailing_w: f32 = if is_pointed {
+            0.0
+        } else if trailing_text == "" {
+            0.0
+        } else {
+            std.f32.ceil(v.measure_text(trailing_text, trailing_font)) + kit.SPACE_XS
+        }
+        let actions_w: f32 = if is_pointed { 2.0 * kit.CONTROL_SM + kit.SPACE_HAIR } else { 0.0 }
+        let title_room = std.num.max<f32>(
+            width - actions_w - 2.0 * kit.SPACE_SM - kit.ICON_ROW - kit.SPACE_XS - trailing_w - kit.SPACE_XS,
+            40.0,
+        )
+        let begin_rename = Msg.BeginRename { thread_id: .Some(one.id.clone()), in_list: true }
+        let look = sidebar_row_style(t, is_open)
+        let title_font = if is_open { kit.font_ui_medium() } else { kit.font_ui() }
+        let title_ink = if is_open { t.status_warn } else { t.text_primary }
+
+        v.row("open", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: kit.SPACE_XS, style: v.style(look) }) { mut v =>
+            v.on_click(Msg.SelectThread(one.id.clone()))
+            probe.name(mut v, key)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, name)
+            v.describe(if is_open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, name)
+            view_agent_logo(mut v, list_logo_key(one.id), one.profile, desk, Msg.SelectThread(one.id.clone()))
+            v.row("title-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                zonda_ui.line(mut v, "title", name, title_font, title_ink, title_room)
+            }
+            if !is_pointed && trailing_text != "" {
+                zonda_ui.unbroken(mut v, "status", trailing_text, trailing_font, v.style(ui.Style { font: trailing_font, color: .Some(trailing_ink) }))
+            }
+        }
+        on_name(mut v, begin_rename.clone())
+
+        if is_pointed {
+            kit.icon_button(
+                mut v,
+                list_rename_key(one.id),
+                .Pencil,
+                desk.say("chat-rename"),
+                kit.IconButtonSpec { size: .Sm, in_row: true, tooltip: desk.say("chat-rename-tooltip") },
+                t,
+                move begin_rename,
+            )
+            if one.archived {
+                kit.icon_button(
+                    mut v,
+                    list_restore_key(one.id),
+                    .Restore,
+                    desk.say("chat-restore"),
+                    kit.IconButtonSpec { size: .Sm, in_row: true, tooltip: desk.say("chat-restore-tooltip") },
+                    t,
+                    Msg.ArchiveThread { thread_id: one.id.clone(), archived: false },
+                )
+            } else {
+                kit.icon_button(
+                    mut v,
+                    list_archive_key(one.id),
+                    .Archive,
+                    desk.say("chat-archive"),
+                    kit.IconButtonSpec { size: .Sm, in_row: true, tooltip: desk.say("chat-archive-tooltip") },
+                    t,
+                    Msg.ArchiveThread { thread_id: one.id.clone(), archived: true },
+                )
+            }
+        }
+    }
+}

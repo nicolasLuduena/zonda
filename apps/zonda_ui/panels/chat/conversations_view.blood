@@ -68,17 +68,19 @@ priv fn State.find_listed(s: State, desk: zonda_ui.Desk) -> Vec<zonda.chats.Chat
 /// The rows of the list, in the place that it scrolls in.
 priv fn State.list_rows_id(s: State) -> ui.Id { pane_id().child(s.place()).child("chat").child("chat-list").child("chat-list-rows") }
 
-/// The field with the name, in the header or in the row `key` of the list.
-fn State.naming_field_id(s: State, in_list: bool, key: str) -> ui.Id {
-    let around = if in_list { s.list_rows_id().child(key) } else { pane_id().child("header").child("chat-header") }
+/// The field with the name, in the header or in the row of the permanent Chats sidebar / fallback list.
+fn State.naming_field_id(s: State, in_list: bool, thread_id: str) -> ui.Id {
+    if in_list && !s.list_open { return sidebar_naming_field_id(thread_id) }
+    let around = if in_list { s.list_rows_id().child(list_row_key(thread_id)) } else { pane_id().child("header").child("chat-header") }
     around.child("chat-rename-box").child("chat-rename-input")
 }
 
 /// Before each frame, with what the pointer is on and what has the keyboard: whose name that is, so that Rename shows
 /// beside it. A list that scrolls under a pointer at rest is noticed like this too. Says whether that changed anything.
 pub fn State.note_pointed(mut s: State, over: ui.Id, focused: ui.Id) -> bool {
+    let sidebar_changed = s.note_sidebar_pointed(over, focused)
     let now: Option<str> = if s.naming is .Some(_) { .None } else if s.name_at(over) is .Some(name) { .Some(name) } else { s.name_at(focused) }
-    if s.pointed_name == now { return false }
+    if s.pointed_name == now { return sidebar_changed }
     s.pointed_name = now
     true
 }
@@ -86,7 +88,8 @@ pub fn State.note_pointed(mut s: State, over: ui.Id, focused: ui.Id) -> bool {
 priv fn State.name_at(s: State, id: ui.Id) -> Option<str> {
     if id.is_none() { return .None }
     let name = pane_id().child("header").child("chat-header").child("name")
-    if id == name.child("chat-name-btn") || id == name.child("chat-rename-btn") { return if s.pane.active_thread_val is .Some(_) { .Some(HEADER_NAME) } else { .None } }
+    let btn = name.child("chat-name-btn")
+    if id == btn || id == btn.child("chat-header-logo") || id == name.child("chat-rename-btn") { return if s.pane.active_thread_val is .Some(_) { .Some(HEADER_NAME) } else { .None } }
     if !s.list_open { return .None }
     let rows = s.list_rows_id()
     for i in 0..std.num.min(s.listed.found.len(), MOST_LISTED) {
@@ -103,36 +106,46 @@ fn list_row_key(thread_id: str) -> str { "chat-thread-item-${sanitize_element_ke
 
 priv const HEADER_H: f32 = kit.CONTROL_LG + 2.0 * kit.SPACE_XS
 
-/// Above the conversation, where it can't scroll away.
+/// Above the conversation, where it can't scroll away: shows the active agent's logo and the open
+/// chat's title, plus Rename on hover/focus. When the left sidebar is collapsed, also keeps New reachable.
 pub fn view_header(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
+    let left_open = desk.layout.is_left_open()
     let new_label = desk.say("chat-new-thread")
     let font = kit.font_name()
     let new_look = kit.ButtonSpec { kind: .Quiet, tooltip: desk.say("chat-new-thread-tooltip") }
-    let new_w = kit.button_width(mut v, new_label, new_look)
+    let new_w = if left_open { 0.0 } else { kit.button_width(mut v, new_label, new_look) + kit.SPACE_XS }
     let rename = desk.say("chat-rename")
     let rename_w = kit.button_width(mut v, rename, zonda_ui.QUIET)
+    let active_profile = match s.pane.active_thread_val {
+        .Some(thread) => thread.profile
+        .None => s.pane.selected_profile()
+    }
     v.row("chat-header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: kit.SPACE_XS, style: v.style(ui.Style { pad: ui.Insets { left: zonda_ui.PANE_PAD, right: zonda_ui.PANE_PAD, bottom: kit.SPACE_XS } }) }) { mut v =>
         probe.name(mut v, "chat-header")
         if s.naming is .Some(n) && !n.in_list {
             naming_field(mut v, s, n, desk)
         } else {
-            // Beside its own words: its padding and its arrow, Rename and New.
-            let others = 2.0 * kit.SPACE_SM + kit.SPACE_SM + kit.ICON_ARROW + kit.SPACE_HAIR + (if s.pointed_name == .Some(HEADER_NAME) { rename_w } else { 1.0 }) + kit.SPACE_XS + new_w
+            // Beside its own words: logo, padding, optional chevron, Rename, and optional New.
+            let chevron_w = if left_open { 0.0 } else { kit.SPACE_SM + kit.ICON_ARROW }
+            let others = 2.0 * kit.SPACE_SM + kit.ICON_ROW + kit.SPACE_SM + chevron_w + kit.SPACE_HAIR + (if s.pointed_name == .Some(HEADER_NAME) { rename_w } else { 1.0 }) + new_w
             let room = std.num.max<f32>(zonda_ui.pane_room(chat_pane_width(mut v, desk)) - others, 40.0)
             let name = s.open_name(desk)
             let has_name = s.pane.active_thread_val is .Some(_)
             v.row("name", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: kit.SPACE_HAIR }) { mut v =>
                 let look = kit.button_style(t, if s.list_open { .Selected } else { .Quiet })
                 v.row("chat-name-btn", ui.Box { w: .Hug, h: .Fixed { pt: kit.CONTROL_LG }, align: .Center, gap: kit.SPACE_SM, style: v.style(look) }) { mut v =>
-                    v.on_click(Msg.ToggleList)
+                    if !left_open { v.on_click(Msg.ToggleList) }
                     probe.name(mut v, "chat-name-btn")
-                    probe.note(mut v, .Role, "button")
+                    probe.note(mut v, .Role, if left_open { "heading" } else { "button" })
                     probe.note(mut v, .Label, name)
-                    probe.note(mut v, .Help, desk.say("chat-list-tooltip"))
-                    v.describe(if s.list_open { ui.SELECTED } else { 0u8 }, desk.say("chat-list-tooltip"))
+                    if !left_open {
+                        probe.note(mut v, .Help, desk.say("chat-list-tooltip"))
+                        v.describe(if s.list_open { ui.SELECTED } else { 0u8 }, desk.say("chat-list-tooltip"))
+                    }
+                    view_agent_logo(mut v, "chat-header-logo", active_profile, desk, if left_open { Msg.Nothing } else { Msg.ToggleList })
                     zonda_ui.line(mut v, "words", name, font, t.text_primary, room)
-                    kit.icon(mut v, "chevron", if s.list_open { .Shut } else { .Open }, kit.ICON_ARROW, t.text_muted)
+                    if !left_open { kit.icon(mut v, "chevron", if s.list_open { .Shut } else { .Open }, kit.ICON_ARROW, t.text_muted) }
                 }
                 if has_name {
                     on_name(mut v, Msg.BeginRename { thread_id: .None, in_list: false })
@@ -140,7 +153,9 @@ pub fn view_header(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
                 }
             }
         }
-        kit.button(mut v, "chat-new-thread-btn", new_label, new_look, t, Msg.NewThread)
+        if !left_open {
+            kit.button(mut v, "chat-new-thread-btn", new_label, new_look, t, Msg.NewThread)
+        }
     }
 }
 
@@ -178,7 +193,7 @@ priv fn naming_field(mut v: ui.View<Msg>, s: State, n: Naming, desk: zonda_ui.De
 
 /// The field to search a long list, above it, where it can't scroll away.
 pub fn view_list_search(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    if !s.list_open || s.pane.threads_val.len() < SEARCH_FROM { return }
+    if !s.list_open || desk.layout.is_left_open() || s.pane.threads_val.len() < SEARCH_FROM { return }
     v.col("chat-list-top", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: zonda_ui.PANE_PAD, right: zonda_ui.PANE_PAD, bottom: kit.SPACE_SM } }) }) { mut v =>
         let field = zonda_ui.LineField { box_key: "chat-list-search-box", key: "chat-list-search", hint: desk.say("chat-list-search"), value: s.list_search.clone() }
         zonda_ui.line_field(mut v, field, desk.theme, Msg.Nothing, Msg.Nothing, Msg.Typing(true), Msg.Typing(false)) { move text => Msg.SearchList(move text) }
@@ -242,7 +257,7 @@ priv fn list_row(mut v: ui.View<Msg>, s: State, one: zonda.chats.ChatThreadSumma
 
 // ---- What the header and the list do ----
 
-fn State.close_list(mut s: State, mut out: zonda_ui.Out) {
+pub fn State.close_list(mut s: State, mut out: zonda_ui.Out) {
     if !s.list_open { return }
     s.list_open = false
     s.list_search = ""
@@ -251,6 +266,16 @@ fn State.close_list(mut s: State, mut out: zonda_ui.Out) {
     s.forget_refused_name()
     // A field that goes away can't say that it lost the keyboard. The message box may have it by now.
     if !s.box_focused { out.ask(.Typing(false)) }
+}
+
+/// Whether an active rename field belongs to the right pane (chat header or collapsed-left fallback list).
+pub fn State.is_right_pane_naming(s: State) -> bool {
+    s.naming is .Some(n) && (!n.in_list || s.list_open)
+}
+
+/// Whether the user is currently typing in a left-sidebar chat field (search or inline row rename).
+pub fn State.is_sidebar_typing(s: State) -> bool {
+    s.sidebar.search_typing || (s.naming is .Some(n) && n.in_list && !s.list_open)
 }
 
 /// The error about a name goes with its field.
@@ -264,7 +289,8 @@ fn State.begin_rename(mut s: State, thread_id: Option<str>, in_list: bool, desk:
     let title = s.pane.title_of(id)
     s.naming = .Some(Naming { thread_id: id.clone(), in_list, text: title ?? "" })
     s.pointed_name = .None
-    cmds.focus(s.naming_field_id(in_list, list_row_key(id)))
+    s.sidebar.pointed_row = .None
+    cmds.focus(s.naming_field_id(in_list, id))
 }
 
 pub fn State.is_naming(s: State) -> bool { s.naming is .Some(_) }
@@ -289,6 +315,9 @@ fn State.confirm_rename(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out
     s.forget_refused_name()
     out.ask(.Typing(false))
     if name == zonda.chats.title_line(old ?? "") { return }
-    if name != "" { s.pane.set_title(n.thread_id, .Some(name.clone()), .Some(.User)) }
+    if name != "" {
+        s.pane.set_title(n.thread_id, .Some(name.clone()), .Some(.User))
+        s.sidebar.sync_search_title(n.thread_id, .Some(name.clone()), .Some(.User))
+    }
     out.call_project_edit(desk, TAG_RENAME, zonda.chats.CHAT_RENAME_PATH, .Some(zonda.chats.chat_rename_request_body(dir, n.thread_id, name)))
 }

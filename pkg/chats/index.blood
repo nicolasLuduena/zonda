@@ -1,0 +1,318 @@
+/// Lightweight summary index stored at `<project>/.zonda/chats/.index.json`.
+///
+/// The individual `<thread-id>.json` chat files remain the single source of truth:
+/// - Each index entry fingerprints its chat file by `(file_len, modified_ns, inode)`.
+/// - Listing 200 chats with a warm index stats the files without reading or parsing them.
+/// - A missing, stale, oversized, or corrupt `.index.json` is automatically rebuilt from disk.
+/// - One corrupt chat file is isolated to `unreadable` and never hides valid chats or corrupts the index.
+namespace zonda.chats
+
+/// Hidden summary index filename inside `.zonda/chats/`.
+pub const CHAT_INDEX_FILE_NAME: str = ".index.json"
+
+/// Schema version for `.zonda/chats/.index.json`.
+pub const CHAT_INDEX_SCHEMA_VERSION: u32 = 1
+
+/// Maximum bytes read when loading `.zonda/chats/.index.json` before falling back to rebuild.
+pub const MAX_CHAT_INDEX_BYTES: u64 = 4 * 1024 * 1024
+
+/// Maximum JSON depth allowed when decoding `.zonda/chats/.index.json`.
+pub const MAX_CHAT_INDEX_DEPTH: u64 = 16
+
+/// One cached summary entry tied to the exact file fingerprint on disk.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatIndexEntry {
+    pub summary: ChatThreadSummary
+    pub file_len: u64
+    pub modified_ns: i64
+    pub inode: u64 = 0
+    pub has_running_turn: bool = false
+}
+
+/// On-disk summary index under `.zonda/chats/.index.json`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatSummaryIndex {
+    pub schema_version: u32
+    pub entries: Vec<ChatIndexEntry> = []
+}
+
+/// Diagnostics reported alongside an indexed chat scan (used to verify zero-parse cache hits).
+@derive(Copy, Eq, Show)
+pub struct ChatIndexStats {
+    pub cache_hits: u64 = 0
+    pub parsed_files: u64 = 0
+    pub rebuilt: bool = false
+}
+
+/// Result of an indexed scan of `.zonda/chats/`.
+@derive(Eq, Show)
+pub struct IndexedChatScan {
+    pub scan: ChatThreadScan
+    /// Thread IDs whose persisted file on disk still records a `.Running` turn.
+    pub disk_running: Vec<str> = []
+    pub stats: ChatIndexStats = ChatIndexStats {}
+}
+
+/// Canonical path to `<project>/.zonda/chats/.index.json` if `.zonda/chats/` exists.
+pub fn ChatStore.index_path(s: ChatStore) -> str {
+    join_host_path(s.chats_dir(), CHAT_INDEX_FILE_NAME)
+}
+
+/// Rejects any symlink (including dangling symlinks) or non-regular file at `.index.json`.
+priv fn index_lstat_safe(chats_dir: str) -> bool needs { std.sys.Fs } {
+    let raw = join_host_path(chats_dir, CHAT_INDEX_FILE_NAME)
+    match (try std.sys.Fs.lstat(raw)) {
+        .Ok(st) => st.kind is std.sys.FileKind.File,
+        .Err(std.sys.IoError { kind, .. }) if kind is .NotFound => true,
+        .Err(_) => false,
+    }
+}
+
+/// Returns whether a cached index fingerprint matches `st` without relying on unavailable metadata.
+priv fn fingerprint_matches(hit: ChatIndexEntry, st: std.sys.Stat) -> bool {
+    if st.modified.ns == 0i64 || hit.modified_ns == 0i64 { return false }
+    if st.inode == 0u64 && st.modified.ns == 0i64 { return false }
+    if st.inode == 0u64 && hit.inode == 0u64 {
+        return st.len > 0u64 && hit.file_len == st.len && hit.modified_ns == st.modified.ns
+    }
+    hit.file_len == st.len && hit.modified_ns == st.modified.ns && hit.inode == st.inode
+}
+
+/// Loads `.zonda/chats/.index.json` safely, returning `.None` if missing, symlink-escaping,
+/// dangling symlink, oversized, corrupt, or carrying an unknown schema version.
+priv fn load_index_map(chats_dir: str) -> Option<Map<str, ChatIndexEntry>> needs { std.sys.Fs } {
+    if !index_lstat_safe(chats_dir) { return .None }
+    let checked = try verify_existing_child_within_root(chats_dir, CHAT_INDEX_FILE_NAME)
+    let .Ok(.Some(path)) = checked else { return .None }
+    if !is_file(path) { return .None }
+    let raw_res = try read_bounded_file(path, MAX_CHAT_INDEX_BYTES)
+    let .Ok(bytes) = raw_res else { return .None }
+    if (try zonda.acp.validate_json_depth(bytes.view_of(), MAX_CHAT_INDEX_DEPTH)) is .Err(_) { return .None }
+    let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => return .None }
+    let decoded = try std.json.decode<ChatSummaryIndex>(text)
+    let .Ok(index) = decoded else { return .None }
+    if index.schema_version != CHAT_INDEX_SCHEMA_VERSION { return .None }
+    let map: Map<str, ChatIndexEntry> = Map.new()
+    for entry in index.entries {
+        if (try validate_thread_id(entry.summary.id)) is .Ok(_) {
+            map.insert(entry.summary.id.clone(), entry.clone())
+        }
+    }
+    .Some(move map)
+}
+
+/// Atomically writes `.zonda/chats/.index.json`. Errors are ignored because chat files remain
+/// the authoritative source of truth and a read-only directory must still list cleanly.
+priv fn persist_index_entries(chats_dir: str, entries: Vec<ChatIndexEntry>) needs { std.sys.Fs } {
+    if !index_lstat_safe(chats_dir) { return }
+    let checked = try verify_existing_child_within_root(chats_dir, CHAT_INDEX_FILE_NAME)
+    match checked {
+        .Ok(.Some(existing)) => if !is_file(existing) { return }
+        .Ok(.None) => {}
+        .Err(_) => return,
+    }
+    let sorted = entries.clone()
+    sorted.sort_by(|a: ChatIndexEntry, b: ChatIndexEntry| -> std.Ordering {
+        let by_updated = std.text.cmp(b.summary.updated_at, a.summary.updated_at)
+        if by_updated is .Equal { std.text.cmp(a.summary.id, b.summary.id) } else { by_updated }
+    })
+    let index = ChatSummaryIndex { schema_version: CHAT_INDEX_SCHEMA_VERSION, entries: sorted }
+    let json = std.json.encode(index)
+    let bytes: [u8] = json
+    if bytes.len() > MAX_CHAT_INDEX_BYTES { return }
+    let target = join_host_path(chats_dir, CHAT_INDEX_FILE_NAME)
+    let wrote = try std.sys.Fs.write_durable(target, bytes, std.os.SyncMode.Ordered)
+    // Index write failure is non-fatal: chat files on disk remain the authoritative source of truth.
+    if wrote is .Err(_) { return }
+}
+
+/// Updates or inserts a single thread's summary entry in `.index.json` after saving `thread`.
+pub fn ChatStore.update_index_for(
+    s: ChatStore,
+    thread: ChatThread,
+    summary: ChatThreadSummary,
+) needs { std.sys.Fs } {
+    let dir_res = try s.existing_chats_dir_canonical()
+    let .Ok(.Some(chats_dir)) = dir_res else { return }
+    let path_res = try verify_existing_child_within_root(chats_dir, "${thread.id}.json")
+    let .Ok(.Some(path)) = path_res else { return }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return }
+    if !(st.kind is std.sys.FileKind.File) { return }
+    let .Some(map) = load_index_map(chats_dir) else { return }
+    map.insert(thread.id.clone(), ChatIndexEntry {
+        summary: summary.clone(),
+        file_len: st.len,
+        modified_ns: st.modified.ns,
+        inode: st.inode,
+        has_running_turn: thread.has_running_turn(),
+    })
+    let out: Vec<ChatIndexEntry> = []
+    for k in map.keys_view() {
+        if map.lookup(k) is .Some(v) { out.push(v) }
+    }
+    persist_index_entries(chats_dir, out)
+}
+
+/// Removes a deleted thread from `.index.json` if an index exists.
+pub fn ChatStore.remove_from_index(s: ChatStore, thread_id: str) needs { std.sys.Fs } {
+    let dir_res = try s.existing_chats_dir_canonical()
+    let .Ok(.Some(chats_dir)) = dir_res else { return }
+    let .Some(map) = load_index_map(chats_dir) else { return }
+    if map.remove(thread_id) is .None { return }
+    let out: Vec<ChatIndexEntry> = []
+    for k in map.keys_view() {
+        if map.lookup(k) is .Some(v) { out.push(v) }
+    }
+    persist_index_entries(chats_dir, out)
+}
+
+/// Lists chats using `.zonda/chats/.index.json`, parsing only files that are new or changed on disk.
+pub fn ChatStore.scan_threads_indexed(s: ChatStore) -> IndexedChatScan needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    s.scan_threads_indexed_with(
+        |t: ChatThread| -> ChatThreadSummary { t.summary() },
+        |sum: ChatThreadSummary| -> ChatThreadSummary { sum.clone() },
+    )?
+}
+
+/// Indexed scan with caller-supplied summary builder (for secret scrubbing on full parse) and
+/// lightweight summary cleaner (for secret scrubbing on cached index hits without parsing the file).
+pub fn ChatStore.scan_threads_indexed_with(
+    s: ChatStore,
+    entry_of: |ChatThread| -> ChatThreadSummary,
+    clean_cached: |ChatThreadSummary| -> ChatThreadSummary,
+) -> IndexedChatScan needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let .Some(chats_dir) = s.existing_chats_dir_canonical()? else {
+        return IndexedChatScan { scan: ChatThreadScan.default() }
+    }
+
+    let loaded_index = load_index_map(chats_dir)
+    let index_missing = loaded_index is .None
+    let cached: Map<str, ChatIndexEntry> = match move loaded_index {
+        .Some(m) => move m
+        .None => Map.new()
+    }
+    let seen_ids: Set<str> = Set.new()
+    let next_entries: Vec<ChatIndexEntry> = []
+    let scan = ChatThreadScan.default()
+    let disk_running: Vec<str> = []
+    let stats = ChatIndexStats { rebuilt: index_missing }
+    let dirty = index_missing
+
+    let entries = try { std.sys.Fs.list(chats_dir)? } catch {
+        e => fail io_error_from(chats_dir, e),
+    }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name.starts_with(".") { continue }
+        if !name.ends_with(".json") { continue }
+        let stem: str = "${name[0..name.len() - 5]}"
+        let id_ok = try { let _ = validate_thread_id(stem)?; true } catch {
+            zonda.acp.AcpError.InvalidThreadId { .. } => false,
+            _ => ?,
+        }
+        if !id_ok { continue }
+        let _ = seen_ids.insert(stem.clone())
+
+        // Verify symlink containment and stat the file before deciding cache hit vs full parse.
+        let stat_res: Option<std.sys.Stat> = try {
+            match verify_existing_child_within_root(chats_dir, name)? {
+                .None => Option<std.sys.Stat>.None,
+                .Some(file_path) => {
+                    let st_opt: Option<std.sys.Stat> = try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(file_path)?) } catch {
+                        std.sys.IoError { kind, .. } if kind is .NotFound => .None,
+                        e => fail io_error_from(file_path, e),
+                    }
+                    match st_opt {
+                        .None => Option<std.sys.Stat>.None,
+                        .Some(st) => {
+                            if !(st.kind is std.sys.FileKind.File) {
+                                fail zonda.acp.AcpError.NotAFile { path: file_path }
+                            }
+                            Option<std.sys.Stat>.Some(st)
+                        }
+                    }
+                }
+            }
+        } catch {
+            e => {
+                let reason = truncate_chars(e.message(), MAX_UNREADABLE_REASON_CHARS)
+                scan.unreadable.push(UnreadableChat { id: stem.clone(), reason })
+                if cached.lookup(stem) is .Some(_) { dirty = true }
+                .None
+            }
+        }
+        let .Some(st) = stat_res else { continue }
+
+        if cached.lookup(stem) is .Some(hit) && fingerprint_matches(hit, st) {
+            stats.cache_hits += 1
+            let cleaned_sum = clean_cached(hit.summary.clone())
+            if cleaned_sum != hit.summary { dirty = true }
+            if hit.has_running_turn { disk_running.push(stem.clone()) }
+            scan.threads.push(cleaned_sum.clone())
+            next_entries.push(ChatIndexEntry {
+                summary: cleaned_sum,
+                file_len: st.len,
+                modified_ns: st.modified.ns,
+                inode: st.inode,
+                has_running_turn: hit.has_running_turn,
+            })
+            continue
+        }
+
+        stats.parsed_files += 1
+        let loaded: Option<ChatThread> = try { Option<ChatThread>.Some(s.load_thread(stem)?) } catch {
+            zonda.acp.AcpError.ThreadNotFound { .. } => .None,
+            e => {
+                let reason = truncate_chars(e.message(), MAX_UNREADABLE_REASON_CHARS)
+                scan.unreadable.push(UnreadableChat { id: stem.clone(), reason })
+                .None
+            },
+        }
+        if loaded is .Some(thread) {
+            dirty = true
+            let running = thread.has_running_turn()
+            if running { disk_running.push(stem.clone()) }
+            let summary = entry_of(thread)
+            scan.threads.push(summary.clone())
+            next_entries.push(ChatIndexEntry {
+                summary,
+                file_len: st.len,
+                modified_ns: st.modified.ns,
+                inode: st.inode,
+                has_running_turn: running,
+            })
+        } else if cached.lookup(stem) is .Some(_) {
+            dirty = true
+        }
+    }
+
+    // If any old index entry no longer exists on disk, mark dirty to prune it.
+    if !dirty {
+        for old_id in cached.keys_view() {
+            if !seen_ids.contains(old_id) {
+                dirty = true
+                break
+            }
+        }
+    }
+    if dirty {
+        persist_index_entries(chats_dir, next_entries)
+    }
+
+    scan.threads.sort_by(|a: ChatThreadSummary, b: ChatThreadSummary| -> std.Ordering {
+        let by_updated = std.text.cmp(b.updated_at, a.updated_at)
+        if by_updated is .Equal { std.text.cmp(a.id, b.id) } else { by_updated }
+    })
+    scan.unreadable.sort_by(|a: UnreadableChat, b: UnreadableChat| -> std.Ordering {
+        std.text.cmp(a.id, b.id)
+    })
+    scan.more_unreadable = if scan.unreadable.len() > MAX_UNREADABLE_CHATS {
+        scan.unreadable.len() - MAX_UNREADABLE_CHATS
+    } else {
+        0u64
+    }
+    scan.unreadable.truncate(MAX_UNREADABLE_CHATS)
+    IndexedChatScan { scan, disk_running, stats }
+}

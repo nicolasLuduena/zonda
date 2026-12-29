@@ -32,12 +32,12 @@ fn UnsavedTurn.new(turn: zonda.chats.ChatTurn, reason: str) -> UnsavedTurn {
 
 /// Puts the turn into `thread` and tries again to save it. When that fails too, `thread` shows it
 /// as failed, with its text, and the turn is given back.
-fn UnsavedTurn.save_into(u: UnsavedTurn, store: zonda.chats.ChatStore, mut thread: zonda.chats.ChatThread) -> Option<UnsavedTurn> needs { std.sys.Fs } {
+fn UnsavedTurn.save_into(u: UnsavedTurn, d: ChatDesk, store: zonda.chats.ChatStore, project: str, mut thread: zonda.chats.ChatThread) -> Option<UnsavedTurn> needs { std.sys.Clock, std.sys.Fs } {
     let whole = thread.clone()
     upsert_turn(mut whole, u.turn)
     if u.turn.completed_at is .Some(at) && std.text.cmp(at, whole.updated_at) is .Greater { whole.updated_at = at.clone() }
-    if (try store.save_thread(whole)) is .Ok(_) {
-        thread = whole
+    if (try d.save_chat_indexed(store, project, whole)) is .Ok(_) {
+        thread = d.clean_chat(project, whole)
         return .None
     }
     let failed = u.turn.clone()
@@ -51,7 +51,7 @@ fn UnsavedTurn.save_into(u: UnsavedTurn, store: zonda.chats.ChatStore, mut threa
 /// Saves a turn that ended. When it does not fit into the chat file it is saved as failed, with as
 /// little taken away as possible: its text and steps go only when nothing else helps. Answers why
 /// the turn was not saved whole.
-fn save_ended_turn(store: zonda.chats.ChatStore, thread_id: str, ended: zonda.chats.ChatTurn, now: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+fn save_ended_turn(d: ChatDesk, store: zonda.chats.ChatStore, project: str, thread_id: str, ended: zonda.chats.ChatTurn, now: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let thread = match (try store.load_thread(thread_id)) {
         .Ok(t) => t,
         .Err(e) => return .Some("failed to reload chat thread for terminal save: ${e.message()}"),
@@ -59,7 +59,7 @@ fn save_ended_turn(store: zonda.chats.ChatStore, thread_id: str, ended: zonda.ch
     let turn = ended.clone()
     upsert_turn(mut thread, turn)
     thread.updated_at = now.clone()
-    let last = match (try store.save_thread(thread)) { .Ok(_) => return .None, .Err(e) => e }
+    let last = match (try d.save_chat_indexed(store, project, thread)) { .Ok(_) => return .None, .Err(e) => e }
     let reason = "failed to persist turn output: ${last.message()}"
     if !(last is .FileTooLarge { .. }) {
         std.sys.Stdio.eprintln("zondad error: failed to persist terminal turn for thread `${thread_id}`: ${last.message()}")
@@ -72,7 +72,7 @@ fn save_ended_turn(store: zonda.chats.ChatStore, thread_id: str, ended: zonda.ch
     for step in 0..5u64 {
         shrink(mut turn, step)
         upsert_turn(mut thread, turn)
-        match (try store.save_thread(thread)) {
+        match (try d.save_chat_indexed(store, project, thread)) {
             .Ok(_) => return .Some(reason),
             .Err(e) => { last = e; if !(last is .FileTooLarge { .. }) { break } }
         }
@@ -111,19 +111,19 @@ fn is_saved_as_ended(store: zonda.chats.ChatStore, thread_id: str, turn_id: str)
 }
 
 /// Writes the running turn as it is so far. Answers the size of the file.
-fn save_running_turn(store: zonda.chats.ChatStore, thread_id: str, turn: zonda.chats.ChatTurn, now: str) -> u64 needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+fn save_running_turn(d: ChatDesk, store: zonda.chats.ChatStore, project: str, thread_id: str, turn: zonda.chats.ChatTurn, now: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { zonda.acp.AcpError } {
     let thread = store.load_thread(thread_id)?
     upsert_turn(mut thread, turn)
     thread.updated_at = now.clone()
-    let path = store.save_thread(thread)?
+    let path = d.save_chat_indexed(store, project, thread)?
     let seen = std.sys.Fs.stat(path) ?? return 0
     seen.len
 }
 
 /// Saves a chat whose turns at `ended` were abandoned and are now ended. When that cannot be done
 /// the caller still has the chat, and the next read tries again.
-fn save_reconciled(store: zonda.chats.ChatStore, thread: zonda.chats.ChatThread, ended: Vec<u64>) needs { std.sys.Fs, std.sys.Stdio } {
-    let saved = try store.save_thread(thread)
+fn save_reconciled(d: ChatDesk, store: zonda.chats.ChatStore, project: str, thread: zonda.chats.ChatThread, ended: Vec<u64>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let saved = try d.save_chat_indexed(store, project, thread)
     if saved is .Err(.FileTooLarge { .. }) {
         // `failed` alone is shorter than `running`, so this always fits. The text stays.
         let compact = thread.clone()
@@ -132,7 +132,7 @@ fn save_reconciled(store: zonda.chats.ChatStore, thread: zonda.chats.ChatThread,
             compact.turns[i].error = .None
             compact.turns[i].completed_at = .None
         }
-        saved = try store.save_thread(compact)
+        saved = try d.save_chat_indexed(store, project, compact)
     }
     if saved is .Err(e) { std.sys.Stdio.eprintln("zondad error: failed to save interrupted turns of thread `${thread.id}`: ${e.message()}") }
 }

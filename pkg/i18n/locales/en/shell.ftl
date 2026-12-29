@@ -415,7 +415,7 @@ chat-send-tooltip = Send (Enter)
 chat-cancel = Cancel
 chat-cancel-tooltip = Stop the AI
 chat-action-failed = Chat request failed: { $reason }
-chat-turn-interrupted = Zonda was closed before your AI had finished this.
+chat-turn-interrupted = This reply stopped before it finished.
 chat-unreadable-notice = { $count ->
     [one] 1 conversation could not be loaded: { $names }. Its file was left as it is.
    *[other] { $count } conversations could not be loaded: { $names }. Their files were left as they are.
@@ -2270,3 +2270,31 @@ chat-composer-hint = Enter to send · Shift+Enter for new line
 chat-retry-send = Retry
 chat-retry-send-tooltip = Try sending this message again
 chat-error-dismiss = Dismiss error
+
+# Chats sidebar
+chat-sidebar-heading = Chats
+chat-sidebar-new = + New
+chat-sidebar-search = Search chats…
+chat-sidebar-search-none = No chats match that search.
+chat-sidebar-search-more = { $count ->
+    [one] Showing top results (1 more match)
+   *[other] Showing top results ({ $count } more matches)
+}
+chat-sidebar-group-today = Today
+chat-sidebar-group-yesterday = Yesterday
+chat-sidebar-group-earlier = Earlier
+chat-sidebar-archived-heading = Archived { $count }
+chat-sidebar-archived-badge = Archived
+chat-sidebar-status-approval = Needs approval
+chat-sidebar-status-working = Working…
+chat-sidebar-status-interrupted = Interrupted
+chat-sidebar-status-failed = Failed
+chat-archive = Archive
+chat-archive-tooltip = Archive this chat
+chat-restore = Restore
+chat-restore-tooltip = Restore this chat from archive
+chat-archive-failed = Could not update chat archive: { $reason }
+chat-turn-continue = Continue
+chat-turn-continue-tooltip = Ask the AI to continue this reply
+chat-continue-prompt = Continue
+time-days-short = { $count }d
