@@ -179,7 +179,7 @@ cmd-arg-project-path = Ruta del proyecto
 palette-undo-failed = No se pudo deshacer: { $reason }
 palette-redo-failed = No se pudo rehacer: { $reason }
 palette-commands-failed = No se pudieron cargar los comandos: { $reason }
-palette-command-unsupported = El comando «{ $id }» no es compatible con esta versión de Zonda.
+palette-command-unsupported = El comando «{ $id }» no es compatible con esta versión de Zonda. Actualiza Zonda o elige otro comando.
 
 # Visor GPU de lienzo estático y tira de diapositivas multipágina (U4a)
 pane-canvas-static-title = Lienzo y páginas
@@ -705,7 +705,7 @@ media-library-err-oversized = El archivo de la biblioteca superó el tamaño per
 media-library-err-malformed-index = No se pudo leer el catálogo de la biblioteca, por lo que se mantuvo la lista anterior.
 media-library-err-redirect = El servidor de la biblioteca redirigió la solicitud, lo cual no está permitido.
 media-library-err-connection = No se pudo conectar con la biblioteca en este momento.
-media-library-err-unavailable = Ese elemento de la biblioteca no está disponible en este momento.
+media-library-err-unavailable = Ese elemento de la biblioteca no está disponible en este momento. Vuelve a intentarlo más tarde o elige otro elemento.
 media-library-offline-badge = Sin conexión
 media-library-tx-add = Añadir { $name }
 

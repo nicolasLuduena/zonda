@@ -179,7 +179,7 @@ cmd-arg-project-path = Project path
 palette-undo-failed = Could not undo: { $reason }
 palette-redo-failed = Could not redo: { $reason }
 palette-commands-failed = Could not load commands: { $reason }
-palette-command-unsupported = Command "{ $id }" is not supported by this version of Zonda.
+palette-command-unsupported = Command "{ $id }" is not supported by this version of Zonda. Update Zonda or choose another command.
 
 # Static GPU Canvas Viewport & Multi-Page Slide Strip (U4a)
 pane-canvas-static-title = Canvas and pages
@@ -705,7 +705,7 @@ media-library-err-oversized = The library file was larger than allowed, so nothi
 media-library-err-malformed-index = The library catalogue could not be read, so the previous list was kept.
 media-library-err-redirect = The library server redirected the request, which is not allowed.
 media-library-err-connection = Could not reach the library right now.
-media-library-err-unavailable = That library item isn't available right now.
+media-library-err-unavailable = That library item isn't available right now. Try again later or choose another item.
 media-library-offline-badge = Offline
 media-library-tx-add = Add { $name }
 

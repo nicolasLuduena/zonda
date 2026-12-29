@@ -1,0 +1,335 @@
+/// Issue #250 release hardening suite — Spanish accents & dead keys, keyboard navigation,
+/// visible focus rings, and global shortcut isolation while typing:
+/// - AC3: `á é í ó ú ñ ¿ ¡` input (direct Text & Composing/dead-key) in every text field + canvas TextEngine shaping
+/// - AC4: Keyboard reachability (Tab/Shift+Tab/arrows/Enter/Space/Escape), visible focus rings, and
+///   zero global shortcut leakage (`Ctrl+B`, `Ctrl+Shift+B`, `/`, `Space`, `Delete`, `Backspace`, `s`, `m`, `l`, `Ctrl+Z`) while typing
+namespace zonda_ui
+
+priv const SPANISH_SAMPLE: str = "¡Diseño español! áéíóúñ¿¡"
+
+priv fn send_text_input(mut s: probe.Stage<Shell, Msg>, text: str) {
+    s.scene.input(mut s.app, ui.Input.Commit { text: text.clone(), composed: false })
+    s.scene.invalidate()
+    s.pass(0.02)
+}
+
+priv fn send_dead_key_compose(mut s: probe.Stage<Shell, Msg>, preedit: str, committed: str) {
+    let end = preedit.len().to_u32()
+    s.scene.input(mut s.app, ui.Input.Preedit { text: preedit.clone(), cursor_start: end, cursor_end: end })
+    s.scene.invalidate()
+    s.pass(0.02)
+    s.scene.input(mut s.app, ui.Input.Commit { text: committed.clone(), composed: true })
+    s.scene.invalidate()
+    s.pass(0.02)
+}
+
+priv fn send_key_input(mut s: probe.Stage<Shell, Msg>, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    s.scene.input(mut s.app, ui.Input.Key { key, mods })
+    s.scene.invalidate()
+    s.pass(0.02)
+}
+
+/// Verifies that the focused widget at `key` has a visible accent focus ring style
+/// (`border_w >= 1.5` and `pressed_border` or `border` matching the theme accent).
+priv fn assert_visible_focus_ring(mut s: probe.Stage<Shell, Msg>, key: str) fails { probe.Refused } {
+    let el = s.get(key)?
+    assert el.focused
+    let tree = s.tree()
+    let d = s.scene.slab.v.decl
+    let accent = s.app.desk.theme.accent
+    let found_ring = false
+    for i in 0u64..tree.elements.len() {
+        if tree.elements[i].name == .Some(key.clone()) {
+            let st = d.style_of(i)
+            if st.border_w >= 1.5 && (st.pressed_border == .Some(accent) || st.border == .Some(accent)) {
+                found_ring = true
+            }
+        }
+    }
+    assert found_ring
+}
+
+test "hardening #250 AC3: Spanish accents and dead keys (á é í ó ú ñ ¿ ¡) work across text fields and canvas shaping" {
+    // 1. Single-line & multi-line UI text fields across panels and modals
+    let s = make_250_stage("es", W_STD, H_STD, true)?
+
+    // (a) Chat composer: direct Unicode text AND dead-key / IME composition (`´` + `a` -> `á`, `~` + `n` -> `ñ`)
+    s.play("[{\"key\": \"chat-composer-input\"}]")?
+    assert s.app.desk.typing
+    send_text_input(mut s, "¡Hola! ")
+    send_dead_key_compose(mut s, "´", "á")
+    send_dead_key_compose(mut s, "´", "é")
+    send_dead_key_compose(mut s, "´", "í")
+    send_dead_key_compose(mut s, "´", "ó")
+    send_dead_key_compose(mut s, "´", "ú")
+    send_dead_key_compose(mut s, "~", "ñ")
+    send_text_input(mut s, "¿¡")
+    assert s.app.panels.chat.composer_input == "¡Hola! áéíóúñ¿¡"
+    send_key_input(mut s, .Escape)
+
+    // (b) Command palette search field
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true}]")?
+    assert s.app.desk.overlay == .Some(.Palette)
+    send_text_input(mut s, SPANISH_SAMPLE)
+    assert s.app.panels.palette.palette.query() == SPANISH_SAMPLE
+    send_key_input(mut s, .Escape)
+    send_key_input(mut s, .Escape)
+    assert s.app.desk.overlay is .None
+
+    // (c) Settings search field
+    s.app.show(.Settings(.Look))
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"settings-search\"}]")?
+    send_text_input(mut s, "español ¿áéíóú?")
+    assert s.app.panels.settings.query == "español ¿áéíóú?"
+    send_key_input(mut s, .Escape)
+    send_key_input(mut s, .Escape)
+
+    // (d) Time Travel label input
+    s.app.show(.TimeTravel)
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"${zonda_ui.panels.time_travel.TIME_TRAVEL_LABEL_INPUT_KEY}\"}]")?
+    send_text_input(mut s, SPANISH_SAMPLE)
+    assert s.app.panels.time_travel.label_input == SPANISH_SAMPLE
+    send_key_input(mut s, .Escape)
+
+    // (e) Keep scratch project name modal
+    s.app.scratch.modal = .Some(ScratchModalState {
+        project_dir: "/tmp/scratch/s-es"
+        target: .Stay
+        deliverable_count: 1u64
+        name_input: ""
+    })
+    s.app.desk.overlay = .Some(.ScratchKeep)
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"scratch-keep-name-input\"}]")?
+    send_text_input(mut s, "Campaña ñandú áéíóú ¿¡")
+    assert s.app.scratch.modal is .Some(m) && m.name_input == "Campaña ñandú áéíóú ¿¡"
+    send_key_input(mut s, .Escape)
+
+    // (f) Copy Doc editor (multi-line with dead keys)
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("a-poster")
+    s.app.desk.layout.selection.active_chat_tab = .CopyDoc
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"${zonda_ui.panels.copy_docs.COPY_DOC_EDITOR_INPUT_KEY}\"}]")?
+    assert s.app.desk.typing
+    send_dead_key_compose(mut s, "´", "é")
+    send_text_input(mut s, " ñ¿¡")
+    assert s.app.panels.copy_docs.editor.draft_content().contains("é ñ¿¡")
+    send_key_input(mut s, .Escape)
+
+    // (g) Media search field
+    s.app.desk.layout.selection.left_tab = .Media
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"media-search-input\"}]")?
+    assert s.app.desk.typing
+    send_text_input(mut s, "atardecer ñ áéíóú")
+    assert s.app.panels.media.search_query == "atardecer ñ áéíóú"
+    send_key_input(mut s, .Escape)
+
+    // (h) Chat attach popover search field
+    s.app.desk.layout.selection.active_chat_tab = .Chat
+    s.app.panels.chat.composer_ui.open_overlay = .AttachPopover
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"chat-attach-asset-picker\"}]")?
+    assert s.app.desk.typing
+    send_text_input(mut s, "portada ñ ¿áéíóú¡")
+    assert s.app.panels.chat.composer_ui.attach_search == "portada ñ ¿áéíóú¡"
+    s.app.panels.chat.composer_ui.close_all()
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    // (i) Inspector text layer field (`edit-words-field`)
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("a-poster")
+    s.app.desk.layout.selection.selected_layer_id = .Some("headline-1")
+    s.app.desk.layout.selection.active_chat_tab = .Inspector
+    s.scene.invalidate()
+    s.pass(0.05)
+    if s.tree().find("edit-words-field") is .Some(_) {
+        s.play("[{\"key\": \"edit-words-field\"}]")?
+        assert s.app.desk.typing
+        send_dead_key_compose(mut s, "~", "ñ")
+        send_text_input(mut s, " ¡áéíóú!")
+        assert s.app.panels.inspector.pen.text().contains("ñ ¡áéíóú!")
+        send_key_input(mut s, .Escape)
+    }
+
+    // 2. Canvas text shaping & rasterization with bundled fonts for `á é í ó ú ñ ¿ ¡`
+    provide { text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.SystemFs } {
+        let engine = text.TextEngine.new()
+        defer { engine.close() }
+        let style = zonda.doc.TextStyle {
+            font_family: "Liberation Sans", font_size: 42.0f32, font_weight: 400u16
+            color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8)
+            alignment: .Left, max_width: .Some(600.0f32)
+        }
+        let layer = text.EvaluatedTextLayer {
+            layer_id: "es-canvas"
+            text: SPANISH_SAMPLE
+            language: "es"
+            style
+        }
+        let shaped = engine.shape_text_layer(layer)?
+        assert shaped.glyph_count >= 16u64 && shaped.width > 0.0 && shaped.height > 0.0
+        let raster = engine.rasterize_text_layer(layer, 2048u32)?
+        let .Some(r) = move raster else { assert false; return }
+        assert r.width > 0u32 && r.height > 0u32
+        let lit_pixels: u64 = 0u64
+        for i in 0u64..(r.rgba8.len() / 4u64) {
+            if r.rgba8[i * 4u64 + 3u64] > 0u8 { lit_pixels += 1u64 }
+        }
+        assert lit_pixels > 200u64
+    }
+}
+
+test "hardening #250 AC4: keyboard navigation reaches primary actions with visible focus rings" {
+    // 1. Clean start screen: Tab cycles across primary creation cards & buttons with visible focus ring.
+    let start = make_250_stage("es", W_STD, H_STD, false)?
+    let seen_start: Set<str> = Set.new()
+    for _ in 0u64..14u64 {
+        send_key_input(mut start, .Tab)
+        let tree = start.tree()
+        for el in tree.elements {
+            if el.focused {
+                if el.name is .Some(n) {
+                    seen_start.insert(n.clone())
+                    assert_visible_focus_ring(mut start, n)?
+                }
+            }
+        }
+    }
+    assert seen_start.contains("command-bar")
+    assert seen_start.contains("start-carousel")
+    assert seen_start.contains("start-poster")
+    assert seen_start.contains("start-reel")
+    assert seen_start.contains("start-wide")
+
+    // 2. Loaded workspace: Tab / Shift+Tab reaches top-bar & workspace controls with visible focus rings.
+    let s = make_250_stage("en", W_STD, H_STD, true)?
+    let seen_ws: Set<str> = Set.new()
+    for _ in 0u64..18u64 {
+        send_key_input(mut s, .Tab)
+        let tree = s.tree()
+        for el in tree.elements {
+            if el.focused {
+                if el.name is .Some(n) {
+                    seen_ws.insert(n.clone())
+                    // Text fields, buttons, and tabs all render an explicit focus border/outline.
+                    assert_visible_focus_ring(mut s, n)?
+                }
+            }
+        }
+    }
+    assert seen_ws.contains("btn-toggle-left")
+    assert seen_ws.contains("btn-open-export-drawer")
+    assert seen_ws.contains("btn-toggle-right")
+
+    // Shift+Tab reverses focus cleanly.
+    let before_rev = ""
+    for el in s.tree().elements { if el.focused { before_rev = el.name ?? "" } }
+    send_key_input(mut s, .Tab, ui.Mods { shift: true })
+    let after_rev = ""
+    for el in s.tree().elements { if el.focused { after_rev = el.name ?? "" } }
+    assert after_rev != "" && after_rev != before_rev
+
+    // 3. Keyboard activation of Settings (Ctrl+,) and Escape closes cleanly.
+    send_key_input(mut s, .Char { ch: ',' }, ui.Mods { ctrl: true })
+    assert s.app.desk.overlay == .Some(.Settings(.Services))
+    send_key_input(mut s, .Escape)
+    assert s.app.desk.overlay is .None
+}
+
+test "hardening #250 AC4: global shortcuts never fire while typing in any text field" {
+    let s = make_250_stage("en", W_STD, H_STD, true)?
+    // Select timed reel so player (`Space`, `m`, `l`) and timeline (`s`, `Delete`, `Backspace`) shortcuts are armed.
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+    s.app.desk.composition_id = .Some("comp-timed")
+    s.app.desk.layout.set_left_open(true)
+    s.app.desk.layout.set_right_open(true)
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    // Helper checks across distinct text inputs in right pane, left pane, and popovers.
+    // 1. Chat composer (`chat-composer-input`)
+    s.app.desk.layout.selection.active_chat_tab = .Chat
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"chat-composer-input\"}]")?
+    assert s.app.desk.typing
+    let left_open = s.app.desk.layout.is_left_open()
+    let right_open = s.app.desk.layout.is_right_open()
+    let playing_before = s.app.panels.player.playing
+    let muted_before = s.app.panels.player.muted
+    s.app.errands.clear()
+
+    // Ctrl+B, Ctrl+Shift+B, '/', Space, 'm', 'l', 's', Ctrl+Z must NOT trigger global shortcuts.
+    send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true })
+    send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true, shift: true })
+    send_key_input(mut s, .Char { ch: '/' })
+    send_key_input(mut s, .Space)
+    send_key_input(mut s, .Char { ch: 'm' })
+    send_key_input(mut s, .Char { ch: 'l' })
+    send_key_input(mut s, .Char { ch: 's' })
+    send_key_input(mut s, .Char { ch: 'z' }, ui.Mods { ctrl: true })
+    assert s.app.desk.layout.is_left_open() == left_open
+    assert s.app.desk.layout.is_right_open() == right_open
+    assert s.app.desk.overlay is .None
+    assert s.app.panels.player.playing == playing_before
+    assert s.app.panels.player.muted == muted_before
+    assert !s.app.errands.any(|e| e.ask is .Undo | .Redo)
+    send_key_input(mut s, .Escape)
+    assert !s.app.desk.typing
+
+    // 2. Chat Attach popover search field (`chat-attach-asset-picker`)
+    s.app.panels.chat.composer_ui.open_overlay = .AttachPopover
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"chat-attach-asset-picker\"}]")?
+    assert s.app.desk.typing
+    send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true })
+    send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true, shift: true })
+    send_key_input(mut s, .Char { ch: '/' })
+    send_key_input(mut s, .Space)
+    send_key_input(mut s, .Char { ch: 'z' }, ui.Mods { ctrl: true })
+    assert s.app.desk.layout.is_left_open() == left_open
+    assert s.app.desk.layout.is_right_open() == right_open
+    assert s.app.desk.overlay is .None
+    assert s.app.panels.player.playing == playing_before
+    assert !s.app.errands.any(|e| e.ask is .Undo | .Redo)
+    s.app.panels.chat.composer_ui.close_all()
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    // 3. Media search field (`media-search-input`)
+    s.app.desk.layout.selection.left_tab = .Media
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.play("[{\"key\": \"media-search-input\"}]")?
+    assert s.app.desk.typing
+    send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true })
+    send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true, shift: true })
+    send_key_input(mut s, .Char { ch: '/' })
+    send_key_input(mut s, .Space)
+    send_key_input(mut s, .Delete)
+    send_key_input(mut s, .Backspace)
+    send_key_input(mut s, .Char { ch: 'z' }, ui.Mods { ctrl: true })
+    assert s.app.desk.layout.is_left_open() == left_open
+    assert s.app.desk.layout.is_right_open() == right_open
+    assert s.app.desk.overlay is .None
+    assert s.app.panels.player.playing == playing_before
+    assert !s.app.errands.any(|e| e.ask is .Undo | .Redo)
+    send_key_input(mut s, .Escape)
+    assert !s.app.desk.typing
+
+    // 4. Once focus leaves text fields, Ctrl+Shift+B and Ctrl+B work again immediately.
+    send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true, shift: true })
+    assert !s.app.desk.layout.is_right_open()
+    send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true, shift: true })
+    assert s.app.desk.layout.is_right_open()
+}
