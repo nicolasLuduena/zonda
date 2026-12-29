@@ -17,12 +17,20 @@ pub const LIBRARY_INDEX_PATH: str = "/v1/library/index"
 pub const LIBRARY_THUMBNAIL_PATH: str = "/v1/library/thumbnail"
 pub const LIBRARY_PREVIEW_PATH: str = "/v1/library/preview"
 pub const LIBRARY_ADD_PATH: str = "/v1/library/add"
+pub const LIBRARY_TEMPLATE_INSPECT_PATH: str = "/v1/library/template/inspect"
 pub const LIBRARY_TEMPLATE_APPLY_PATH: str = "/v1/library/template/apply"
 
 pub fn library() -> Group {
     Group {
         name: "library",
-        paths: [LIBRARY_INDEX_PATH, LIBRARY_THUMBNAIL_PATH, LIBRARY_PREVIEW_PATH, LIBRARY_ADD_PATH, LIBRARY_TEMPLATE_APPLY_PATH],
+        paths: [
+            LIBRARY_INDEX_PATH,
+            LIBRARY_THUMBNAIL_PATH,
+            LIBRARY_PREVIEW_PATH,
+            LIBRARY_ADD_PATH,
+            LIBRARY_TEMPLATE_INSPECT_PATH,
+            LIBRARY_TEMPLATE_APPLY_PATH,
+        ],
     }
 }
 
@@ -140,12 +148,13 @@ pub struct LibraryTemplateApplyRequest {
     pub project_dir: str,
     pub item_id: str,
     pub file_paths: Vec<str>,
+    pub text_overrides: Map<str, str> = Map.new(),
     pub output_name: Option<str> = .None,
     pub tx_label: Option<str> = .None,
 }
 
-/// Handles the Library endpoints that change no project (index, thumbnail, preview) on the non-blocking reader
-/// worker pool. A download ends once `stopped` says so.
+/// Handles the Library endpoints that change no project (index, thumbnail, preview, template inspect)
+/// on the non-blocking reader worker pool. A download ends once `stopped` says so.
 pub fn answer_library_reads(
     request: Request,
     facts: Facts,
@@ -156,7 +165,8 @@ pub fn answer_library_reads(
         (path, .Get) if path == LIBRARY_INDEX_PATH => handle_library_index(facts, policy, stopped),
         (path, .Post) if path == LIBRARY_THUMBNAIL_PATH => handle_library_thumbnail(request.body.view_of(), facts, policy, stopped),
         (path, .Post) if path == LIBRARY_PREVIEW_PATH => handle_library_preview(request.body.view_of(), facts, policy, stopped),
-        (path, _) if path == LIBRARY_INDEX_PATH || path == LIBRARY_THUMBNAIL_PATH || path == LIBRARY_PREVIEW_PATH => Reply.error(405, "method not allowed"),
+        (path, .Post) if path == LIBRARY_TEMPLATE_INSPECT_PATH => handle_library_template_inspect(request.body.view_of(), facts, policy, stopped),
+        (path, _) if path == LIBRARY_INDEX_PATH || path == LIBRARY_THUMBNAIL_PATH || path == LIBRARY_PREVIEW_PATH || path == LIBRARY_TEMPLATE_INSPECT_PATH => Reply.error(405, "method not allowed"),
         _ => Reply.error(404, "not found"),
     }
 }
@@ -448,6 +458,8 @@ pub fn decode_library_template_apply_request(body: [u8]) -> Result<LibraryTempla
         let project_dir: Option<str> = .None
         let item_id: Option<str> = .None
         let file_paths: Option<Vec<str>> = .None
+        let seen_text_overrides = false
+        let text_overrides: Map<str, str> = Map.new()
         let seen_output_name = false
         let output_name: Option<str> = .None
         let seen_tx_label = false
@@ -478,6 +490,30 @@ pub fn decode_library_template_apply_request(body: [u8]) -> Result<LibraryTempla
                     }
                     file_paths = .Some(move list)
                 },
+                "text_overrides" => {
+                    if seen_text_overrides { fail zonda.doc.malformed(.Data, "duplicate field `text_overrides`") }
+                    seen_text_overrides = true
+                    r.begin_object()?
+                    let tf = true
+                    while r.next_key(tf)? is .Some(slot_id) {
+                        tf = false
+                        if text_overrides.contains(slot_id) {
+                            fail zonda.doc.malformed(.Data, "duplicate text override `$slot_id`")
+                        }
+                        if text_overrides.len() >= zonda.doc.MAX_TEMPLATE_SLOTS {
+                            fail zonda.doc.DocError.InvalidField { field: "text_overrides", reason: "too many text overrides" }
+                        }
+                        zonda.doc.validate_identifier(slot_id, "text_overrides")?
+                        let val = r.read_str()?
+                        if zonda.doc.contains_nul(val) {
+                            fail zonda.doc.DocError.InvalidField { field: "text_overrides", reason: "text override cannot contain NUL bytes" }
+                        }
+                        if val.len() > zonda.doc.MAX_TEXT_LAYER_BYTES {
+                            fail zonda.doc.DocError.TextTooLong { actual: val.len(), max: zonda.doc.MAX_TEXT_LAYER_BYTES }
+                        }
+                        text_overrides.insert(move slot_id, move val)
+                    }
+                },
                 "output_name" => {
                     if seen_output_name { fail zonda.doc.malformed(.Data, "duplicate field `output_name`") }
                     seen_output_name = true
@@ -503,7 +539,14 @@ pub fn decode_library_template_apply_request(body: [u8]) -> Result<LibraryTempla
         for fp in paths {
             zonda.doc.validate_no_traversal_str(fp)?
         }
-        LibraryTemplateApplyRequest { project_dir: move pd, item_id: move id, file_paths: move paths, output_name, tx_label }
+        LibraryTemplateApplyRequest {
+            project_dir: move pd,
+            item_id: move id,
+            file_paths: move paths,
+            text_overrides: move text_overrides,
+            output_name,
+            tx_label,
+        }
     }
     match move parsed {
         .Ok(req) => .Ok(req),

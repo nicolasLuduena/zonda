@@ -27,11 +27,70 @@ pub struct PreparedTemplateApply {
     pub item: zonda.doc.LibraryItem,
     pub template: zonda.doc.TemplateDocument,
     pub file_paths: Vec<str>,
+    pub text_overrides: Map<str, str> = Map.new(),
     pub output_name: Option<str> = .None,
     pub tx_label: Option<str> = .None,
     pub runtime_assets: Vec<PreparedTemplateAsset> = [],
     pub cancel_cell: u64 = 0,
     pub cancel_ticket: u64 = 0,
+}
+
+/// `POST /v1/library/template/inspect` (runs on `service_reads`, off `EDIT_WORKERS`):
+/// fetches & validates `template.json` from the starter library or CDN (size + SHA-256 + untrusted
+/// limits) and returns it so the UI can display editable text places and live canvas preview.
+pub fn handle_library_template_inspect(
+    body: [u8],
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str> = .None,
+) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+    let req = match decode_library_file_request(body) {
+        .Ok(r) => r,
+        .Err(err) => return err.to_reply(),
+    }
+    if stopped() { return LibraryError.Cancelled.to_reply() }
+    let cache_dir = match resolve_library_cache_dir(facts) {
+        .Ok(d) => d,
+        .Err(err) => return err.to_reply(),
+    }
+    let starter = StarterLibrary.open(facts)
+    let item = match starter.item_or_listed(req.item_id, cache_dir, policy, stopped, base_override) {
+        .Ok(found) => found,
+        .Err(err) => return err.to_reply(),
+    }
+    if !(item.kind is .Template) {
+        return LibraryError.InvalidRequest { reason: "That library item is not a template." }.to_reply()
+    }
+    if !zonda.doc.template_features_supported(item.required_features.view_of()) {
+        return LibraryError.InvalidRequest { reason: "This template requires a newer version of Zonda." }.to_reply()
+    }
+    if stopped() { return LibraryError.Cancelled.to_reply() }
+    let tpl_fetched = match starter.bytes(.Template, item.file) {
+        .Some(f) => f,
+        .None => match fetch_hosted_bytes(.Template, item.file, zonda.doc.MAX_TEMPLATE_JSON_BYTES, policy, stopped, base_override) {
+            .Ok(f) => f,
+            .Err(err) => return err.to_reply(),
+        },
+    }
+    let tpl = match (try zonda.doc.TemplateDocument.from_json_bytes(tpl_fetched.bytes.view_of())) {
+        .Ok(t) => t,
+        .Err(_) => return LibraryError.MalformedIndex.to_reply(),
+    }
+    let canonical = match (try tpl.to_json_str()) {
+        .Ok(s) => s,
+        .Err(_) => return LibraryError.MalformedIndex.to_reply(),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("item_id", item.id)
+    w.key("template")
+    match (try w.raw(canonical)) {
+        .Ok(_) => {},
+        .Err(_) => return LibraryError.MalformedIndex.to_reply(),
+    }
+    w.end_object()
+    Reply { status: 200, body: w.finish() }
 }
 
 /// Removes any staged temp files left on `prepared` (e.g. if the HTTP client disconnected/cancelled
@@ -80,6 +139,24 @@ fn Front.finish_library_prepared(
             })
         }
     }
+}
+
+/// Queues a `/v1/library/template/inspect` request on `service_reads` with a per-request
+/// cancellation ticket cleared automatically if the client disconnects while fetching.
+fn Front.inspect_library_template(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+    if !(request.method is .Post) { f.answer(i, Reply.error(405, "method not allowed")); return }
+    let .Some((cell, ticket)) = f.sign_ins.begin_template() else {
+        f.answer(i, Reply.error(429, "too many template requests in progress"))
+        return
+    }
+    f.clients[i].sign_in = ticket
+    f.service_reads.push(Job.Library_template_inspect {
+        who: f.name(i),
+        request: move request,
+        facts: f.facts(),
+        cell,
+        ticket,
+    })
 }
 
 /// Queues a `/v1/library/template/apply` request on `service_reads` with a per-request
@@ -214,6 +291,17 @@ pub fn prepare_template_apply(
         .Err(_) => return .Err(LibraryError.MalformedIndex.to_reply()),
     }
 
+    // Fail fast on unknown text_overrides slot IDs before downloading/staging any runtime assets.
+    if !req.text_overrides.is_empty() {
+        let valid_text_slots: Set<str> = Set.new()
+        for slot in tpl.text_slots() { let _ = valid_text_slots.insert(slot.id.clone()) }
+        for slot_id in zonda.doc.sorted_keys(req.text_overrides) {
+            if !valid_text_slots.contains(slot_id) {
+                return .Err(LibraryError.InvalidRequest { reason: "Unknown text place `$slot_id` for this template." }.to_reply())
+            }
+        }
+    }
+
     // Fetch & stage any non-slot runtime assets declared by the template.
     let runtime_assets: Vec<PreparedTemplateAsset> = []
     let tmp_dir_opt: Option<str> = .None
@@ -297,6 +385,7 @@ pub fn prepare_template_apply(
         item,
         template: move tpl,
         file_paths: move validated_user_files,
+        text_overrides: req.text_overrides,
         output_name: req.output_name,
         tx_label: req.tx_label,
         runtime_assets: move runtime_assets,
@@ -444,6 +533,7 @@ pub fn Desk.commit_prepared_template_apply(
         template: prepared.template.clone(),
         picked: move picked_list,
         runtime_assets: move runtime_map,
+        text_overrides: prepared.text_overrides.clone(),
         output_name: prepared.output_name.clone(),
         tx_label: label,
         licence: .Some(prepared.item.licence_record()),

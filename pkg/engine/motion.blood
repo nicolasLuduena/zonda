@@ -64,6 +64,7 @@ fn items_before(project: zonda.doc.Project, cmd: zonda.proto.Command) -> Option<
     if !project.ext.contains(zonda.doc.MOTION_EXT_NAMESPACE) && !project.ext.contains(zonda.doc.CAMERA_EXT_NAMESPACE) { return .None }
     let composition_id = match cmd {
         .AddTrack { composition_id, .. } | .RemoveTrack { composition_id, .. } | .AddClip { composition_id, .. } | .RemoveClip { composition_id, .. }
+        | .MoveClip { composition_id, .. } | .TrimClip { composition_id, .. } | .UpdateClip { composition_id, .. }
         | .SplitClip { composition_id, .. } | .RippleDelete { composition_id, .. } | .TranscriptCut { composition_id, .. }
         | .AddTimedShape { composition_id, .. } | .RemoveTimedShape { composition_id, .. }
         | .AddTimedText { composition_id, .. } | .RemoveTimedText { composition_id, .. } => composition_id.clone()
@@ -92,10 +93,22 @@ fn follow_with_motion(mut project: zonda.doc.Project, cmd: zonda.proto.Command, 
     let new = old.clone()
     let now = items_in(project, id)
     for item in old.items(id) { if !before.has(item) || !now.has(item) { new.set(id, item, .None) } }
+    let preserve_span_on_split = cmd is .SplitClip { .. }
     for track in tracks_of(project, id) {
         for clip in track.clips {
             if !before.clips.contains(clip.id) { continue }
-            if old.of(id, .clip(clip.id)) is .Some(whole) { share_motion(mut new, id, whole, parts_of(track, clip.id, before, cmd)) }
+            if old.of(id, .clip(clip.id)) is .Some(whole) {
+                let parts = parts_of(track, clip.id, before, cmd)
+                let shared_span: Option<zonda.time.TimeRange> = if preserve_span_on_split { old.clip_span(id, clip.id) } else { .None }
+                share_motion(mut new, id, whole, shared_span, parts)
+            }
+            // Any move, trim, update, or ripple/transcript cut that alters a clip's timeline range
+            // invalidates its template loop `clip_span` so motion re-anchors to the clip itself.
+            if !preserve_span_on_split && new.clip_span(id, clip.id) is .Some(_) {
+                if before.cut.get_view(clip.id) is .Some(prev) && (prev.timeline_in != clip.timeline_in || prev.duration != clip.duration) {
+                    new.set_clip_span(id, clip.id, .None)
+                }
+            }
         }
     }
     if new == old { return .None }
@@ -122,14 +135,15 @@ priv fn came_from(id: str, cmd: zonda.proto.Command) -> Option<str> {
 }
 
 /// The first part keeps how the clip came in, the last how it went out, and all of them what it did in between.
-priv fn share_motion(mut ext: zonda.doc.AppliedMotionExt, composition_id: str, whole: zonda.doc.ItemMotion, parts: Vec<str>) {
+priv fn share_motion(mut ext: zonda.doc.AppliedMotionExt, composition_id: str, whole: zonda.doc.ItemMotion, span: Option<zonda.time.TimeRange>, parts: Vec<str>) {
     if parts.len() < 2 { return }
     for i in 0..parts.len() {
         let own = zonda.doc.ItemMotion {
-            enter: if i == 0 { whole.enter } else { Option<zonda.doc.EdgeMotion>.None }
+            enter: if i == 0 || span is .Some(_) { whole.enter } else { Option<zonda.doc.EdgeMotion>.None }
             hold: whole.hold
-            leave: if i == parts.len() - 1 { whole.leave } else { Option<zonda.doc.EdgeMotion>.None }
+            leave: if i == parts.len() - 1 || span is .Some(_) { whole.leave } else { Option<zonda.doc.EdgeMotion>.None }
         }
         ext.set(composition_id, .clip(parts[i]), if own.is_empty() { Option<zonda.doc.ItemMotion>.None } else { .Some(own) })
+        if span is .Some(_) { ext.set_clip_span(composition_id, parts[i], span) }
     }
 }
