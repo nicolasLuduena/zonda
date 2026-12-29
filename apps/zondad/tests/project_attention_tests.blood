@@ -75,14 +75,35 @@ test "GET /v1/projects and GET /v1/commands include pending_approvals and Brand 
             assert decoded.projects[2].primary_color is .None
         }
 
-        // 2. GET /v1/commands carries pending_approvals and primary_color on SearchableProject too.
-        let cmd_reply = answer_no_lock("commands", asked_with_query(.Get, "/v1/commands", "project=${canon_a}&config_dir=${cfg}"), facts)
+        // 2. GET /v1/commands carries pending_approvals and primary_color on SearchableProject too,
+        //    using percent-encoded query parameters.
+        let q = "project=${pct_encode(canon_a)}&config_dir=${pct_encode(cfg)}"
+        let cmd_reply = answer_no_lock("commands", asked_with_query(.Get, "/v1/commands", q), facts)
         assert cmd_reply.status == 200
         let cmd_val = std.json.Value.parse(cmd_reply.body)?
         let projs = cmd_val.get("projects")?
         assert (projs.at(0)?.get("primary_color")?.as_str() ?? "") == "#E84A27"
         assert (projs.at(0)?.get("pending_approvals")?.as_u64() ?? 99u64) == 0u64
         assert (projs.at(1)?.get("pending_approvals")?.as_u64() ?? 0u64) == 2u64
+
+        // 3. Non-canonical registry path (symlinked parent folder) still resolves pending_approvals via canonical key.
+        let alias_root = std.path.join_in(flavor, td.path(), "alias-root")
+        let alias_ok = try {
+            std.sys.Fs.symlink(td.path(), alias_root)?
+            true
+        } catch {
+            e => if std.os.target() is .Windows { false } else { fail e }
+        }
+        if alias_ok {
+            let alias_b = std.path.join_in(flavor, alias_root, "proj-b")
+            let reg2 = ProjectRegistry.empty()
+            registry_record_opened(mut reg2, alias_b, "Mate Alias", "2026-12-16T12:00:00Z")
+            let _ = registry_save(reg2, cfg)?
+            let list_alias = answer_no_lock("projects_list", asked(.Get, "/v1/projects"), facts)
+            assert list_alias.status == 200
+            let dec_alias = std.json.decode<ListedProjectsResponse>(list_alias.body)?
+            assert dec_alias.projects[0].pending_approvals == 2u64
+        }
     }
 }
 
@@ -100,6 +121,7 @@ test "project_attention_updated broadcasts across subscribed projects with zero 
         // Window client subscribed ONLY to Project A!
         let ws_a = window_on(mut f, proj_a)?
         defer { std.sys.Net.close(move ws_a) ?? () }
+        std.sys.Net.set_nonblocking(ws_a, true)?
 
         // 1. ACP chat permission raised in Project B -> Project A subscriber receives minimal attention update (count=1).
         let cancel = std.sync.Shared.new_atomic<u8>(0u8)
@@ -107,7 +129,13 @@ test "project_attention_updated broadcasts across subscribed projects with zero 
         let chats = std.sync.Mutex.new(Chats.new())
         defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
 
-        f.finished(.ChatAttention { project: proj_b.clone(), count: 1u64 }, cancel, chats)
+        let room1_id = chats.with { mut c =>
+            let idx = c.room_for(proj_b, "t")
+            let rid = c.rooms[idx].id
+            let _ = c.note_permission_asked(rid, "acp-req-1")
+            rid
+        }
+        f.finished(.ChatAttention { project: proj_b.clone() }, cancel, chats)
         let frame1 = ws_frame_from(ws_a)?
         let parsed1 = std.json.Value.parse(frame1)?
         assert parsed1.get("type")?.as_str() == .Some("project_attention_updated")
@@ -121,12 +149,15 @@ test "project_attention_updated broadcasts across subscribed projects with zero 
         }
         assert f.facts().pending_approvals.lookup(proj_b) == .Some(1u64)
 
+        // Duplicate ChatAttention when count did NOT change emits ZERO redundant WS frames (#189 review #8).
+        f.finished(.ChatAttention { project: proj_b.clone() }, cancel, chats)
+        assert no_ws_frame_ready(ws_a)
+
         // 2. Paid cloud job permission ALSO raised in Project B with secret prompt text ->
         // Project A subscriber sees ONLY count=2 and ZERO prompt/tool details!
         let listener = any_port()?
         defer { std.sys.Net.close(move listener) ?? () }
         let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
-        let _ = chats.with { mut c => c.room_for(proj_b, "t") }
         chats.with { mut c => c.rooms[0].live = .Some(LiveTurn.new(blank_turn(), 1_000, [])) }
         let secret_prompt = "TOP_SECRET_PROMPT_LEAK_GUARD_999"
         let paid_args = "{\"prompt\":\"${secret_prompt}\",\"tool_id\":\"zonda.service.openai.images\"}"
@@ -147,7 +178,8 @@ test "project_attention_updated broadcasts across subscribed projects with zero 
         let parsed3 = std.json.Value.parse(frame3)?
         assert parsed3.get("pending_approvals")?.as_u64() == .Some(1u64)
 
-        f.finished(.ChatAttention { project: proj_b.clone(), count: 0u64 }, cancel, chats)
+        let _ = chats.with { mut c => c.note_permission_cleared(room1_id, "acp-req-1") }
+        f.finished(.ChatAttention { project: proj_b.clone() }, cancel, chats)
         let frame4 = ws_frame_from(ws_a)?
         let parsed4 = std.json.Value.parse(frame4)?
         assert parsed4.get("type")?.as_str() == .Some("project_attention_updated")
@@ -157,7 +189,121 @@ test "project_attention_updated broadcasts across subscribed projects with zero 
     }
 }
 
-test "Chats tracks and clears pending room permissions across ask, clear, finish, and detach" {
+test "concurrent multi-room ChatAttention deliveries never lose an active room's approval (#189 review #1)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_attn_race_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let proj_a = std.sys.Fs.resolve(job_project(td.path(), "proj-a")?)?
+        let proj_b = std.sys.Fs.resolve(job_project(td.path(), "proj-b")?)?
+
+        let f = job_front()?
+        let ws_a = window_on(mut f, proj_a)?
+        defer { std.sys.Net.close(move ws_a) ?? () }
+        std.sys.Net.set_nonblocking(ws_a, true)?
+
+        let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+        defer { std.sync.Shared.release_atomic<u8>(move cancel) }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+
+        // Room 1 asks -> Room 1 clears -> Room 2 asks, all before Front drains the queued ChatAttention notices.
+        let (r1, r2) = chats.with { mut c =>
+            let i1 = c.room_for(proj_b, "chat-1")
+            let i2 = c.room_for(proj_b, "chat-2")
+            let id1 = c.rooms[i1].id
+            let id2 = c.rooms[i2].id
+            let _ = c.note_permission_asked(id1, "r1-req")
+            let _ = c.note_permission_cleared(id1, "r1-req")
+            let _ = c.note_permission_asked(id2, "r2-req")
+            (id1, id2)
+        }
+        let _ = r1
+
+        // Even if Room 1's clear notification is delivered AFTER Room 2's ask, Front reads the live count (1) from Chats!
+        f.finished(.ChatAttention { project: proj_b.clone() }, cancel, chats)
+        f.finished(.ChatAttention { project: proj_b.clone() }, cancel, chats)
+        let frame1 = ws_frame_from(ws_a)?
+        let parsed1 = std.json.Value.parse(frame1)?
+        assert parsed1.get("pending_approvals")?.as_u64() == .Some(1u64)
+        assert f.facts().pending_approvals.lookup(proj_b) == .Some(1u64)
+        assert no_ws_frame_ready(ws_a)
+
+        // Only when Room 2 clears does count drop to 0.
+        let _ = chats.with { mut c => c.note_permission_cleared(r2, "r2-req") }
+        f.finished(.ChatAttention { project: proj_b.clone() }, cancel, chats)
+        let frame2 = ws_frame_from(ws_a)?
+        assert std.json.Value.parse(frame2)?.get("pending_approvals")?.as_u64() == .Some(0u64)
+        assert f.facts().pending_approvals.lookup(proj_b) is .None
+    }
+}
+
+test "ProjectColorCache caches by (path, mtime, size), invalidates on edit, and enforces per-list probe/byte caps (#189 review #7)" {
+    provide { std.sys.Host } {
+        let td = zondad_test_temp_dir("zondad_color_cache_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let flavor = std.path.host_flavor()
+        let p1 = std.path.join_in(flavor, td.path(), "p1")
+        let p2 = std.path.join_in(flavor, td.path(), "p2")
+        let p3 = std.path.join_in(flavor, td.path(), "p3")
+
+        for (dir, r, g, b) in [(p1.clone(), 232u8, 74u8, 39u8), (p2.clone(), 30u8, 88u8, 245u8), (p3.clone(), 24u8, 112u8, 65u8)] {
+            let doc = zonda.doc.Project.new("Proj", "2026-12-16T00:00:00Z")?
+            doc.variables.insert("color.primary", zonda.doc.Variable {
+                id: zonda.doc.VariableId.from_unchecked("color.primary"),
+                name: .Some("Primary"),
+                value: .Color(zonda.doc.ColorRgba.from_u8(r, g, b, 255u8)),
+            })
+            std.sys.Fs.make_dir_all(dir)?
+            let _ = zonda.doc.save_project_dir(dir, doc)?
+        }
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+
+        // 1. First probe reads disk (1 read); second probe hits cache (0 reads, budget untouched).
+        let b1 = ColorProbeBudget.default()
+        let (_, c1) = probe_project_primary_color_cached(p1, cache, mut b1)
+        assert c1 == .Some("#E84A27") && b1.disk_reads == 1u64
+        let b2 = ColorProbeBudget.default()
+        let (_, c1_hit) = probe_project_primary_color_cached(p1, cache, mut b2)
+        assert c1_hit == .Some("#E84A27") && b2.disk_reads == 0u64 && b2.remaining_probes == MAX_COLOR_PROBES_PER_LIST
+
+        // 2. Editing zonda.json (changing size/color) invalidates cache automatically.
+        let doc1b = zonda.doc.Project.new("Proj Updated Title Longer", "2026-12-16T00:00:00Z")?
+        doc1b.variables.insert("color.primary", zonda.doc.Variable {
+            id: zonda.doc.VariableId.from_unchecked("color.primary"),
+            name: .Some("Primary"),
+            value: .Color(zonda.doc.ColorRgba.from_u8(17u8, 34u8, 51u8, 255u8)),
+        })
+        let _ = zonda.doc.save_project_dir(p1, doc1b)?
+        let b3 = ColorProbeBudget.default()
+        let (_, c1_new) = probe_project_primary_color_cached(p1, cache, mut b3)
+        assert c1_new == .Some("#112233") && b3.disk_reads == 1u64
+
+        // 3. Per-list probe cap stops uncached disk reads after limit, while cached p1 still resolves.
+        let b_cap = ColorProbeBudget { remaining_probes: 1u64, remaining_bytes: MAX_COLOR_PROBE_BYTES_PER_LIST, disk_reads: 0u64 }
+        let (_, c2) = probe_project_primary_color_cached(p2, cache, mut b_cap)
+        assert c2 == .Some("#1E58F5") && b_cap.disk_reads == 1u64 && b_cap.remaining_probes == 0u64
+        let (_, c3_capped) = probe_project_primary_color_cached(p3, cache, mut b_cap)
+        assert c3_capped is .None && b_cap.disk_reads == 1u64
+        let (_, c1_still_hit) = probe_project_primary_color_cached(p1, cache, mut b_cap)
+        assert c1_still_hit == .Some("#112233") && b_cap.disk_reads == 1u64
+
+        // 4. Per-list byte cap skips reading oversized files cleanly.
+        let b_bytes = ColorProbeBudget { remaining_probes: 10u64, remaining_bytes: 16u64, disk_reads: 0u64 }
+        let (_, c3_bytes) = probe_project_primary_color_cached(p3, cache, mut b_bytes)
+        assert c3_bytes is .None && b_bytes.disk_reads == 0u64
+
+        // 5. Cache enforces MAX_CACHED_PROJECT_COLORS bound.
+        let raw_cache = ProjectColorCache.new()
+        for k in 0u64..(MAX_CACHED_PROJECT_COLORS + 5u64) {
+            raw_cache.insert("/p/$k/zonda.json", 1i64, 100u64, .Some("#000000"))
+        }
+        assert raw_cache.len() <= MAX_CACHED_PROJECT_COLORS
+    }
+}
+
+test "Chats tracks, caps at MAX_PENDING_PERMISSIONS, and clears pending room permissions" {
     let chats = Chats.new()
     let i1 = chats.room_for("/p/a", "chat-1")
     let i2 = chats.room_for("/p/a", "chat-2")
@@ -167,25 +313,59 @@ test "Chats tracks and clears pending room permissions across ask, clear, finish
     let r3 = chats.rooms[i3].id
     assert chats.pending_approvals_for("/p/a") == 0u64
 
-    assert chats.note_permission_asked(r1, "req-1") == .Some(("/p/a", 1u64))
+    assert chats.note_permission_asked(r1, "req-1") == .Some("/p/a")
     // Duplicate request_id is idempotent.
     assert chats.note_permission_asked(r1, "req-1") is .None
-    assert chats.note_permission_asked(r2, "req-2") == .Some(("/p/a", 2u64))
-    assert chats.note_permission_asked(r3, "req-3") == .Some(("/p/b", 1u64))
+    assert chats.note_permission_asked(r2, "req-2") == .Some("/p/a")
+    assert chats.note_permission_asked(r3, "req-3") == .Some("/p/b")
     assert chats.pending_approvals_for("/p/a") == 2u64
     assert chats.pending_approvals_for("/p/b") == 1u64
 
-    assert chats.note_permission_cleared(r1, "req-1") == .Some(("/p/a", 1u64))
+    assert chats.note_permission_cleared(r1, "req-1") == .Some("/p/a")
     assert chats.pending_approvals_for("/p/a") == 1u64
-    assert chats.clear_room_permissions(r2) == .Some(("/p/a", 0u64))
+    assert chats.clear_room_permissions(r2) == .Some("/p/a")
     assert chats.pending_approvals_for("/p/a") == 0u64
 
+    // Room pending_permissions is capped at MAX_PENDING_PERMISSIONS (#189 review #8).
+    for k in 0u64..MAX_PENDING_PERMISSIONS {
+        assert chats.note_permission_asked(r1, "cap-$k") == .Some("/p/a")
+    }
+    assert chats.note_permission_asked(r1, "cap-overflow") is .None
+    assert chats.pending_approvals_for("/p/a") == MAX_PENDING_PERMISSIONS
+
     // Detaching a room clears any lingering permissions.
-    assert chats.note_permission_asked(r3, "req-4") == .Some(("/p/b", 2u64))
+    assert chats.note_permission_asked(r3, "req-4") == .Some("/p/b")
     let idx3 = chats.at(r3) ?? 999u64
     chats.detach(idx3, false)
     assert chats.pending_approvals_for("/p/b") == 0u64
     Chats.release(move chats)
+}
+
+priv fn pct_encode(raw: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let b = std.text.Builder.new()
+    for byte in std.bytes.of_str(raw) {
+        let is_safe = (byte >= 48u8 && byte <= 57u8)
+            || (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+            || byte == 45u8 || byte == 46u8 || byte == 95u8 || byte == 126u8
+        if is_safe {
+            let _ = b.push_scalar(byte.to_u32())
+        } else {
+            let hi = ((byte >> 4u8) & 0x0Fu8).to_u64()
+            let lo = (byte & 0x0Fu8).to_u64()
+            b.push_str("%${digits[hi..hi + 1]}${digits[lo..lo + 1]}")
+        }
+    }
+    b.finish()
+}
+
+priv fn no_ws_frame_ready(sock: std.os.Fd) -> bool needs { std.sys.Net } {
+    let tmp = std.bytes.Bytes.new()
+    match (try std.sys.Net.recv_upto(sock, mut tmp, 64)) {
+        .Ok(n) => n == 0u64,
+        .Err(_) => true,
+    }
 }
 
 /// Reads the next single unmasked server WebSocket text frame from `sock`.

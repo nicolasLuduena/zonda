@@ -38,6 +38,8 @@ pub struct SwitcherState {
     pub menu: Option<SwitcherMenu> = .None
     /// Monotonic timestamp (ns) when the pointer began hovering the closed trigger.
     pub hover_since_ns: Option<u64> = .None
+    /// Prevents immediate hover re-open after explicit dismiss (e.g. Escape) until the pointer leaves the trigger.
+    pub dismissed_while_in_trigger: bool = false
 }
 
 /// Stable `ui.Id` of the top-bar project switcher trigger button in `frame.blood`.
@@ -249,6 +251,13 @@ pub fn State.close_switcher(mut s: State) -> bool {
     false
 }
 
+/// Explicitly dismisses the switcher menu (e.g. Escape or backdrop click) and suppresses hover re-open
+/// until the pointer leaves the trigger.
+pub fn State.dismiss_switcher(mut s: State) -> bool {
+    s.switcher.dismissed_while_in_trigger = true
+    s.close_switcher()
+}
+
 /// Advances hover-open and pointer-leave-close timers for the top-bar project switcher menu.
 /// Returns `true` when the UI needs to redraw.
 pub fn State.follow_switcher(
@@ -260,12 +269,14 @@ pub fn State.follow_switcher(
     trigger_rect: Option<ui.Rect>,
     menu_rect: Option<ui.Rect>,
     now_ns: u64,
+    blocked: bool = false,
 ) -> bool {
-    if desk.mirror is .None || desk.overlay is .Some(_) || s.menu is .Some(_) {
+    if blocked || desk.mirror is .None || desk.overlay is .Some(_) || s.menu is .Some(_) {
+        s.switcher.dismissed_while_in_trigger = false
         return s.close_switcher()
     }
-    let in_trigger = (!over.is_none() && over == switcher_trigger_id())
-        || (trigger_rect is .Some(tr) && tr.w > 0.0 && tr.h > 0.0 && tr.contains(pointer_x, pointer_y))
+    let over_trigger = !over.is_none() && over == switcher_trigger_id()
+    let in_trigger_rect = trigger_rect is .Some(tr) && tr.w > 0.0 && tr.h > 0.0 && tr.contains(pointer_x, pointer_y)
     let in_menu = menu_rect is .Some(mr) && mr.w > 0.0 && mr.h > 0.0 && mr.contains(pointer_x, pointer_y)
 
     let in_bridge = if trigger_rect is .Some(tr) && menu_rect is .Some(mr) && tr.w > 0.0 && mr.w > 0.0 {
@@ -278,8 +289,14 @@ pub fn State.follow_switcher(
         false
     }
 
+    if !over_trigger && !in_trigger_rect {
+        s.switcher.dismissed_while_in_trigger = false
+    }
+
     if s.switcher.menu is .None {
-        if !in_trigger {
+        // Never auto-open on hover while typing in a text field, when dismissed while still hovering,
+        // or when the trigger is occluded (requires live hit-test `over == switcher_trigger_id()`).
+        if desk.typing || s.switcher.dismissed_while_in_trigger || !over_trigger {
             s.switcher.hover_since_ns = .None
             return false
         }
@@ -308,6 +325,10 @@ pub fn State.follow_switcher(
         changed = true
     }
     if open.by == .Hover {
+        if desk.typing {
+            return true
+        }
+        let in_trigger = over_trigger || in_trigger_rect
         if in_trigger || in_menu || in_bridge {
             open.left_since_ns = .None
             s.switcher.menu = .Some(move open)
@@ -332,6 +353,7 @@ pub fn State.follow_switcher(
 
 pub fn toggle_switcher(mut s: State, anchor: ui.Rect, from_key: bool) {
     s.switcher.hover_since_ns = .None
+    s.switcher.dismissed_while_in_trigger = false
     match s.switcher.menu {
         .Some(open) => {
             if open.by == .Hover && !from_key {
@@ -447,12 +469,14 @@ pub fn view_switcher_menu(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
             }
         }
     }
-    v.stack("switcher-keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
-        v.key(.Down, ui.Mods {}, Msg.StepSwitcher { down: true })
-        v.key(.Up, ui.Mods {}, Msg.StepSwitcher { down: false })
-        if open.on is .Some(_) {
-            v.key(.Enter, ui.Mods {}, Msg.PickSwitcher(.None))
-            v.key(.Char { ch: 32u32 }, ui.Mods {}, Msg.PickSwitcher(.None))
+    if !desk.typing {
+        v.stack("switcher-keys", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 }, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+            v.key(.Down, ui.Mods {}, Msg.StepSwitcher { down: true })
+            v.key(.Up, ui.Mods {}, Msg.StepSwitcher { down: false })
+            if open.on is .Some(_) {
+                v.key(.Enter, ui.Mods {}, Msg.PickSwitcher(.None))
+                v.key(.Space, ui.Mods {}, Msg.PickSwitcher(.None))
+            }
         }
     }
 }
@@ -477,9 +501,13 @@ priv fn switcher_recent_row(
     let meta_font = if needs_approval { kit.font_small_medium() } else { kit.font_small() }
     let meta_w = if meta == "" { 0.0 } else { std.f32.ceil(v.measure_text(meta, meta_font)) + kit.SPACE_SM }
     let title_room = std.num.max(inner_w - 2.0 * kit.SPACE_SM - BUBBLE_LIST_SIZE - kit.SPACE_SM - meta_w, 40.0)
-    let primary_hex: Option<str> = match desk.project_primary_hex(entry.path) {
-        .Some(h) => .Some(h)
-        .None => entry.primary_color.clone()
+    let primary_hex: Option<str> = if is_active {
+        desk.project_primary_hex(entry.path)
+    } else {
+        match desk.project_primary_hex(entry.path) {
+            .Some(h) => .Some(h)
+            .None => entry.primary_color.clone()
+        }
     }
 
     let key = "recent-project-$index"
