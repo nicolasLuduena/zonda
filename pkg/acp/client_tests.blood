@@ -78,20 +78,45 @@ test "find_program_in_path_list_searches_explicit_override_path" {
 /// of these names, and says whether the test passed there and none of them ran. The system would find them,
 /// as `PATH` has a relative entry. It reads the real `PATH`, hence the second start.
 fn runs_nothing_planted(names: [str], variable: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    if std.os.target() is .Windows { return true }
     let tmp = std.r#test.TempDir.with_prefix("zonda-planted")?
     defer tmp.close_quiet()
-    std.sys.Fs.make_dir_all(tmp.join("bin")?)?
+    let bin_dir = tmp.join("bin")?
+    std.sys.Fs.make_dir_all(bin_dir)?
+    let is_win = std.os.target() is .Windows
     for name in names {
-        let planted = "${tmp.path()}/bin/$name"
-        std.sys.write_text(planted, "#!/bin/sh\n: > '${tmp.path()}/ran'\n")?
-        let chmod = std.sys.command("chmod")
-        chmod.args = ["+x", planted]
-        let _ = std.sys.Process.run_status(chmod)?
+        if is_win {
+            if name.contains("\\") || name.contains("/") { continue }
+            let cmd_path = std.path.join(bin_dir, "${name}.cmd")
+            let bat_path = std.path.join(bin_dir, "${name}.bat")
+            let exe_path = std.path.join(bin_dir, "${name}.exe")
+            std.sys.write_text(cmd_path, "@echo ran > \"${tmp.path()}\\ran\"\r\n")?
+            std.sys.write_text(bat_path, "@echo ran > \"${tmp.path()}\\ran\"\r\n")?
+            std.sys.write_text(exe_path, "MZ-planted")?
+        } else {
+            let planted = "${tmp.path()}/bin/$name"
+            std.sys.write_text(planted, "#!/bin/sh\n: > '${tmp.path()}/ran'\n")?
+            let chmod = std.sys.command("chmod")
+            chmod.args = ["+x", planted]
+            let _ = std.sys.Process.run_status(chmod)?
+        }
     }
     let again = std.sys.command(std.sys.Process.self_path()?)
     again.args = std.os.args()
-    again.env = .Some(["PATH=bin:/usr/bin:/bin", "$variable=${tmp.path()}"])
+    if is_win {
+        again.cwd = tmp.path().clone()
+        let sys_root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let env: Vec<str> = [
+            "PATH=bin;${sys_root}\\System32;${sys_root}",
+            "SystemRoot=${sys_root}",
+            "$variable=${tmp.path()}",
+        ]
+        for k in ["TEMP", "TMP", "USERPROFILE", "PATHEXT"] {
+            if std.sys.Env.var(k) is .Some(v) { env.push("${k}=${v}") }
+        }
+        again.env = .Some(move env)
+    } else {
+        again.env = .Some(["PATH=bin:/usr/bin:/bin", "$variable=${tmp.path()}"])
+    }
     let passed = std.sys.Process.run_status(again)?.status is .Code { code: 0 }
     passed && !std.sys.Fs.exists(tmp.join("ran")?)?
 }

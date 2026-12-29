@@ -7,6 +7,7 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$VcRedistSha256,
   [Parameter(Mandatory)][string]$WorkDir,
   [switch]$RunE2E,
+  [ValidatePattern('^$|^[0-9]+\.[0-9]+\.[0-9]+$')][string]$ExpectedNodeVersion = '',
   [int]$UninstallTimeoutSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
@@ -120,7 +121,17 @@ if ($RunE2E) {
   } else {
     $e2eWorkDir = Join-Path $WorkDir 'zonda-smoke-e2e'
     if (Test-Path -LiteralPath $e2eWorkDir) { Remove-Item -LiteralPath $e2eWorkDir -Recurse -Force }
-    & python $verifyScript --bin-dir $binDir --expected-version $Version --work-dir $e2eWorkDir --system32-only-path
+    $e2eArgs = @(
+      $verifyScript,
+      '--bin-dir', $binDir,
+      '--expected-version', $Version,
+      '--work-dir', $e2eWorkDir,
+      '--system32-only-path'
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedNodeVersion)) {
+      $e2eArgs += @('--expected-node-version', $ExpectedNodeVersion)
+    }
+    & python @e2eArgs
     if ($LASTEXITCODE -ne 0) {
       $errors += "Installed-bundle E2E verification failed under System32-only PATH (exit=$LASTEXITCODE)"
     }

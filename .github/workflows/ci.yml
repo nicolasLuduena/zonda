@@ -660,19 +660,22 @@ jobs:
           python tools/fetch-win-sdks.py --github-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build mock ACP and mock media tool test helpers (macOS)
+      - name: Build zondad, mock ACP, and mock media tool test helpers (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
+          tools/blood build --dev zondad.main -o out/zondad
           tools/blood build --dev mock_acp.main -o out/zonda-mock-acp
           tools/blood build --dev mock_media_tool.main -o out/zonda-mock-media-tool
 
-      - name: Build mock ACP and mock media tool test helpers (Windows)
+      - name: Build zondad, mock ACP, and mock media tool test helpers (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          .\tools\blood.cmd build --dev zondad.main -o out\zondad.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\blood.cmd build --dev mock_acp.main -o out\zonda-mock-acp.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\blood.cmd build --dev mock_media_tool.main -o out\zonda-mock-media-tool.exe
@@ -685,10 +688,13 @@ jobs:
           BLOOD_TEST_TIMEOUT_MS: "120000"
         run: |
           set -euo pipefail
+          export ZONDA_DAEMON_BIN="$GITHUB_WORKSPACE/out/zondad"
           export ZONDA_MOCK_ACP_BIN="$GITHUB_WORKSPACE/out/zonda-mock-acp"
           export ZONDA_MOCK_MEDIA_TOOL_BIN="$GITHUB_WORKSPACE/out/zonda-mock-media-tool"
-          tools/blood test --slowest 10 pkg/https_client pkg/acp
-          tools/blood test --slowest 10 \
+          log="$RUNNER_TEMP/cross-platform-runtime-macos.log"
+          : > "$log"
+          tools/blood test --slowest 10 --show-output pkg/https_client pkg/acp 2>&1 | tee -a "$log"
+          tools/blood test --slowest 10 --show-output \
             apps/zondad/tests/agent_download_tests.blood \
             apps/zondad/tests/node_runtime_route_tests.blood \
             apps/zondad/tests/routes_tests.blood \
@@ -699,7 +705,11 @@ jobs:
             apps/zondad/tests/recap_tests.blood \
             apps/zondad/tests/jobs_mcp_tests.blood \
             apps/zondad/tests/live_turn_tests.blood \
-            apps/zondad/verify_tests.blood
+            apps/zondad/verify_tests.blood 2>&1 | tee -a "$log"
+          if grep -E '^[[:space:]]*skipped' "$log"; then
+            echo "::error::cross-platform-runtime (macOS) reported skipped live test(s)"
+            exit 1
+          fi
 
       - name: Test pkg/https_client, pkg/acp, and cross-platform apps/zondad (Windows)
         if: runner.os == 'Windows'
@@ -709,11 +719,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $env:PATH = "$env:ZONDA_FFMPEG_BIN;$env:ZONDA_CURL_BIN;$env:PATH"
+          $env:ZONDA_DAEMON_BIN = Join-Path $env:GITHUB_WORKSPACE 'out\zondad.exe'
           $env:ZONDA_MOCK_ACP_BIN = Join-Path $env:GITHUB_WORKSPACE 'out\zonda-mock-acp.exe'
           $env:ZONDA_MOCK_MEDIA_TOOL_BIN = Join-Path $env:GITHUB_WORKSPACE 'out\zonda-mock-media-tool.exe'
-          .\tools\blood.cmd test --slowest 10 pkg/https_client pkg/acp
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\tools\blood.cmd test --slowest 10 `
+          $log1 = Join-Path $env:RUNNER_TEMP 'cross-platform-runtime-win-1.log'
+          $log2 = Join-Path $env:RUNNER_TEMP 'cross-platform-runtime-win-2.log'
+          $ErrorActionPreference = 'Continue'
+          .\tools\blood.cmd test --slowest 10 --show-output pkg/https_client pkg/acp 2>&1 | Tee-Object -FilePath $log1
+          $rc1 = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($rc1 -ne 0) { exit $rc1 }
+          $ErrorActionPreference = 'Continue'
+          .\tools\blood.cmd test --slowest 10 --show-output `
             apps/zondad/tests/agent_download_tests.blood `
             apps/zondad/tests/node_runtime_route_tests.blood `
             apps/zondad/tests/routes_tests.blood `
@@ -724,8 +741,16 @@ jobs:
             apps/zondad/tests/recap_tests.blood `
             apps/zondad/tests/jobs_mcp_tests.blood `
             apps/zondad/tests/live_turn_tests.blood `
-            apps/zondad/verify_tests.blood
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            apps/zondad/verify_tests.blood 2>&1 | Tee-Object -FilePath $log2
+          $rc2 = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($rc2 -ne 0) { exit $rc2 }
+          $skipped = Select-String -Path @($log1, $log2) -Pattern '^\s*skipped'
+          if ($skipped) {
+            $skipped | ForEach-Object { Write-Output $_.Line }
+            Write-Output '::error::cross-platform-runtime (Windows) reported skipped live test(s)'
+            exit 1
+          }
 
       - name: Save Blood object cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

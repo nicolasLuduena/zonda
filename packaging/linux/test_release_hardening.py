@@ -2681,31 +2681,41 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertTrue((REPO / "packaging" / "test_verify_installed_bundle.py").is_file())
 
         # 2. verify-linux runs E2E against extracted tarball binaries with clean LD_LIBRARY_PATH,
-        #    refuses system ffmpeg on PATH, and tests AppImage extract-and-run.
+        #    passes pinned --expected-node-version, refuses system ffmpeg on PATH, and tests AppImage.
+        for bjob in ("bundle-linux", "bundle-macos", "bundle-windows"):
+            self.assertIn("pinned_node_version", jobs[bjob]["outputs"])
         linux_run = self._job_run(jobs["verify-linux"])
         self.assertIn("packaging/verify-installed-bundle.py", linux_run)
         self.assertIn("--clean-dyld", linux_run)
+        self.assertIn('--expected-node-version "$EXPECTED_NODE_VERSION"', linux_run)
+        self.assertIn("needs.bundle-linux.outputs.pinned_node_version", self._job_text(jobs["verify-linux"]))
         self.assertNotIn("--skip-network-node", linux_run)
         self.assertNotIn("--skip-ui-smoke", linux_run)
         self.assertIn("command -v ffmpeg", linux_run)
         self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", linux_run)
 
-        # 3. verify-macos runs E2E against extracted Zonda.app/Contents/MacOS with clean DYLD_*.
+        # 3. verify-macos runs E2E against extracted Zonda.app/Contents/MacOS with clean DYLD_*
+        #    and pinned --expected-node-version.
         macos_run = self._job_run(jobs["verify-macos"])
         self.assertIn("packaging/verify-installed-bundle.py", macos_run)
         self.assertIn('$app/Contents/MacOS', macos_run)
         self.assertIn("--clean-dyld", macos_run)
+        self.assertIn('--expected-node-version "$EXPECTED_NODE_VERSION"', macos_run)
+        self.assertIn("needs.bundle-macos.outputs.pinned_node_version", self._job_text(jobs["verify-macos"]))
         self.assertNotIn("--skip-network-node", macos_run)
         self.assertNotIn("--skip-ui-smoke", macos_run)
 
-        # 4. verify-windows runs smoke-installer.ps1 WITH -RunE2E (System32-only PATH E2E after
-        #    silent Inno Setup install, before silent uninstall), while ci.yml omits -RunE2E so PR
-        #    CI never depends on live nodejs.org downloads.
+        # 4. verify-windows runs smoke-installer.ps1 WITH -RunE2E and -ExpectedNodeVersion
+        #    (System32-only PATH E2E after silent Inno Setup install, before silent uninstall),
+        #    while ci.yml omits -RunE2E so PR CI never depends on live nodejs.org downloads.
         win_run = self._job_run(jobs["verify-windows"])
         self.assertIn("-RunE2E", win_run)
+        self.assertIn("-ExpectedNodeVersion $env:EXPECTED_NODE_VERSION", win_run)
+        self.assertIn("needs.bundle-windows.outputs.pinned_node_version", self._job_text(jobs["verify-windows"]))
         smoke_ps1 = WIN_SMOKE_INSTALLER.read_text(encoding="utf-8")
         self.assertIn("verify-installed-bundle.py", smoke_ps1)
         self.assertIn("--system32-only-path", smoke_ps1)
+        self.assertIn("--expected-node-version", smoke_ps1)
 
         import yaml
 

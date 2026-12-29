@@ -70,10 +70,15 @@ class VerifyInstalledBundleTests(unittest.TestCase):
                 "HTTPS_PROXY": "http://proxy.invalid:8080",
                 "SSL_CERT_FILE": "/tmp/custom-ca.pem",
                 "CURL_CA_BUNDLE": "/tmp/custom-ca.pem",
+                "OPENSSL_CONF": "/tmp/openssl.cnf",
+                "NODE_EXTRA_CA_CERTS": "/tmp/extra-ca.pem",
                 "ZONDA_NODE_BIN": "/opt/fake/node",
                 "ZONDA_DAEMON_BIN": "/opt/fake/zondad",
                 "LD_LIBRARY_PATH": "/tmp/evil/lib",
                 "DYLD_LIBRARY_PATH": "/tmp/evil/lib",
+                "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+                "DYLD_FRAMEWORK_PATH": "/tmp/evil/fw",
+                "DYLD_FALLBACK_FRAMEWORK_PATH": "/tmp/evil/fw2",
             }
             with mock.patch.object(vib, "is_windows", return_value=True):
                 win_env = vib.build_isolated_env(
@@ -92,10 +97,15 @@ class VerifyInstalledBundleTests(unittest.TestCase):
                 "HTTPS_PROXY",
                 "SSL_CERT_FILE",
                 "CURL_CA_BUNDLE",
+                "OPENSSL_CONF",
+                "NODE_EXTRA_CA_CERTS",
                 "ZONDA_NODE_BIN",
                 "ZONDA_DAEMON_BIN",
                 "LD_LIBRARY_PATH",
                 "DYLD_LIBRARY_PATH",
+                "DYLD_INSERT_LIBRARIES",
+                "DYLD_FRAMEWORK_PATH",
+                "DYLD_FALLBACK_FRAMEWORK_PATH",
             ):
                 self.assertNotIn(scrubbed, win_env)
             self.assertEqual(win_env["ZONDA_RUNTIME_DIR"], str(root / "rt"))
@@ -151,6 +161,79 @@ class VerifyInstalledBundleTests(unittest.TestCase):
             with mock.patch.object(vib, "daemon_http_post", return_value=(200, escaped_body)):
                 with self.assertRaises(vib.VerifyError):
                     vib.verify_managed_node_runtime({"port": 41234, "token": "a" * 64}, cfg, dict(os.environ), retries=1)
+
+            # Adversarial path/traversal versions must be rejected BEFORE executing node_bin.
+            for evil_version in ("/usr/bin", "../../usr/bin", "..", "26.15.1/../evil", "v26.15.1"):
+                evil_body = json.dumps(
+                    {
+                        "status": "ready",
+                        "version": evil_version,
+                        "root": "/usr/bin",
+                        "bin_dir": "/usr/bin",
+                        "node_bin": str(outside_bin),
+                        "npm_bin": str(outside_bin),
+                    }
+                )
+                with self.subTest(evil_version=evil_version):
+                    with mock.patch.object(vib, "daemon_http_post", return_value=(200, evil_body)):
+                        with mock.patch.object(vib, "run_cmd") as run_mock:
+                            with self.assertRaises(vib.VerifyError):
+                                vib.verify_managed_node_runtime(
+                                    {"port": 41234, "token": "a" * 64},
+                                    cfg,
+                                    dict(os.environ),
+                                    retries=1,
+                                )
+                            run_mock.assert_not_called()
+
+    def test_verify_zonda_ui_smoke_rejects_disconnected_or_empty_tree(self) -> None:
+        if os.name == "nt":
+            self.skipTest("fake POSIX UI test")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            py = sys.executable
+
+            def make_ui(name: str, tree_obj: dict, stderr_msg: str = "") -> Path:
+                p = root / name
+                write_executable(
+                    p,
+                    f"""#!{py}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+tree = Path(args[args.index('--tree') + 1])
+snap = Path(args[args.index('--snap') + 1])
+tree.write_text(json.dumps({tree_obj!r}))
+snap.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + b'\\x00' * 128)
+if {stderr_msg!r}:
+    sys.stderr.write({stderr_msg!r} + '\\n')
+sys.exit(0)
+""",
+                )
+                return p
+
+            bad_cases = [
+                ("disconnected-chip", {"elements": [{"key": "daemon-status-chip", "label": "Disconnected"}, {"text": "E2E Smoke"}]}, ""),
+                ("status-disconnected-key", {"elements": [{"key": "daemon-status-chip", "label": "status-disconnected"}, {"text": "E2E Smoke"}]}, ""),
+                ("missing-chip", {"elements": [{"key": "root", "text": "E2E Smoke"}]}, ""),
+                ("missing-project-title", {"elements": [{"key": "daemon-status-chip", "label": "Connected"}]}, ""),
+                ("legacy-nodes-key", {"nodes": [{"name": "root"}]}, ""),
+                ("empty-elements", {"elements": []}, ""),
+                ("stderr-no-conn", {"elements": [{"key": "daemon-status-chip", "label": "Connected"}, {"text": "E2E Smoke"}]}, "no connection to the daemon"),
+                ("stderr-cant-open", {"elements": [{"key": "daemon-status-chip", "label": "Connected"}, {"text": "E2E Smoke"}]}, "project can't be opened"),
+            ]
+            for label, tree_obj, stderr_msg in bad_cases:
+                with self.subTest(case=label):
+                    ui_bin = make_ui(f"ui-{label}", tree_obj, stderr_msg)
+                    with self.assertRaises(vib.VerifyError):
+                        vib.verify_zonda_ui_smoke(
+                            {"zonda-ui": ui_bin},
+                            [],
+                            {"port": 41234, "token": "a" * 64},
+                            root / "proj",
+                            root / f"out-{label}",
+                            dict(os.environ),
+                        )
 
     def test_full_end_to_end_flow_against_fake_installed_bundle(self) -> None:
         if os.name == "nt":
@@ -292,7 +375,13 @@ if '--help' in args:
     sys.exit(0)
 tree = Path(args[args.index('--tree') + 1])
 snap = Path(args[args.index('--snap') + 1])
-tree.write_text(json.dumps({{'nodes': [{{'name': 'root'}}]}}))
+tree.write_text(json.dumps({{
+    'elements': [
+        {{'key': 'zonda-shell-root', 'role': 'group'}},
+        {{'key': 'daemon-status-chip', 'role': 'group', 'label': 'Connected'}},
+        {{'key': 'project-title', 'role': 'text', 'text': 'E2E Smoke'}},
+    ]
+}}))
 snap.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + b'\\x00' * 128)
 sys.exit(0)
 """,
@@ -318,6 +407,8 @@ sys.exit(0)
             self.assertEqual(rep["ffmpeg"]["frames_encoded"], 12)
             self.assertEqual(rep["node_runtime"]["version"], "26.15.1")
             self.assertGreater(rep["ui_smoke"]["tree_bytes"], 0)
+            self.assertEqual(rep["ui_smoke"]["daemon_status"], "Connected")
+            self.assertGreaterEqual(rep["ui_smoke"]["element_count"], 3)
 
 
 if __name__ == "__main__":

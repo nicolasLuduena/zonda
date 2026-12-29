@@ -29,6 +29,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -41,6 +42,7 @@ from pathlib import Path
 
 FLICKS_PER_SEC = 705_600_000
 HALF_SEC_TICKS = FLICKS_PER_SEC // 2
+SEMVER_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
 
 SCRUB_ENV_KEYS = (
     "ZONDA_DAEMON_BIN",
@@ -59,11 +61,16 @@ SCRUB_ENV_KEYS = (
     "SSL_CERT_DIR",
     "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE",
+    "OPENSSL_CONF",
+    "NODE_EXTRA_CA_CERTS",
 )
 
 DYLD_ENV_KEYS = (
     "DYLD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
     "LD_LIBRARY_PATH",
     "LD_PRELOAD",
 )
@@ -252,18 +259,109 @@ def verify_png_file(path: Path) -> None:
         raise VerifyError(f"rendered PNG at {path} has invalid signature or size ({len(data)} bytes)")
 
 
-def wait_for_discovery(runtime_dir: Path, daemon_proc: subprocess.Popen[str], timeout_sec: float = 20.0) -> dict:
+def read_log_tail(path: Path | None, max_chars: int = 800) -> str:
+    """Safely read the tail of a redirected log file from disk."""
+    if path is None or not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()[-max_chars:]
+    except OSError:
+        return ""
+
+
+def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Best-effort termination of `proc` and (on Windows) its entire process tree."""
+    if proc.poll() is not None:
+        return
+    if is_windows():
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/F", "/T"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10.0,
+                check=False,
+            )
+            proc.wait(timeout=5.0)
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=5.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+
+
+def remove_tree_with_retries(path: Path, attempts: int = 8, delay_sec: float = 0.25) -> None:
+    """Remove `path` with brief retries to absorb Windows handle-release latency."""
+    if not path.exists():
+        return
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(delay_sec)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def find_child_pids(parent_pid: int) -> list[int] | None:
+    """Return surviving direct child PIDs of `parent_pid` where supported, else None."""
+    system = platform.system()
+    if system == "Linux" and Path("/proc").is_dir():
+        children: list[int] = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                rparen = stat_text.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat_text[rparen + 2 :].split()
+                if len(fields) >= 2 and int(fields[1]) == parent_pid:
+                    children.append(int(entry.name))
+            except (OSError, ValueError):
+                continue
+        return children
+    if system == "Darwin" and Path("/usr/bin/pgrep").is_file():
+        res = subprocess.run(
+            ["/usr/bin/pgrep", "-P", str(parent_pid)],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            return [int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()]
+        if res.returncode == 1:
+            return []
+    return None
+
+
+def wait_for_discovery(
+    runtime_dir: Path,
+    daemon_proc: subprocess.Popen[str],
+    stdout_log: Path | None = None,
+    stderr_log: Path | None = None,
+    timeout_sec: float = 20.0,
+) -> dict:
     """Poll for valid `<runtime_dir>/daemon.json`, failing early if `zondad` exits."""
     disc_path = runtime_dir / "daemon.json"
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         rc = daemon_proc.poll()
         if rc is not None:
-            stdout, stderr = daemon_proc.communicate(timeout=5)
             raise VerifyError(
                 f"zondad exited prematurely with code {rc} before writing daemon.json\n"
-                f"  stdout: {stdout.strip()[-800:]!r}\n"
-                f"  stderr: {stderr.strip()[-800:]!r}"
+                f"  stdout: {read_log_tail(stdout_log)!r}\n"
+                f"  stderr: {read_log_tail(stderr_log)!r}"
             )
         if disc_path.is_file():
             try:
@@ -587,8 +685,8 @@ def verify_managed_node_runtime(
         raise VerifyError(f"unexpected node-runtime response status: {data!r}")
 
     version = str(data.get("version") or "").strip()
-    if not version:
-        raise VerifyError(f"node-runtime response missing version: {data!r}")
+    if not SEMVER_RE.fullmatch(version):
+        raise VerifyError(f"node-runtime response has invalid semver version: {version!r}")
     if expected_node_version and version != expected_node_version:
         raise VerifyError(f"managed Node version mismatch: expected {expected_node_version!r}, got {version!r}")
 
@@ -596,8 +694,12 @@ def verify_managed_node_runtime(
     if not node_bin.is_file():
         raise VerifyError(f"extracted node binary missing at {node_bin}")
 
-    expected_base = (config_dir / "agents" / "runtime" / "node" / version).resolve()
+    node_runtime_root = (config_dir / "agents" / "runtime" / "node").resolve()
+    expected_base = (node_runtime_root / version).resolve()
     try:
+        expected_base.relative_to(node_runtime_root)
+        if expected_base == node_runtime_root:
+            raise ValueError("version resolved to runtime root")
         node_bin.resolve().relative_to(expected_base)
     except ValueError as exc:
         raise VerifyError(f"node binary {node_bin} is not contained inside {expected_base}") from exc
@@ -656,22 +758,58 @@ def verify_zonda_ui_smoke(
     ]
     res = run_cmd(argv, env, timeout=90.0, label="zonda-ui headless smoke")
     stderr_lower = res.stderr.lower()
-    for crash_marker in ("panic", "segmentation fault", "aborted", "fatal error"):
+    for crash_marker in (
+        "panic",
+        "segmentation fault",
+        "aborted",
+        "fatal error",
+        "no connection to the daemon",
+        "can't be opened",
+    ):
         if crash_marker in stderr_lower:
-            raise VerifyError(f"zonda-ui stderr contained crash marker {crash_marker!r}: {res.stderr.strip()[-600:]!r}")
+            raise VerifyError(f"zonda-ui stderr contained failure marker {crash_marker!r}: {res.stderr.strip()[-600:]!r}")
 
     if not tree_path.is_file():
         raise VerifyError(f"zonda-ui headless smoke did not write element tree at {tree_path}")
     tree_data = json.loads(tree_path.read_text(encoding="utf-8"))
     if not isinstance(tree_data, dict) or not tree_data:
         raise VerifyError(f"zonda-ui wrote empty or invalid tree JSON: {tree_data!r}")
-    nodes = tree_data.get("nodes")
-    if isinstance(nodes, list) and len(nodes) == 0:
-        raise VerifyError("zonda-ui element tree contained 0 nodes")
+    elements = tree_data.get("elements")
+    if not isinstance(elements, list) or len(elements) == 0:
+        raise VerifyError(f"zonda-ui element tree missing non-empty 'elements' list: {list(tree_data.keys())!r}")
+
+    status_chip = next(
+        (el for el in elements if isinstance(el, dict) and el.get("key") == "daemon-status-chip"),
+        None,
+    )
+    if status_chip is None:
+        raise VerifyError("zonda-ui element tree missing 'daemon-status-chip' element")
+    chip_label = str(status_chip.get("label") or "").strip()
+    if chip_label != "Connected":
+        raise VerifyError(
+            f"zonda-ui did not connect to zondad: daemon-status-chip label was {chip_label!r} (expected 'Connected')"
+        )
+
+    saw_project_title = any(
+        isinstance(el, dict)
+        and ("E2E Smoke" in str(el.get("text") or "") or "E2E Smoke" in str(el.get("label") or ""))
+        for el in elements
+    )
+    if not saw_project_title:
+        raise VerifyError("zonda-ui element tree did not render opened project title 'E2E Smoke'")
+
     verify_png_file(snap_path)
 
-    log(f"PASS zonda-ui headless smoke (tree={tree_path.stat().st_size}B, snap={snap_path.stat().st_size}B)")
-    return {"tree_bytes": tree_path.stat().st_size, "snap_bytes": snap_path.stat().st_size}
+    log(
+        f"PASS zonda-ui headless smoke (elements={len(elements)}, daemon={chip_label}, "
+        f"tree={tree_path.stat().st_size}B, snap={snap_path.stat().st_size}B)"
+    )
+    return {
+        "tree_bytes": tree_path.stat().st_size,
+        "snap_bytes": snap_path.stat().st_size,
+        "element_count": len(elements),
+        "daemon_status": chip_label,
+    }
 
 
 def verify_clean_shutdown(
@@ -680,6 +818,10 @@ def verify_clean_shutdown(
     runtime_dir: Path,
     daemon_proc: subprocess.Popen[str],
     env: dict[str, str],
+    *,
+    daemon_pid: int | None = None,
+    stdout_log: Path | None = None,
+    stderr_log: Path | None = None,
 ) -> None:
     run_cmd([str(bins["zonda"]), *global_flags, "daemon", "stop"], env, timeout=20.0, label="zonda daemon stop")
     try:
@@ -687,17 +829,20 @@ def verify_clean_shutdown(
     except subprocess.TimeoutExpired as exc:
         raise VerifyError("zondad did not exit within 15s after `zonda daemon stop`") from exc
     if rc != 0:
-        stdout = daemon_proc.stdout.read() if daemon_proc.stdout else ""
-        stderr = daemon_proc.stderr.read() if daemon_proc.stderr else ""
         raise VerifyError(
             f"zondad exited with non-zero code {rc} on shutdown\n"
-            f"  stdout: {stdout.strip()[-600:]!r}\n"
-            f"  stderr: {stderr.strip()[-600:]!r}"
+            f"  stdout: {read_log_tail(stdout_log, 600)!r}\n"
+            f"  stderr: {read_log_tail(stderr_log, 600)!r}"
         )
     disc_path = runtime_dir / "daemon.json"
     if disc_path.exists():
         raise VerifyError(f"zondad left stale discovery file behind after clean shutdown: {disc_path}")
-    log("PASS clean zondad shutdown (exit=0, daemon.json removed, zero orphans)")
+    pid_to_check = daemon_proc.pid if daemon_pid is None else daemon_pid
+    children = find_child_pids(pid_to_check)
+    if children:
+        raise VerifyError(f"zondad (pid={pid_to_check}) left lingering child process(es): {children}")
+    child_note = "zero lingering children" if children is not None else "daemon exited cleanly"
+    log(f"PASS clean zondad shutdown (exit=0, daemon.json removed, {child_note})")
 
 
 def run_verification(args: argparse.Namespace) -> dict:
@@ -743,20 +888,32 @@ def run_verification(args: argparse.Namespace) -> dict:
         "system32_only_path": bool(args.system32_only_path),
     }
 
+    daemon_stdout_log = work_dir / "zondad.stdout.log"
+    daemon_stderr_log = work_dir / "zondad.stderr.log"
+    daemon_stdout_fh = None
+    daemon_stderr_fh = None
     daemon_proc: subprocess.Popen[str] | None = None
     try:
         verify_versions(bins, args.expected_version, env)
 
+        daemon_stdout_fh = daemon_stdout_log.open("w", encoding="utf-8", errors="replace")
+        daemon_stderr_fh = daemon_stderr_log.open("w", encoding="utf-8", errors="replace")
         daemon_proc = subprocess.Popen(
             [str(bins["zondad"]), "--bind", "127.0.0.1:0", *global_flags],
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=daemon_stdout_fh,
+            stderr=daemon_stderr_fh,
             text=True,
             encoding="utf-8",
             errors="replace",
         )
-        discovery = wait_for_discovery(runtime_dir, daemon_proc, timeout_sec=25.0)
+        discovery = wait_for_discovery(
+            runtime_dir,
+            daemon_proc,
+            stdout_log=daemon_stdout_log,
+            stderr_log=daemon_stderr_log,
+            timeout_sec=25.0,
+        )
         report["daemon_pid"] = discovery["pid"]
         report["daemon_port"] = discovery["port"]
 
@@ -783,7 +940,16 @@ def run_verification(args: argparse.Namespace) -> dict:
 
         # Confirm daemon stayed healthy across FFmpeg, Node download, and UI smoke before stopping.
         run_cmd([str(bins["zonda"]), *global_flags, "daemon", "status"], env, timeout=20.0, label="zonda daemon status (post-e2e)")
-        verify_clean_shutdown(bins, global_flags, runtime_dir, daemon_proc, env)
+        verify_clean_shutdown(
+            bins,
+            global_flags,
+            runtime_dir,
+            daemon_proc,
+            env,
+            daemon_pid=int(discovery["pid"]),
+            stdout_log=daemon_stdout_log,
+            stderr_log=daemon_stderr_log,
+        )
 
         if args.json_report:
             report_path = Path(args.json_report)
@@ -794,24 +960,15 @@ def run_verification(args: argparse.Namespace) -> dict:
         return report
     finally:
         if daemon_proc is not None:
-            if daemon_proc.poll() is None:
+            terminate_process_tree(daemon_proc)
+        for fh in (daemon_stdout_fh, daemon_stderr_fh):
+            if fh is not None:
                 try:
-                    daemon_proc.terminate()
-                    daemon_proc.wait(timeout=5.0)
+                    fh.close()
                 except Exception:
-                    try:
-                        daemon_proc.kill()
-                        daemon_proc.wait(timeout=5.0)
-                    except Exception:
-                        pass
-            for stream in (daemon_proc.stdout, daemon_proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+                    pass
         if owned_tmp and not args.keep_work_dir:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            remove_tree_with_retries(work_dir)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

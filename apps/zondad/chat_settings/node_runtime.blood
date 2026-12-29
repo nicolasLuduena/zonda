@@ -19,45 +19,55 @@ priv fn validate_empty_json_object_body(body: [u8]) fails { Failure } {
     }
 }
 
+@derive(std.Json)
+priv struct ManagedNodeRuntimeResponse {
+    status: str
+    version: str
+    root: str
+    bin_dir: str
+    node_bin: str
+    npm_bin: str
+    npm_cli_js: Option<str>
+}
+
 priv fn encode_managed_node_runtime_response(rt: zonda.acp.ManagedNodeRuntime) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"status\":\"ready\",\"version\":")
-    out.push_str(std.json.encode(rt.version))
-    out.push_str(",\"root\":")
-    out.push_str(std.json.encode(rt.root))
-    out.push_str(",\"bin_dir\":")
-    out.push_str(std.json.encode(rt.bin_dir))
-    out.push_str(",\"node_bin\":")
-    out.push_str(std.json.encode(rt.node_bin))
-    out.push_str(",\"npm_bin\":")
-    out.push_str(std.json.encode(rt.npm_bin))
-    if rt.npm_cli_js is .Some(cli_js) {
-        out.push_str(",\"npm_cli_js\":")
-        out.push_str(std.json.encode(cli_js))
-    }
-    out.push_byte('}')
-    out.into_str_lossy()
+    std.json.encode(ManagedNodeRuntimeResponse {
+        status: "ready",
+        version: rt.version.clone(),
+        root: rt.root.clone(),
+        bin_dir: rt.bin_dir.clone(),
+        node_bin: rt.node_bin.clone(),
+        npm_bin: rt.npm_bin.clone(),
+        npm_cli_js: rt.npm_cli_js.clone(),
+    })
 }
 
 /// Ensures Zonda's managed Node.js runtime is available using production download settings
-/// (`nodejs.org`, system CA roots, strict SSRF policy, pinned SHA-256).
-pub fn chat_ensure_node_runtime(
+/// (`nodejs.org`, system CA roots, strict SSRF policy, pinned SHA-256), stopping promptly when
+/// `stopped()` becomes true (e.g., daemon shutdown).
+pub fn chat_ensure_node_runtime_until(
     settings: ChatSettingsConfig,
+    stopped: || -> bool,
 ) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
-    chat_ensure_node_runtime_with_spec(
+    chat_ensure_node_runtime_with_spec_until(
         settings,
         zonda.acp.host_node_runtime_spec(),
         AgentDownloadConfig.production(),
+        stopped,
     )
 }
 
-/// Testable variant of [[chat_ensure_node_runtime]] accepting explicit runtime spec and
-/// download policy (used by offline loopback-TLS tests).
-pub fn chat_ensure_node_runtime_with_spec(
+/// Cancellable, testable variant of [[chat_ensure_node_runtime_until]] accepting explicit runtime
+/// spec and download policy (used by offline loopback-TLS tests).
+fn chat_ensure_node_runtime_with_spec_until(
     settings: ChatSettingsConfig,
     node_spec: Option<zonda.acp.NodeRuntimeSpec>,
     download_cfg: AgentDownloadConfig,
+    stopped: || -> bool,
 ) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, zonda.https_client.HttpsFfi } {
+    if stopped() {
+        return Reply.error(503, "daemon is shutting down")
+    }
     let .Some(agents_dir) = settings.agents_dir else {
         return Reply.error(500, "this Zonda has no folder to install runtimes into")
     }
@@ -69,7 +79,7 @@ pub fn chat_ensure_node_runtime_with_spec(
             spec,
             zonda.acp.AGENT_INSTALL_TIMEOUT_NS,
             |url, max_bytes, timeout_ns| {
-                try download_agent_archive_with_config(url, max_bytes, timeout_ns, download_cfg)
+                try download_agent_archive_with_config_until(url, max_bytes, timeout_ns, download_cfg, stopped)
             },
         ),
         .None => match zonda.acp.find_existing_managed_node(agents_dir, sibling_dir) {
@@ -82,6 +92,9 @@ pub fn chat_ensure_node_runtime_with_spec(
     match ensured {
         .Ok(rt) => Reply { status: 200, body: encode_managed_node_runtime_response(rt) },
         .Err(err) => {
+            if stopped() {
+                return Reply.error(503, "daemon is shutting down")
+            }
             let status: u16 = match err {
                 .TimedOut { .. } => 504u16,
                 .DownloadFailed { .. } => 502u16,

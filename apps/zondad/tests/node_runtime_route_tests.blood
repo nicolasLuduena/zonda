@@ -42,32 +42,56 @@ test "node-runtime ensure route is registered on AgentInstall queue and validate
             assert resp.status == 500
             assert resp.body.contains("no folder to install runtimes")
         }
+
+        // Closed install_lock (daemon shutdown) returns 503 instead of running unlocked.
+        let closed_lock = std.sync.Channel.new<()>(1)
+        defer { std.sync.Channel.release(move closed_lock) }
+        std.sync.Channel.close(closed_lock)
+        let shutdown_resp = answer("chat_settings", posted("/v1/chats/node-runtime/ensure", "{}"), facts, closed_lock, secrets_lock)
+        assert shutdown_resp.status == 503
+        assert shutdown_resp.body.contains("shutting down")
+
+        // Shutdown cancellation callback short-circuits immediately with 503.
+        let cancelled_resp = chat_ensure_node_runtime_with_spec_until(
+            ChatSettingsConfig.new().with_agents_dir("/tmp/unused"),
+            .None,
+            AgentDownloadConfig.production(),
+            || -> bool { true },
+        )
+        assert cancelled_resp.status == 503
+        assert cancelled_resp.body.contains("shutting down")
     }
 }
 
 test "chat_ensure_node_runtime_with_spec downloads verifies extracts and reuses pinned Node over TLS" {
     provide { Machine, std.tasks.PoolTasks } {
-        if std.os.target() is .Windows { return }
+        let is_win = std.os.target() is .Windows
         let td = zondad_test_temp_dir("zondad_node_rt_route_")?
         defer std.test.TempDir.close_quiet(move td)
         let root = td.path()
         let agents_dir = std.path.join(root, "agents")
 
-        // Build a synthetic Node LTS `.tar.gz` with runnable `bin/node` and `bin/npm`.
-        let archive_path = std.path.join(root, "node-runtime.tar.gz")
+        // Build a synthetic Node LTS archive (.zip on Windows, .tar.gz on Unix).
+        let archive_name = if is_win { "node-runtime.zip" } else { "node-runtime.tar.gz" }
+        let archive_path = std.path.join(root, archive_name)
         let build_script = std.path.join(root, "make_node_rt.py")
-        let py = "import io, sys, tarfile\n"
+        let py = "import io, sys, tarfile, zipfile\n"
         py.push("out_path = sys.argv[1]\n")
-        py.push("node_sh = b'#!/bin/sh\\nprintf \"v26.15.1\\\\n\"\\n'\n")
-        py.push("npm_sh = b'#!/bin/sh\\nprintf \"11.0.0\\\\n\"\\n'\n")
-        py.push("with tarfile.open(out_path, 'w:gz') as tf:\n")
-        py.push("    for rel, data in [('node-v26.15.1-test/bin/node', node_sh), ('node-v26.15.1-test/bin/npm', npm_sh)]:\n")
-        py.push("        ti = tarfile.TarInfo(rel)\n")
-        py.push("        ti.size = len(data)\n")
-        py.push("        ti.mode = 0o755\n")
-        py.push("        tf.addfile(ti, io.BytesIO(data))\n")
+        py.push("if out_path.endswith('.zip'):\n")
+        py.push("    with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as zf:\n")
+        py.push("        zf.writestr('node-v26.15.1-win-x64/node.exe', b'MZ-fake')\n")
+        py.push("        zf.writestr('node-v26.15.1-win-x64/node_modules/npm/bin/npm-cli.js', b'// npm\\n')\n")
+        py.push("else:\n")
+        py.push("    node_sh = b'#!/bin/sh\\nprintf \"v26.15.1\\\\n\"\\n'\n")
+        py.push("    npm_sh = b'#!/bin/sh\\nprintf \"11.0.0\\\\n\"\\n'\n")
+        py.push("    with tarfile.open(out_path, 'w:gz') as tf:\n")
+        py.push("        for rel, data in [('node-v26.15.1-test/bin/node', node_sh), ('node-v26.15.1-test/bin/npm', npm_sh)]:\n")
+        py.push("            ti = tarfile.TarInfo(rel)\n")
+        py.push("            ti.size = len(data)\n")
+        py.push("            ti.mode = 0o755\n")
+        py.push("            tf.addfile(ti, io.BytesIO(data))\n")
         std.sys.Fs.write_atomic(build_script, std.bytes.of_str(py))?
-        let mk = std.sys.command("python3")
+        let mk = std.sys.command(if is_win { "python" } else { "python3" })
         mk.args = [build_script, archive_path.clone()]
         let mk_out = std.sys.run_bytes(mk, 4096)?
         assert mk_out.status is std.sys.Exit.Code { code: 0 }
@@ -78,7 +102,7 @@ test "chat_ensure_node_runtime_with_spec downloads verifies extracts and reuses 
         let (child, srv) = start_download_tls_server(root)?
         defer { std.sys.IoChild.abort(move child) }
 
-        let url = "https://127.0.0.1:${srv.port_v4}/node-runtime.tar.gz"
+        let url = "https://127.0.0.1:${srv.port_v4}/${archive_name}"
         let tls = zonda.https_client.TlsConfig.with_custom_ca_pem(srv.ca_pem)
         let dl_cfg = AgentDownloadConfig {
             allowed_hosts: ["127.0.0.1"],
@@ -88,31 +112,46 @@ test "chat_ensure_node_runtime_with_spec downloads verifies extracts and reuses 
         }
         let cfg = ChatSettingsConfig.new().with_agents_dir(agents_dir)
 
-        // 1. Download HTTP error maps to 502.
+        // 1. Download HTTP error maps to 502 on all platforms.
         let missing_spec = zonda.acp.NodeRuntimeSpec {
             version: "26.15.1",
             target: "test",
             url: "https://127.0.0.1:${srv.port_v4}/status-404",
             sha256: real_sha.clone(),
-            is_zip: false,
+            is_zip: is_win,
         }
-        let err_404 = chat_ensure_node_runtime_with_spec(cfg, .Some(missing_spec), dl_cfg)
+        let err_404 = chat_ensure_node_runtime_with_spec_until(cfg, .Some(missing_spec), dl_cfg, || -> bool { false })
         assert err_404.status == 502
         assert zonda.acp.find_existing_managed_node(agents_dir, .None).is_none()
 
-        // 2. Wrong SHA-256 fails closed (500) and installs nothing.
+        // 2. Wrong SHA-256 fails closed (500) and installs nothing on all platforms.
         let bad_sha = zonda.acp.NodeRuntimeSpec {
             version: "26.15.1",
             target: "test",
             url: url.clone(),
             sha256: "0000000000000000000000000000000000000000000000000000000000000000",
-            is_zip: false,
+            is_zip: is_win,
         }
-        let err_sha = chat_ensure_node_runtime_with_spec(cfg, .Some(bad_sha), dl_cfg)
+        let err_sha = chat_ensure_node_runtime_with_spec_until(cfg, .Some(bad_sha), dl_cfg, || -> bool { false })
         assert err_sha.status == 500
         assert zonda.acp.find_existing_managed_node(agents_dir, .None).is_none()
 
-        // 3. Valid SHA-256 downloads, verifies, extracts, and returns 200 with ready JSON.
+        if is_win {
+            // On Windows, verify pre-seeded managed Windows layout returns 200 with ready JSON and npm_cli_js.
+            let managed_root = std.path.join(std.path.join(std.path.join(agents_dir, "runtime"), "node"), "26.15.1")
+            let cli_dir = std.path.join(std.path.join(std.path.join(managed_root, "node_modules"), "npm"), "bin")
+            std.sys.Fs.make_dir_all(cli_dir)?
+            std.sys.Fs.write(std.path.join(managed_root, "node.exe"), std.bytes.of_str("MZ-fake"))?
+            std.sys.Fs.write(std.path.join(cli_dir, "npm-cli.js"), std.bytes.of_str("// npm\n"))?
+            let win_ok = chat_ensure_node_runtime_with_spec_until(cfg, .None, AgentDownloadConfig.production(), || -> bool { false })
+            assert win_ok.status == 200
+            assert win_ok.body.contains("\"status\":\"ready\"")
+            assert win_ok.body.contains("\"version\":\"26.15.1\"")
+            assert win_ok.body.contains("\"npm_cli_js\"")
+            return
+        }
+
+        // 3. Valid SHA-256 downloads, verifies, extracts, smoke-checks, and returns 200 with ready JSON.
         let good_spec = zonda.acp.NodeRuntimeSpec {
             version: "26.15.1",
             target: "test",
@@ -120,7 +159,7 @@ test "chat_ensure_node_runtime_with_spec downloads verifies extracts and reuses 
             sha256: real_sha,
             is_zip: false,
         }
-        let ok1 = chat_ensure_node_runtime_with_spec(cfg, .Some(good_spec.clone()), dl_cfg)
+        let ok1 = chat_ensure_node_runtime_with_spec_until(cfg, .Some(good_spec.clone()), dl_cfg, || -> bool { false })
         assert ok1.status == 200
         assert ok1.body.contains("\"status\":\"ready\"")
         assert ok1.body.contains("\"version\":\"26.15.1\"")
@@ -132,7 +171,7 @@ test "chat_ensure_node_runtime_with_spec downloads verifies extracts and reuses 
         assert std.sys.Fs.exists(node_bin)?
 
         // 4. Subsequent call reuses existing runtime without hitting the server again.
-        let ok2 = chat_ensure_node_runtime_with_spec(cfg, .Some(good_spec), AgentDownloadConfig.production())
+        let ok2 = chat_ensure_node_runtime_with_spec_until(cfg, .Some(good_spec), AgentDownloadConfig.production(), || -> bool { false })
         assert ok2.status == 200
         assert ok2.body == ok1.body
     }

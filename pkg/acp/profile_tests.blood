@@ -120,24 +120,27 @@ test "real agents launch through the programs that speak the protocol" {
 
 test "the mock agent comes from the variable or PATH, never from the working folder" {
     provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let is_win = std.os.target() is .Windows
+        let sep = if is_win { ";" } else { ":" }
+        let exe = if is_win { "zonda-mock-acp.exe" } else { "zonda-mock-acp" }
         // Relative paths are what a program sees of its working folder, here a downloaded project.
         for dir in ["out", "../out", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
-        for planted in ["zonda-mock-acp", "out/zonda-mock-acp", "../out/zonda-mock-acp"] {
+        for planted in [exe.clone(), "out/${exe}", "../out/${exe}"] {
             std.sys.write_text(planted, "")?
             assert profile_is_regular_file(planted)
         }
-        for path in ["/bin", "", ":/bin:", ".:out:../out:/bin"] {
+        for path in ["/bin", "", "${sep}/bin${sep}", ".${sep}out${sep}../out${sep}/bin"] {
             let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", path.clone())])?
             provide { std.sys.Env.Fixed(env) } {
                 assert (try find_mock_acp_binary()) is .Err(.MockBinaryNotFound)
             }
         }
 
-        std.sys.write_text("/bin/zonda-mock-acp", "")?
+        std.sys.write_text("/bin/${exe}", "")?
         std.sys.write_text("/named", "")?
-        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".:out:/bin")])?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".${sep}out${sep}/bin")])?
         provide { std.sys.Env.Fixed(env.clone()) } {
-            assert find_mock_acp_binary()? == "/bin/zonda-mock-acp"
+            assert find_mock_acp_binary()? == "/bin/${exe}"
         }
         provide { std.sys.Env.Fixed(env.clone().set("ZONDA_MOCK_ACP_BIN", "/named")?) } {
             assert find_mock_acp_binary()? == "/named"
@@ -151,10 +154,11 @@ test "the mock agent comes from the variable or PATH, never from the working fol
 
 test "an agent's program is found only through the absolute entries of PATH" {
     provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let sep = if std.os.target() is .Windows { ";" } else { ":" }
         for dir in ["bin", "../bin", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
         let names = ["claude-agent-acp", "gemini", "codex-acp", "opencode", "npm"]
         for name in names { for dir in [".", "bin", "../bin"] { std.sys.write_text("${dir}/${name}", "")? } }
-        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".:bin:./bin:../bin::/bin")])?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("PATH", ".${sep}bin${sep}./bin${sep}../bin${sep}${sep}/bin")])?
         provide { std.sys.Env.Fixed(env) } {
             for name in names {
                 assert find_program_on_path(name).is_none()
@@ -260,16 +264,25 @@ test "find_program_with_extra_dirs discovers user-bin tools and ignores relative
             == .Some("/custom/path/codex-acp")
 
         // Pure find_program_in_path_list / find_program_on_path NEVER inspect extra user-bin dirs.
-        let env_home_only = std.sys.EnvMap.from([("HOME", "/home/alice"), ("PATH", "")])?
+        let env_home_only = std.sys.EnvMap.from([
+            ("HOME", "/home/alice"),
+            ("USERPROFILE", "/home/alice"),
+            ("APPDATA", "/home/alice/AppData/Roaming"),
+            ("PATH", ""),
+        ])?
         provide { std.sys.Env.Fixed(env_home_only) } {
             assert find_program_on_path("codex-acp").is_none()
             assert find_program_in_path_list("codex-acp", "").is_none()
 
             let dirs = standard_user_bin_dirs()
             assert dirs.contains("/home/alice/.local/bin")
-            assert dirs.contains("/home/alice/.bun/bin")
-            assert dirs.contains("/opt/homebrew/bin")
-            assert dirs.contains("/usr/local/bin")
+            if std.os.target() is .Windows {
+                assert dirs.contains("/home/alice/AppData/Roaming/npm")
+            } else {
+                assert dirs.contains("/home/alice/.bun/bin")
+                assert dirs.contains("/opt/homebrew/bin")
+                assert dirs.contains("/usr/local/bin")
+            }
 
             // AgentProfile.locate_program and for_kind_with_preference discover ~/.local/bin.
             let prof = AgentProfile.for_kind_with_preference(.Codex, .None, .Auto)?
@@ -277,8 +290,12 @@ test "find_program_with_extra_dirs discovers user-bin tools and ignores relative
             assert prof.locate_program() == .Some("/home/alice/.local/bin/codex-acp")
         }
 
-        // Relative HOME is never added to standard_user_bin_dirs.
-        let env_rel_home = std.sys.EnvMap.from([("HOME", "relative-home")])?
+        // Relative HOME/USERPROFILE/APPDATA is never added to standard_user_bin_dirs.
+        let env_rel_home = std.sys.EnvMap.from([
+            ("HOME", "relative-home"),
+            ("USERPROFILE", "relative-home"),
+            ("APPDATA", "relative-appdata"),
+        ])?
         provide { std.sys.Env.Fixed(env_rel_home) } {
             let dirs = standard_user_bin_dirs()
             for d in dirs {
