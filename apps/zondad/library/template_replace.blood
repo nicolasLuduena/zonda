@@ -1,0 +1,237 @@
+/// `POST /v1/library/template/replace-clip`: replaces one Template Slot clip in a timed
+/// composition with a local photo or video file in ONE atomic, undoable step (`#265`).
+///
+/// Runs serialized on the project's edit worker (`Desk.answer`):
+/// 1. Validates JSON bounds, identifiers, source path (no relative/traversal/symlinks via
+///    `validate_regular_source_path` + `check_regular_source_lstat`), and verifies the target
+///    clip is an active Media Template Slot BEFORE importing or touching `assets/`.
+/// 2. Imports via canonical `media_import.smart_media_import` (`O_NOFOLLOW`, `media_open`,
+///    bounded decode, user's `CopyPolicy`), rejecting non-visual media and rolling back any newly
+///    created asset file on error or duplicate reuse.
+/// 3. Plans ONE atomic `Transaction` via `zonda.proto.plan_replace_template_slot_clip` and
+///    commits through `Desk.commit_media` (enforcing `#145` conflict checks).
+namespace zondad
+
+/// Strict wire request payload for `POST /v1/library/template/replace-clip`.
+@derive(Eq, Show)
+pub struct LibraryTemplateReplaceClipRequest {
+    pub project_dir: str,
+    pub composition_id: str,
+    pub track_id: str,
+    pub clip_id: str,
+    pub file_path: str,
+    pub tx_label: Option<str> = .None,
+}
+
+/// Decodes and validates a `POST /v1/library/template/replace-clip` JSON payload (strict unknown
+/// and duplicate field checks, depth cap, identifier & traversal validation).
+pub fn decode_library_template_replace_clip_request(
+    body: [u8],
+) -> Result<LibraryTemplateReplaceClipRequest, LibraryError> {
+    let text = match decode_library_json_body(body) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let parsed: Result<LibraryTemplateReplaceClipRequest, zonda.doc.DocError> = try {
+        let r = zonda.doc.JsonReader.new(text)
+        r.begin_object()?
+        let project_dir: Option<str> = .None
+        let composition_id: Option<str> = .None
+        let track_id: Option<str> = .None
+        let clip_id: Option<str> = .None
+        let file_path: Option<str> = .None
+        let seen_tx_label = false
+        let tx_label: Option<str> = .None
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            match key {
+                "project_dir" => {
+                    if project_dir is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `project_dir`") }
+                    project_dir = .Some(r.read_str()?)
+                },
+                "composition_id" => {
+                    if composition_id is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `composition_id`") }
+                    composition_id = .Some(r.read_str()?)
+                },
+                "track_id" => {
+                    if track_id is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `track_id`") }
+                    track_id = .Some(r.read_str()?)
+                },
+                "clip_id" => {
+                    if clip_id is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `clip_id`") }
+                    clip_id = .Some(r.read_str()?)
+                },
+                "file_path" => {
+                    if file_path is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `file_path`") }
+                    file_path = .Some(r.read_str()?)
+                },
+                "tx_label" => {
+                    if seen_tx_label { fail zonda.doc.malformed(.Data, "duplicate field `tx_label`") }
+                    seen_tx_label = true
+                    tx_label = zonda.doc.read_opt_str(mut r)?
+                },
+                _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+            }
+        }
+        r.expect_eof()?
+        let .Some(pd) = project_dir else { fail zonda.doc.malformed(.Data, "missing field `project_dir`") }
+        let .Some(comp_id) = composition_id else { fail zonda.doc.malformed(.Data, "missing field `composition_id`") }
+        let .Some(tid) = track_id else { fail zonda.doc.malformed(.Data, "missing field `track_id`") }
+        let .Some(cid) = clip_id else { fail zonda.doc.malformed(.Data, "missing field `clip_id`") }
+        let .Some(fp) = file_path else { fail zonda.doc.malformed(.Data, "missing field `file_path`") }
+        zonda.doc.validate_no_traversal_str(pd)?
+        zonda.doc.validate_identifier(comp_id, "composition_id")?
+        zonda.doc.validate_identifier(tid, "track_id")?
+        zonda.doc.validate_identifier(cid, "clip_id")?
+        zonda.doc.validate_no_traversal_str(fp)?
+        LibraryTemplateReplaceClipRequest {
+            project_dir: move pd,
+            composition_id: move comp_id,
+            track_id: move tid,
+            clip_id: move cid,
+            file_path: move fp,
+            tx_label,
+        }
+    }
+    match move parsed {
+        .Ok(req) => .Ok(req),
+        .Err(e) => .Err(.InvalidRequest { reason: e.message() }),
+    }
+}
+
+/// Handles `POST /v1/library/template/replace-clip` on the project's edit worker.
+pub fn Desk.handle_library_template_replace_clip(
+    mut d: Desk,
+    body: [u8],
+    copy_policy: media_import.CopyPolicy = .UpTo { bytes: media_import.MAX_COPY_IMPORT_BYTES },
+) -> (Reply, Option<Change>) needs {
+    media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs
+} fails { EditError } {
+    let req = match decode_library_template_replace_clip_request(body) {
+        .Ok(r) => r,
+        .Err(err) => return (err.to_reply(), .None),
+    }
+
+    // Validate the source file path before opening or importing (absolute, traversal-free, non-symlink regular file).
+    let check = try {
+        validate_regular_source_path(req.file_path, "file_path")?
+        check_regular_source_lstat(req.file_path, "file_path")?
+    }
+    if check is .Err(err) {
+        return (err.to_reply(), .None)
+    }
+
+    d.open(req.project_dir)?
+    let project_before = d.open_project()?
+
+    // Verify target clip is an active Media Template Slot BEFORE importing any file into `assets/`.
+    let slots_ext = match (try zonda.doc.read_template_slots_ext(project_before)) {
+        .Ok(.Some(ext)) => ext,
+        _ => return (LibraryError.InvalidRequest { reason: "That clip is not a template place." }.to_reply(), .None),
+    }
+    if slots_ext.media_slot_for_clip(req.composition_id, req.track_id, req.clip_id) is .None {
+        return (LibraryError.InvalidRequest { reason: "That clip is not a template place." }.to_reply(), .None)
+    }
+
+    let base_name = path_base_name(req.file_path)
+    let display_name = file_display_stem(base_name)
+    let chosen_id = derive_media_id(base_name, project_before.media)
+    let before_files = asset_files(d.project)
+
+    let imported_res = try media_import.smart_media_import(
+        d.project,
+        req.file_path,
+        chosen_id,
+        media_import.ImportOptions { copy: copy_policy },
+    )
+    let imported = match imported_res {
+        .Ok(m) => m,
+        .Err(err) => return (Reply.error(422u16, "Could not import `${base_name}`: ${err.message()}"), .None),
+    }
+
+    let created_asset = detect_newly_created_asset(d.project, imported, before_files)
+    if !(imported.kind is .Image | .Video) {
+        if created_asset is .Some(extra) { rollback_imported_asset_file(d.project, extra) }
+        return (LibraryError.InvalidRequest { reason: "Only videos and photos can replace a template clip." }.to_reply(), .None)
+    }
+
+    // Reuse identical existing SmartMedia (same kind + sha256) and clean up any duplicate copy.
+    let (target_media, already_in_project, rollback_path): (zonda.doc.SmartMedia, bool, Option<str>) =
+        if find_reusable_media_in_map(d.project, project_before.media, imported.kind, imported.sha256) is .Some(existing) {
+            if created_asset is .Some(extra) && extra != existing.asset_path {
+                rollback_imported_asset_file(d.project, extra)
+            }
+            (existing, true, .None)
+        } else {
+            (imported, false, created_asset)
+        }
+
+    let label = match req.tx_label {
+        .Some(lbl) if !zonda.doc.is_blank(lbl) => lbl.clone(),
+        _ => "Replace clip with `${display_name}`",
+    }
+    let planned_res = try zonda.proto.plan_replace_template_slot_clip(
+        project_before,
+        zonda.proto.TemplateReplaceClipInput {
+            composition_id: req.composition_id.clone(),
+            track_id: req.track_id.clone(),
+            clip_id: req.clip_id.clone(),
+            picked: zonda.proto.TemplatePickedMedia {
+                media: target_media,
+                display_name,
+                already_in_project,
+            },
+            tx_label: label,
+        },
+    )
+    let plan = match move planned_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            if rollback_path is .Some(extra) { rollback_imported_asset_file(d.project, extra) }
+            fail EditError.Proto(err)
+        },
+    }
+
+    let made = try d.commit_media(plan.transaction)
+    if made is .Err(_) {
+        if rollback_path is .Some(extra) { rollback_imported_asset_file(d.project, extra) }
+    }
+    let (diff, _) = made?
+    let rev = diff.revision
+    let (_, change) = Change.of(d.project, diff)?
+    let json = encode_library_template_replace_clip_reply(d.project, req, plan, rev, .Some(diff))
+    (Reply { status: 200, body: json }, .Some(change))
+}
+
+priv fn encode_library_template_replace_clip_reply(
+    project_dir: str,
+    req: LibraryTemplateReplaceClipRequest,
+    plan: zonda.proto.TemplateReplaceClipPlan,
+    revision: u64,
+    diff: Option<zonda.proto.DocumentDiff>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("composition_id", req.composition_id)
+    w.field_str("slot_id", plan.slot_id)
+    w.field_str("track_id", req.track_id)
+    w.key("clip_ids")
+    w.begin_array()
+    for cid in plan.clip_ids { w.str(cid) }
+    w.end_array()
+    w.field_str("media_id", plan.media_id)
+    w.field_u64("revision", revision)
+    if diff is .Some(d) {
+        if (try d.to_json_pretty()) is .Ok(dj) {
+            w.key("diff")
+            match (try w.raw(dj)) {
+                .Ok(_) => {},
+                .Err(_) => w.null(),
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}

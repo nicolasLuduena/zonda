@@ -1,0 +1,309 @@
+/// First-screen template offering tests for Issue #265:
+/// - Online shows available templates; offline shows ONLY locally available templates (never broken cloud-only cards)
+/// - Pressing a template (mouse or keyboard) creates a safely named project and opens "Add your clips"
+/// - Works at 860x560 and 1280x800, in `en` and `es`, with zero layout warnings
+/// - Live E2E acceptance test: new user, no account, no AI connected -> pick template -> add files -> export MP4
+namespace zonda_ui.panels.connect
+
+priv const TPL_SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const TPL_SHA_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const TPL_SHA_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+priv fn start_tpl_item(id: str, title: str, sha: str, slots: u32 = 3u32) -> str {
+    "{\"id\":\"$id\",\"kind\":\"template\",\"title\":\"$title\",\"keywords\":{\"en\":[\"reel\"],\"es\":[\"reel\"]},\"file\":{\"sha256\":\"$sha\",\"size_bytes\":2048,\"width\":1080,\"height\":1920},\"thumbnail\":{\"sha256\":\"${TPL_SHA_B}\",\"size_bytes\":512,\"width\":270,\"height\":480},\"duration\":2116800000,\"requires\":[\"media_slots\"],\"slot_count\":$slots,\"author\":\"Zonda\",\"source_page\":\"https://example.org/templates/$id\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}"
+}
+
+priv fn start_tpl_index(items: Vec<str>, offline: bool, local_ids: Vec<str>) -> str {
+    let local_json = std.text.join(["\"$id\"" for id in local_ids], ",")
+    "{\"configured\":true,\"schema_version\":1,\"offline\":${if offline { "true" } else { "false" }},\"error_code\":null,\"error\":null,\"items\":[${std.text.join(items, ",")}],\"cached_thumbs\":{},\"local_template_ids\":[$local_json]}"
+}
+
+priv fn feed_start_library(mut b: Bench, json: str) fails { zonda.doc.DocError } {
+    let reply = zonda_ui.panels.media.decode_library_index_reply(json)?
+    b.s.app.panels.media.apply_library_index(reply, b.s.app.desk)
+    b.rest()
+}
+
+test "first screen offers templates online, and shows only locally available templates offline" {
+    let b = Bench.open(false, zonda_ui.LaunchConfig { check_agents: false })?
+    let items: Vec<str> = [
+        start_tpl_item("beat-cut-reel", "Beat Cut Reel", TPL_SHA_A, 3u32),
+        start_tpl_item("cloud-promo", "Cloud Promo", TPL_SHA_C, 4u32),
+    ]
+    // 1. Online: both templates appear on the first screen.
+    feed_start_library(mut b, start_tpl_index(items, false, ["beat-cut-reel"]))?
+    assert b.has("start-templates")
+    assert b.has("start-templates-heading")
+    assert b.has("start-template-beat-cut-reel")
+    assert b.has("start-template-cloud-promo")
+    assert b.s.tree().warnings == []
+
+    // 2. Offline: ONLY the locally available template appears (no dead cloud-only card!).
+    feed_start_library(mut b, start_tpl_index(items, true, ["beat-cut-reel"]))?
+    assert b.has("start-templates")
+    assert b.has("start-template-beat-cut-reel")
+    assert !b.has("start-template-cloud-promo")
+    assert b.s.tree().warnings == []
+
+    // 3. Offline with no locally available templates: template section hides cleanly.
+    feed_start_library(mut b, start_tpl_index(items, true, []))?
+    assert !b.has("start-templates")
+    assert b.has("start-title")
+    assert b.s.tree().warnings == []
+}
+
+test "safe_template_project_name sanitizes unsafe titles and preserves plain names" {
+    assert safe_template_project_name("Beat Cut Reel", "Reel") == "Beat Cut Reel"
+    assert safe_template_project_name("  Spring / Drop \\ 2026 \n ", "Reel") == "Spring Drop 2026"
+    assert safe_template_project_name("..", "Reel") == "Reel"
+    assert safe_template_project_name(".", "Reel") == "Reel"
+    assert safe_template_project_name("   ///   ", "Reel") == "Reel"
+}
+
+test "pressing a first-screen template by mouse or keyboard creates a uniquely named project and opens Add your clips" {
+    for use_keyboard in [false, true] {
+        let b = Bench.open(false, zonda_ui.LaunchConfig { check_agents: false })?
+        feed_start_library(mut b, start_tpl_index([start_tpl_item("beat-cut-reel", "Beat Cut Reel", TPL_SHA_A)], true, ["beat-cut-reel"]))?
+        b.s.app.errands.clear()
+
+        if use_keyboard {
+            // Focus and activate via Enter key (keyboard navigation).
+            let tab_steps: u64 = 0
+            let reached = false
+            while tab_steps < 40u64 {
+                b.s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+                b.rest()
+                if b.s.tree().find("start-template-beat-cut-reel") is .Some(el) && el.focused {
+                    reached = true
+                    break
+                }
+                tab_steps += 1
+            }
+            assert reached
+            b.s.play("[{\"type\": \"key\", \"name\": \"Enter\"}]")?
+            b.rest()
+        } else {
+            b.press("start-template-beat-cut-reel")?
+        }
+
+        // Emitted Ask.NewProject with safe template name as untitled base.
+        let saw_new = false
+        for e in b.s.app.errands {
+            if e.from == .Connect && e.ask is .NewProject { name, untitled } && name == "" && untitled == "Beat Cut Reel" {
+                saw_new = true
+            }
+        }
+        assert saw_new
+
+        // Simulate daemon creating & opening the project, then delivering TAG_MADE Answer -> opens "Add your clips"!
+        b.s.app.desk.mirror = .Some(zonda_ui.Mirror {
+            project_dir: "/projects/Beat Cut Reel",
+            revision: 1u64,
+            project: zonda.doc.Project.new("Beat Cut Reel", "2026-12-28T00:00:00Z")?,
+            project_json: "",
+        })
+        b.s.app.tell(.Some(.Connect), .Answer { tag: "new-project", result: .Ok("/projects/Beat Cut Reel") })
+        b.rest()
+
+        assert b.s.app.panels.media.library.template_prompt is .Some(p) && p.item.id == "beat-cut-reel"
+        assert b.has("media-template-dialog")
+        assert b.has("btn-template-pick")
+    }
+}
+
+test "first screen with templates fits cleanly at 860x560 and 1280x800 in en and es" {
+    let items: Vec<str> = [
+        start_tpl_item("beat-cut-reel", "Beat Cut Reel", TPL_SHA_A, 3u32),
+        start_tpl_item("product-reveal", "Product Reveal", TPL_SHA_B, 4u32),
+        start_tpl_item("weekend-recap", "Weekend Recap", TPL_SHA_C, 5u32),
+    ]
+    let json = start_tpl_index(items, false, ["beat-cut-reel", "product-reveal", "weekend-recap"])
+    for (w, h) in [(860.0f32, 560.0f32), (1280.0f32, 800.0f32)] {
+        for (locale, expected_heading) in [("en", "Or start from a template"), ("es", "O empieza desde una plantilla")] {
+            let b = Bench.open(false, zonda_ui.LaunchConfig { check_agents: false, locale: .Some(locale.clone()) }, w, h)?
+            feed_start_library(mut b, json)?
+            assert b.label("start-templates-heading") == expected_heading
+            assert b.has("start-template-beat-cut-reel")
+            assert b.has("start-template-product-reveal")
+            assert b.has("start-template-weekend-recap")
+            assert b.s.tree().warnings == []
+        }
+    }
+}
+
+priv fn st_png(shade: u8, w: u32, h: u32) -> Vec<u8> fails { zonda.picture.PictureError } {
+    let pixels = Vec.filled<u8>((w * h * 4u32).to_u64(), 255u8)
+    for i in 0u64..(w * h).to_u64() { pixels[i * 4] = shade }
+    let img = zonda.picture.RgbaImageBuffer.new(w, h, move pixels)?
+    zonda.picture.encode_png_bytes(img)?
+}
+
+priv fn st_make_runnable(program: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return }
+    let fd = std.sys.Fs.open(program, .Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.set_file_mode(fd, 0o755u32)?
+}
+
+priv fn st_write_starter_template(set_dir: str) needs { std.sys.Fs } fails {
+    std.sys.IoError, zonda.doc.DocError, zonda.picture.PictureError, zonda.time.TimeError
+} {
+    let flavor = std.path.host_flavor()
+    let ph_bytes = st_png(45u8, 270u32, 480u32)?
+    let thumb_bytes = st_png(130u8, 135u32, 240u32)?
+    let ph_sha = zonda.doc.sha256_bytes(ph_bytes.view_of())
+    let thumb_sha = zonda.doc.sha256_bytes(thumb_bytes.view_of())
+    let sec = zonda.time.TICKS_PER_SECOND
+    let one = zonda.time.Rational.new(1, 1)?
+    let tr = zonda.doc.Transform2D { x: 135.0f32, y: 240.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+    let media: Map<str, zonda.doc.SmartMedia> = Map.new()
+    media.insert("ph-1", zonda.doc.SmartMedia {
+        id: "ph-1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/ph-1.png",
+        sha256: ph_sha, size_bytes: ph_bytes.len(), width: 270u32, height: 480u32,
+    })
+    let tpl = zonda.doc.TemplateDocument {
+        schema_version: zonda.doc.TEMPLATE_SCHEMA_VERSION,
+        required_features: ["media_slots"],
+        name: "First Screen Reel",
+        composition: zonda.doc.Composition {
+            id: "tpl-comp", name: "First Screen Reel",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 270u32, height: 480u32,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: zonda.time.Ticks.new(sec * 2),
+                    tracks: [zonda.doc.Track {
+                        id: "v1", name: "Video", kind: .Video, visible: true,
+                        clips: [
+                            zonda.doc.Clip { id: "c1", name: "Place 1", media_id: "ph-1", timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(sec), source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr },
+                            zonda.doc.Clip { id: "c2", name: "Place 2", media_id: "ph-1", timeline_in: zonda.time.Ticks.new(sec), duration: zonda.time.Ticks.new(sec), source_in: zonda.time.ZERO, playback_rate: one, opacity: 1.0f32, transform: tr },
+                        ],
+                    }],
+                },
+            },
+        },
+        media,
+        slots: [
+            zonda.doc.TemplateSlot { id: "s1", name: "Clip 1", kind: .Media, track_id: "v1", clip_ids: ["c1"] },
+            zonda.doc.TemplateSlot { id: "s2", name: "Clip 2", kind: .Media, track_id: "v1", clip_ids: ["c2"] },
+        ],
+    }
+    let tpl_bytes = std.bytes.of_str(tpl.to_json_str()?)
+    let tpl_sha = zonda.doc.sha256_bytes(tpl_bytes.view_of())
+    let item = zonda.doc.LibraryItem {
+        kind: .Template,
+        id: "first-screen-reel",
+        title: "First Screen Reel",
+        keywords: Map.new(),
+        file: zonda.doc.LibraryMediaFile { sha256: tpl_sha.clone(), size_bytes: tpl_bytes.len(), width: 270u32, height: 480u32 },
+        thumbnail: .Some(zonda.doc.LibraryMediaFile { sha256: thumb_sha.clone(), size_bytes: thumb_bytes.len(), width: 135u32, height: 240u32 }),
+        duration: .Some(zonda.time.Ticks.new(sec * 2)),
+        required_features: ["media_slots"],
+        slot_count: .Some(2u32),
+        author: "Zonda",
+        source_page: "https://example.org/templates/first-screen-reel",
+        licence: "CC0-1.0",
+        licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+        date_checked: "2026-12-28",
+    }
+    let idx = zonda.doc.LibraryIndex { items: [item] }
+    std.sys.Fs.write(std.path.join_in(flavor, set_dir, tpl_sha), tpl_bytes)?
+    std.sys.Fs.write(std.path.join_in(flavor, set_dir, thumb_sha), thumb_bytes)?
+    std.sys.write_text(std.path.join_in(flavor, set_dir, "index.json"), idx.to_json_str()?)?
+}
+
+test "new user with no account and no AI picks a template on first screen, adds files, and exports" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let built = zonda_ui.require_live_daemon_bin()?
+        let flavor = std.path.host_flavor()
+        let root = std.path.join_in(flavor, std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-start-e2e-${std.sys.Clock.now()}")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let bin = std.path.join_in(flavor, root, "app/bin")
+        let set_dir = std.path.join_in(flavor, root, "app/share/zonda-ui/library")
+        let projects_dir = std.path.join_in(flavor, root, "projects")
+        let clips_dir = std.path.join_in(flavor, root, "clips")
+        for folder in [bin.clone(), set_dir.clone(), projects_dir.clone(), clips_dir.clone()] { std.sys.Fs.make_dir_all(folder)? }
+
+        let daemon = std.path.join_in(flavor, bin, if std.os.target() is .Windows { "zondad.exe" } else { "zondad" })
+        std.sys.Fs.write(daemon, std.sys.Fs.read(built)?)?
+        st_make_runnable(daemon)?
+        st_write_starter_template(set_dir)?
+
+        let photo = std.path.join_in(flavor, clips_dir, "sunset.png")
+        std.sys.Fs.write(photo, st_png(85u8, 640u32, 360u32)?)?
+        let real_photo = std.sys.Fs.resolve(photo)?
+        let real_video = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+
+        let client = zonda.client.DaemonClient.connect_or_spawn(zonda.client.DaemonPaths {
+            runtime_dir: std.path.join_in(flavor, root, "rt"),
+            config_dir: std.path.join_in(flavor, root, "cfg"),
+            projects_dir: projects_dir.clone(),
+            daemon_bin_override: .Some(daemon),
+        })?
+        defer { let _ = try client.shutdown() }
+
+        // 1. Fresh user, no AI connected: open first screen and receive live /v1/library/index.
+        let b = Bench.open(false, zonda_ui.LaunchConfig { check_agents: false }, 1280.0, 800.0)?
+        assert !b.s.app.desk.ai.is_ready
+        let index_json = client.call("/v1/library/index")?
+        feed_start_library(mut b, index_json)?
+        assert b.has("start-template-first-screen-reel")
+
+        // 2. Click the template on the first screen -> UI asks to create a project named "First Screen Reel".
+        b.s.app.errands.clear()
+        b.press("start-template-first-screen-reel")?
+        let base_name = ""
+        for e in b.s.app.errands {
+            if e.from == .Connect && e.ask is .NewProject { untitled, .. } { base_name = untitled.clone() }
+        }
+        assert base_name == "First Screen Reel"
+
+        // 3. Create the project on disk cleanly (just as bridge.blood does) and open it -> "Add your clips" appears!
+        let new_dir = std.path.join_in(flavor, projects_dir, base_name)
+        std.sys.Fs.make_dir_all(new_dir)?
+        let fresh_proj = zonda.doc.Project.new(base_name, "2026-12-28T00:00:00Z")?
+        let _ = zonda.doc.save_project_dir(new_dir, fresh_proj)?
+        let real_proj = std.sys.Fs.resolve(new_dir)?
+        b.s.app.desk.mirror = .Some(zonda_ui.Mirror {
+            project_dir: real_proj.clone(),
+            revision: 1u64,
+            project: fresh_proj,
+            project_json: "",
+        })
+        b.s.app.tell(.Some(.Connect), .Answer { tag: "new-project", result: .Ok(real_proj.clone()) })
+        b.rest()
+        assert b.has("media-template-dialog")
+
+        // 4. User adds their photo and video -> UI emits /v1/library/template/apply -> daemon builds reel!
+        let apply_out = zonda_ui.Out.new()
+        zonda_ui.panels.media.hear(
+            mut b.s.app.panels.media,
+            .Picked { tag: zonda_ui.panels.media.TAG_TEMPLATE_PICK, paths: [real_photo, real_video] },
+            b.s.app.desk,
+            mut apply_out,
+        )
+        let apply_tag = ""
+        let apply_body = ""
+        for (_, ask) in apply_out.take() {
+            if ask is .Call { tag, route, body: .Some(body), .. } && route == "/v1/library/template/apply" {
+                apply_tag = tag.clone()
+                apply_body = body.clone()
+            }
+        }
+        assert !apply_tag.is_empty() && !apply_body.is_empty()
+        let apply_reply = client.call("/v1/library/template/apply", .Some(apply_body))?
+        let decoded = zonda_ui.panels.media.decode_template_apply_reply(apply_reply)?
+        let done_out = zonda_ui.Out.new()
+        zonda_ui.panels.media.hear(mut b.s.app.panels.media, .Answer { tag: apply_tag, result: .Ok(apply_reply) }, b.s.app.desk, mut done_out)
+        assert b.s.app.panels.media.library.template_prompt is .None
+
+        // 5. Export the reel with zero AI involvement!
+        let export_req = "{\"project_dir\":${zonda_ui.json_text(real_proj)},\"deliverable_id\":${zonda_ui.json_text(decoded.deliverable_id)}}"
+        let export_started = client.call("/v1/exports/start", .Some(export_req))?
+        assert export_started.contains("\"job_id\"")
+    }
+}

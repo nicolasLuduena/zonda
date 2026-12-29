@@ -20,6 +20,7 @@ pub const LIBRARY_ADD_PATH: str = "/v1/library/add"
 pub const LIBRARY_TEMPLATE_INSPECT_PATH: str = "/v1/library/template/inspect"
 pub const LIBRARY_TEMPLATE_APPLY_PATH: str = "/v1/library/template/apply"
 pub const LIBRARY_TEMPLATE_SAVE_PATH: str = "/v1/library/template/save"
+pub const LIBRARY_TEMPLATE_REPLACE_CLIP_PATH: str = "/v1/library/template/replace-clip"
 
 pub fn library() -> Group {
     Group {
@@ -32,6 +33,7 @@ pub fn library() -> Group {
             LIBRARY_TEMPLATE_INSPECT_PATH,
             LIBRARY_TEMPLATE_APPLY_PATH,
             LIBRARY_TEMPLATE_SAVE_PATH,
+            LIBRARY_TEMPLATE_REPLACE_CLIP_PATH,
         ],
     }
 }
@@ -132,6 +134,8 @@ pub struct LibraryAddPlacement {
     pub track_name_video: Option<str> = .None,
     pub track_name_overlay: Option<str> = .None,
     pub track_name_audio: Option<str> = .None,
+    pub replace_track_id: Option<str> = .None,
+    pub replace_clip_id: Option<str> = .None,
     pub tx_label: Option<str> = .None,
 }
 
@@ -192,7 +196,8 @@ pub fn handle_library_index(
     let starter = StarterLibrary.open(facts)
     let .Some(base_url) = base_opt else {
         let thumbs = starter.thumb_paths()
-        return Reply { status: 200, body: encode_library_index_reply(!starter.index.items.is_empty(), starter.index, false, .None, thumbs) }
+        let local_tpls = starter.local_template_ids(starter.index)
+        return Reply { status: 200, body: encode_library_index_reply(!starter.index.items.is_empty(), starter.index, false, .None, thumbs, local_tpls.view_of()) }
     }
     let cache_dir = match resolve_library_cache_dir(facts) {
         .Ok(d) => d,
@@ -231,7 +236,8 @@ pub fn handle_library_index(
     let merged = final_index.with_shipped(starter.index)
     let thumbs = starter.thumb_paths()
     collect_cached_thumb_paths(cache_dir, merged, mut thumbs)
-    let body = encode_library_index_reply(true, merged, offline, error, thumbs)
+    let local_tpls = starter.local_template_ids(merged)
+    let body = encode_library_index_reply(true, merged, offline, error, thumbs, local_tpls.view_of())
     Reply { status: 200, body }
 }
 
@@ -349,7 +355,7 @@ pub fn find_library_item(idx: zonda.doc.LibraryIndex, item_id: str) -> Option<zo
 
 // ---- Strict Request / Response JSON Codecs ----
 
-priv fn decode_library_json_body(body: [u8]) -> Result<str, LibraryError> {
+fn decode_library_json_body(body: [u8]) -> Result<str, LibraryError> {
     if body.len > MAX_BODY {
         return .Err(.Oversized)
     }
@@ -571,6 +577,8 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
     let track_name_video: Option<str> = .None
     let track_name_overlay: Option<str> = .None
     let track_name_audio: Option<str> = .None
+    let replace_track_id: Option<str> = .None
+    let replace_clip_id: Option<str> = .None
     let tx_label: Option<str> = .None
     let seen: Set<str> = Set.new()
     let first = true
@@ -590,6 +598,8 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
             "track_name_video" => track_name_video = zonda.doc.read_opt_str(mut r)?,
             "track_name_overlay" => track_name_overlay = zonda.doc.read_opt_str(mut r)?,
             "track_name_audio" => track_name_audio = zonda.doc.read_opt_str(mut r)?,
+            "replace_track_id" => replace_track_id = zonda.doc.read_opt_str(mut r)?,
+            "replace_clip_id" => replace_clip_id = zonda.doc.read_opt_str(mut r)?,
             "tx_label" => tx_label = zonda.doc.read_opt_str(mut r)?,
             _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
         }
@@ -598,6 +608,11 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
     zonda.doc.validate_identifier(cid, "placement.composition_id")?
     if page_id is .Some(pid) { zonda.doc.validate_identifier(pid, "placement.page_id")? }
     if lane_track_id is .Some(tid) { zonda.doc.validate_identifier(tid, "placement.lane_track_id")? }
+    if (replace_track_id is .Some(_)) != (replace_clip_id is .Some(_)) {
+        fail zonda.doc.DocError.InvalidField { field: "placement", reason: "replace_track_id and replace_clip_id must be provided together" }
+    }
+    if replace_track_id is .Some(rtid) { zonda.doc.validate_identifier(rtid, "placement.replace_track_id")? }
+    if replace_clip_id is .Some(rcid) { zonda.doc.validate_identifier(rcid, "placement.replace_clip_id")? }
     LibraryAddPlacement {
         composition_id: move cid,
         page_id,
@@ -611,6 +626,8 @@ priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlace
         track_name_video,
         track_name_overlay,
         track_name_audio,
+        replace_track_id,
+        replace_clip_id,
         tx_label,
     }
 }
@@ -630,6 +647,7 @@ priv fn encode_library_index_reply(
     offline: bool,
     error: Option<LibraryError>,
     cached_thumbs: Map<str, str>,
+    local_template_ids: [str] = [],
 ) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -659,6 +677,12 @@ priv fn encode_library_index_reply(
         }
     }
     w.end_object()
+    w.key("local_template_ids")
+    w.begin_array()
+    for tid in local_template_ids {
+        w.str(tid)
+    }
+    w.end_array()
     w.end_object()
     w.finish()
 }

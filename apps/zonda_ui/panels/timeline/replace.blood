@@ -1,0 +1,321 @@
+/// Template media-place hover ("Replace") and single-step local-file clip replacement (`#265`).
+///
+/// Tracks pointed/focused template-place clips via `State.follow` (wired in `Shell.follow`,
+/// never calling `v.is_hovered` in `view`) so hovering anywhere else on the timeline triggers
+/// zero redraws. Clicking "Replace" (or pressing Enter/Space) picks a video or photo and calls
+/// `POST /v1/library/template/replace-clip` for one atomic, undoable swap.
+namespace zonda_ui.panels.timeline
+
+pub const TAG_REPLACE_CLIP: str = "timeline-replace-clip"
+pub const TAG_REPLACE_CLIP_CALL: str = "timeline-replace-clip-call-"
+
+pub struct PendingClipReplacePick {
+    pub dir: str
+    pub composition_id: str
+    pub track_id: str
+    pub clip_id: str
+}
+
+pub struct PendingClipReplaceCall {
+    pub tag: str
+    pub dir: str
+    pub composition_id: str
+    pub track_id: str
+    pub clip_id: str
+}
+
+@derive(Eq, Show)
+pub struct ReplaceTemplateClipReply {
+    pub project_dir: str
+    pub composition_id: str
+    pub slot_id: str
+    pub track_id: str
+    pub clip_ids: Vec<str>
+    pub media_id: str
+    pub revision: u64
+}
+
+priv fn tracks_container_id() -> ui.Id {
+    ui.key("window")
+        .child("page")
+        .child("workspace-body")
+        .child(zonda.layout.PaneSlot.Canvas.element_key())
+        .child("slot-video-transport")
+        .child("in")
+        .child("timeline")
+        .child("timeline-lanes")
+        .child("timeline-tracks-container")
+}
+
+/// Checks whether `target` is a template media place clip (or its "Replace" button) in the active
+/// timed composition. Returns `(track_id, clip_id)` when matched.
+priv fn template_slot_clip_at(desk: zonda_ui.Desk, target: ui.Id) -> Option<(str, str)> {
+    if target.is_none() { return .None }
+    let .Some(m) = desk.shown() else { return .None }
+    let .Some(comp_id) = desk.shown_composition_id() else { return .None }
+    let .Some(timeline) = get_timed_timeline(m.project, comp_id) else { return .None }
+    let .Ok(.Some(slots_ext)) = (try zonda.doc.read_template_slots_ext(m.project)) else { return .None }
+    let slots = slots_ext.slots(comp_id)
+    if slots.is_empty() { return .None }
+
+    let root = tracks_container_id()
+    let seen_video: u64 = 0u64
+    let seen_overlay: u64 = 0u64
+    let ti = timeline.tracks.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        let track = timeline.tracks[ti]
+        let lane_key = match track.kind {
+            .Video => {
+                let k = if seen_video == 0u64 { "timeline-lane-video" } else { "timeline-lane-video-${seen_video}" }
+                seen_video += 1u64
+                k
+            }
+            .Overlay => {
+                let k = if seen_overlay == 0u64 { "timeline-lane-overlay" } else { "timeline-lane-overlay-${seen_overlay}" }
+                seen_overlay += 1u64
+                k
+            }
+            _ => continue,
+        }
+        let rail = root.child(lane_key).child("${lane_key}-rail")
+        for clip in track.clips {
+            if slots_ext.media_slot_for_clip(comp_id, track.id, clip.id) is .None { continue }
+            let clip_key = "${CLIP_KEY}${clip.id}"
+            let block = rail.child("pos-${clip_key}").child(clip_key)
+            let label_row = block.child("${CLIP_KEY}label-row-${clip.id}")
+            let btn = label_row.child("btn-timeline-replace-${clip.id}")
+            if target == block || target == btn || target == label_row {
+                return .Some((track.id.clone(), clip.id.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// Updates pointed/focused template-place clip state from `Shell.follow`. Returns `true` only when
+/// entering or leaving a template-place clip so scrolling/hovering elsewhere costs zero redraws.
+pub fn State.follow(mut s: State, desk: zonda_ui.Desk, over: ui.Id, keyboard: ui.Id) -> bool {
+    let pointed = template_slot_clip_at(desk, over)
+    let focused = template_slot_clip_at(desk, keyboard)
+    let changed = pointed != s.pointed_slot_clip || focused != s.focused_slot_clip
+    s.pointed_slot_clip = pointed
+    s.focused_slot_clip = focused
+    changed
+}
+
+/// Whether the inline "Replace" button should be displayed on `(track_id, clip_id)`.
+pub fn State.shows_replace_on_clip(s: State, track_id: str, clip_id: str) -> bool {
+    if s.clip_drag is .Some(_) { return false }
+    s.pointed_slot_clip == .Some((track_id.clone(), clip_id.clone()))
+        || s.focused_slot_clip == .Some((track_id.clone(), clip_id.clone()))
+}
+
+/// Inline "Replace" pill button drawn on a template-place clip when pointed at or focused.
+pub fn view_clip_replace_button(mut v: ui.View<Msg>, clip: TimelineClipView, desk: zonda_ui.Desk, busy: bool) {
+    let t = desk.theme
+    let label = desk.say("timeline-clip-replace")
+    let font = kit.sans(kit.TYPE_TINY_PT, ui.FACE_MEDIUM)
+    let disabled = !desk.is_connected() || busy
+    let look = kit.button_style(t, .Secondary, kit.state_of(disabled))
+    look.radius = kit.RADIUS_SMALL
+    look.pad = ui.Insets.xy(kit.SPACE_XS, kit.SPACE_HAIR)
+    let key = "btn-timeline-replace-${clip.clip_id}"
+    let track_id = clip.track_id.clone()
+    let clip_id = clip.clip_id.clone()
+    let text_style = v.style(ui.Style {
+        font,
+        color: .Some(if disabled { t.text_disabled } else { t.text_primary }),
+        text_trim: ui.TextTrim.Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+        if disabled {
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.on_click(Msg.ReplaceSlotClip { track_id: track_id.clone(), clip_id: clip_id.clone() })
+        }
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, label)
+        probe.note(mut v, .Help, desk.say("timeline-clip-replace-tip"))
+        v.text_box("label", label, .Hug, .Hug, text_style)
+    }
+}
+
+pub struct ReplaceTemplateClipRequest {
+    pub project_dir: str
+    pub composition_id: str
+    pub track_id: str
+    pub clip_id: str
+    pub file_path: str
+    pub tx_label: str
+}
+
+/// Builds strict JSON body for `POST /v1/library/template/replace-clip`.
+pub fn build_replace_template_clip_body(req: ReplaceTemplateClipRequest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", req.project_dir)
+    w.field_str("composition_id", req.composition_id)
+    w.field_str("track_id", req.track_id)
+    w.field_str("clip_id", req.clip_id)
+    w.field_str("file_path", req.file_path)
+    w.field_str("tx_label", req.tx_label)
+    w.end_object()
+    w.finish()
+}
+
+pub fn decode_replace_template_clip_reply(body: str) -> ReplaceTemplateClipReply fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(body)
+    r.begin_object()?
+    let project_dir = ""
+    let composition_id = ""
+    let slot_id = ""
+    let track_id = ""
+    let clip_ids: Vec<str> = []
+    let media_id = ""
+    let revision: u64 = 0
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "project_dir" => project_dir = r.read_str()?
+            "composition_id" => composition_id = r.read_str()?
+            "slot_id" => slot_id = r.read_str()?
+            "track_id" => track_id = r.read_str()?
+            "clip_ids" => {
+                r.begin_array()?
+                let cf = true
+                while r.next_elem(cf)? {
+                    cf = false
+                    clip_ids.push(r.read_str()?)
+                }
+            }
+            "media_id" => media_id = r.read_str()?
+            "revision" => revision = r.read_u64()?
+            _ => { let _ = r.read_raw_value()? }
+        }
+    }
+    r.expect_eof()?
+    ReplaceTemplateClipReply { project_dir, composition_id, slot_id, track_id, clip_ids, media_id, revision }
+}
+
+/// Opens the native file picker to replace a template media place clip with a video or photo.
+fn trigger_replace_slot_clip(
+    mut s: State,
+    track_id: str,
+    clip_id: str,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let .Some(comp_id) = desk.active_composition_id() else { return }
+    let .Some(m) = desk.mirror else { return }
+    if !zonda.doc.template_media_slot_clip_ids(m.project, comp_id).contains(clip_id) { return }
+    if s.replace_pick is .Some(_) || s.replace_call is .Some(_) { return }
+    s.replace_pick = .Some(PendingClipReplacePick {
+        dir,
+        composition_id: comp_id,
+        track_id: track_id.clone(),
+        clip_id: clip_id.clone(),
+    })
+    out.ask(.PickFiles {
+        tag: TAG_REPLACE_CLIP,
+        title: desk.say("timeline-clip-replace-pick-title"),
+        extensions: ["mp4", "mov", "m4v", "mkv", "webm", "avi", "jpg", "jpeg", "png", "webp"],
+        many: false,
+    })
+}
+
+/// Dispatches `POST /v1/library/template/replace-clip` after the user picks a file.
+fn replace_clip_file_picked(
+    mut s: State,
+    paths: [str],
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(pick) = std.mem.take(mut s.replace_pick) else { return }
+    if paths.is_empty() || !desk.is_open(pick.dir) { return }
+    let file_path = paths[0]
+    let display = zonda_ui.panels.media.plain_stem(file_path, desk.say("timeline-clip-replace"))
+    let tx_label = desk.say_about("timeline-clip-replace-tx", "name", display)
+    let body = build_replace_template_clip_body(ReplaceTemplateClipRequest {
+        project_dir: pick.dir.clone(),
+        composition_id: pick.composition_id.clone(),
+        track_id: pick.track_id.clone(),
+        clip_id: pick.clip_id.clone(),
+        file_path: file_path.clone(),
+        tx_label,
+    })
+    s.replace_call_seq = zonda.client.saturating_add_u64(s.replace_call_seq, 1)
+    let tag = "${TAG_REPLACE_CLIP_CALL}${s.replace_call_seq}"
+    out.ask(.Say(""))
+    s.last_error = .None
+    s.replace_call = .Some(PendingClipReplaceCall {
+        tag: tag.clone(),
+        dir: pick.dir,
+        composition_id: pick.composition_id,
+        track_id: pick.track_id,
+        clip_id: pick.clip_id,
+    })
+    out.call_project_edit(desk, tag, "/v1/library/template/replace-clip", .Some(move body))
+}
+
+/// Handles the daemon answer to `POST /v1/library/template/replace-clip`.
+fn replace_clip_answered(
+    mut s: State,
+    tag: str,
+    result: Result<str, str>,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(call) = s.replace_call.clone() else { return }
+    if call.tag != tag { return }
+    s.replace_call = .None
+    if !desk.is_open(call.dir) { return }
+    match result {
+        .Ok(body) => {
+            let parsed = try decode_replace_template_clip_reply(body)
+            let .Ok(reply) = move parsed else {
+                out.ask(.Say(desk.say_about("timeline-clip-replace-failed", "reason", "invalid reply")))
+                return
+            }
+            if !desk.is_open(reply.project_dir) { return }
+            s.last_error = .None
+            out.ask(.Say(""))
+            if !reply.clip_ids.is_empty() {
+                s.pending_select_clip = .Some((reply.track_id.clone(), reply.clip_ids[0].clone()))
+                s.pending_select_is_audio = false
+            }
+            if desk.headless && desk.mirror is .Some(m) && reply.revision > m.revision {
+                out.ask(.OpenProject { path: reply.project_dir.clone() })
+            }
+        }
+        .Err(reason) => {
+            s.last_error = .Some(reason.clone())
+            out.ask(.Say(desk.say_about("timeline-clip-replace-failed", "reason", reason)))
+        }
+    }
+}
+
+/// Clears template-clip replacement hover and in-flight call state on project switch or disconnect.
+fn State.clear_replace_state(mut s: State) {
+    s.pointed_slot_clip = .None
+    s.focused_slot_clip = .None
+    s.replace_pick = .None
+    s.replace_call = .None
+}
+
+/// Handles `Picked`, `Unpicked`, `Answer`, and `Refused` events owned by template clip replacement.
+fn State.hear_replace(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> bool {
+    match event {
+        .Unpicked { tag } if tag == TAG_REPLACE_CLIP => { s.replace_pick = .None; true }
+        .Picked { tag, paths } if tag == TAG_REPLACE_CLIP => { replace_clip_file_picked(mut s, paths, desk, mut out); true }
+        .Answer { tag, result } if tag.starts_with(TAG_REPLACE_CLIP_CALL) => { replace_clip_answered(mut s, tag, result, desk, mut out); true }
+        .Refused { tag, .. } if tag.starts_with(TAG_REPLACE_CLIP_CALL) => {
+            if s.replace_call is .Some(call) && call.tag == tag { s.replace_call = .None }
+            true
+        }
+        _ => false,
+    }
+}

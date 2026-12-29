@@ -623,53 +623,6 @@ priv fn press(mut s: State, id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     add(mut s, id, Spot {}, desk, mut out)
 }
 
-/// Where letting go of a file at this point of the window puts it: on the canvas, or at a moment of the reel. A
-/// photo over a video lane goes on that track, before or behind the clip that is there.
-fn spot_at(desk: zonda_ui.Desk, id: str, x: f32, y: f32) -> Option<Spot> {
-    let is_image = desk.mirror is .Some(m) && m.project.media.get_view(id) is .Some(media) && media.kind == .Image
-    spot_at_kind(desk, is_image, x, y)
-}
-
-fn spot_at_kind(desk: zonda_ui.Desk, is_image: bool, x: f32, y: f32) -> Option<Spot> {
-    // While a part of a picture is being marked, the canvas is for that alone.
-    if desk.over_canvas != .Some(.Mask) && desk.places.canvas is .Some(r) && r.contains(x, y) && desk.places.lies is .Some(lies) {
-        let .Some(at) = lies.slot_local_to_canvas([x - r.x, y - r.y]) else { return .None }
-        if at[0] < 0.0 || at[1] < 0.0 || at[0] > lies.canvas_width.to_f32() || at[1] > lies.canvas_height.to_f32() { return .None }
-        return .Some(Spot { at: .Some((at[0].round(), at[1].round())) })
-    }
-    if desk.places.timeline is .Some(pane) && pane.contains(x, y) && desk.places.ruler is .Some(ruler) && ruler.w > 0.0 && desk.places.part is .Some(part) {
-        let .Some(m) = desk.mirror else { return .None }
-        let .Some(comp_id) = desk.active_composition_id() else { return .None }
-        let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
-        let .Timed { timeline } = comp.body else { return .None }
-        let raw = part.moment(std.f32.clamp((x - ruler.x) / ruler.w, 0.0, 1.0))
-        let on_frame = timeline.frame_rate.frame_to_ticks(timeline.frame_rate.ticks_to_frame_floor(raw) ?? 0) ?? raw
-        if is_image && video_lane(desk, comp_id, x, y) is .Some((_, seen)) {
-            // A track that only a preview has can't take anything.
-            let track: Option<zonda.doc.Track> = if seen is .Track(track_id) { video_track(timeline, track_id) } else { .None }
-            let clips: Vec<zonda.doc.Clip> = if track is .Some(t) { t.clips.clone() } else { [] }
-            let on: VideoLane = if track is .Some(t) { .Track(t.id.clone()) } else { .Empty }
-            let near = (part.span.to_f64() / ruler.w.to_f64() * zonda_ui.panels.timeline.CLIP_SNAP_PT.to_f64()).to_i64()
-            return .Some(Spot { time: .Some(landing(clips, on_frame, near)), lane: .Some(on) })
-        }
-        return .Some(Spot { time: .Some(on_frame) })
-    }
-    .None
-}
-
-/// The video lane at this point of the window, and where it is.
-fn video_lane(desk: zonda_ui.Desk, comp_id: str, x: f32, y: f32) -> Option<(ui.Rect, VideoLane)> {
-    let .Some(room) = desk.places.lanes else { return .None }
-    let .Some(first) = desk.places.first_lane else { return .None }
-    if !room.contains(x, y) { return .None }
-    // The lanes that are seen are those of what is shown, which may be a preview.
-    let .Some(m) = desk.shown() else { return .None }
-    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return .None }
-    let .Timed { timeline } = comp.body else { return .None }
-    let .Some((at, track)) = zonda_ui.panels.timeline.video_lane_at(timeline, first, y) else { return .None }
-    if track is .Some(id) { .Some((at, .Track(id.clone()))) } else { .Some((at, .Empty)) }
-}
-
 /// A field that went away can't say any more that it lost the keyboard.
 priv fn State.forget_typing(mut s: State, mut out: zonda_ui.Out) {
     if s.typing && s.path_for is .None { s.typing = false; out.ask(.Typing(s.search_typing)) }
@@ -704,9 +657,13 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.has_custom_video_gen_tool = false
             s.has_video_gen_job = false
             s.active_project_dir = desk.project_dir()
-            if desk.is_connected() && desk.mirror is .Some(_) {
-                request_media_tools_refresh(mut s, desk, mut out)
-                s.on_media_opened(desk, mut out)
+            if desk.is_connected() {
+                if desk.mirror is .Some(_) {
+                    request_media_tools_refresh(mut s, desk, mut out)
+                    s.on_media_opened(desk, mut out)
+                } else {
+                    request_library_index(mut s, desk, mut out)
+                }
             }
         }
         .Synced { .. } => s.close_done_path(desk, mut out)
@@ -725,7 +682,11 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             if desk.mirror is .Some(_) && s.media_tools_pending_projects.is_empty() {
                 request_media_tools_refresh(mut s, desk, mut out)
             }
-            s.on_media_opened(desk, mut out)
+            if desk.mirror is .None {
+                request_library_index(mut s, desk, mut out)
+            } else {
+                s.on_media_opened(desk, mut out)
+            }
         }
         .Disconnected => {
             s.requests_in_flight = 0
@@ -870,7 +831,11 @@ priv fn on_answer(
         if result is .Ok(body) {
             if (try decode_library_index_reply(body)) is .Ok(reply) {
                 s.apply_library_index(reply, desk)
-                s.request_visible_library_thumbs(desk, mut out)
+                if desk.mirror is .None {
+                    s.request_start_screen_template_thumbs(desk, mut out)
+                } else {
+                    s.request_visible_library_thumbs(desk, mut out)
+                }
             }
         }
         return
@@ -892,6 +857,8 @@ priv fn on_answer(
         }
         if !ok {
             let _ = s.library.thumb_requested.remove(req_id)
+        } else if desk.mirror is .None {
+            s.request_start_screen_template_thumbs(desk, mut out)
         } else {
             s.request_visible_library_thumbs(desk, mut out)
         }

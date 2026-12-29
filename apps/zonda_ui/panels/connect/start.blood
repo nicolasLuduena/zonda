@@ -21,13 +21,39 @@ priv fn Making.card(m: Making) -> ui.Size {
 
 /// Makes a project for this. Its first output follows as soon as the project is open.
 fn State.make(mut s: State, kind: Making, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.making is .Some(_) || desk.mirror is .Some(_) { return }
+    if s.making is .Some(_) || s.making_template is .Some(_) || desk.mirror is .Some(_) { return }
     s.making = .Some(kind)
     out.ask(.NewProject { name: "", untitled: desk.say(kind.key()) })
 }
 
+/// Sanitizes a template's title into a safe, traversal-free project base name (falling back to
+/// `fallback` if empty or invalid). `bridge.blood` appends ` 2`, ` 3`, ... to avoid collisions.
+pub fn safe_template_project_name(title: str, fallback: str) -> str {
+    let flat = clean(title, 80).replace("\n", " ").replace("/", " ").replace("\\", " ")
+    let parts = [p.clone() for p in flat.split(" ") if p != ""]
+    let joined = std.text.join(parts, " ")
+    if !joined.is_empty() && joined != "." && joined != ".." && (try zonda.doc.validate_project_name(joined)).is_ok() {
+        return joined
+    }
+    fallback.clone()
+}
+
+/// Makes a uniquely named project from a template on the first screen, then opens "Add your clips".
+fn State.make_template(mut s: State, item_id: str, title: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.making is .Some(_) || s.making_template is .Some(_) || desk.mirror is .Some(_) { return }
+    s.making_template = .Some(item_id.clone())
+    let base = safe_template_project_name(title, desk.say("start-reel"))
+    out.ask(.NewProject { name: "", untitled: base })
+}
+
 fn State.hear_start(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if tag != TAG_MADE { return }
+    if std.mem.replace(mut s.making_template, .None) is .Some(item_id) {
+        if result is .Ok(_) && desk.mirror is .Some(_) {
+            out.ask(.OpenTemplate(item_id))
+        }
+        return
+    }
     let .Some(kind) = std.mem.replace(mut s.making, .None) else { return }
     if !(result is .Ok(_)) { return }
     let .Some(m) = desk.mirror else { return }
@@ -39,7 +65,7 @@ fn State.hear_start(mut s: State, tag: str, result: Result<str, str>, desk: zond
 }
 
 /// In a room `w` wide and `h` high. The picker takes its place while no AI can be used.
-pub fn view_start(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, w: f32, h: f32) {
+pub fn view_start(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, w: f32, h: f32, templates: Vec<zonda_ui.panels.media.LibraryEntry> = []) {
     if s.shows_block(desk) {
         let wide = std.num.min(w - 2.0 * kit.SPACE_XL, 520.0)
         v.scroll("start-connect", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -48,9 +74,10 @@ pub fn view_start(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, w: f32, h:
         return
     }
     let t = desk.theme
+    let is_making = s.making is .Some(_) || s.making_template is .Some(_)
     // The pictures give way first, in width and in height.
     let gap = std.num.clamp<f32>((w - 96.0 - 726.0) / 3.0, 20.0, 56.0)
-    let k = std.num.clamp<f32>(std.num.min((w - 64.0 - 3.0 * gap) / 726.0, (h - 300.0) / 250.0), 0.4, 1.0)
+    let k = std.num.clamp<f32>(std.num.min((w - 64.0 - 3.0 * gap) / 726.0, (h - if templates.is_empty() { 300.0 } else { 390.0 }) / 250.0), 0.4, 1.0)
     let title_pt: f32 = if w >= 1100.0 && h >= 680.0 { 56.0 } else { 40.0 }
     v.scroll("start-screen", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         probe.name(mut v, "start-screen")
@@ -59,11 +86,96 @@ pub fn view_start(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, w: f32, h:
             zonda_ui.unbroken(mut v, "start-title", desk.say("start-title"), kit.sans(title_pt, ui.FACE_BOLD), big)
             probe.name(mut v, "start-title")
             v.spacer("sp-1", .Fixed { pt: 1.0 }, .Fixed { pt: if title_pt > 50.0 { kit.SPACE_XL } else { kit.SPACE_LG } })
-            v.row("cards", ui.Box { w: .Hug, h: .Hug, gap, align: .End }) { mut v => for kind in ALL { card(mut v, kind, k, s.making is .Some(_), desk) } }
-            v.spacer("sp-2", .Fixed { pt: 1.0 }, .Fixed { pt: if title_pt > 50.0 { kit.SPACE_XL } else { kit.SPACE_LG } })
+            v.row("cards", ui.Box { w: .Hug, h: .Hug, gap, align: .End }) { mut v => for kind in ALL { card(mut v, kind, k, is_making, desk) } }
+            if !templates.is_empty() {
+                v.spacer("sp-tpl", .Fixed { pt: 1.0 }, .Fixed { pt: if title_pt > 50.0 { kit.SPACE_LG } else { kit.SPACE_MD } })
+                template_cards(mut v, templates, w - 2.0 * kit.SPACE_LG, is_making, desk)
+            }
+            v.spacer("sp-2", .Fixed { pt: 1.0 }, .Fixed { pt: if title_pt > 50.0 { kit.SPACE_LG } else { kit.SPACE_MD } })
             who_line(mut v, desk, w - 64.0)
-            v.spacer("sp-3", .Fixed { pt: 1.0 }, .Fixed { pt: if title_pt > 50.0 { kit.SPACE_XL } else { kit.SPACE_MD } })
+            v.spacer("sp-3", .Fixed { pt: 1.0 }, .Fixed { pt: if title_pt > 50.0 { kit.SPACE_LG } else { kit.SPACE_SM } })
             ways_in(mut v, desk, w - 64.0)
+        }
+    }
+}
+
+/// Compact row(s) of locally/online available ready-made templates directly on the first screen.
+priv fn template_cards(mut v: ui.View<Msg>, templates: Vec<zonda_ui.panels.media.LibraryEntry>, room: f32, is_making: bool, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let avail = std.num.max(room, 220.0)
+    let card_w: f32 = if avail >= 760.0 { 236.0 } else { std.num.clamp<f32>((avail - 2.0 * kit.SPACE_SM) / 3.0, 184.0, 236.0) }
+    let per_row_f = std.f32.floor((avail + kit.SPACE_SM) / (card_w + kit.SPACE_SM))
+    let per_row = std.num.clamp<u64>(std.num.max(per_row_f, 1.0).to_u64(), 1u64, 3u64)
+    v.col("start-templates", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: kit.SPACE_SM }) { mut v =>
+        probe.name(mut v, "start-templates")
+        let head = look_of(mut v, kit.font_small_medium(), t.text_muted)
+        zonda_ui.unbroken(mut v, "start-templates-heading", desk.say("start-templates-heading"), kit.font_small_medium(), head)
+        probe.name(mut v, "start-templates-heading")
+        let idx: u64 = 0
+        let row_n: u64 = 0
+        while idx < templates.len() {
+            let end = std.num.min(idx + per_row, templates.len())
+            v.row("row-$row_n", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }) { mut v =>
+                for i in idx..end {
+                    template_card(mut v, templates[i], card_w, is_making, desk)
+                }
+            }
+            idx = end
+            row_n += 1
+        }
+    }
+}
+
+priv fn template_card(mut v: ui.View<Msg>, entry: zonda_ui.panels.media.LibraryEntry, card_w: f32, is_making: bool, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let item = entry.item
+    let prefix_len: u64 = "library-item-".len()
+    let seg = if entry.key_item.starts_with("library-item-") && entry.key_item.len() > prefix_len { "${entry.key_item[prefix_len..]}" } else { item.id.clone() }
+    let key = "start-template-$seg"
+    let details: Vec<str> = []
+    if item.slot_count is .Some(sc) {
+        let args = zonda.i18n.Args.new()
+        args.number("count", sc.to_u64().cast_signed())
+        details.push(desk.say_with("media-template-places", args))
+    }
+    if item.duration is .Some(d) {
+        details.push(zonda_ui.panels.player.format_length(d))
+    }
+    let meta = if !details.is_empty() { std.text.join(details, " · ") } else { entry.meta.clone() }
+    let look = kit.button_style(t, .Secondary)
+    look.pad = ui.Insets.all(kit.SPACE_SM)
+    look.radius = kit.RADIUS_CONTROL
+    let thumb_w: f32 = 34.0
+    let text_w = std.num.max(card_w - 2.0 * kit.SPACE_SM - thumb_w - kit.SPACE_SM, 60.0)
+    v.row(key, ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: kit.SPACE_SM, align: .Center, style: v.style(look) }) { mut v =>
+        if !is_making { v.on_click(.MakeTemplate { item_id: item.id.clone(), title: item.title.clone() }) }
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, item.title)
+        probe.note(mut v, .Description, meta)
+        template_thumb(mut v, entry.shot_id, thumb_w, desk)
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR }) { mut v =>
+            zonda_ui.line(mut v, "name", item.title, kit.font_ui_medium(), t.text_primary, text_w)
+            if meta != "" {
+                zonda_ui.line(mut v, "meta", meta, kit.font_small(), t.text_secondary, text_w)
+            }
+        }
+    }
+}
+
+priv fn template_thumb(mut v: ui.View<Msg>, shot_id: str, thumb_w: f32, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let box_st = v.style(ui.Style { bg: .Some(t.accent_soft), radius: kit.RADIUS_SMALL, clip_children: true })
+    v.col("thumb", ui.Box { w: .Fixed { pt: thumb_w }, h: .Fixed { pt: kit.ROW_TWO_LINES }, align: .Center, justify: .Center, style: box_st }) { mut v =>
+        v.decorative()
+        if desk.shots.of_file(shot_id) is .Some(.Still(image)) {
+            v.image("img", ui.Size { w: thumb_w, h: kit.ROW_TWO_LINES }, image)
+        } else {
+            let bar = v.style(ui.Style { bg: .Some(t.accent), radius: kit.RADIUS_SMALL })
+            v.col("bars", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: kit.SPACE_XS }) { mut v =>
+                v.rect("b1", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: kit.SPACE_XS }, style: bar })
+                v.rect("b2", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: kit.SPACE_HAIR }, style: bar })
+            }
         }
     }
 }

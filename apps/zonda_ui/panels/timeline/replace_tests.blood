@@ -1,0 +1,333 @@
+/// Timeline "Replace" hover/button & drag-drop clip swap tests for Issue #265:
+/// - Hovering or keyboard-focusing a template media place clip shows "Replace" ("Reemplazar" in es)
+/// - Non-slot clips never show "Replace"; hovering elsewhere triggers zero redraws
+/// - Clicking "Replace" picks a file and calls `POST /v1/library/template/replace-clip`
+/// - Dragging a "Yours" photo onto a video template clip AND a "Yours" video onto a photo template clip
+///   highlights `media-replace-target` and commits ONE undoable transaction preserving time, length,
+///   movement, transitions, compositing, and template slot metadata
+/// - Dragging a Library photo onto a template clip emits `/v1/library/add` with `replace_track_id` & `replace_clip_id`
+namespace zonda_ui.panels.timeline
+
+priv fn rt_sha(ch: str) -> str {
+    let out = ""
+    for _ in 0u64..64 { out = "${out}${ch}" }
+    out
+}
+
+priv fn make_template_reel_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let sec = zonda.time.TICKS_PER_SECOND
+    let one = zonda.time.Rational.new(1, 1)?
+    let fps = zonda.time.FrameRate.new(30, 1)?
+    let proj = zonda.doc.Project.new("Template Reel", "2026-12-28T00:00:00Z")?
+    let vid = zonda.doc.SmartMedia {
+        id: "m-vid",
+        kind: .Video,
+        storage: .CopiedAsset,
+        asset_path: "assets/clip.mp4",
+        sha256: rt_sha("a"),
+        size_bytes: 2048u64,
+        width: 1920u32,
+        height: 1080u32,
+        duration: .Some(zonda.time.Ticks.new(4i64 * sec)),
+    }
+    let photo = zonda.doc.SmartMedia {
+        id: "m-photo",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/photo.png",
+        sha256: rt_sha("b"),
+        size_bytes: 1024u64,
+        width: 1080u32,
+        height: 1920u32,
+    }
+    let overlay_img = zonda.doc.SmartMedia {
+        id: "m-ov",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/frame.png",
+        sha256: rt_sha("c"),
+        size_bytes: 512u64,
+        width: 1080u32,
+        height: 1920u32,
+    }
+    proj.media.insert(vid.id.clone(), vid.clone())
+    proj.media.insert(photo.id.clone(), photo.clone())
+    proj.media.insert(overlay_img.id.clone(), overlay_img.clone())
+
+    let v_track = zonda.doc.Track {
+        id: "track-v1",
+        name: "Video",
+        kind: .Video,
+        visible: true,
+        clips: [
+            zonda.doc.Clip {
+                id: "clip-slot-1",
+                name: "Place 1",
+                media_id: "m-vid",
+                timeline_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.new(2i64 * sec),
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                opacity: 0.9f32,
+                transform: zonda.proto.cover_transform(vid, 1080u32, 1920u32),
+                blend_mode: .Screen,
+            },
+            zonda.doc.Clip {
+                id: "clip-slot-2",
+                name: "Place 2",
+                media_id: "m-photo",
+                timeline_in: zonda.time.Ticks.new(2i64 * sec),
+                duration: zonda.time.Ticks.new(2i64 * sec),
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                opacity: 1.0f32,
+                transform: zonda.proto.cover_transform(photo, 1080u32, 1920u32),
+            },
+        ],
+    }
+    let ov_track = zonda.doc.Track {
+        id: "track-ov",
+        name: "Overlay",
+        kind: .Overlay,
+        visible: true,
+        clips: [
+            zonda.doc.Clip {
+                id: "clip-ov",
+                name: "Frame",
+                media_id: "m-ov",
+                timeline_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.new(4i64 * sec),
+                source_in: zonda.time.ZERO,
+                playback_rate: one,
+                opacity: 0.5f32,
+                transform: zonda.doc.Transform2D.identity(),
+            },
+        ],
+    }
+    proj.compositions.insert("comp-reel", zonda.doc.Composition {
+        id: "comp-reel",
+        name: "Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1080u32,
+                height: 1920u32,
+                background: zonda.doc.ColorRgba.from_u8(12u8, 14u8, 18u8, 255u8),
+                frame_rate: fps,
+                duration: zonda.time.Ticks.new(4i64 * sec),
+                tracks: [v_track, ov_track],
+            },
+        },
+    })
+    proj.deliverables.insert("deliv-reel", zonda.doc.Deliverable {
+        id: "deliv-reel",
+        name: "Reel",
+        composition_id: "comp-reel",
+        format: .Mp4,
+        width: 1080u32,
+        height: 1920u32,
+    })
+
+    let slots = zonda.doc.TemplateSlotsExt {}
+    slots.set_slots("comp-reel", [
+        zonda.doc.TemplateSlot { id: "s1", name: "Clip 1", kind: .Media, track_id: "track-v1", clip_ids: ["clip-slot-1"] },
+        zonda.doc.TemplateSlot { id: "s2", name: "Clip 2", kind: .Media, track_id: "track-v1", clip_ids: ["clip-slot-2"] },
+    ])
+    zonda.doc.write_template_slots_ext(mut proj, slots)?
+
+    let motion = zonda.doc.AppliedMotionExt {}
+    motion.set("comp-reel", .clip("clip-slot-1"), .Some(zonda.doc.ItemMotion {
+        enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }),
+        hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.12f32 }),
+    }))
+    if motion.to_ext_value()? is .Some(mv) { proj.ext.insert(zonda.doc.MOTION_EXT_NAMESPACE.clone(), mv) }
+    proj
+}
+
+priv fn open_template_reel_stage(locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails {
+    zonda.doc.DocError, zonda.time.TimeError, zonda.i18n.Error
+} {
+    let proj = make_template_reel_project()?
+    let json = proj.to_json_pretty()?
+    let stage = probe.Stage.open(zonda_ui.Shell.new(zonda_ui.LaunchConfig { check_agents: false, locale: .Some(locale.clone()) }, true)?, 1280.0, 800.0)
+    stage.app.take_in(.Connected {
+        pid: 1u32,
+        port: 2u16,
+        picture: zonda_ui.Picture {
+            recent: [],
+            mirror: .Some(zonda_ui.Mirror { project_dir: "/projects/reel", revision: 1u64, project: move proj, project_json: json }),
+            ws_live: true,
+            commands_json: "",
+            enabled_commands: [],
+        },
+    })
+    stage.app.desk.layout.selection.selected_deliverable_id = .Some("deliv-reel")
+    stage.app.desk.layout.selection.left_tab = .Media
+    stage.app.settle()
+    stage.scene.invalidate()
+    stage.pass(0.05)
+    let _ = stage.app.follow(probe.Under.of(stage.scene, zonda_ui.watched()))
+    stage.scene.invalidate()
+    stage.pass(0.05)
+    stage
+}
+
+test "hovering or focusing a template media place clip shows Replace in en and es, never on non-slot clips" {
+    for (locale, expected) in [("en", "Replace"), ("es", "Reemplazar")] {
+        let s = open_template_reel_stage(locale)?
+        // At rest, no inline Replace button is shown.
+        assert s.tree().find("btn-timeline-replace-clip-slot-1") is .None
+        assert s.tree().find("btn-timeline-replace-clip-ov") is .None
+
+        // Move pointer onto template media place clip-slot-1 -> Shell.follow reveals Replace!
+        s.play("[{\"type\": \"move\", \"key\": \"timeline-clip-clip-slot-1\"}]")?
+        let changed = s.app.follow(probe.Under.of(s.scene, zonda_ui.watched()))
+        assert changed
+        s.scene.invalidate()
+        s.pass(0.05)
+
+        let .Some(btn) = s.tree().find("btn-timeline-replace-clip-slot-1") else { assert false; return () }
+        assert (btn.label ?? btn.text ?? "") == expected
+        // Staying on the same clip triggers zero redraws.
+        assert !s.app.follow(probe.Under.of(s.scene, zonda_ui.watched()))
+
+        // Moving onto non-slot overlay clip hides Replace on slot 1 and never shows Replace on overlay.
+        s.play("[{\"type\": \"move\", \"key\": \"timeline-clip-clip-ov\"}]")?
+        assert s.app.follow(probe.Under.of(s.scene, zonda_ui.watched()))
+        s.scene.invalidate()
+        s.pass(0.05)
+        assert s.tree().find("btn-timeline-replace-clip-slot-1") is .None
+        assert s.tree().find("btn-timeline-replace-clip-ov") is .None
+        // Moving again on non-slot clip costs zero redraws.
+        assert !s.app.follow(probe.Under.of(s.scene, zonda_ui.watched()))
+
+        // Selecting slot 1 also exposes "Replace" in the clip action bar; selecting overlay does not.
+        s.play("[{\"key\": \"timeline-clip-clip-slot-1\"}]")?
+        s.pass(0.05)
+        assert s.tree().find("btn-timeline-replace") is .Some(_)
+        s.play("[{\"key\": \"timeline-clip-clip-ov\"}]")?
+        s.pass(0.05)
+        assert s.tree().find("btn-timeline-replace") is .None
+    }
+}
+
+test "clicking Replace opens file picker and dispatches /v1/library/template/replace-clip" {
+    let s = open_template_reel_stage("en")?
+    s.play("[{\"type\": \"move\", \"key\": \"timeline-clip-clip-slot-1\"}]")?
+    let _ = s.app.follow(probe.Under.of(s.scene, zonda_ui.watched()))
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-timeline-replace-clip-slot-1\"}]")?
+    s.pass(0.05)
+    assert s.app.errands.any(|e| e.from == .Timeline && e.ask is .PickFiles { tag, many: false, .. } && tag == TAG_REPLACE_CLIP)
+
+    s.app.errands.clear()
+    s.app.tell(.Some(.Timeline), .Picked { tag: TAG_REPLACE_CLIP, paths: ["/tmp/new-shot.mp4"] })
+    s.app.settle()
+    let saw_call = false
+    for e in s.app.errands {
+        if e.from == .Timeline && e.ask is .Call { route, body: .Some(b), .. } && route == "/v1/library/template/replace-clip" {
+            assert b.contains("\"track_id\":\"track-v1\"")
+            assert b.contains("\"clip_id\":\"clip-slot-1\"")
+            assert b.contains("\"/tmp/new-shot.mp4\"")
+            saw_call = true
+        }
+    }
+    assert saw_call
+}
+
+test "dragging Yours photo onto video slot and Yours video onto photo slot highlights target and emits one atomic swap transaction" {
+    let s = open_template_reel_stage("en")?
+    let slot1_rect = s.get("timeline-clip-clip-slot-1")?.rect
+    let slot2_rect = s.get("timeline-clip-clip-slot-2")?.rect
+    let s1x = (slot1_rect[0] + slot1_rect[2] * 0.5).to_f32()
+    let s1y = (slot1_rect[1] + slot1_rect[3] * 0.5).to_f32()
+    let s2x = (slot2_rect[0] + slot2_rect[2] * 0.5).to_f32()
+    let s2y = (slot2_rect[1] + slot2_rect[3] * 0.5).to_f32()
+
+    // 1. Photo-for-video drag: drag "m-photo" onto video slot 1 ("clip-slot-1").
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let out1 = zonda_ui.Out.new()
+    zonda_ui.panels.media.on(mut s.app.panels.media, .DragTile {
+        id: "m-photo",
+        ev: ui.DragEvent { kind: .Move, x: s1x, y: s1y, start_x: 40.0, start_y: 200.0, dx: s1x - 40.0, dy: s1y - 200.0, rect: ui.Rect.new(20.0, 180.0, 80.0, 80.0) },
+    }, s.app.desk, mut out1, mut cmds)
+    assert s.app.panels.media.drag is .Some(d1) && d1.spot is .Some(sp1) && sp1.replace is .Some(t1) && t1.clip_id == "clip-slot-1"
+    s.scene.invalidate()
+    s.pass(0.05)
+    assert s.tree().find("media-replace-target") is .Some(_)
+
+    // Drop emits ONE atomic Edit transaction preserving slot time, length, blend_mode, motion & template_slots.
+    let drop1_out = zonda_ui.Out.new()
+    zonda_ui.panels.media.on(mut s.app.panels.media, .DragTile {
+        id: "m-photo",
+        ev: ui.DragEvent { kind: .End, x: s1x, y: s1y, start_x: 40.0, start_y: 200.0, dx: 0.0, dy: 0.0, rect: ui.Rect.new(20.0, 180.0, 80.0, 80.0) },
+    }, s.app.desk, mut drop1_out, mut cmds)
+    let tx1_json = ""
+    for (_, ask) in drop1_out.take() {
+        if ask is .Edit { transaction, .. } { tx1_json = transaction.clone() }
+    }
+    assert !tx1_json.is_empty()
+    let tx1 = zonda.proto.Transaction.from_json_str(tx1_json)?
+    assert tx1.commands.any(|c| c is .UpdateClip { clip_id: "clip-slot-1", media_id: .Some("m-photo"), timeline_in: .Some(ti), duration: .Some(dur), opacity: .None, blend_mode: .None, track_matte: .None, .. } && ti == zonda.time.ZERO && dur == zonda.time.Ticks.new(2i64 * zonda.time.TICKS_PER_SECOND))
+    assert tx1.commands.any(|c| c is .SetProjectExt { r#namespace: ns, .. } && ns == zonda.doc.MOTION_EXT_NAMESPACE)
+
+    // 2. Video-for-photo drag: drag "m-vid" onto photo slot 2 ("clip-slot-2").
+    s.app.desk.shots.learn("m-vid", "x", 1, .Nothing, .Some(false))
+    let out2 = zonda_ui.Out.new()
+    zonda_ui.panels.media.on(mut s.app.panels.media, .DragTile {
+        id: "m-vid",
+        ev: ui.DragEvent { kind: .Move, x: s2x, y: s2y, start_x: 40.0, start_y: 200.0, dx: s2x - 40.0, dy: s2y - 200.0, rect: ui.Rect.new(20.0, 180.0, 80.0, 80.0) },
+    }, s.app.desk, mut out2, mut cmds)
+    assert s.app.panels.media.drag is .Some(d2) && d2.spot is .Some(sp2) && sp2.replace is .Some(t2) && t2.clip_id == "clip-slot-2"
+
+    let drop2_out = zonda_ui.Out.new()
+    zonda_ui.panels.media.on(mut s.app.panels.media, .DragTile {
+        id: "m-vid",
+        ev: ui.DragEvent { kind: .End, x: s2x, y: s2y, start_x: 40.0, start_y: 200.0, dx: 0.0, dy: 0.0, rect: ui.Rect.new(20.0, 180.0, 80.0, 80.0) },
+    }, s.app.desk, mut drop2_out, mut cmds)
+    let tx2_json = ""
+    for (_, ask) in drop2_out.take() {
+        if ask is .Edit { transaction, .. } { tx2_json = transaction.clone() }
+    }
+    assert !tx2_json.is_empty()
+    let tx2 = zonda.proto.Transaction.from_json_str(tx2_json)?
+    assert tx2.commands.any(|c| c is .UpdateClip { clip_id: "clip-slot-2", media_id: .Some("m-vid"), timeline_in: .Some(ti), duration: .Some(dur), .. } && ti == zonda.time.Ticks.new(2i64 * zonda.time.TICKS_PER_SECOND) && dur == zonda.time.Ticks.new(2i64 * zonda.time.TICKS_PER_SECOND))
+}
+
+test "dragging a Library photo onto a template slot clip emits /v1/library/add with replace_track_id and replace_clip_id" {
+    let s = open_template_reel_stage("en")?
+    let lib_json = "{\"configured\":true,\"schema_version\":1,\"offline\":false,\"error_code\":null,\"error\":null,\"items\":[{\"id\":\"sunset-beach\",\"kind\":\"photo\",\"title\":\"Sunset Beach\",\"keywords\":{\"en\":[\"sunset\"]},\"file\":{\"sha256\":\"${rt_sha("d")}\",\"size_bytes\":1024,\"width\":1920,\"height\":1080},\"thumbnail\":{\"sha256\":\"${rt_sha("e")}\",\"size_bytes\":256,\"width\":320,\"height\":180},\"author\":\"Zonda\",\"source_page\":\"https://example.org/p\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}],\"cached_thumbs\":{},\"local_template_ids\":[]}"
+    let reply = zonda_ui.panels.media.decode_library_index_reply(lib_json)?
+    s.app.panels.media.apply_library_index(reply, s.app.desk)
+    s.scene.invalidate()
+    s.pass(0.05)
+
+    let slot1_rect = s.get("timeline-clip-clip-slot-1")?.rect
+    let s1x = (slot1_rect[0] + slot1_rect[2] * 0.5).to_f32()
+    let s1y = (slot1_rect[1] + slot1_rect[3] * 0.5).to_f32()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let move_out = zonda_ui.Out.new()
+    zonda_ui.panels.media.on(mut s.app.panels.media, .DragLibraryTile {
+        id: "sunset-beach",
+        ev: ui.DragEvent { kind: .Move, x: s1x, y: s1y, start_x: 40.0, start_y: 260.0, dx: s1x - 40.0, dy: s1y - 260.0, rect: ui.Rect.new(20.0, 240.0, 80.0, 80.0) },
+    }, s.app.desk, mut move_out, mut cmds)
+    assert s.app.panels.media.drag is .Some(d) && d.spot is .Some(sp) && sp.replace is .Some(t) && t.clip_id == "clip-slot-1"
+
+    let drop_out = zonda_ui.Out.new()
+    zonda_ui.panels.media.on(mut s.app.panels.media, .DragLibraryTile {
+        id: "sunset-beach",
+        ev: ui.DragEvent { kind: .End, x: s1x, y: s1y, start_x: 40.0, start_y: 260.0, dx: 0.0, dy: 0.0, rect: ui.Rect.new(20.0, 240.0, 80.0, 80.0) },
+    }, s.app.desk, mut drop_out, mut cmds)
+    let saw_add = false
+    for (_, ask) in drop_out.take() {
+        if ask is .Call { route, body: .Some(b), .. } && route == "/v1/library/add" {
+            assert b.contains("\"item_id\":\"sunset-beach\"")
+            assert b.contains("\"replace_track_id\":\"track-v1\"")
+            assert b.contains("\"replace_clip_id\":\"clip-slot-1\"")
+            saw_add = true
+        }
+    }
+    assert saw_add
+}

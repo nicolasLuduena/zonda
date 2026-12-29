@@ -1,0 +1,424 @@
+/// Daemon tests for Issue #265:
+/// - Offline `GET /v1/library/index` reports `local_template_ids` strictly for complete local templates
+/// - `POST /v1/library/template/replace-clip` swaps video-for-photo & photo-for-video in one undoable step
+/// - Security gates (symlink, relative path, unknown fields, non-visual file, non-slot target)
+/// - `POST /v1/library/add` with `replace_track_id`/`replace_clip_id` swaps a template clip in one undoable step
+namespace zondad
+
+priv fn tr_body(project_dir: str, comp_id: str, track_id: str, clip_id: str, file_path: str, tx_label: str = "Replace clip") -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("composition_id", comp_id)
+    w.field_str("track_id", track_id)
+    w.field_str("clip_id", clip_id)
+    w.field_str("file_path", file_path)
+    w.field_str("tx_label", tx_label)
+    w.end_object()
+    std.bytes.of_str(w.finish())
+}
+
+priv fn read_local_template_ids(text: str) -> Vec<str> fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let out: Vec<str> = []
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if key == "local_template_ids" {
+            r.begin_array()?
+            let ef = true
+            while r.next_elem(ef)? {
+                ef = false
+                out.push(r.read_str()?)
+            }
+        } else {
+            let _ = r.read_raw_value()?
+        }
+    }
+    r.expect_eof()?
+    out
+}
+
+test "library index local_template_ids includes only complete local templates when offline" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_local_tpl_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, starter_item) = write_starter_template_set(root)?
+
+        // Add a second starter template whose declared runtime asset is missing from disk.
+        let broken_item = zonda.doc.LibraryItem {
+            id: "broken-local-tpl",
+            title: "Broken Template",
+            assets: [zonda.doc.LibraryTemplateAsset {
+                path: "assets/missing.png",
+                kind: .Image,
+                file: zonda.doc.LibraryMediaFile {
+                    sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    size_bytes: 123u64,
+                    width: 540u32,
+                    height: 960u32,
+                },
+            }],
+            ..starter_item.clone()
+        }
+        let starter_idx = zonda.doc.LibraryIndex { items: [starter_item.clone(), broken_item] }
+        std.sys.write_text(std.path.join_in(flavor, set_dir, "index.json"), starter_idx.to_json_str()?)?
+
+        // Seed cached remote index with an online-only template whose file is NOT on disk.
+        let facts = starter_facts(root, set_dir)
+        let cache_dir = std.path.join_in(flavor, facts.config_dir, "library")
+        std.sys.Fs.make_dir_all(cache_dir)?
+        let online_only = zonda.doc.LibraryItem {
+            id: "cloud-only-tpl",
+            title: "Cloud Only Reel",
+            file: zonda.doc.LibraryMediaFile {
+                sha256: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                size_bytes: 2048u64,
+                width: 1080u32,
+                height: 1920u32,
+            },
+            assets: [],
+            ..starter_item.clone()
+        }
+        let remote_idx = zonda.doc.LibraryIndex { items: [online_only] }
+        std.sys.write_text(std.path.join_in(flavor, cache_dir, "index.json"), remote_idx.to_json_str()?)?
+
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        // Force offline fetch failure via an unreachable loopback port.
+        let reply = handle_library_index(facts, policy, || false, .Some("http://127.0.0.1:1"))
+        assert reply.status == 200u16
+        let local_ids = read_local_template_ids(reply.body)?
+        assert local_ids == ["beat-cut-reel"]
+    }
+}
+
+test "template replace-clip swaps video-for-photo and photo-for-video preserving timing, motion, effects, and single undo" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_swap_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _) = write_starter_template_set(root)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj_dir = std.path.join_in(flavor, root, "proj-swap")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let _ = zonda.doc.save_project_dir(proj_dir, zonda.doc.Project.new("Swap Reel", "2026-12-28T10:00:00Z")?)?
+
+        let photo1 = std.path.join_in(flavor, root, "photo1.png")
+        let photo2 = std.path.join_in(flavor, root, "photo2.png")
+        std.sys.Fs.write(photo1, td_png(30u8, 640u32, 360u32)?)?
+        std.sys.Fs.write(photo2, td_png(180u8, 360u32, 640u32)?)?
+        let video = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+
+        // Apply template: slot 1 gets photo1, slot 2 gets video.
+        let apply_body = make_apply_body(proj_dir, "beat-cut-reel", [photo1.clone(), video.clone()])
+        let prep = prepare_template_apply(apply_body.view_of(), facts, policy, || false)
+        let .Ok(p) = move prep else { assert false; return () }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (apply_reply, _) = desk.commit_prepared_template_apply(p, || false)?
+        assert apply_reply.status == 200u16
+
+        // Discover composition, video track, and slot 1 / slot 2 clip IDs, then attach motion, transition, camera & blend mode to slot 1.
+        let before_decor = zonda.doc.load_project_dir(proj_dir)?
+        let .Some(slots_ext) = zonda.doc.read_template_slots_ext(before_decor)? else { assert false; return () }
+        let comp_ids = zonda.doc.sorted_keys(before_decor.compositions)
+        assert comp_ids.len() == 1
+        let comp_id = comp_ids[0].clone()
+        let slots = slots_ext.slots(comp_id)
+        assert slots.len() == 2
+        let track_id = slots[0].track_id.clone()
+        let slot1_clip = slots[0].clip_ids[0].clone()
+        let slot2_clip = slots[1].clip_ids[0].clone()
+
+        let motion = zonda.doc.AppliedMotionExt {}
+        let m1 = zonda.doc.ItemMotion {
+            enter: .Some(zonda.doc.EdgeMotion { kind: .Fade }),
+            hold: .Some(zonda.doc.HoldMotion { kind: .ZoomIn, strength: 0.1f32 }),
+        }
+        motion.set(comp_id, .clip(slot1_clip), .Some(m1))
+        motion.set_clip_span(comp_id, slot1_clip, .Some(zonda.time.TimeRange.from_start_duration(td_ms(0), td_ms(1_000))?))
+
+        let fx = zonda.doc.AppliedShaderEffectsExt.default()
+        fx.shaders.insert("sh-dissolve", zonda.doc.ShaderAsset {
+            id: "sh-dissolve",
+            name: "Dissolve",
+            kind: .Transition,
+            source: .Inline { wgsl: "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" },
+        })
+        fx.transitions.insert(comp_id.clone(), [zonda.doc.ClipTransitionBinding {
+            id: "tr-1",
+            shader_id: "sh-dissolve",
+            from_track_id: track_id.clone(),
+            from_clip_id: slot1_clip.clone(),
+            to_track_id: track_id.clone(),
+            to_clip_id: slot2_clip.clone(),
+            enabled: true,
+        }])
+
+        // Commit decoration + opacity/blend_mode via Desk so undo stack stays live.
+        let decor_tx = zonda.proto.Transaction {
+            label: "Decorate slot 1",
+            commands: [
+                .UpdateClip {
+                    composition_id: comp_id.clone(),
+                    track_id: track_id.clone(),
+                    clip_id: slot1_clip.clone(),
+                    timeline_in: .None,
+                    duration: .None,
+                    source_in: .None,
+                    transform: .None,
+                    opacity: .Some(0.8f32),
+                    blend_mode: .Some(.Multiply),
+                    track_matte: .None,
+                },
+                .SetProjectExt { r#namespace: zonda.doc.MOTION_EXT_NAMESPACE.clone(), value: motion.to_ext_value()? },
+                .SetProjectExt { r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), value: .Some(fx.to_ext_value()?) },
+            ],
+        }
+        let _ = desk.commit_media(decor_tx)?
+        let before_swap = zonda.doc.load_project_dir(proj_dir)?
+
+        // 1. Video-for-photo swap on slot 1 (deduplicates existing video already imported in slot 2!).
+        let media_count_before = before_swap.media.len()
+        let swap1_body = tr_body(proj_dir, comp_id, track_id, slot1_clip, video)
+        let (swap1_reply, swap1_change) = desk.handle_library_template_replace_clip(swap1_body.view_of(), .Always)?
+        assert swap1_reply.status == 200u16 && swap1_change is .Some(_)
+
+        let after_swap1 = zonda.doc.load_project_dir(proj_dir)?
+        assert after_swap1.media.len() == media_count_before
+        let .Some(s1_comp) = after_swap1.compositions.get_view(comp_id) else { assert false; return () }
+        let .Timed { timeline: s1_tl } = s1_comp.body else { assert false; return () }
+        let s1_track = s1_tl.tracks[0]
+        let .Some(s1_slots) = zonda.doc.read_template_slots_ext(after_swap1)? else { assert false; return () }
+        let slot1_ids = s1_slots.slots(comp_id)[0].clip_ids
+        assert !slot1_ids.is_empty()
+        let total_dur: i64 = 0
+        for cid in slot1_ids {
+            let found = false
+            for c in s1_track.clips {
+                if c.id == cid {
+                    found = true
+                    total_dur += c.duration.value
+                    assert c.opacity == 0.8f32 && c.blend_mode == .Multiply
+                    assert after_swap1.media.get_view(c.media_id) is .Some(mm) && mm.kind == .Video
+                }
+            }
+            assert found
+        }
+        assert total_dur == td_ms(1_000).value
+
+        // Motion and transition survived the swap.
+        let .Some(m1_after) = zonda.doc.read_motion_ext(after_swap1)? else { assert false; return () }
+        assert m1_after.of(comp_id, .clip(slot1_ids[0])) is .Some(_)
+        if slot1_ids.len() > 1u64 { assert m1_after.clip_span(comp_id, slot1_ids[0]) is .Some(_) }
+        let .Some(fx1) = zonda.doc.read_shader_effects_ext(after_swap1)? else { assert false; return () }
+        assert fx1.transitions.get_view(comp_id) is .Some(tr_list) && tr_list.len() == 1 && tr_list[0].from_clip_id == slot1_ids[slot1_ids.len() - 1]
+
+        // Single undo restores the exact pre-swap photo state!
+        let (undo1_reply, _) = desk.change(.Undo)?
+        assert undo1_reply.status == 200u16
+        let after_undo1 = zonda.doc.load_project_dir(proj_dir)?
+        assert after_undo1.to_json_pretty()? == before_swap.to_json_pretty()?
+
+        // 2. Photo-for-video swap on slot 2 (video -> photo2) + single undo.
+        let swap2_body = tr_body(proj_dir, comp_id, track_id, slot2_clip, photo2)
+        let (swap2_reply, swap2_change) = desk.handle_library_template_replace_clip(swap2_body.view_of(), .Always)?
+        assert swap2_reply.status == 200u16 && swap2_change is .Some(_)
+
+        let after_swap2 = zonda.doc.load_project_dir(proj_dir)?
+        let .Some(s2_slots) = zonda.doc.read_template_slots_ext(after_swap2)? else { assert false; return () }
+        let slot2_new_ids = s2_slots.slots(comp_id)[1].clip_ids
+        assert slot2_new_ids.len() == 1
+        let .Some(s2_comp) = after_swap2.compositions.get_view(comp_id) else { assert false; return () }
+        let .Timed { timeline: s2_tl } = s2_comp.body else { assert false; return () }
+        let found_slot2 = false
+        for c in s2_tl.tracks[0].clips {
+            if c.id == slot2_new_ids[0] {
+                found_slot2 = true
+                assert c.timeline_in == td_ms(1_000) && c.duration == td_ms(1_000)
+                assert after_swap2.media.get_view(c.media_id) is .Some(mm) && mm.kind == .Image
+            }
+        }
+        assert found_slot2
+
+        let (undo2_reply, _) = desk.change(.Undo)?
+        assert undo2_reply.status == 200u16
+        let after_undo2 = zonda.doc.load_project_dir(proj_dir)?
+        assert after_undo2.to_json_pretty()? == before_swap.to_json_pretty()?
+    }
+}
+
+test "template replace-clip rejects symlinks, relative paths, unknown fields, non-visual files, and non-slot clips cleanly" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_tpl_swap_sec_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _) = write_starter_template_set(root)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj_dir = std.path.join_in(flavor, root, "proj-sec")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let _ = zonda.doc.save_project_dir(proj_dir, zonda.doc.Project.new("Sec Reel", "2026-12-28T10:00:00Z")?)?
+
+        let photo1 = std.path.join_in(flavor, root, "photo1.png")
+        let photo2 = std.path.join_in(flavor, root, "photo2.png")
+        let bad_txt = std.path.join_in(flavor, root, "not-media.txt")
+        std.sys.Fs.write(photo1, td_png(40u8, 320u32, 320u32)?)?
+        std.sys.Fs.write(photo2, td_png(90u8, 320u32, 320u32)?)?
+        std.sys.write_text(bad_txt, "hello world")?
+
+        let apply_body = make_apply_body(proj_dir, "beat-cut-reel", [photo1.clone()])
+        let prep = prepare_template_apply(apply_body.view_of(), facts, policy, || false)
+        let .Ok(p) = move prep else { assert false; return () }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (apply_reply, _) = desk.commit_prepared_template_apply(p, || false)?
+        assert apply_reply.status == 200u16
+
+        let saved = zonda.doc.load_project_dir(proj_dir)?
+        let before_json = std.sys.Fs.read_text(std.path.join_in(flavor, proj_dir, "zonda.json"))?
+        let before_assets = asset_files(proj_dir)
+        let comp_id = zonda.doc.sorted_keys(saved.compositions)[0].clone()
+        let .Some(slots_ext) = zonda.doc.read_template_slots_ext(saved)? else { assert false; return () }
+        let slot = slots_ext.slots(comp_id)[0].clone()
+        let .Some(comp) = saved.compositions.get_view(comp_id) else { assert false; return () }
+        let .Timed { timeline } = comp.body else { assert false; return () }
+        // Track 1 is the non-slot overlay clip.
+        let overlay_track_id = timeline.tracks[1].id.clone()
+        let overlay_clip_id = timeline.tracks[1].clips[0].id.clone()
+
+        // 1. Unknown JSON field rejected.
+        let uw = std.json.Writer.new()
+        uw.begin_object()
+        uw.field_str("project_dir", proj_dir)
+        uw.field_str("composition_id", comp_id)
+        uw.field_str("track_id", slot.track_id)
+        uw.field_str("clip_id", slot.clip_ids[0])
+        uw.field_str("file_path", photo2)
+        uw.field_i64("extra", 1i64)
+        uw.end_object()
+        let unknown_json = uw.finish()
+        let (r_unk, c_unk) = desk.handle_library_template_replace_clip(std.bytes.of_str(unknown_json).view_of(), .Always)?
+        assert r_unk.status == 400u16 && c_unk is .None
+
+        // 2. Relative path rejected.
+        let (r_rel, c_rel) = desk.handle_library_template_replace_clip(tr_body(proj_dir, comp_id, slot.track_id, slot.clip_ids[0], "tests/fixtures/media_quads.mp4").view_of(), .Always)?
+        assert r_rel.status == 400u16 && c_rel is .None
+
+        // 3. Symlink path rejected without dereferencing.
+        let link_png = std.path.join_in(flavor, root, "sym.png")
+        if td_try_symlink(photo2, link_png)? {
+            let (r_sym, c_sym) = desk.handle_library_template_replace_clip(tr_body(proj_dir, comp_id, slot.track_id, slot.clip_ids[0], link_png).view_of(), .Always)?
+            assert r_sym.status == 400u16 && c_sym is .None
+        }
+
+        // 4. Non-slot clip (overlay) rejected BEFORE importing photo2 into assets/.
+        let (r_ns, c_ns) = desk.handle_library_template_replace_clip(tr_body(proj_dir, comp_id, overlay_track_id, overlay_clip_id, photo2).view_of(), .Always)?
+        assert r_ns.status == 400u16 && c_ns is .None
+
+        // 5. Non-visual file rejected without leaking assets.
+        let (r_bad, c_bad) = desk.handle_library_template_replace_clip(tr_body(proj_dir, comp_id, slot.track_id, slot.clip_ids[0], bad_txt).view_of(), .Always)?
+        assert r_bad.status == 422u16 && c_bad is .None
+
+        assert std.sys.Fs.read_text(std.path.join_in(flavor, proj_dir, "zonda.json"))? == before_json
+        assert asset_files(proj_dir) == before_assets
+    }
+}
+
+test "library add with replace_track_id and replace_clip_id swaps a template slot in one undoable step with attribution" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_lib_add_swap_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, starter_tpl) = write_starter_template_set(root)?
+
+        // Add a local Library photo into the starter set alongside the template.
+        let lib_photo_bytes = td_png(220u8, 640u32, 360u32)?
+        let lib_photo_sha = zonda.doc.sha256_bytes(lib_photo_bytes.view_of())
+        let lib_thumb_bytes = td_png(200u8, 320u32, 180u32)?
+        let lib_thumb_sha = zonda.doc.sha256_bytes(lib_thumb_bytes.view_of())
+        std.sys.Fs.write(std.path.join_in(flavor, set_dir, lib_photo_sha), lib_photo_bytes)?
+        std.sys.Fs.write(std.path.join_in(flavor, set_dir, lib_thumb_sha), lib_thumb_bytes)?
+        let lib_photo_item = zonda.doc.LibraryItem {
+            kind: .Photo,
+            id: "starter-sunset",
+            title: "Starter Sunset",
+            keywords: Map.new(),
+            file: zonda.doc.LibraryMediaFile { sha256: lib_photo_sha.clone(), size_bytes: lib_photo_bytes.len(), width: 640u32, height: 360u32 },
+            thumbnail: .Some(zonda.doc.LibraryMediaFile { sha256: lib_thumb_sha.clone(), size_bytes: lib_thumb_bytes.len(), width: 320u32, height: 180u32 }),
+            author: "Zonda",
+            source_page: "https://example.org/photos/starter-sunset",
+            licence: "CC0-1.0",
+            licence_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+            date_checked: "2026-12-28",
+        }
+        let idx = zonda.doc.LibraryIndex { items: [starter_tpl, lib_photo_item] }
+        std.sys.write_text(std.path.join_in(flavor, set_dir, "index.json"), idx.to_json_str()?)?
+
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let proj_dir = std.path.join_in(flavor, root, "proj-lib-swap")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let _ = zonda.doc.save_project_dir(proj_dir, zonda.doc.Project.new("Lib Swap", "2026-12-28T10:00:00Z")?)?
+
+        let video = std.sys.Fs.resolve("tests/fixtures/media_quads.mp4")?
+        let apply_body = make_apply_body(proj_dir, "beat-cut-reel", [video])
+        let prep = prepare_template_apply(apply_body.view_of(), facts, policy, || false)
+        let .Ok(p) = move prep else { assert false; return () }
+        let desk = Desk { project: std.sys.Fs.resolve(proj_dir)?, session: .None }
+        let (apply_reply, _) = desk.commit_prepared_template_apply(p, || false)?
+        assert apply_reply.status == 200u16
+
+        let before = zonda.doc.load_project_dir(proj_dir)?
+        let comp_id = zonda.doc.sorted_keys(before.compositions)[0].clone()
+        let .Some(slots_ext) = zonda.doc.read_template_slots_ext(before)? else { assert false; return () }
+        let slot1 = slots_ext.slots(comp_id)[0].clone()
+
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("project_dir", proj_dir)
+        w.field_str("item_id", "starter-sunset")
+        w.key("placement")
+        w.begin_object()
+        w.field_str("composition_id", comp_id)
+        w.field_i64("playhead_ticks", 0i64)
+        w.field_str("replace_track_id", slot1.track_id)
+        w.field_str("replace_clip_id", slot1.clip_ids[0])
+        w.end_object()
+        w.end_object()
+        let add_body = std.bytes.of_str(w.finish())
+
+        let prep_add = prepare_library_add(add_body.view_of(), facts, policy, || false)
+        let .Ok(pa) = move prep_add else { assert false; return () }
+        let (add_reply, add_change) = desk.commit_prepared_library_add(pa)?
+        assert add_reply.status == 200u16 && add_change is .Some(_)
+
+        let after = zonda.doc.load_project_dir(proj_dir)?
+        let .Some(after_slots) = zonda.doc.read_template_slots_ext(after)? else { assert false; return () }
+        let new_slot1_ids = after_slots.slots(comp_id)[0].clip_ids
+        assert new_slot1_ids.len() == 1
+        let .Some(comp) = after.compositions.get_view(comp_id) else { assert false; return () }
+        let .Timed { timeline } = comp.body else { assert false; return () }
+        let swapped_media_id = ""
+        for c in timeline.tracks[0].clips {
+            if c.id == new_slot1_ids[0] {
+                assert c.timeline_in == td_ms(0) && c.duration == td_ms(1_000)
+                swapped_media_id = c.media_id.clone()
+            }
+        }
+        assert swapped_media_id != "" && after.media.get_view(swapped_media_id) is .Some(mm) && mm.kind == .Image
+        let .Some(lib_ext) = zonda.doc.read_library_ext(after)? else { assert false; return () }
+        assert lib_ext.media.contains(swapped_media_id)
+
+        let (undo_reply, _) = desk.change(.Undo)?
+        assert undo_reply.status == 200u16
+        assert zonda.doc.load_project_dir(proj_dir)?.to_json_pretty()? == before.to_json_pretty()?
+    }
+}
