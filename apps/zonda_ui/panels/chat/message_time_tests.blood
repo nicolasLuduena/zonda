@@ -1,0 +1,475 @@
+/// Comprehensive unit and headless UI tests for per-message hover timestamps in Chat (#516):
+/// user vs assistant timestamp sources, legacy fallback and running-turn omission, local timezone /
+/// DST / EN & ES formatting, malformed timestamp safety, zero layout shift in short (<= 64) and
+/// virtualized (> 64) threads, coexistence with text selection/copy/steps/Turn Receipt hover,
+/// cleanup on leave/scroll/thread switch/project switch/pane collapse, and Dark/Light >= 4.5:1 contrast.
+namespace zonda_ui.panels.chat
+
+/// Advances `note_scene`, `follow` (with full `probe.Under`), `follow_chat`, and redraws,
+/// mirroring `main.blood`'s live and headless frame loop.
+priv fn follow_frame(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) {
+    for _ in 0u64..3 {
+        let _ = s.app.note_scene(on_screen(s, s.scene.hovered()), on_screen(s, s.scene.focused()))
+        let under = probe.Under.of(s.scene, zonda_ui.watched())
+        let _ = s.app.follow(under)
+        redrawn(mut s)
+        let _ = s.app.follow_chat(mut s.scene)
+    }
+    redrawn(mut s)
+}
+
+/// Moves the pointer to the center of widget `key` and settles `Shell.follow`.
+priv fn hover_widget(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) fails { probe.Refused } {
+    s.play("[{\"type\": \"move\", \"key\": \"$key\"}]")?
+    follow_frame(mut s)
+}
+
+/// Moves the pointer to `(x, y)` and settles `Shell.follow`.
+priv fn hover_at(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, x: f64, y: f64) fails { probe.Refused } {
+    s.play("[{\"type\": \"move\", \"x\": $x, \"y\": $y}]")?
+    follow_frame(mut s)
+}
+
+priv fn live_ids(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<ui.Id> {
+    let d = s.scene.slab.v.decl
+    let ids = Vec.with_capacity<ui.Id>(d.len())
+    for i in 0u64..d.len() {
+        if !d.id[i].is_none() { ids.push(d.id[i]) }
+    }
+    ids
+}
+
+priv fn has_any_msg_time(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> bool {
+    for e in s.tree().elements {
+        if e.name is .Some(n) && (n.starts_with("chat-turn-prompt-time-") || n.starts_with("chat-turn-reply-time-")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_timed_turn(
+    turn_id: str,
+    turn_index: u64,
+    prompt: str,
+    reply: str,
+    status: zonda.acp.TurnStatus,
+    started_at: str,
+    completed_at: Option<str>,
+) -> zonda.chats.ChatTurn {
+    let t = make_turn(turn_id, turn_index, prompt, reply, status)
+    t.started_at = started_at.clone()
+    t.completed_at = completed_at.clone()
+    t
+}
+
+test "turn_message_timestamp resolves started_at, completed_at, legacy fallback, running omission, and invalid strings" {
+    let desk_en = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    desk_en.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+
+    // Completed turn with distinct started_at and completed_at.
+    let done = make_timed_turn("t1", 1u64, "Hi", "Hello", .Completed, "2026-12-16T14:10:05Z", .Some("2026-12-16T14:11:30Z"))
+    assert turn_message_timestamp(done, .User, desk_en) == .Some(("14:10", "2026-12-16 14:10:05"))
+    assert turn_message_timestamp(done, .Assistant, desk_en) == .Some(("14:11", "2026-12-16 14:11:30"))
+
+    // Finished legacy turns (Completed, Failed, Cancelled) with completed_at == .None fall back to started_at.
+    for st in [zonda.acp.TurnStatus.Completed, .Failed, .Cancelled] {
+        let legacy = make_timed_turn("t-leg", 2u64, "Hi", "Bye", st, "2026-12-15T09:25:00Z", .None)
+        assert turn_message_timestamp(legacy, .Assistant, desk_en) == .Some(("Yesterday, 09:25", "2026-12-15 09:25:00"))
+    }
+
+    // Running turn with completed_at == .None omits assistant completion timestamp, while user prompt still has started_at.
+    let running = make_timed_turn("t-run", 3u64, "Working", "Streaming...", .Running, "2026-12-16T15:00:00Z", .None)
+    assert turn_message_timestamp(running, .User, desk_en) == .Some(("15:00", "2026-12-16 15:00:00"))
+    assert turn_message_timestamp(running, .Assistant, desk_en) is .None
+
+    // Empty or malformed timestamps degrade safely to .None.
+    for bad in ["", "   ", "not-a-timestamp", "2026-13-40T99:99:99Z"] {
+        let bad_user = make_timed_turn("t-bu", 4u64, "Hi", "Ok", .Completed, bad, .Some("2026-12-16T14:11:00Z"))
+        assert turn_message_timestamp(bad_user, .User, desk_en) is .None
+        assert turn_message_timestamp(bad_user, .Assistant, desk_en) == .Some(("14:11", "2026-12-16 14:11:00"))
+
+        let bad_asst = make_timed_turn("t-ba", 5u64, "Hi", "Ok", .Completed, "2026-12-16T14:10:00Z", .Some(bad.clone()))
+        assert turn_message_timestamp(bad_asst, .Assistant, desk_en) is .None
+
+        let bad_legacy = make_timed_turn("t-bl", 6u64, "Hi", "Ok", .Completed, bad, .None)
+        assert turn_message_timestamp(bad_legacy, .Assistant, desk_en) is .None
+    }
+}
+
+test "hover reveals only the hovered message timestamp for user, completed, legacy, running, interleaved, and attachment-only turns" {
+    let s = make_stage("en")?
+    s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+
+    // Turn 0: completed with interleaved steps and second markdown block.
+    let t0 = make_timed_turn("t0", 1u64, "Build the poster", "First part. Second part.", .Completed, "2026-12-16T14:05:10Z", .Some("2026-12-16T14:06:20Z"))
+    t0.steps = [zonda.chats.ToolCallRecord {
+        tool_call_id: "s1", title: "Inspect", kind: .Some("read"), status: .Completed
+        raw_input: .None, raw_output: .None, text_offset: .Some(11u64)
+    }]
+    // Turn 1: finished legacy turn without completed_at (falls back to started_at) and attachment-only prompt.
+    let t1 = make_timed_turn("t1", 2u64, "", "Legacy reply", .Completed, "2026-12-15T09:15:00Z", .None)
+    t1.attachments = [zonda.chats.ChatAttachmentRecord {
+        name: "brief.pdf", mime_type: "application/pdf", size_bytes: 512u64, source_kind: .LocalFile, block_kind: .ResourceLink
+    }]
+    // Turn 2: running turn without completed_at -> user prompt shows timestamp, assistant reply shows nothing.
+    let t2 = make_timed_turn("t2", 3u64, "Still running", "Partial output", .Running, "2026-12-16T17:45:00Z", .None)
+    // Turn 3: malformed timestamps -> nothing shown, no panic.
+    let t3 = make_timed_turn("t3", 4u64, "Bad time", "Bad reply time", .Completed, "garbage-date", .Some("also-bad"))
+
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-hover", [move t0, move t1, move t2, move t3]))
+    follow_frame(mut s)
+
+    // At rest: zero timestamp clutter shown.
+    assert !has_any_msg_time(mut s)
+    assert s.tree().warnings == []
+
+    // Hover turn 0 user prompt -> ONLY chat-turn-prompt-time-0 appears with 14:05.
+    hover_widget(mut s, "chat-turn-prompt-text-0")?
+    assert s.tree().warnings == []
+    assert s.get("chat-turn-prompt-time-0")?.label == .Some("Sent 14:05")
+    assert s.get("chat-turn-prompt-time-0")?.description == .Some("2026-12-16 14:05:10")
+    assert !has(mut s, "chat-turn-reply-time-0")
+    assert !has(mut s, "chat-turn-prompt-time-1")
+
+    // Hover turn 0 first assistant reply -> ONLY chat-turn-reply-time-0 appears with 14:06.
+    hover_widget(mut s, "chat-turn-markdown-0")?
+    assert s.get("chat-turn-reply-time-0")?.label == .Some("Replied 14:06")
+    assert s.get("chat-turn-reply-time-0")?.description == .Some("2026-12-16 14:06:20")
+    assert !has(mut s, "chat-turn-prompt-time-0")
+
+    // Hover turn 0 second interleaved markdown block -> still reveals turn 0 assistant timestamp.
+    hover_widget(mut s, "chat-turn-markdown-0-1")?
+    assert s.get("chat-turn-reply-time-0")?.label == .Some("Replied 14:06")
+
+    // Hover turn 1 attachment-only user bubble -> shows yesterday's started_at.
+    hover_widget(mut s, "chat-turn-prompt-1")?
+    assert s.get("chat-turn-prompt-time-1")?.label == .Some("Sent Yesterday, 09:15")
+    assert !has(mut s, "chat-turn-reply-time-0")
+
+    // Hover turn 1 legacy assistant reply (completed_at == .None) -> falls back to started_at.
+    hover_widget(mut s, "chat-turn-markdown-1")?
+    assert s.get("chat-turn-reply-time-1")?.label == .Some("Replied Yesterday, 09:15")
+
+    // Hover turn 2 running user prompt -> shows 17:45; running assistant reply -> shows NOTHING.
+    hover_widget(mut s, "chat-turn-prompt-text-2")?
+    assert s.get("chat-turn-prompt-time-2")?.label == .Some("Sent 17:45")
+    hover_widget(mut s, "chat-turn-markdown-2")?
+    assert !has_any_msg_time(mut s)
+
+    // Hover turn 3 malformed user prompt and assistant reply -> shows NOTHING, no warnings.
+    hover_widget(mut s, "chat-turn-prompt-text-3")?
+    assert !has_any_msg_time(mut s)
+    hover_widget(mut s, "chat-turn-markdown-3")?
+    assert !has_any_msg_time(mut s)
+    assert s.tree().warnings == []
+
+    // Move pointer away -> hides cleanly.
+    hover_widget(mut s, "chat-turn-prompt-text-0")?
+    assert has(mut s, "chat-turn-prompt-time-0")
+    hover_at(mut s, 2.0, 2.0)?
+    assert !has_any_msg_time(mut s)
+
+    // Failed assistant error and interrupted banner both reveal the turn's assistant timestamp on hover.
+    let failed = make_timed_turn("t-fail", 1u64, "Run export", "", .Failed, "2026-12-16T15:10:00Z", .Some("2026-12-16T15:12:00Z"))
+    failed.error = .Some("Export failed: disk full")
+    let interrupted = make_timed_turn("t-int", 2u64, "Generate reel", "", .Failed, "2026-12-16T15:20:00Z", .Some("2026-12-16T15:21:00Z"))
+    interrupted.error = .Some("Zonda stopped before this turn finished")
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-errors", [move failed, move interrupted]))
+    follow_frame(mut s)
+    hover_widget(mut s, "chat-turn-error-0")?
+    assert s.get("chat-turn-reply-time-0")?.label == .Some("Replied 15:12")
+    hover_widget(mut s, "chat-turn-error-1")?
+    assert s.get("chat-turn-reply-time-1")?.label == .Some("Replied 15:21")
+}
+
+test "hover timestamp causes zero layout shift in both short (<= 64) and virtualized (> 64) threads" {
+    for turn_count in [4u64, 80u64] {
+        let s = make_stage("en")?
+        s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+        let turns: Vec<zonda.chats.ChatTurn> = [
+            make_timed_turn(
+                "turn-$i", i + 1u64, "Prompt $i with enough text to test layout", "Assistant reply $i.", .Completed,
+                "2026-12-16T10:15:00Z", .Some("2026-12-16T10:16:00Z"),
+            )
+            for i in 0u64..turn_count
+        ]
+        s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-shift-$turn_count", move turns))
+        follow_frame(mut s)
+
+        let ids = live_ids(s)
+        let before = ui.snapshot_rects(s.scene, ids.view_of())
+        let prompt0_before = s.get("chat-turn-prompt-0")?.rect
+        let reply0_before = s.get("chat-turn-reply-0")?.rect
+        let turn1_before = s.get("chat-turn-1")?.rect
+
+        // Hover user prompt 0 -> timestamp appears, ZERO layout shift on every existing node.
+        hover_widget(mut s, "chat-turn-prompt-text-0")?
+        assert has(mut s, "chat-turn-prompt-time-0")
+        let shifts_u: Vec<ui.LayoutFinding> = []
+        ui.lint_layout_invariance(before.view_of(), ui.snapshot_rects(s.scene, ids.view_of()).view_of(), 0.01f32, mut shifts_u)
+        assert shifts_u.is_empty()
+        assert s.get("chat-turn-prompt-0")?.rect == prompt0_before
+        assert s.get("chat-turn-reply-0")?.rect == reply0_before
+        assert s.get("chat-turn-1")?.rect == turn1_before
+
+        // Hover assistant reply 0 -> timestamp appears, ZERO layout shift on every existing node.
+        hover_widget(mut s, "chat-turn-markdown-0")?
+        assert has(mut s, "chat-turn-reply-time-0")
+        let shifts_a: Vec<ui.LayoutFinding> = []
+        ui.lint_layout_invariance(before.view_of(), ui.snapshot_rects(s.scene, ids.view_of()).view_of(), 0.01f32, mut shifts_a)
+        assert shifts_a.is_empty()
+
+        // Leave -> timestamp disappears, ZERO layout shift.
+        hover_at(mut s, 2.0, 2.0)?
+        assert !has_any_msg_time(mut s)
+        let shifts_after: Vec<ui.LayoutFinding> = []
+        ui.lint_layout_invariance(before.view_of(), ui.snapshot_rects(s.scene, ids.view_of()).view_of(), 0.01f32, mut shifts_after)
+        assert shifts_after.is_empty()
+    }
+}
+
+test "hover timestamp localizes in EN and ES with timezone and DST handling" {
+    for (locale, want_user, want_reply) in [
+        ("en", "Sent 01:59", "Replied 03:00")
+        ("es", "Enviado 01:59", "Respondido 03:00")
+    ] {
+        let s = make_stage(locale)?
+        s.app.desk.zone = zonda_ui.Zone { steps: [(0i64, 3600i64), (1_774_746_000i64, 7200i64)] }
+        s.app.desk.now_s = 1_774_746_000i64 + 3600i64
+        let turn = make_timed_turn(
+            "t-dst", 1u64, "Before DST jump", "After DST jump", .Completed,
+            "2026-03-29T00:59:00Z", .Some("2026-03-29T01:00:00Z"),
+        )
+        s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-dst-$locale", [move turn]))
+        follow_frame(mut s)
+
+        hover_widget(mut s, "chat-turn-prompt-text-0")?
+        assert s.get("chat-turn-prompt-time-0")?.label == .Some(want_user.clone())
+        hover_widget(mut s, "chat-turn-markdown-0")?
+        assert s.get("chat-turn-reply-time-0")?.label == .Some(want_reply.clone())
+    }
+
+    // Older day in Spanish with negative UTC offset (-03:00).
+    let es = make_stage("es")?
+    es.app.desk.zone = zonda_ui.Zone { steps: [(0i64, -10_800i64)] }
+    es.app.desk.now_s = zonda_ui.seconds_of("2026-12-20T12:00:00Z") ?? 0
+    let old = make_timed_turn("t-old", 1u64, "Hola", "Listo.", .Completed, "2026-12-16T00:30:00Z", .Some("2026-12-16T00:35:00Z"))
+    es.app.panels.chat.pane.select_loaded_thread(make_thread("thread-es-old", [move old]))
+    follow_frame(mut es)
+
+    hover_widget(mut es, "chat-turn-prompt-text-0")?
+    assert es.get("chat-turn-prompt-time-0")?.label == .Some("Enviado 15 de diciembre, 21:30")
+    hover_widget(mut es, "chat-turn-markdown-0")?
+    assert es.get("chat-turn-reply-time-0")?.label == .Some("Respondido 15 de diciembre, 21:35")
+}
+
+test "hover timestamp coexists cleanly with selectable text drag-copy, step toggle, and Turn Receipt hover" {
+    let s = make_stage("en")?
+    s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+    let turn = make_timed_turn("t-co", 1u64, "Alpha beta", "Gamma **delta** line.", .Completed, "2026-12-16T14:10:00Z", .Some("2026-12-16T14:11:00Z"))
+    turn.steps = [zonda.chats.ToolCallRecord {
+        tool_call_id: "tc-co", title: "Run tool", kind: .Some("read"), status: .Completed
+        raw_input: .None, raw_output: .None, text_offset: .Some(0u64)
+    }]
+    turn.snapshot_link = .Some(zonda.chats.TurnSnapshotLink {
+        pre_snapshot_id: "snap-1", post_snapshot_id: "snap-2", pre_revision: 1u64, post_revision: 3u64
+    })
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-co", [move turn]))
+    follow_frame(mut s)
+
+    // 1. Hover user prompt -> timestamp shows, cursor is I-beam, drag-select & Ctrl+C copy still work.
+    hover_widget(mut s, "chat-turn-prompt-text-0")?
+    assert has(mut s, "chat-turn-prompt-time-0")
+    assert zonda_ui.cursor(s.app, s.scene) is .Text
+    drag_in(mut s, "chat-turn-prompt-text-0", (0.5, 8.0), (5.0 * BODY_LETTER_W, 0.0))?
+    assert copy(mut s)? == .Some("Alpha")
+
+    // 2. Hover assistant markdown -> timestamp shows, drag-select & Ctrl+C copy still work.
+    hover_widget(mut s, "chat-turn-markdown-0")?
+    assert has(mut s, "chat-turn-reply-time-0")
+    drag_in(mut s, "chat-turn-markdown-0", (0.5, 8.0), (5.0 * BODY_LETTER_W, 0.0))?
+    assert copy(mut s)? == .Some("Gamma")
+
+    // 3. Step toggle still expands and collapses cleanly.
+    tap(mut s, "chat-turn-steps-0-toggle")?
+    assert has(mut s, "chat-step-card-tc-co")
+    tap(mut s, "chat-turn-steps-0-toggle")?
+    assert !has(mut s, "chat-step-card-tc-co")
+
+    // 4. Turn Receipt hover (while_pointed / PointTurn) activates preview cleanly and clears message timestamp.
+    hover_widget(mut s, "chat-turn-before-btn-0")?
+    assert s.app.previews.is_from(.Chat)
+    assert !has_any_msg_time(mut s)
+}
+
+test "hover timestamp clears cleanly on scroll (short and virtualized), thread switch, project switch, and pane collapse" {
+    // 1. Short thread scroll clears hover on the live redraw path (only invalidating when follow / follow_chat requests it).
+    let short = make_stage("en")?
+    short.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+    let short_turns: Vec<zonda.chats.ChatTurn> = [
+        make_timed_turn("ts-$i", i + 1u64, "Prompt $i", "Reply $i", .Completed, "2026-12-16T11:00:00Z", .Some("2026-12-16T11:01:00Z"))
+        for i in 0u64..24u64
+    ]
+    short.app.panels.chat.pane.select_loaded_thread(make_thread("thread-scroll-short", move short_turns))
+    follow_frame(mut short)
+    hover_widget(mut short, "chat-turn-prompt-text-0")?
+    assert has(mut short, "chat-turn-prompt-time-0")
+    // Mirror `main.blood`'s `refresh_window_timed`: only invalidate when `follow` or `follow_chat` returns true.
+    let sc_rect = short.get("slot-chat-content")?.rect
+    let sh = ui.FakeShell {}
+    short.scene.input(mut short.app, ui.Input.Wheel {
+        x: (sc_rect[0] + sc_rect[2] * 0.5).to_f32(),
+        y: (sc_rect[1] + sc_rect[3] * 0.5).to_f32(),
+        dx: 0.0, dy: 240.0, precise: true,
+    })
+    let _ = short.app.note_scene(on_screen(short, short.scene.hovered()), on_screen(short, short.scene.focused()))
+    if short.app.follow(probe.Under.of(short.scene, zonda_ui.watched())) { short.scene.invalidate() }
+    let kind1 = short.scene.step(short.app, mut sh, ui.OutlineText {})
+    assert !(kind1 is .Idle)
+    let chat_dirty = short.app.follow_chat(mut short.scene)
+    assert chat_dirty
+    if chat_dirty { short.scene.invalidate() }
+    let _ = short.scene.step(short.app, mut sh, ui.OutlineText {})
+    assert !has_any_msg_time(mut short)
+
+    // 2. Virtualized (> 64) thread scroll clears hover cleanly.
+    let virt = make_stage("en")?
+    virt.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+    let long_turns: Vec<zonda.chats.ChatTurn> = [
+        make_timed_turn("tl-$i", i + 1u64, "Prompt $i", "Reply $i", .Completed, "2026-12-16T11:00:00Z", .Some("2026-12-16T11:01:00Z"))
+        for i in 0u64..80u64
+    ]
+    virt.app.panels.chat.pane.select_loaded_thread(make_thread("thread-scroll-long", move long_turns))
+    follow_frame(mut virt)
+    hover_widget(mut virt, "chat-turn-prompt-text-0")?
+    assert has(mut virt, "chat-turn-prompt-time-0")
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut virt.app.panels.chat, .ScrollTurns { dy: 300.0, view_h: 520.0 }, virt.app.desk, mut out, mut cmds)
+    follow_frame(mut virt)
+    assert !has_any_msg_time(mut virt)
+
+    // 3. Thread switch, right-pane collapse, tab switch, and project switch all clear hover cleanly.
+    let s = make_stage("en")?
+    s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-a", [
+        make_timed_turn("ta-1", 1u64, "Hello A", "Reply A", .Completed, "2026-12-16T12:00:00Z", .Some("2026-12-16T12:01:00Z"))
+    ]))
+    follow_frame(mut s)
+
+    // Thread switch via SelectThread
+    hover_widget(mut s, "chat-turn-prompt-text-0")?
+    assert has(mut s, "chat-turn-prompt-time-0")
+    s.app.on(zonda_ui.from_chat(.SelectThread("thread-b")), mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+    assert s.app.panels.chat.msg_hover.pointed is .None && !has_any_msg_time(mut s)
+
+    // Right-pane collapse
+    hover_widget(mut s, "chat-turn-prompt-text-0")?
+    assert has(mut s, "chat-turn-prompt-time-0")
+    s.app.on(zonda_ui.Msg.RightPane { open: false, window_w: zonda_ui.WINDOW_W }, mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+    assert s.app.panels.chat.msg_hover.pointed is .None && !has_any_msg_time(mut s)
+    s.app.on(zonda_ui.Msg.RightPane { open: true, window_w: zonda_ui.WINDOW_W }, mut ui.Cmds.new<zonda_ui.Msg>())
+    follow_frame(mut s)
+
+    // Right-pane tab switch
+    hover_widget(mut s, "chat-turn-markdown-0")?
+    assert has(mut s, "chat-turn-reply-time-0")
+    s.app.on(zonda_ui.Msg.Tab(.Inspector), mut ui.Cmds.new<zonda_ui.Msg>())
+    redrawn(mut s)
+    assert s.app.panels.chat.msg_hover.pointed is .None && !has_any_msg_time(mut s)
+    s.app.on(zonda_ui.Msg.Tab(.Chat), mut ui.Cmds.new<zonda_ui.Msg>())
+    follow_frame(mut s)
+
+    // Project switch
+    hover_widget(mut s, "chat-turn-prompt-text-0")?
+    assert has(mut s, "chat-turn-prompt-time-0")
+    let _ = told(mut s, .ProjectChanged)
+    assert s.app.panels.chat.msg_hover.pointed is .None && !has_any_msg_time(mut s)
+}
+
+test "hovered message timestamp meets >= 4.5:1 WCAG contrast and strict layout lint in Dark and Light themes" {
+    for look_mode in [kit.Look.Dark, kit.Look.Light] {
+        let t = kit.theme_of(look_mode)
+        assert kit.contrast(t.text_secondary, t.bg_surface_raised) >= 4.5
+
+        let s = make_stage("en")?
+        s.app.desk.theme = t
+        s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+        s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-contrast", [
+            make_timed_turn("tc-1", 1u64, "Check contrast", "Looks great in both themes.", .Completed, "2026-12-16T14:32:00Z", .Some("2026-12-16T14:33:00Z"))
+        ]))
+        follow_frame(mut s)
+
+        let ui_theme = match look_mode { .Dark => ui.tokens.Theme.Dark, .Light => ui.tokens.Theme.Light }
+        for (target, expected_chip) in [
+            ("chat-turn-prompt-text-0", "chat-turn-prompt-time-0")
+            ("chat-turn-markdown-0", "chat-turn-reply-time-0")
+        ] {
+            hover_widget(mut s, target)?
+            assert has(mut s, expected_chip)
+            assert s.tree().warnings == []
+
+            let c_findings: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(s.scene, ui.ContrastConfig { theme: ui_theme }, mut c_findings)
+            let tree = s.tree()
+            for f in c_findings {
+                let ni = f.node.to_u64()
+                let is_disabled = ni < tree.elements.len() && tree.elements[ni].disabled
+                assert is_disabled && f.measured >= 3.0f32
+            }
+
+            let l_findings = ui.lint_layout(s.scene, ui.LayoutLintConfig {
+                theme: ui_theme,
+                check_viewport_read: false,
+                ..ui.LayoutLintConfig.strict()
+            })
+            let chip_findings: u64 = 0u64
+            for f in l_findings {
+                let ni = f.node.to_u64()
+                let is_prompt_box = ni < tree.elements.len() && tree.elements[ni].name == .Some("chat-turn-prompt-0") && f.rule is .PillPadAsymmetry
+                if !is_prompt_box {
+                    chip_findings += 1u64
+                    provide { std.sys.SystemStdio } {
+                        let path = if ni < tree.elements.len() { tree.elements[ni].path.clone() } else { "<node:${f.node}>" }
+                        std.sys.Stdio.eprintln("LAYOUT [$look_mode $target] rule=${f.rule.slug()} path=$path measured=${f.measured} limit=${f.limit} detail=${f.detail}")
+                    }
+                }
+            }
+            assert chip_findings == 0u64
+        }
+    }
+}
+
+test "virtualized long-thread hover matches visible bottom turns in tall 2160px windows before first scroll" {
+    let s = make_stage_of("en", zonda_ui.WINDOW_W, 2160.0)?
+    s.app.desk.now_s = zonda_ui.seconds_of("2026-12-16T18:00:00Z") ?? 0
+    let turns: Vec<zonda.chats.ChatTurn> = [
+        make_timed_turn(
+            "tall-$i", i + 1u64, "Prompt $i", "Reply $i", .Completed,
+            "2026-12-16T10:15:00Z", .Some("2026-12-16T10:16:00Z"),
+        )
+        for i in 0u64..80u64
+    ]
+    s.app.panels.chat.pane.select_loaded_thread(make_thread("thread-tall", move turns))
+    assert s.app.panels.chat.turn_viewport_h == 520.0
+    follow_frame(mut s)
+
+    // Pick the deepest visible turn rendered in the 2160px window before any scroll occurs.
+    let deepest: Option<u64> = .None
+    let tree = s.tree()
+    for i in 12u64..80u64 {
+        let key = "chat-turn-prompt-text-$i"
+        if tree.find(key) is .Some(el) && tree.seen(el) is .Some(_) {
+            deepest = .Some(i)
+        }
+    }
+    let .Some(idx) = deepest else { assert false; return }
+    assert idx >= 15u64
+    hover_widget(mut s, "chat-turn-prompt-text-$idx")?
+    assert s.get("chat-turn-prompt-time-$idx")?.label == .Some("Sent 10:15")
+    hover_widget(mut s, "chat-turn-markdown-$idx")?
+    assert s.get("chat-turn-reply-time-$idx")?.label == .Some("Replied 10:16")
+}
