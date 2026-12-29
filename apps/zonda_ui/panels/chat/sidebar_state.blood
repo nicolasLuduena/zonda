@@ -29,6 +29,9 @@ pub struct SidebarState {
     pub search_results: Option<Vec<zonda.chats.ChatThreadSummary>> = .None
     pub search_total: u64 = 0
     pub search_truncated: bool = false
+    /// Monotonic sequence and `(seq, thread_id, previous_archived)` for optimistic archive rollback on error.
+    pub archive_seq: u64 = 0
+    pub pending_archive: Option<(u64, str, bool)> = .None
     /// Whether the collapsible `Archived N` group at the bottom of the Chats list is expanded.
     pub archived_open: bool = false
     /// Thread ID currently under the pointer or keyboard focus in the left sidebar (`Shell.follow`).
@@ -44,6 +47,8 @@ pub fn SidebarState.reset_for_project(mut sb: SidebarState) {
     sb.search_results = .None
     sb.search_total = 0
     sb.search_truncated = false
+    sb.archive_seq += 1
+    sb.pending_archive = .None
     sb.archived_open = false
     sb.pointed_row = .None
 }
@@ -153,6 +158,9 @@ pub fn ChatPaneState.thread_status(s: ChatPaneState, thread_id: str) -> zonda.ch
 
 /// Applies a thread summary update into cached sidebar search results too, if active.
 pub fn SidebarState.sync_search_summary(mut sb: SidebarState, summary: zonda.chats.ChatThreadSummary) {
+    if sb.pending_archive is .Some((_, tid, _)) && tid == summary.id {
+        sb.pending_archive = .None
+    }
     let .Some(held) = sb.search_results else { return }
     let results = held.clone()
     let changed = for i in 0..results.len() {
@@ -208,6 +216,26 @@ priv fn cancel_inflight_sidebar_search(mut s: State, mut out: zonda_ui.Out) {
     }
 }
 
+priv fn set_search_result_archived(mut sb: SidebarState, thread_id: str, archived: bool) {
+    let .Some(held) = sb.search_results else { return }
+    let results = held.clone()
+    let changed = for i in 0..results.len() {
+        if results[i].id == thread_id && results[i].archived != archived {
+            results[i].archived = archived
+            break true
+        }
+    } else { false }
+    if changed { sb.search_results = .Some(move results) }
+}
+
+priv fn archive_tag_seq(tag: str) -> Option<u64> {
+    let prefix = "${TAG_ARCHIVE}:"
+    if !tag.starts_with(prefix) { return .None }
+    let raw = "${tag[prefix.len()..]}"
+    let parsed: Option<u64> = try std.text.parse_u64(raw)
+    parsed
+}
+
 /// Sends `POST /v1/chats/archive` to archive or restore `thread_id`.
 fn request_archive_thread(
     mut s: State,
@@ -217,16 +245,17 @@ fn request_archive_thread(
     archived: bool,
 ) {
     let .Some(dir) = desk.project_dir() else { return }
+    let prev_archived = for one in s.pane.threads_val {
+        if one.id == thread_id { break one.archived }
+    } else { !archived }
+    s.sidebar.archive_seq += 1
+    let seq = s.sidebar.archive_seq
+    s.sidebar.pending_archive = .Some((seq, thread_id.clone(), prev_archived))
     s.pane.set_thread_archived(thread_id, archived)
-    if s.sidebar.search_results is .Some(held) {
-        let results = held.clone()
-        for i in 0..results.len() {
-            if results[i].id == thread_id { results[i].archived = archived }
-        }
-        s.sidebar.search_results = .Some(move results)
-    }
+    set_search_result_archived(mut s.sidebar, thread_id, archived)
+    let tag = "${TAG_ARCHIVE}:${seq}"
     let body = zonda.chats.chat_archive_request_body(dir, thread_id, archived)
-    out.call_project_edit(desk, TAG_ARCHIVE, zonda.chats.CHAT_ARCHIVE_PATH, .Some(move body))
+    out.call_project_edit(desk, tag, zonda.chats.CHAT_ARCHIVE_PATH, .Some(move body))
 }
 
 /// Schedules a debounced `POST /v1/chats/search` off the UI thread, cancelling any stale in-flight request.
@@ -240,13 +269,12 @@ fn request_sidebar_search(
     s.sidebar.search = query.clone()
     s.sidebar.search_seq += 1
     cancel_inflight_sidebar_search(mut s, mut out)
+    // Invalidate any cached results from the previous query immediately so stale matches never display.
+    s.sidebar.search_results = .None
+    s.sidebar.search_total = 0
+    s.sidebar.search_truncated = false
     let trimmed = "${query.trim()}"
-    if trimmed.is_empty() {
-        s.sidebar.search_results = .None
-        s.sidebar.search_total = 0
-        s.sidebar.search_truncated = false
-        return
-    }
+    if trimmed.is_empty() { return }
     if desk.project_dir() is .None { return }
     let seq = s.sidebar.search_seq
     cmds.after(std.time.millis(SIDEBAR_SEARCH_DEBOUNCE_MS), zonda_ui.from_chat(.FireSidebarSearch(seq)))
@@ -281,9 +309,13 @@ fn handle_sidebar_answer(
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) -> bool {
-    if tag == TAG_ARCHIVE {
+    let archive_seq = archive_tag_seq(tag)
+    if tag == TAG_ARCHIVE || archive_seq is .Some(_) {
         match result {
             .Ok(body) => {
+                if archive_seq is .Some(seq) && s.sidebar.pending_archive is .Some((pseq, _, _)) && pseq == seq {
+                    s.sidebar.pending_archive = .None
+                }
                 let decoded = try std.json.decode<zonda.chats.ChatArchiveResponse>(body)
                 if decoded is .Ok(resp) && desk.is_open(resp.project_dir) {
                     s.pane.upsert_thread_summary(resp.thread.clone())
@@ -291,6 +323,18 @@ fn handle_sidebar_answer(
                 }
             }
             .Err(reason) => {
+                if s.sidebar.pending_archive is .Some((pseq, tid, prev_archived)) {
+                    let matches = match archive_seq {
+                        .Some(seq) => seq == pseq
+                        .None => true
+                    }
+                    if matches {
+                        let rollback_id = tid.clone()
+                        s.sidebar.pending_archive = .None
+                        s.pane.set_thread_archived(rollback_id, prev_archived)
+                        set_search_result_archived(mut s.sidebar, rollback_id, prev_archived)
+                    }
+                }
                 s.pane.set_chat_error(.Some(desk.say_about("chat-archive-failed", "reason", reason)))
                 request_list(desk, mut out)
             }
