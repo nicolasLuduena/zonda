@@ -2,6 +2,16 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.13.0] - 2026-12-29
+
+### Features
+
+- Added per-message hover timestamps in Chat using the user's local timezone and active locale, with zero layout shift and full coexistence with text selection and Turn Receipt previews.
+- Added a permanent Chats sidebar above the left-pane resource sections with bundled single-color agent logos, live background chat status, date groups, collapsible archive/restore, off-UI-thread search, summary index caching, and an interrupted-reply Continue banner.
+- Added a non-destructive Archive/Unarchive overflow menu (`⋯`) on project cards in the top-bar Project switcher and All projects palette, with collapsible Archived sections and persistent archive state in `projects.json`.
+- Added temporary scratch projects ("Start without a project") with dashed project bubbles, automatic first-chat naming without undo steps, silent cleanup when untouched, safe Keep promotion (including cross-filesystem copy-and-verify), and hardened Discard that stops running agents immediately.
+- Offered ready-made templates directly on the "What are you making?" first screen (showing only locally available templates offline), creating a safely named project and opening "Add your clips" right away, and added single-step undoable clip replacement on template clips in the timeline via a hover/keyboard "Replace" control or dragging a photo or video onto the clip.
+
 ## [0.12.0] - 2026-12-29
 
 ### Features
