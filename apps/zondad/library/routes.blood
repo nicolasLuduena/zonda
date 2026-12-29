@@ -166,8 +166,35 @@ pub struct LibraryIndexSnapshot {
     pub cache_dir: Option<str> = .None,
 }
 
+/// Loads the local-only Library index (shipped starter set merged with the last good cached
+/// `index.json`, if any). Statically free of `HttpsFfi`: never touches the network.
+pub fn load_local_library_index(
+    facts: Facts,
+) -> Result<LibraryIndexSnapshot, LibraryError> needs { std.sys.Env, std.sys.Fs } {
+    let starter = StarterLibrary.open(facts)
+    let cache_dir_opt: Option<str> = match resolve_library_cache_dir(facts) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+    let cached: Option<zonda.doc.LibraryIndex> = match cache_dir_opt {
+        .Some(ref_dir) => load_cached_index(ref_dir),
+        .None => .None,
+    }
+    let has_cached = cached is .Some(_)
+    let base_index = cached ?? zonda.doc.LibraryIndex {}
+    let merged = base_index.with_shipped(starter.index)
+    .Ok(LibraryIndexSnapshot {
+        configured: has_cached || !starter.index.items.is_empty(),
+        index: merged,
+        offline: false,
+        error: .None,
+        starter,
+        cache_dir: cache_dir_opt,
+    })
+}
+
 /// Loads the canonical Library index (shipped starter set + cached/24h-refreshed host index).
-/// Used identically by `GET /v1/library/index` (UI) and MCP `search_library`.
+/// Used by `GET /v1/library/index` (UI).
 pub fn load_library_index_snapshot(
     facts: Facts,
     policy: zonda.tools.HttpEndpointPolicy,
@@ -322,6 +349,7 @@ priv fn answer_library_file(
     let (wanted, kind, max_bytes): (Option<zonda.doc.LibraryMediaFile>, zonda.doc.LibraryKind, u64) = match shelf {
         .Thumbs => (item.thumbnail.clone(), .Photo, zonda.doc.MAX_LIBRARY_THUMBNAIL_BYTES),
         .Previews => (item.played_file(), if item.kind is .Template { .Clip } else { item.kind }, zonda.doc.MAX_LIBRARY_PREVIEW_BYTES),
+        .Templates => (.None, .Template, zonda.doc.MAX_TEMPLATE_JSON_BYTES),
     }
     let .Some(file) = wanted else {
         return LibraryError.InvalidRequest { reason: "That library item has no such file." }.to_reply()
@@ -532,26 +560,7 @@ pub fn decode_library_template_apply_request(body: [u8]) -> Result<LibraryTempla
                 "text_overrides" => {
                     if seen_text_overrides { fail zonda.doc.malformed(.Data, "duplicate field `text_overrides`") }
                     seen_text_overrides = true
-                    r.begin_object()?
-                    let tf = true
-                    while r.next_key(tf)? is .Some(slot_id) {
-                        tf = false
-                        if text_overrides.contains(slot_id) {
-                            fail zonda.doc.malformed(.Data, "duplicate text override `$slot_id`")
-                        }
-                        if text_overrides.len() >= zonda.doc.MAX_TEMPLATE_SLOTS {
-                            fail zonda.doc.DocError.InvalidField { field: "text_overrides", reason: "too many text overrides" }
-                        }
-                        zonda.doc.validate_identifier(slot_id, "text_overrides")?
-                        let val = r.read_str()?
-                        if zonda.doc.contains_nul(val) {
-                            fail zonda.doc.DocError.InvalidField { field: "text_overrides", reason: "text override cannot contain NUL bytes" }
-                        }
-                        if val.len() > zonda.doc.MAX_TEXT_LAYER_BYTES {
-                            fail zonda.doc.DocError.TextTooLong { actual: val.len(), max: zonda.doc.MAX_TEXT_LAYER_BYTES }
-                        }
-                        text_overrides.insert(move slot_id, move val)
-                    }
+                    text_overrides = decode_text_overrides(mut r)?
                 },
                 "output_name" => {
                     if seen_output_name { fail zonda.doc.malformed(.Data, "duplicate field `output_name`") }
@@ -591,6 +600,33 @@ pub fn decode_library_template_apply_request(body: [u8]) -> Result<LibraryTempla
         .Ok(req) => .Ok(req),
         .Err(e) => .Err(.InvalidRequest { reason: e.message() }),
     }
+}
+
+/// Strictly decodes a `text_overrides` JSON object (`slot_id -> replacement text`), shared by
+/// HTTP `/v1/library/template/apply` and MCP `apply_library_template`.
+pub fn decode_text_overrides(mut r: zonda.doc.JsonReader) -> Map<str, str> fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let out: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(slot_id) {
+        first = false
+        if out.contains(slot_id) {
+            fail zonda.doc.malformed(.Data, "duplicate text override `${slot_id}`")
+        }
+        if out.len() >= zonda.doc.MAX_TEMPLATE_SLOTS {
+            fail zonda.doc.DocError.InvalidField { field: "text_overrides", reason: "too many text overrides" }
+        }
+        zonda.doc.validate_identifier(slot_id, "text_overrides")?
+        let val = r.read_str()?
+        if zonda.doc.contains_nul(val) {
+            fail zonda.doc.DocError.InvalidField { field: "text_overrides", reason: "text override cannot contain NUL bytes" }
+        }
+        if val.len() > zonda.doc.MAX_TEXT_LAYER_BYTES {
+            fail zonda.doc.DocError.TextTooLong { actual: val.len(), max: zonda.doc.MAX_TEXT_LAYER_BYTES }
+        }
+        out.insert(move slot_id, move val)
+    }
+    out
 }
 
 priv fn decode_library_placement(mut r: zonda.doc.JsonReader) -> LibraryAddPlacement fails { zonda.doc.DocError } {

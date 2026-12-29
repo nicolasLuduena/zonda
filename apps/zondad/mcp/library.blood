@@ -58,10 +58,14 @@ pub fn looks_like_url_or_path(raw: str) -> bool {
         || raw.contains("..")
 }
 
-/// Returns `true` when `raw` looks like a URL scheme (rejected for local `file_paths`).
-priv fn looks_like_url(raw: str) -> bool {
-    let lower = std.text.ascii_lower_str(raw.trim())
-    lower.contains("://")
+/// Returns `true` when `raw` looks like a URL scheme or a Windows UNC / network share path
+/// (`\\server\share` or `//server/share`, rejected before any `Fs` call so Windows never probes SMB).
+priv fn looks_like_url_or_unc(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || lower.contains("://")
         || lower.starts_with("http:")
         || lower.starts_with("https:")
         || lower.starts_with("file:")
@@ -110,40 +114,70 @@ priv fn optional_finite_f32(args: ToolArgs, name: str) -> Option<f32> fails { Fa
     .Some(value)
 }
 
-/// Parses an optional `text_overrides` JSON object (`slot_id -> text`) with strict caps.
+/// Parses an optional `text_overrides` JSON object (`slot_id -> text`) via the shared canonical
+/// [[decode_text_overrides]] codec.
 priv fn parse_text_overrides_arg(args: ToolArgs) -> Map<str, str> fails { Failure } {
-    let out: Map<str, str> = Map.new()
     let .Some(raw) = args.raw_object("text_overrides", "map from template text place ID to replacement text string")? else {
-        return out
+        return Map.new()
     }
-    let parsed: Result<(), zonda.doc.DocError> = try {
+    let parsed: Result<Map<str, str>, zonda.doc.DocError> = try {
         let r = zonda.doc.JsonReader.new(raw)
-        r.begin_object()?
-        let first = true
-        while r.next_key(first)? is .Some(slot_id) {
-            first = false
-            if out.contains(slot_id) {
-                fail zonda.doc.malformed(.Data, "duplicate text override `${slot_id}`")
-            }
-            if out.len() >= zonda.doc.MAX_TEMPLATE_SLOTS {
-                fail zonda.doc.DocError.InvalidField { field: "text_overrides", reason: "too many text overrides" }
-            }
-            zonda.doc.validate_identifier(slot_id, "text_overrides")?
-            let val = r.read_str()?
-            if zonda.doc.contains_nul(val) {
-                fail zonda.doc.DocError.InvalidField { field: "text_overrides", reason: "text override cannot contain NUL bytes" }
-            }
-            if val.len() > zonda.doc.MAX_TEXT_LAYER_BYTES {
-                fail zonda.doc.DocError.TextTooLong { actual: val.len(), max: zonda.doc.MAX_TEXT_LAYER_BYTES }
-            }
-            out.insert(move slot_id, move val)
-        }
+        let out = decode_text_overrides(mut r)?
         r.expect_eof()?
+        out
     }
-    if parsed is .Err(e) {
-        fail Failure { message: "invalid argument `text_overrides`: ${doc_detail(e)}" }
+    match move parsed {
+        .Ok(out) => out,
+        .Err(e) => fail Failure { message: "invalid argument `text_overrides`: ${doc_detail(e)}" },
     }
-    out
+}
+
+/// Re-verifies component-wise containment of `file_path` strictly inside canonical `project_root`
+/// right before Stage-2 import, rejecting any intermediate directory symlink or leaf symlink
+/// swapped between Stage 1 and Stage 2.
+pub fn verify_agent_file_within_project(project_root: str, file_path: str) needs { std.sys.Fs } fails { EditError } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.trim_dir_in(flavor, project_root)
+    if !path_within_root(file_path, root) {
+        fail EditError.Doc(.PathTraversal { path: file_path.clone() })
+    }
+    let suffix = if file_path.len() <= root.len() {
+        fail EditError.Doc(.PathTraversal { path: file_path.clone() })
+    } else {
+        "${file_path[root.len()..file_path.len()]}"
+    }
+    let segments: Vec<str> = []
+    for part in suffix.split("/") {
+        for seg in part.split("\\") {
+            if seg.is_empty() { continue }
+            if seg == "." || seg == ".." {
+                fail EditError.Doc(.PathTraversal { path: file_path.clone() })
+            }
+            segments.push(seg.clone())
+        }
+    }
+    if segments.is_empty() {
+        fail EditError.Doc(.PathTraversal { path: file_path.clone() })
+    }
+    let current = root.clone()
+    for seg in segments {
+        let verified = try { zonda.doc.verify_existing_child_within_root(current, seg)? } catch { e => fail EditError.Doc(e) }
+        let .Some(next) = verified else {
+            fail EditError.Doc(.PathTraversal { path: file_path.clone() })
+        }
+        if !path_within_root(next, root) {
+            fail EditError.Doc(.PathTraversal { path: file_path.clone() })
+        }
+        current = next
+    }
+    let meta = try { std.sys.Fs.lstat(current)? } catch { e => fail EditError.Doc(.Io { path: current.clone(), kind: e.kind.message(), detail: e.kind.message() }) }
+    if !(meta.kind is .File) {
+        fail EditError.Doc(.PathTraversal { path: file_path.clone() })
+    }
+    let real = try { zonda.doc.canonicalize_existing(current)? } catch { e => fail EditError.Doc(e) }
+    if !path_within_root(real, root) {
+        fail EditError.Doc(.PathTraversal { path: file_path.clone() })
+    }
 }
 
 /// Strictly parses MCP arguments for `search_library`, `add_library_item`, and
@@ -257,8 +291,8 @@ fn read_library_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Sort
                         fail Failure { message: "argument `file_paths` must contain at least one video or photo path" }
                     }
                     for raw_fp in fps {
-                        if looks_like_url(raw_fp) {
-                            fail Failure { message: "apply_library_template accepts only local project files in `file_paths`, never URLs" }
+                        if looks_like_url_or_unc(raw_fp) {
+                            fail Failure { message: "apply_library_template accepts only local project files in `file_paths`, never URLs or network shares" }
                         }
                         no_traversal(raw_fp)?
                         let resolved = in_project(project, raw_fp)
@@ -301,21 +335,35 @@ fn read_library_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Sort
     }
 }
 
-/// Queues a validated MCP Library tool call on `service_reads` with a per-request cancellation
-/// ticket cleared automatically if the client disconnects.
+/// Queues a validated MCP Library tool call on `service_reads`. Pure local `search_library`
+/// never consumes a UI `TEMPLATE_SLOTS` cancellation slot; download/apply mutations allocate one
+/// so disconnecting cancels Stage 1 and Stage 2 cleanly.
 fn Front.start_library_tool(mut f: Front, i: u64, id: str, move work: LibraryToolWork) needs { std.sys.Net, std.sys.Poll } {
-    let .Some((cell, ticket)) = f.sign_ins.begin_template() else {
-        f.answer(i, tool_refusal(id, "too many library requests in progress"))
-        return
-    }
-    f.clients[i].call_id = id.clone()
-    f.clients[i].sign_in = ticket
     let who = f.name(i)
     let facts = f.facts()
     match move work {
-        .Search { ask } => f.service_reads.push(Job.Library_mcp_search { who, ask, facts, cell, ticket }),
-        .Add { request, meta } => f.service_reads.push(Job.Library_mcp_add { who, request, meta, facts, cell, ticket }),
-        .Apply_template { request, meta } => f.service_reads.push(Job.Library_mcp_template_apply { who, request, meta, facts, cell, ticket }),
+        .Search { ask } => {
+            f.clients[i].call_id = id.clone()
+            f.service_reads.push(Job.Library_mcp_search { who, ask, facts })
+        },
+        .Add { request, meta } => {
+            let .Some((cell, ticket)) = f.sign_ins.begin_template() else {
+                f.answer(i, tool_refusal(id, "too many library requests in progress"))
+                return
+            }
+            f.clients[i].call_id = id.clone()
+            f.clients[i].sign_in = ticket
+            f.service_reads.push(Job.Library_mcp_add { who, request, meta, facts, cell, ticket })
+        },
+        .Apply_template { request, meta } => {
+            let .Some((cell, ticket)) = f.sign_ins.begin_template() else {
+                f.answer(i, tool_refusal(id, "too many library requests in progress"))
+                return
+            }
+            f.clients[i].call_id = id.clone()
+            f.clients[i].sign_in = ticket
+            f.service_reads.push(Job.Library_mcp_template_apply { who, request, meta, facts, cell, ticket })
+        },
     }
 }
 
@@ -351,27 +399,28 @@ pub fn sanitize_library_untrusted_text(raw: str, max_bytes: u64) -> str {
 }
 
 priv fn is_untrusted_invisible_or_bidi(cp: u32) -> bool {
-    cp == 0x061Cu32
-        || cp == 0x200Bu32 || cp == 0x200Cu32 || cp == 0x200Du32
-        || cp == 0x200Eu32 || cp == 0x200Fu32
+    cp == 0x00ADu32
+        || cp == 0x061Cu32
+        || (cp >= 0x200Bu32 && cp <= 0x200Fu32)
         || (cp >= 0x202Au32 && cp <= 0x202Eu32)
-        || cp == 0x2060u32
-        || (cp >= 0x2066u32 && cp <= 0x2069u32)
+        || (cp >= 0x2060u32 && cp <= 0x2064u32)
+        || (cp >= 0x2066u32 && cp <= 0x206Fu32)
         || cp == 0xFEFFu32
+        || (cp >= 0xE0000u32 && cp <= 0xE007Fu32)
 }
 
-/// Executes MCP `search_library` using the canonical daemon Library index (`load_library_index_snapshot`)
-/// and search matcher (`zonda.doc.split_search_tokens` / `library_item_search_haystack`).
-/// Returns strictly bounded untrusted data with zero file paths or URLs.
+/// Executes MCP `search_library` strictly locally via the canonical daemon Library index
+/// (`load_local_library_index`: shipped starter set + cached `index.json`) and search matcher
+/// (`zonda.doc.split_search_tokens` / `library_item_search_haystack`).
+/// Statically free of `HttpsFfi`: never makes outbound HTTP requests. Returns strictly bounded
+/// untrusted data with zero file paths or URLs.
 pub fn handle_mcp_library_search(
     ask: LibrarySearchAsk,
     facts: Facts,
-    policy: zonda.tools.HttpEndpointPolicy,
     stopped: || -> bool,
-    base_override: Option<str> = .None,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
+) -> Reply needs { std.sys.Env, std.sys.Fs } {
     if stopped() { return LibraryError.Cancelled.to_reply() }
-    let snap = match load_library_index_snapshot(facts, policy, stopped, base_override) {
+    let snap = match load_local_library_index(facts) {
         .Ok(s) => s,
         .Err(err) => return err.to_reply(),
     }
@@ -415,7 +464,7 @@ pub fn handle_mcp_library_search(
     for item in matched {
         if stopped() { return LibraryError.Cancelled.to_reply() }
         let places: Vec<zonda.doc.TemplateSlot> = if item.kind is .Template {
-            load_template_places_best_effort(item, snap.starter, policy, stopped, base_override)
+            load_template_places_local(item, snap.starter, snap.cache_dir)
         } else {
             []
         }
@@ -426,29 +475,24 @@ pub fn handle_mcp_library_search(
     Reply { status: 200, body: w.finish() }
 }
 
-/// Loads validated `TemplateSlot` metadata for a matched template (from starter library first,
-/// falling back to the hosted CDN when online). Never fails the search if offline or unreadable.
-priv fn load_template_places_best_effort(
+/// Loads validated `TemplateSlot` metadata for a matched template strictly from local storage
+/// (shipped starter set or already-cached verified `Templates` shelf). Never performs network I/O.
+priv fn load_template_places_local(
     item: zonda.doc.LibraryItem,
     starter: StarterLibrary,
-    policy: zonda.tools.HttpEndpointPolicy,
-    stopped: || -> bool,
-    base_override: Option<str>,
-) -> Vec<zonda.doc.TemplateSlot> needs { std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi } {
-    if stopped() { return [] }
-    let fetched_opt: Option<LibraryFetched> = match starter.bytes(.Template, item.file) {
-        .Some(f) => .Some(f),
-        .None => match fetch_hosted_bytes(.Template, item.file, zonda.doc.MAX_TEMPLATE_JSON_BYTES, policy, stopped, base_override) {
-            .Ok(f) => .Some(f),
-            .Err(_) => .None,
-        },
+    cache_dir: Option<str>,
+) -> Vec<zonda.doc.TemplateSlot> needs { std.sys.Fs } {
+    if starter.bytes(.Template, item.file) is .Some(fetched) {
+        if (try zonda.doc.TemplateDocument.from_json_bytes(fetched.bytes.view_of())) is .Ok(tpl) {
+            return tpl.slots
+        }
     }
-    let .Some(fetched) = fetched_opt else { return [] }
-    let parsed = try zonda.doc.TemplateDocument.from_json_bytes(fetched.bytes.view_of())
-    match move parsed {
-        .Ok(tpl) => tpl.slots,
-        .Err(_) => [],
+    if cache_dir is .Some(dir) {
+        if load_cached_template_doc(dir, item.file) is .Some(tpl) {
+            return tpl.slots
+        }
     }
+    []
 }
 
 /// Collects a bounded, deduplicated list of sanitized search keywords for `item`, prioritizing `locale`.

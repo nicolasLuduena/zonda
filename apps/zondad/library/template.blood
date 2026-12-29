@@ -25,7 +25,7 @@ pub struct PreparedTemplateAsset {
 pub struct PreparedTemplateApply {
     pub project_dir: str,
     pub item: zonda.doc.LibraryItem,
-    pub template: zonda.doc.TemplateDocument,
+    pub template: Option<zonda.doc.TemplateDocument> = .None,
     pub file_paths: Vec<str> = [],
     pub picked_media_ids: Vec<str> = [],
     pub text_overrides: Map<str, str> = Map.new(),
@@ -68,16 +68,9 @@ pub fn handle_library_template_inspect(
         return LibraryError.InvalidRequest { reason: "This template requires a newer version of Zonda." }.to_reply()
     }
     if stopped() { return LibraryError.Cancelled.to_reply() }
-    let tpl_fetched = match starter.bytes(.Template, item.file) {
-        .Some(f) => f,
-        .None => match fetch_hosted_bytes(.Template, item.file, zonda.doc.MAX_TEMPLATE_JSON_BYTES, policy, stopped, base_override) {
-            .Ok(f) => f,
-            .Err(err) => return err.to_reply(),
-        },
-    }
-    let tpl = match (try zonda.doc.TemplateDocument.from_json_bytes(tpl_fetched.bytes.view_of())) {
+    let tpl = match load_or_fetch_template_doc(item, starter, cache_dir, policy, stopped, base_override) {
         .Ok(t) => t,
-        .Err(_) => return LibraryError.MalformedIndex.to_reply(),
+        .Err(err) => return err.to_reply(),
     }
     let canonical = match (try tpl.to_json_str()) {
         .Ok(s) => s,
@@ -291,17 +284,26 @@ pub fn prepare_template_apply_request(
         }
         validated_user_files.push(raw_path.clone())
     }
+    let missing_media_target = false
     let validated_media_ids: Vec<str> = Vec.with_capacity(req.media_ids.len())
     for mid in req.media_ids {
         if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
         if (try zonda.doc.validate_identifier(mid, "media_ids")) is .Err(e) {
             return .Err(LibraryError.InvalidRequest { reason: e.message() }.to_reply())
         }
-        let .Some(m) = snapshot.media.get_view(mid) else {
-            return .Err(EditError.Doc(.MissingReference { kind: "media", id: mid.clone() }).to_reply())
-        }
-        if !(m.kind is .Image | .Video) {
-            return .Err(LibraryError.InvalidRequest { reason: "Only videos and photos can be used with a template." }.to_reply())
+        match snapshot.media.get_view(mid) {
+            .Some(m) => {
+                if !(m.kind is .Image | .Video) {
+                    return .Err(LibraryError.InvalidRequest { reason: "Only videos and photos can be used with a template." }.to_reply())
+                }
+            },
+            .None => {
+                if mcp_library is .Some(_) {
+                    missing_media_target = true
+                } else {
+                    return .Err(EditError.Doc(.MissingReference { kind: "media", id: mid.clone() }).to_reply())
+                }
+            },
         }
         validated_media_ids.push(mid.clone())
     }
@@ -323,17 +325,29 @@ pub fn prepare_template_apply_request(
     }
     if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
 
-    // Fetch & strictly verify template.json bytes (size + SHA-256 + untrusted document limits).
-    let tpl_fetched = match starter.bytes(.Template, item.file) {
-        .Some(f) => f,
-        .None => match fetch_hosted_bytes(.Template, item.file, zonda.doc.MAX_TEMPLATE_JSON_BYTES, policy, stopped, base_override) {
-            .Ok(f) => f,
-            .Err(err) => return .Err(err.to_reply()),
-        },
+    // If an MCP `media_ids` target was missing in Stage 1, skip network template/asset fetches
+    // and forward directly to Stage 2 so `Desk.explained` can emit a `#145` 409 edit conflict.
+    if missing_media_target {
+        return .Ok(PreparedTemplateApply {
+            project_dir: canon_proj,
+            item,
+            template: .None,
+            file_paths: [],
+            picked_media_ids: move validated_media_ids,
+            text_overrides: req.text_overrides.clone(),
+            output_name: req.output_name.clone(),
+            tx_label: req.tx_label.clone(),
+            runtime_assets: [],
+            cancel_cell,
+            cancel_ticket,
+            mcp_library,
+        })
     }
-    let tpl = match (try zonda.doc.TemplateDocument.from_json_bytes(tpl_fetched.bytes.view_of())) {
+
+    // Fetch & strictly verify template.json bytes (starter -> verified local cache -> CDN).
+    let tpl = match load_or_fetch_template_doc(item, starter, cache_dir, policy, stopped, base_override) {
         .Ok(t) => t,
-        .Err(_) => return .Err(LibraryError.MalformedIndex.to_reply()),
+        .Err(err) => return .Err(err.to_reply()),
     }
 
     // Fail fast on unknown text_overrides slot IDs before downloading/staging any runtime assets.
@@ -428,7 +442,7 @@ pub fn prepare_template_apply_request(
     .Ok(PreparedTemplateApply {
         project_dir: canon_proj,
         item,
-        template: move tpl,
+        template: .Some(move tpl),
         file_paths: move validated_user_files,
         picked_media_ids: move validated_media_ids,
         text_overrides: req.text_overrides.clone(),
@@ -460,6 +474,30 @@ pub fn Desk.commit_prepared_template_apply(
 
     let newly_created_assets: Vec<str> = []
     let taken_media: Map<str, zonda.doc.SmartMedia> = project_before.media.clone()
+    let is_scoped_agent = match prepared.mcp_library { .Some(meta) => meta.room != 0, .None => false }
+
+    // 0. Validate picked `media_ids` upfront (before any asset import) so stale removals produce a
+    //    `#145` 409 edit conflict with zero files written.
+    let picked_list: Vec<zonda.proto.TemplatePickedMedia> = Vec.with_capacity(
+        if !prepared.picked_media_ids.is_empty() { prepared.picked_media_ids.len() } else { prepared.file_paths.len() }
+    )
+    for mid in prepared.picked_media_ids {
+        if stopped() { return (LibraryError.Cancelled.to_reply(), .None) }
+        let .Some(existing) = project_before.media.get_cloned(mid) else {
+            fail d.explained([thing_key(["media", mid.clone()])], EditError.Doc(.MissingReference { kind: "media", id: mid.clone() }))
+        }
+        if !(existing.kind is .Image | .Video) {
+            return (LibraryError.InvalidRequest { reason: "Only videos and photos can be used with a template." }.to_reply(), .None)
+        }
+        picked_list.push(zonda.proto.TemplatePickedMedia {
+            display_name: existing.id.clone(),
+            media: existing,
+            already_in_project: true,
+        })
+    }
+    let .Some(tpl_doc) = prepared.template else {
+        return (LibraryError.NeedsInternet.to_reply(), .None)
+    }
 
     // 1. Import template runtime assets (non-slot overlays/audio).
     let runtime_map: Map<str, zonda.proto.TemplateRuntimeAsset> = Map.new()
@@ -511,33 +549,18 @@ pub fn Desk.commit_prepared_template_apply(
         })
     }
 
-    // 2. Collect picked media: either existing project Smart Media IDs or user-picked local files.
-    let picked_list: Vec<zonda.proto.TemplatePickedMedia> = Vec.with_capacity(
-        if !prepared.picked_media_ids.is_empty() { prepared.picked_media_ids.len() } else { prepared.file_paths.len() }
-    )
-    for mid in prepared.picked_media_ids {
-        if stopped() {
-            rollback_all_assets(d.project, newly_created_assets)
-            return (LibraryError.Cancelled.to_reply(), .None)
-        }
-        let .Some(existing) = project_before.media.get_cloned(mid) else {
-            rollback_all_assets(d.project, newly_created_assets)
-            fail d.explained([thing_key(["media", mid.clone()])], EditError.Doc(.MissingReference { kind: "media", id: mid.clone() }))
-        }
-        if !(existing.kind is .Image | .Video) {
-            rollback_all_assets(d.project, newly_created_assets)
-            return (LibraryError.InvalidRequest { reason: "Only videos and photos can be used with a template." }.to_reply(), .None)
-        }
-        picked_list.push(zonda.proto.TemplatePickedMedia {
-            display_name: existing.id.clone(),
-            media: existing,
-            already_in_project: true,
-        })
-    }
+    // 2. Import user-picked local files (re-verifying component-wise project containment for
+    //    session-scoped agents right before import to close Stage-1 -> Stage-2 symlink TOCTOU).
     for user_path in prepared.file_paths {
         if stopped() {
             rollback_all_assets(d.project, newly_created_assets)
             return (LibraryError.Cancelled.to_reply(), .None)
+        }
+        if is_scoped_agent {
+            if (try verify_agent_file_within_project(d.project, user_path)) is .Err(err) {
+                rollback_all_assets(d.project, newly_created_assets)
+                fail err
+            }
         }
         let base_name = path_base_name(user_path)
         let display_name = file_display_stem(base_name)
@@ -598,7 +621,7 @@ pub fn Desk.commit_prepared_template_apply(
         _ => "Apply template `${prepared.item.title}`",
     }
     let planned_res = try zonda.proto.plan_apply_template(project_before, zonda.proto.TemplateApplyInput {
-        template: prepared.template.clone(),
+        template: tpl_doc.clone(),
         picked: move picked_list,
         runtime_assets: move runtime_map,
         text_overrides: prepared.text_overrides.clone(),

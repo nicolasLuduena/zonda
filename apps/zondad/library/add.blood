@@ -78,9 +78,14 @@ pub fn prepare_library_add_request(
         .Ok(p) => p,
         .Err(e) => return .Err(EditError.Doc(e).to_reply()),
     }
+    let missing_placement_target = false
     if req.placement is .Some(place) {
         if validate_library_placement_target(snapshot, place) is .Err(err) {
-            return .Err(err.to_reply())
+            if mcp_library is .Some(_) && err is .Doc(.MissingReference { .. }) {
+                missing_placement_target = true
+            } else {
+                return .Err(err.to_reply())
+            }
         }
     }
 
@@ -96,9 +101,27 @@ pub fn prepare_library_add_request(
     if item.kind is .Template {
         return .Err(LibraryError.InvalidRequest { reason: "Templates must be applied with your clips." }.to_reply())
     }
-    if req.placement is .Some(place) && item.kind.runs_in_time() {
-        let .Some(comp) = snapshot.compositions.get_view(place.composition_id) else { return .Err(LibraryError.NeedsVideo.to_reply()) }
-        if !(comp.body is .Timed { .. }) { return .Err(LibraryError.NeedsVideo.to_reply()) }
+    if !missing_placement_target && req.placement is .Some(place) && item.kind.runs_in_time() {
+        match snapshot.compositions.get_view(place.composition_id) {
+            .Some(comp) => if !(comp.body is .Timed { .. }) { return .Err(LibraryError.NeedsVideo.to_reply()) },
+            .None => if mcp_library is .Some(_) { missing_placement_target = true } else { return .Err(LibraryError.NeedsVideo.to_reply()) },
+        }
+    }
+
+    // If an MCP placement target was missing in Stage 1, skip network download/staging and forward
+    // directly to Stage 2 so `Desk.explained` can report a `#145` 409 edit conflict if another actor
+    // removed that target since this agent last saw it.
+    if missing_placement_target {
+        return .Ok(PreparedLibraryAdd {
+            project_dir: canon_proj,
+            item,
+            placement: req.placement.clone(),
+            tx_label: req.tx_label.clone(),
+            staged_path: .None,
+            cancel_cell,
+            cancel_ticket,
+            mcp_library,
+        })
     }
 
     // Fast path: if the project already has a live SmartMedia with matching SHA-256, skip network!
