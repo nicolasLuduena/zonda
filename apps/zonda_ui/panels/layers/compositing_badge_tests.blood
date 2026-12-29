@@ -1,0 +1,75 @@
+/// Layers panel compositing discoverability tests (blend mode & track matte badges, #234).
+namespace zonda_ui.panels.layers
+
+priv fn make_layers_stage(project: zonda.doc.Project, locale: str = "en", deliverable: Option<str> = .None) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let json = project.to_json_pretty()?
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some(locale.clone()), layout: .Some(.EditorFirst), deliverable: deliverable.clone() }, true)?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let m = zonda_ui.Mirror { project_dir: "/projects/LayersComp", revision: 0u64, can_undo: false, can_redo: false, project: project.clone(), project_json: json }
+    let pic = zonda_ui.Picture { recent: [zonda_ui.Recent { path: "/projects/LayersComp", title: "LayersComp" }], mirror: .Some(move m), ws_live: true, commands_json: "", enabled_commands: [] }
+    stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage
+}
+
+test "layers panel surfaces localized blend mode and matte badges on static layers, timed clips, and timed texts" {
+    // 1. Static layers: non-normal blend + matte shows badge; default Normal unmatted shows none.
+    let proj = build_layers_workspace_project()?
+    let .Some(comp) = proj.compositions.lookup("comp-layers") else { assert false; return }
+    let .Static { pages } = comp.body else { assert false; return }
+    pages[0].layers[1].blend_mode = .Screen
+    pages[0].layers[1].track_matte = .Some(zonda.doc.TrackMatte { mode: .Alpha, source_id: "layer-bg" })
+    proj.compositions.insert("comp-layers", zonda.doc.Composition { id: "comp-layers", name: "Carousel Deck", body: .Static { pages: move pages } })
+
+    let s = make_layers_stage(proj, "en")?
+    let t_en = s.tree()
+    assert t_en.warnings == []
+    let badge_key = "${layer_item_key("page-1", "layer-title")}-compositing"
+    assert t_en.find(badge_key) is .Some(el) && el.text == .Some("Screen · Matte")
+    assert t_en.find("${layer_item_key("page-1", "layer-bg")}-compositing") is .None
+
+    let s_es = make_layers_stage(proj, "es")?
+    let t_es = s_es.tree()
+    assert t_es.warnings == []
+    assert t_es.find(badge_key) is .Some(el) && el.text == .Some("Trama · Máscara")
+
+    // 2. Timed clips and timed texts surface compositing badges in the Layers tree too.
+    let tproj = zonda.doc.Project.new("TimedLayers", "2026-12-28T10:00:00Z")?
+    let png = make_solid_png(32u32, 32u32, 200u8, 100u8, 40u8, 255u8)?
+    tproj.media.insert("m1", zonda.doc.SmartMedia {
+        id: "m1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/m1.png", sha256: zonda.doc.sha256_bytes(png), size_bytes: png.len(), width: 32, height: 32, duration: .None
+    })
+    let dur = zonda.time.Ticks.from_seconds(2)?
+    let rate = zonda.time.Rational.new(1, 1)?
+    let tf = zonda.doc.Transform2D { x: 16.0, y: 16.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+    tproj.compositions.insert("c-timed", zonda.doc.Composition {
+        id: "c-timed", name: "Film",
+        body: .Timed { timeline: zonda.doc.Timeline {
+            width: 32, height: 32, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: dur,
+            tracks: [
+                zonda.doc.Track { id: "v-bg", name: "BG", kind: .Video, visible: true, clips: [
+                    zonda.doc.Clip { id: "c-bg", name: "BG Clip", media_id: "m1", timeline_in: zonda.time.ZERO, duration: dur, source_in: zonda.time.ZERO, playback_rate: rate, opacity: 1.0, transform: tf },
+                ] },
+                zonda.doc.Track { id: "v-fx", name: "FX", kind: .Video, visible: true, clips: [
+                    zonda.doc.Clip { id: "c-fx", name: "Glow", media_id: "m1", timeline_in: zonda.time.ZERO, duration: dur, source_in: zonda.time.ZERO, playback_rate: rate, opacity: 1.0, transform: tf, blend_mode: .Add, track_matte: .Some(zonda.doc.TrackMatte { mode: .AlphaInverted, source_id: "v-bg" }) },
+                ] },
+            ]
+        } }
+    })
+    tproj.timed_texts.insert("c-timed", [zonda.doc.TimedTextLayer {
+        id: "tt-1", name: "Title", timeline_in: zonda.time.ZERO, duration: dur, visible: true, opacity: 1.0, transform: tf,
+        text: "Hero", language: "en",
+        style: zonda.doc.TextStyle { font_family: "Liberation Sans", font_size: 16.0, font_weight: 700, color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255), alignment: .Center, max_width: .None },
+        blend_mode: .Overlay,
+    }])
+    tproj.deliverables.insert("d-timed", zonda.doc.Deliverable { id: "d-timed", name: "Film", composition_id: "c-timed", format: .Mp4, width: 32, height: 32, copy_docs: [] })
+
+    let ts = make_layers_stage(tproj, "en", .Some("d-timed"))?
+    let tt = ts.tree()
+    assert tt.warnings == []
+    assert tt.find("${layer_clip_item_key("v-fx", "c-fx")}-compositing") is .Some(el) && el.text == .Some("Add · Matte")
+    assert tt.find("${layer_clip_item_key("v-bg", "c-bg")}-compositing") is .None
+    assert tt.find("${layer_clip_item_key(zonda_ui.panels.timeline.TEXT_TRACK_ID, "tt-1")}-compositing") is .Some(el) && el.text == .Some("Overlay")
+}

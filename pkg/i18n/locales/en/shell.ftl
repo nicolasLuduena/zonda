@@ -1494,6 +1494,7 @@ timeline-track-forward-tooltip = Bring { $name } forward in z-order
 timeline-track-backward-tooltip = Send { $name } backward in z-order
 timeline-track-order-desc = Track { $z } of { $total }
 timeline-tx-reorder-track = Reorder track
+layers-matte-badge = Matte
 edit-captions-heading = Caption style
 edit-captions-karaoke = Karaoke
 edit-captions-highlight = Highlighted word

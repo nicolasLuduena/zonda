@@ -42,7 +42,46 @@ test "timeline track-reorder buttons render cleanly and dispatch Command.Reorder
         s.play("[{\"key\": \"timeline-track-backward-track-ov1\"}]")?
         let sent_bwd = take_timeline_edit_tx(mut s)?
         assert sent_bwd.commands == [.ReorderTrack { composition_id: "comp-reel", track_id: "track-ov1", to_index: 0u64 }]
+        // Visible z-order badges reflect track indices (#1 for track-v1, #2 for track-ov1).
+        assert tree.find("timeline-track-order-track-v1") is .Some(_)
+        assert tree.find("timeline-track-order-track-ov1") is .Some(_)
     }
+}
+
+test "timeline renders multiple video tracks front-to-back so Up moves both forward in z-order and visually up, and video_lane_at matches empty lane height" {
+    let proj = zonda.doc.Project.from_json_str(SINGLE_VIDEO_PROJECT_JSON)?
+    let .Some(comp) = proj.compositions.lookup("comp-1") else { assert false; return }
+    let .Timed { timeline } = comp.body else { assert false; return }
+    // Track 0 = bg (empty), Track 1 = fg (has clip): front-to-back means fg renders ABOVE bg.
+    let bg = zonda.doc.Track { id: "track-bg", name: "BG", kind: .Video, visible: true, clips: [] }
+    let fg = zonda.doc.Track { id: "track-fg", name: "FG", kind: .Video, visible: true, clips: timeline.tracks[0].clips.clone() }
+    let two_tl = zonda.doc.Timeline { tracks: [bg, fg], ..timeline.clone() }
+    proj.compositions.insert("comp-1", zonda.doc.Composition { id: "comp-1", name: "Cut", body: .Timed { timeline: two_tl.clone() } })
+    let json = proj.to_json_pretty()?
+
+    // Snapshot orders video lanes front-to-back: track-fg (index 1) first, track-bg (index 0) second.
+    let .Some(snap) = build_timeline_snapshot(proj, "comp-1") else { assert false; return }
+    assert snap.lanes[0].track_id == .Some("track-fg") && snap.lanes[0].track_index == .Some(1u64)
+    assert snap.lanes[1].track_id == .Some("track-bg") && snap.lanes[1].track_index == .Some(0u64)
+
+    let s = make_stage_with_json(json, "/projects/TwoVideo", "en", .Some("d-1"))?
+    let tree = s.tree()
+    assert tree.warnings == []
+    // Visual row y: track-fg (timeline-lane-video) sits strictly above track-bg (timeline-lane-video-1).
+    let fg_rect = s.get("timeline-lane-video")?.rect
+    let bg_rect = s.get("timeline-lane-video-1")?.rect
+    assert fg_rect[1] < bg_rect[1]
+    // Clicking Up (.Up / delta +1) on track-bg emits ReorderTrack(to_index: 1), moving it visually UP above track-fg.
+    s.play("[{\"key\": \"timeline-track-forward-track-bg\"}]")?
+    let sent = take_timeline_edit_tx(mut s)?
+    assert sent.commands == [.ReorderTrack { composition_id: "comp-1", track_id: "track-bg", to_index: 1u64 }]
+
+    // Hit-testing with video_lane_at matches front-to-back order AND effective_lane_h (CONTROL_SM for empty multi-track lanes).
+    let first = ui.Rect.new(fg_rect[0].to_f32(), fg_rect[1].to_f32(), fg_rect[2].to_f32(), fg_rect[3].to_f32())
+    let hit_fg = video_lane_at(two_tl, first, (fg_rect[1] + fg_rect[3] * 0.5).to_f32())
+    assert hit_fg is .Some((_, .Some("track-fg")))
+    let hit_bg = video_lane_at(two_tl, first, (bg_rect[1] + bg_rect[3] * 0.5).to_f32())
+    assert hit_bg is .Some((bg_hit_rect, .Some("track-bg"))) && std.f32.abs(bg_hit_rect.y - bg_rect[1].to_f32()) < 0.5 && std.f32.abs(bg_hit_rect.h - bg_rect[3].to_f32()) < 0.5
 }
 
 priv fn take_timeline_edit_tx(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> zonda.proto.Transaction fails { zonda.proto.ProtoError } {

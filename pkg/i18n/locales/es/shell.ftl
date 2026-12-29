@@ -1497,6 +1497,7 @@ timeline-track-forward-tooltip = Traer { $name } al frente en orden Z
 timeline-track-backward-tooltip = Enviar { $name } atrás en orden Z
 timeline-track-order-desc = Pista { $z } de { $total }
 timeline-tx-reorder-track = Reordenar pista
+layers-matte-badge = Máscara
 edit-captions-heading = Estilo de subtítulos
 edit-captions-karaoke = Karaoke
 edit-captions-highlight = Palabra resaltada
