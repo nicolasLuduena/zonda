@@ -575,7 +575,8 @@ priv fn publish_fresh_history_db_if_missing(
                 let _ = remove_genesis_temp_quiet(tmp_path)
                 fail SnapshotError.Doc(zonda.doc.io_error(db_path, err))
             }
-            // No-hardlink fallback: accept an already-published DB, or serialize rename with an O_EXCL lock.
+            // No-hardlink fallback: accept an already-published DB, or serialize rename with a
+            // kernel-managed advisory file lock (automatically released on SIGKILL).
             match (try std.sys.Fs.lstat(db_path)) {
                 .Ok(_) => {
                     let _ = remove_genesis_temp_quiet(tmp_path)
@@ -588,40 +589,51 @@ priv fn publish_fresh_history_db_if_missing(
                 },
             }
             let lock_path = std.path.join_in(flavor, dir, ".history.db.init.lock")
-            let locked = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .CreateNew, 384u32)
-            match locked {
-                .Ok(lfd) => {
-                    std.sys.Fs.close_quiet(move lfd)
-                    let publish_res = try {
-                        match (try std.sys.Fs.lstat(db_path)) {
-                            .Ok(_) => {
-                                let _ = remove_genesis_temp_quiet(tmp_path)
-                            },
-                            .Err(ne) if ne.kind is .NotFound => {
-                                try { std.sys.Fs.rename(tmp_path, db_path)? } catch {
-                                    re => {
-                                        let _ = remove_genesis_temp_quiet(tmp_path)
-                                        fail SnapshotError.Doc(zonda.doc.io_error(db_path, re))
-                                    },
-                                }
-                            },
-                            .Err(ne) => {
-                                let _ = remove_genesis_temp_quiet(tmp_path)
-                                fail SnapshotError.Doc(zonda.doc.io_error(db_path, ne))
-                            },
-                        }
-                    }
-                    let _ = remove_genesis_temp_quiet(lock_path)
-                    publish_res?
-                },
+            let opened = try std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(lock_path),
+                .ReadWriteCreateNoFollow,
+                384u32,
+            )
+            let lfd = match opened {
+                .Ok(fd) => move fd,
                 .Err(le) => {
                     let _ = remove_genesis_temp_quiet(tmp_path)
-                    if le.kind is .Exists {
-                        fail SnapshotError.SnapshotDb { code: SQLITE_BUSY, detail: "database is locked" }
-                    }
                     fail SnapshotError.Doc(zonda.doc.io_error(lock_path, le))
                 },
             }
+            let lock_res = try std.sys.Fs.lock(lfd, .ExclusiveNonBlocking)
+            if lock_res is .Err(le) {
+                std.sys.Fs.close_quiet(move lfd)
+                let _ = remove_genesis_temp_quiet(tmp_path)
+                if le.kind is .WouldBlock || le.kind is .Denied {
+                    fail SnapshotError.SnapshotDb { code: SQLITE_BUSY, detail: "database is locked" }
+                }
+                fail SnapshotError.Doc(zonda.doc.io_error(lock_path, le))
+            }
+            let publish_res = try {
+                match (try std.sys.Fs.lstat(db_path)) {
+                    .Ok(_) => {
+                        let _ = remove_genesis_temp_quiet(tmp_path)
+                    },
+                    .Err(ne) if ne.kind is .NotFound => {
+                        try { std.sys.Fs.rename(tmp_path, db_path)? } catch {
+                            re => {
+                                let _ = remove_genesis_temp_quiet(tmp_path)
+                                fail SnapshotError.Doc(zonda.doc.io_error(db_path, re))
+                            },
+                        }
+                    },
+                    .Err(ne) => {
+                        let _ = remove_genesis_temp_quiet(tmp_path)
+                        fail SnapshotError.Doc(zonda.doc.io_error(db_path, ne))
+                    },
+                }
+            }
+            std.sys.Fs.close_quiet(move lfd)
+            if publish_res is .Ok(_) {
+                let _ = remove_genesis_temp_quiet(lock_path)
+            }
+            publish_res?
         },
     }
 }
