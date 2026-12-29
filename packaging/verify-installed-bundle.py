@@ -964,6 +964,7 @@ def run_verification(args: argparse.Namespace) -> dict:
             stdout_log=daemon_stdout_log,
             stderr_log=daemon_stderr_log,
         )
+        daemon_proc = None
 
         if args.json_report:
             report_path = Path(args.json_report)

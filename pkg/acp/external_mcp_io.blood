@@ -25,7 +25,7 @@ pub fn ExternalMcpServer.validate_command_on_disk_with_path(
         return ()
     }
     let .Some(path_str) = path_env else { return () }
-    for dir in path_str.split(":") {
+    for dir in std.path.split_paths(path_str) {
         if dir.is_empty() { continue }
         let candidate = ext_join_path(dir, command)
         // Skip non-existent, non-directory (ENOTDIR), or inaccessible (EACCES) PATH entries
@@ -85,12 +85,7 @@ pub fn ExternalMcpRegistry.load_with_limits(
     if !(fst.kind is .File) {
         fail AcpError.NotAFile { path: candidate }
     }
-    if fst.mode != 0u16 && (fst.mode & 0o077u16) != 0u16 {
-        fail AcpError.InvalidExternalMcp {
-            field: "permissions",
-            reason: "external-mcp.json has insecure permissions (group/world access forbidden; must be 0600)",
-        }
-    }
+    ext_check_owner_only_mode(fst.mode)?
     let canonical_file = ext_canonicalize(candidate)?
     if !ext_path_within_dir(canonical_file, canonical_cfg) {
         fail AcpError.PathTraversal { path: candidate }
@@ -106,12 +101,7 @@ pub fn ExternalMcpRegistry.load_with_limits(
     if !(fd_stat.kind is .File) {
         fail AcpError.NotAFile { path: canonical_file }
     }
-    if fd_stat.mode != 0u16 && (fd_stat.mode & 0o077u16) != 0u16 {
-        fail AcpError.InvalidExternalMcp {
-            field: "permissions",
-            reason: "external-mcp.json has insecure permissions (group/world access forbidden; must be 0600)",
-        }
-    }
+    ext_check_owner_only_mode(fd_stat.mode)?
     if fd_stat.len > limits.max_bytes {
         fail AcpError.FileTooLarge { actual: fd_stat.len, max: limits.max_bytes }
     }
@@ -185,18 +175,34 @@ pub fn ExternalMcpRegistry.save(r: ExternalMcpRegistry, config_dir: str) -> str 
 
 // ---- Filesystem Helpers ----
 
+priv fn ext_check_owner_only_mode(mode: u16) fails { AcpError } {
+    if std.os.target() is .Windows {
+        return ()
+    }
+    if mode != 0u16 && (mode & 0o077u16) != 0u16 {
+        fail AcpError.InvalidExternalMcp {
+            field: "permissions",
+            reason: "external-mcp.json has insecure permissions (group/world access forbidden; must be 0600)",
+        }
+    }
+}
+
 priv fn ext_normalize_symlink_path(path: str) -> str fails { AcpError } {
     if path.is_empty() {
         fail AcpError.PathTraversal { path: path.clone() }
     }
+    let is_win = std.os.target() is .Windows
     let cur = path.clone()
     loop {
-        if cur.len() > 1 && cur.ends_with("/") {
-            cur = "${cur[..cur.len() - 1]}"
+        if cur.len() > 2 && (cur.ends_with("/.") || (is_win && cur.ends_with("\\."))) {
+            cur = "${cur[..cur.len() - 2]}"
             continue
         }
-        if cur.len() > 2 && cur.ends_with("/.") {
-            cur = "${cur[..cur.len() - 2]}"
+        if cur.len() > 1 && (cur.ends_with("/") || (is_win && cur.ends_with("\\"))) {
+            if is_win && cur.len() == 3 && cur.byte(1) == ':' {
+                break
+            }
+            cur = "${cur[..cur.len() - 1]}"
             continue
         }
         break
@@ -205,13 +211,11 @@ priv fn ext_normalize_symlink_path(path: str) -> str fails { AcpError } {
 }
 
 priv fn ext_join_path(dir: str, leaf: str) -> str {
-    if dir.ends_with("/") { "$dir$leaf" } else { "$dir/$leaf" }
+    std.path.join_in(std.path.host_flavor(), dir, leaf)
 }
 
 priv fn ext_path_within_dir(file_path: str, dir_path: str) -> bool {
-    if dir_path == "/" { return file_path.starts_with("/") }
-    let prefix = if dir_path.ends_with("/") { dir_path.clone() } else { "$dir_path/" }
-    file_path.starts_with(prefix)
+    file_path != dir_path && managed_path_starts_with(file_path, dir_path)
 }
 
 priv fn ext_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { AcpError } {
@@ -269,15 +273,9 @@ priv fn ext_read_bounded_fd(
 }
 
 priv fn ext_parent_of(path: str) -> Option<str> {
-    if path.is_empty() || path == "/" { return .None }
-    let last_sep: Option<u64> = .None
-    for i in 0..path.len() {
-        if path.byte(i) == '/' { last_sep = .Some(i) }
-    }
-    match last_sep {
+    match std.path.parent_view_in(std.path.host_flavor(), path) {
+        .Some(parent_v) => .Some("$parent_v"),
         .None => .None,
-        .Some(0) => .Some("/"),
-        .Some(idx) => .Some("${path[..idx]}"),
     }
 }
 
@@ -365,7 +363,7 @@ priv fn ext_finish_atomic_0600(
     canonical_cfg: str,
     bytes: [u8],
 ) needs { std.sys.Fs } fails { AcpError } {
-    if std.sys.Fs.native_fd(fd) is .Some(_) {
+    if !(std.os.target() is .Windows) && std.sys.Fs.native_fd(fd) is .Some(_) {
         let mode_res = try std.sys.set_file_mode(fd, 0o600u32)
         if mode_res is .Err(err) {
             std.sys.Fs.close_quiet(move fd)
