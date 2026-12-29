@@ -21,6 +21,9 @@ pub struct PreparedLibraryAdd {
     /// existing project asset with matching SHA-256.
     pub staged_path: Option<str> = .None,
     pub ext: str = "jpg",
+    pub cancel_cell: u64 = 0,
+    pub cancel_ticket: u64 = 0,
+    pub mcp_library: Option<McpLibraryMeta> = .None,
 }
 
 /// Removes any staged temp file left on `prepared` (for example if the HTTP client disconnected
@@ -31,9 +34,8 @@ pub fn PreparedLibraryAdd.discard_staged(p: PreparedLibraryAdd) needs { std.sys.
     }
 }
 
-/// Stage 1 (runs off `EDIT_WORKERS`): validates request & placement targets upfront, checks for
-/// an existing matching asset, and downloads + verifies the file to a unique temp file. The
-/// download ends once `stopped` says so.
+/// Stage 1 (runs off `EDIT_WORKERS`): decodes HTTP JSON body and delegates to
+/// [[prepare_library_add_request]].
 pub fn prepare_library_add(
     body: [u8],
     facts: Facts,
@@ -47,6 +49,25 @@ pub fn prepare_library_add(
         .Ok(r) => r,
         .Err(err) => return .Err(err.to_reply()),
     }
+    prepare_library_add_request(req, facts, policy, stopped, base_override)
+}
+
+/// Canonical Stage-1 pipeline shared identically by `POST /v1/library/add` (UI) and MCP
+/// `add_library_item`: validates project & placement targets upfront, looks up item strictly by
+/// Library `item_id` (never a URL), reuses matching SHA-256 media, or fetches & verifies bytes.
+pub fn prepare_library_add_request(
+    req: LibraryAddRequest,
+    facts: Facts,
+    policy: zonda.tools.HttpEndpointPolicy,
+    stopped: || -> bool,
+    base_override: Option<str> = .None,
+    cancel_cell: u64 = 0,
+    cancel_ticket: u64 = 0,
+    mcp_library: Option<McpLibraryMeta> = .None,
+) -> Result<PreparedLibraryAdd, Reply> needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, zonda.https_client.HttpsFfi
+} {
+    if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
 
     // Validate project directory and placement targets upfront BEFORE touching cache or network.
     let canon_proj = match (try zonda.doc.canonicalize_existing(req.project_dir)) {
@@ -57,9 +78,14 @@ pub fn prepare_library_add(
         .Ok(p) => p,
         .Err(e) => return .Err(EditError.Doc(e).to_reply()),
     }
+    let missing_placement_target = false
     if req.placement is .Some(place) {
         if validate_library_placement_target(snapshot, place) is .Err(err) {
-            return .Err(err.to_reply())
+            if mcp_library is .Some(_) && err is .Doc(.MissingReference { .. }) {
+                missing_placement_target = true
+            } else {
+                return .Err(err.to_reply())
+            }
         }
     }
 
@@ -75,9 +101,27 @@ pub fn prepare_library_add(
     if item.kind is .Template {
         return .Err(LibraryError.InvalidRequest { reason: "Templates must be applied with your clips." }.to_reply())
     }
-    if req.placement is .Some(place) && item.kind.runs_in_time() {
-        let .Some(comp) = snapshot.compositions.get_view(place.composition_id) else { return .Err(LibraryError.NeedsVideo.to_reply()) }
-        if !(comp.body is .Timed { .. }) { return .Err(LibraryError.NeedsVideo.to_reply()) }
+    if !missing_placement_target && req.placement is .Some(place) && item.kind.runs_in_time() {
+        match snapshot.compositions.get_view(place.composition_id) {
+            .Some(comp) => if !(comp.body is .Timed { .. }) { return .Err(LibraryError.NeedsVideo.to_reply()) },
+            .None => if mcp_library is .Some(_) { missing_placement_target = true } else { return .Err(LibraryError.NeedsVideo.to_reply()) },
+        }
+    }
+
+    // If an MCP placement target was missing in Stage 1, skip network download/staging and forward
+    // directly to Stage 2 so `Desk.explained` can report a `#145` 409 edit conflict if another actor
+    // removed that target since this agent last saw it.
+    if missing_placement_target {
+        return .Ok(PreparedLibraryAdd {
+            project_dir: canon_proj,
+            item,
+            placement: req.placement.clone(),
+            tx_label: req.tx_label.clone(),
+            staged_path: .None,
+            cancel_cell,
+            cancel_ticket,
+            mcp_library,
+        })
     }
 
     // Fast path: if the project already has a live SmartMedia with matching SHA-256, skip network!
@@ -85,9 +129,12 @@ pub fn prepare_library_add(
         return .Ok(PreparedLibraryAdd {
             project_dir: canon_proj,
             item,
-            placement: req.placement,
-            tx_label: req.tx_label,
+            placement: req.placement.clone(),
+            tx_label: req.tx_label.clone(),
             staged_path: .None,
+            cancel_cell,
+            cancel_ticket,
+            mcp_library,
         })
     }
 
@@ -98,6 +145,7 @@ pub fn prepare_library_add(
             .Err(err) => return .Err(err.to_reply()),
         },
     }
+    if stopped() { return .Err(LibraryError.Cancelled.to_reply()) }
     let tmp_dir = match ensure_library_subdir(cache_dir, LIBRARY_TMP_DIR) {
         .Ok(td) => td,
         .Err(err) => return .Err(err.to_reply()),
@@ -109,10 +157,13 @@ pub fn prepare_library_add(
     .Ok(PreparedLibraryAdd {
         project_dir: canon_proj,
         item,
-        placement: req.placement,
-        tx_label: req.tx_label,
+        placement: req.placement.clone(),
+        tx_label: req.tx_label.clone(),
         staged_path: .Some(staged_path),
         ext: fetched.ext,
+        cancel_cell,
+        cancel_ticket,
+        mcp_library,
     })
 }
 
@@ -122,16 +173,28 @@ pub fn prepare_library_add(
 pub fn Desk.commit_prepared_library_add(
     mut d: Desk,
     prepared: PreparedLibraryAdd,
+    stopped: || -> bool,
 ) -> (Reply, Option<Change>) needs {
     media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs
 } fails { EditError } {
     defer prepared.discard_staged()
+    if stopped() { return (LibraryError.Cancelled.to_reply(), .None) }
     let item = prepared.item
+    let include_diff = match prepared.mcp_library {
+        .Some(meta) => meta.include_diff,
+        .None => true,
+    }
     d.open(prepared.project_dir)?
     let project_before = d.open_project()?
 
     if prepared.placement is .Some(place) {
-        if validate_library_placement_target(project_before, place) is .Err(err) { fail err }
+        if validate_library_placement_target(project_before, place) is .Err(err) {
+            let targets: Vec<str> = [thing_key(["composition", place.composition_id.clone()])]
+            if place.page_id is .Some(pid) {
+                targets.push(thing_key(["page", place.composition_id.clone(), pid.clone()]))
+            }
+            fail d.explained(targets, err)
+        }
     }
 
     let reused_media = find_reusable_library_media(d.project, project_before, item)
@@ -236,12 +299,18 @@ pub fn Desk.commit_prepared_library_add(
         }
     }
 
+    if stopped() {
+        if newly_created_asset is .Some(created) { rollback_imported_asset_file(d.project, created) }
+        return (LibraryError.Cancelled.to_reply(), .None)
+    }
+
     let made = try d.commit_media(tx)
     if made is .Err(_) && newly_created_asset is .Some(created) { rollback_imported_asset_file(d.project, created) }
     let (diff, _) = made?
     let rev = diff.revision
     let (_, change) = Change.of(d.project, diff)?
-    let json = encode_library_add_reply(d.project, item.id, target_media.id, reused, rev, .Some(diff))
+    let shown_diff: Option<zonda.proto.DocumentDiff> = if include_diff { .Some(diff) } else { .None }
+    let json = encode_library_add_reply(d.project, item.id, target_media.id, reused, rev, shown_diff)
     (Reply { status: 200, body: json }, .Some(change))
 }
 

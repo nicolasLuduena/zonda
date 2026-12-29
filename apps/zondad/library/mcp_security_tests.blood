@@ -1,0 +1,511 @@
+/// Adversarial security, zero-network search, `#145` conflict, and Stage-2 TOCTOU regression tests
+/// for MCP Library tools (`search_library`, `add_library_item`, `apply_library_template`).
+namespace zondad
+
+test "search_library makes zero outbound HTTP requests with cached hosted index and offline, and reads cached template places" {
+    provide { std.sys.Host, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_lib_zero_http_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let facts = lib_facts(root)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        {
+            let (srv, lib_srv) = start_lib_server(root)?
+            defer { std.sys.IoChild.abort(move srv) }
+            let (_, _, _) = write_mcp_library_fixture(lib_srv.serve_dir, false)?
+
+            // 1. Fetch index once via UI route to populate local cache.
+            let idx_reply = handle_library_index(facts, policy, || false, .Some(lib_srv.base_url.clone()))
+            assert idx_reply.status == 200u16
+            let log_before_search = std.sys.Fs.read_text(lib_srv.log_path) ?? ""
+            assert log_before_search.contains("/index.json")
+
+            // 2. Call `search_library` on cached hosted index -> ZERO HTTP requests hit the CDN!
+            let s1 = handle_mcp_library_search(
+                LibrarySearchAsk { query: "upbeat", kind: .Some(.Template), limit: 10, language: .Some("en") },
+                facts,
+                || false,
+            )
+            assert s1.status == 200u16
+            assert s1.body.contains("\"id\":\"upbeat-song-reel\"")
+            assert s1.body.contains("\"media_places\":2")
+            assert (std.sys.Fs.read_text(lib_srv.log_path) ?? "") == log_before_search
+
+            // 3. Inspect template once (caches verified template.json locally), then search again:
+            //    ZERO HTTP requests during search, AND full template places are now returned locally!
+            let insp = handle_library_template_inspect(
+                std.bytes.of_str("{\"item_id\":\"upbeat-song-reel\"}").view_of(),
+                facts,
+                policy,
+                || false,
+                .Some(lib_srv.base_url.clone()),
+            )
+            assert insp.status == 200u16
+            let log_after_inspect = std.sys.Fs.read_text(lib_srv.log_path) ?? ""
+            assert log_after_inspect.len() > log_before_search.len()
+
+            let s2 = handle_mcp_library_search(
+                LibrarySearchAsk { query: "upbeat", kind: .Some(.Template), limit: 10, language: .Some("es") },
+                facts,
+                || false,
+            )
+            assert s2.status == 200u16
+            assert s2.body.contains("\"id\":\"t1\"") && s2.body.contains("\"label\":\"Titular\"")
+            assert (std.sys.Fs.read_text(lib_srv.log_path) ?? "") == log_after_inspect
+        }
+
+        // 4. CDN server is now stopped (offline) -> `search_library` still returns cached items & places!
+        let s_off = handle_mcp_library_search(
+            LibrarySearchAsk { query: "upbeat", kind: .Some(.Template), limit: 10, language: .Some("en") },
+            facts,
+            || false,
+        )
+        assert s_off.status == 200u16
+        assert s_off.body.contains("\"id\":\"upbeat-song-reel\"") && s_off.body.contains("\"id\":\"t1\"")
+    }
+}
+
+test "ext[zonda.library] conflict tracking rejects Agent B unseen licence overwrite even after probe_media" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let flavor = std.path.host_flavor()
+        let td = zondad_test_temp_dir("zondad_mcp_lib_ext_conflict_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let proj = make_test_timed_project(root, "lic-proj", false)?
+        let assets = std.path.join_in(flavor, proj, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let img = td_png(180u8, 64u32, 64u32)?
+        let sha = zonda.doc.sha256_bytes(img.view_of())
+        std.sys.Fs.write(std.path.join_in(flavor, assets, "m1.png"), img)?
+
+        let p = zonda.doc.load_project_dir(proj)?
+        p.media.insert("m1", zonda.doc.SmartMedia {
+            id: "m1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/m1.png",
+            sha256: sha, size_bytes: img.len(), width: 64, height: 64,
+        })
+        let _ = zonda.doc.save_project_dir(proj, p)?
+
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let room_a = agent_in(chats, proj, "a")
+        let room_b = agent_in(chats, proj, "b")
+        let d = desk_for(proj)?
+
+        let ext_a = "{\"schema_version\":1,\"media\":{\"m1\":{\"item_id\":\"gold-sparkle\",\"title\":\"Gold Sparkle\",\"author\":\"Zonda\",\"source_page\":\"https://example.org/a\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}}}"
+        let ext_b = "{\"schema_version\":1,\"media\":{\"m1\":{\"item_id\":\"other-item\",\"title\":\"Other\",\"author\":\"Someone\",\"source_page\":\"https://example.org/b\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}}}"
+
+        // Agent A writes `ext["zonda.library"].media["m1"]`.
+        let set_a = "{\"type\":\"set_project_ext\",\"namespace\":\"zonda.library\",\"value\":${ext_a}}"
+        made(d.edit_from(chats, room_a, set_a)?)?
+
+        // Agent B runs `probe_media` on `m1` (sees `media` main only, NOT `beside` / `ext["zonda.library"]`).
+        made(d.call_from(chats, room_b, "run_media_tool", "{\"project_dir\":${quoted(proj)},\"tool_name\":\"probe_media\",\"args\":{\"media_id\":\"m1\"}}")?)?
+
+        // Agent B tries to overwrite `ext["zonda.library"].media["m1"]` -> refused as 409 edit conflict!
+        let set_b = "{\"type\":\"set_project_ext\",\"namespace\":\"zonda.library\",\"value\":${ext_b}}"
+        let refused = d.edit_from(chats, room_b, set_b)?
+        conflicts(refused, ["\"object\":\"media\",\"media_id\":\"m1\"", "\"library licence\""])?
+    }
+}
+
+test "two-stage apply_library_template forwards stale media_ids removal to 409 conflict and rolls back assets on conflict" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_mcp_tpl_conflict_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (srv, lib_srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move srv) }
+        let (_, _, user_png) = write_mcp_library_fixture(lib_srv.serve_dir, false)?
+        let facts = lib_facts(root)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        // Cache the hosted index first.
+        assert handle_library_index(facts, policy, || false, .Some(lib_srv.base_url.clone())).status == 200u16
+
+        let proj = make_test_timed_project(root, "tpl-conflict", false)?
+        let assets_dir = std.path.join_in(flavor, proj, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        let sha = zonda.doc.sha256_bytes(user_png.view_of())
+        std.sys.Fs.write(std.path.join_in(flavor, assets_dir, "m1.png"), user_png)?
+        let p = zonda.doc.load_project_dir(proj)?
+        p.media.insert("m1", zonda.doc.SmartMedia {
+            id: "m1", kind: .Image, storage: .CopiedAsset, asset_path: "assets/m1.png",
+            sha256: sha, size_bytes: user_png.len(), width: 540, height: 960,
+        })
+        let _ = zonda.doc.save_project_dir(proj, p)?
+
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let room_a = agent_in(chats, proj, "a")
+        let room_b = agent_in(chats, proj, "b")
+        let desk = Desk { project: proj.clone(), session: .None }
+
+        // 1. Agent A removes `m1` via RestoreDocument (matching snapshot restore / turn undo).
+        desk.watch = chats.with { mut c => c.take_watch(proj, room_a, .Everything) }
+        desk.open(proj)?
+        let without_m1 = desk.open_project()?
+        let _ = without_m1.media.remove("m1")
+        let rm_tx = zonda.proto.Transaction.new("Remove m1", [
+            .RestoreDocument { document: without_m1, copy_docs: Map.new() },
+        ])?
+        let _ = desk.apply(.Commit { tx: rm_tx })?
+        desk.settle(chats, proj, true)
+
+        // 2. Agent B runs full Stage 1 -> Stage 2 `apply_library_template` with `media_ids: ["m1"]`:
+        //    Stage 1 makes ZERO CDN fetches for template/assets, Stage 2 emits 409 edit conflict ("now":"removed").
+        let log_before = std.sys.Fs.read_text(lib_srv.log_path) ?? ""
+        let assets_before = asset_files(proj)
+        let prep_b = match prepare_template_apply_request(
+            LibraryTemplateApplyRequest { project_dir: proj.clone(), item_id: "upbeat-song-reel", media_ids: ["m1"] },
+            facts,
+            policy,
+            || false,
+            .Some(lib_srv.base_url.clone()),
+            0,
+            0,
+            .Some(McpLibraryMeta { room: room_b, include_diff: false }),
+        ) {
+            .Ok(p) => p,
+            .Err(r) => fail Failure { message: "Stage 1 should forward missing media_id, got ${r.status}: ${r.body}" },
+        }
+        assert prep_b.template is .None
+        assert (std.sys.Fs.read_text(lib_srv.log_path) ?? "") == log_before
+
+        desk.watch = chats.with { mut c => c.take_watch(proj, room_b, .Everything) }
+        let res_b = try desk.commit_prepared_template_apply(prep_b, || false)
+        desk.settle(chats, proj, false)
+        match res_b {
+            .Err(.Refused { status: 409, message }) => {
+                assert message.contains("edit conflict, nothing was changed")
+                assert message.contains("\"now\":\"removed\"")
+            },
+            other => fail Failure { message: "expected 409 conflict, got ${other.is_ok()}" },
+        }
+        assert asset_files(proj) == assets_before
+
+        // 3. Stage-2 asset rollback when a newly staged `add_library_item` hits a conflict on commit:
+        //    Agent B stages `gold-sparkle` placed on `comp-reel` while `comp-reel` exists;
+        //    Agent A then mutates `comp-reel` (adds an overlay clip / removes `comp-reel`) before Stage 2 runs ->
+        //    Stage 2 rolls back any newly created asset file in `assets/`.
+        let prep_add_b = match prepare_library_add_request(
+            LibraryAddRequest {
+                project_dir: proj.clone(),
+                item_id: "gold-sparkle",
+                placement: .Some(LibraryAddPlacement { composition_id: "comp-reel", playhead_ticks: .Some(0i64) }),
+            },
+            facts,
+            policy,
+            || false,
+            .Some(lib_srv.base_url.clone()),
+            0,
+            0,
+            .Some(McpLibraryMeta { room: room_b, include_diff: false }),
+        ) {
+            .Ok(p) => p,
+            .Err(r) => fail Failure { message: "expected Stage 1 prepare ok: ${r.body}" },
+        }
+        assert prep_add_b.staged_path is .Some(_)
+
+        // Agent A adds a video track to `comp-reel` while Agent B's Stage 2 waits.
+        desk.watch = chats.with { mut c => c.take_watch(proj, room_a, .Everything) }
+        desk.open(proj)?
+        let rm_comp = zonda.proto.Transaction.new("Remove reel", [
+            .RemoveDeliverable { deliverable_id: "d-reel" },
+            .RemoveComposition { composition_id: "comp-reel" },
+        ])?
+        let _ = desk.apply(.Commit { tx: rm_comp })?
+        desk.settle(chats, proj, true)
+
+        desk.watch = chats.with { mut c => c.take_watch(proj, room_b, .Everything) }
+        let conflict_add = try desk.commit_prepared_library_add(prep_add_b, || false)
+        desk.settle(chats, proj, false)
+        match conflict_add {
+            .Err(.Refused { status: 409, message }) => assert message.contains("edit conflict, nothing was changed"),
+            other => fail Failure { message: "expected 409 conflict on Stage 2 add, got ${other.is_ok()}" },
+        }
+        assert asset_files(proj) == assets_before
+    }
+}
+
+test "apply_library_template Stage 2 blocks directory-symlink TOCTOU escape and rolls back runtime assets" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_mcp_toctou_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, _, user_png) = write_mcp_library_fixture(std.path.join_in(flavor, root, "mcp-lib-set"), false)?
+        let facts = starter_facts(root, set_dir)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj = make_test_timed_project(root, "toctou-proj", false)?
+        let sub_dir = std.path.join_in(flavor, std.path.join_in(flavor, proj, "assets"), "sub")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        let shot = std.path.join_in(flavor, sub_dir, "shot.png")
+        std.sys.Fs.write(shot, user_png)?
+
+        let outside_dir = std.path.join_in(flavor, root, "outside")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.write(std.path.join_in(flavor, outside_dir, "shot.png"), td_png(250u8, 64u32, 64u32)?)?
+
+        // Stage 1 succeeds while `assets/sub` is a real directory inside `proj`.
+        let prep = match prepare_template_apply_request(
+            LibraryTemplateApplyRequest { project_dir: proj.clone(), item_id: "upbeat-song-reel", file_paths: [shot.clone()] },
+            facts,
+            policy,
+            || false,
+            .None,
+            0,
+            0,
+            .Some(McpLibraryMeta { room: 42, include_diff: false }),
+        ) {
+            .Ok(p) => p,
+            .Err(r) => fail Failure { message: "Stage 1 failed unexpectedly: ${r.body}" },
+        }
+
+        // Between Stage 1 and Stage 2, swap `assets/sub` with a directory symlink pointing outside the project.
+        std.sys.Fs.remove_tree(sub_dir)?
+        if !td_try_symlink(outside_dir, sub_dir)? {
+            prep.discard_staged()
+            return
+        }
+
+        let assets_before = asset_files(proj)
+        let desk = Desk { project: proj.clone(), session: .None }
+        let res = try desk.commit_prepared_template_apply(prep, || false)
+        assert res is .Err(.Doc(.PathTraversal { .. }))
+        assert asset_files(proj) == assets_before
+        assert zonda.doc.load_project_dir(proj)?.deliverables.len() == 1
+    }
+}
+
+test "adversarial CDN responses (wrong hash, oversized, redirect, unsupported requires) refuse cleanly and leave project unchanged" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, frames.FramesFfi,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+    } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_mcp_adv_cdn_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (srv, lib_srv) = start_lib_server(root)?
+        defer { std.sys.IoChild.abort(move srv) }
+        let (_, index, user_png) = write_mcp_library_fixture(lib_srv.serve_dir, false)?
+        let facts = lib_facts(root)
+        let policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        let proj = make_test_timed_project(root, "adv-proj", false)?
+        let assets_dir = std.path.join_in(flavor, proj, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        let photo = std.path.join_in(flavor, assets_dir, "shot.png")
+        std.sys.Fs.write(photo, user_png)?
+        let before_hashes = project_hashes(proj)?
+
+        // Cache index cleanly first.
+        assert handle_library_index(facts, policy, || false, .Some(lib_srv.base_url.clone())).status == 200u16
+
+        // 1. HTTP 302 redirect -> refused (502) and wrapped as MCP `isError: true`.
+        std.sys.write_text(lib_srv.mode_path, "redirect")?
+        let redir = prepare_library_add_request(
+            LibraryAddRequest { project_dir: proj.clone(), item_id: "gold-sparkle" },
+            facts,
+            policy,
+            || false,
+            .Some(lib_srv.base_url.clone()),
+            0,
+            0,
+            .Some(McpLibraryMeta { room: 1, include_diff: false }),
+        )
+        let .Err(redir_reply) = redir else { fail Failure { message: "expected redirect refusal" } }
+        assert redir_reply.status == 502u16
+        assert tool_shaped("1", redir_reply).body.contains("\"isError\":true")
+
+        // 2. Oversized file (server returns more bytes than declared `size_bytes`) -> refused (413) + MCP `isError: true`.
+        std.sys.write_text(lib_srv.mode_path, "ok")?
+        let sticker_sha = index.items[1].file.sha256.clone()
+        let sticker_path = std.path.join_in(flavor, lib_srv.serve_dir, sticker_sha)
+        let saved_sticker = std.sys.Fs.read(sticker_path)?
+        let big = saved_sticker.clone()
+        big.push(0u8)
+        std.sys.Fs.write(sticker_path, big)?
+        let over = prepare_library_add_request(
+            LibraryAddRequest { project_dir: proj.clone(), item_id: "gold-sparkle" },
+            facts,
+            policy,
+            || false,
+            .Some(lib_srv.base_url.clone()),
+            0,
+            0,
+            .Some(McpLibraryMeta { room: 1, include_diff: false }),
+        )
+        let .Err(over_reply) = over else { fail Failure { message: "expected oversized refusal" } }
+        assert over_reply.status == 413u16
+        assert tool_shaped("2", over_reply).body.contains("\"isError\":true")
+
+        // 3. Wrong SHA-256 (same byte length, flipped byte) -> refused (422) + MCP `isError: true`.
+        let bad_hash = saved_sticker.clone()
+        bad_hash[0] = bad_hash[0] ^ 0xFFu8
+        std.sys.Fs.write(sticker_path, bad_hash)?
+        let hash_err = prepare_library_add_request(
+            LibraryAddRequest { project_dir: proj.clone(), item_id: "gold-sparkle" },
+            facts,
+            policy,
+            || false,
+            .Some(lib_srv.base_url.clone()),
+            0,
+            0,
+            .Some(McpLibraryMeta { room: 1, include_diff: false }),
+        )
+        let .Err(hash_reply) = hash_err else { fail Failure { message: "expected hash mismatch refusal" } }
+        assert hash_reply.status == 422u16
+        assert tool_shaped("3", hash_reply).body.contains("\"isError\":true")
+        std.sys.Fs.write(sticker_path, saved_sticker)?
+
+        // 4. Unsupported `requires` capability on template: hidden from `search_library` and refused by `apply_library_template`.
+        let future_item = index.items[0].clone()
+        let (thumb_sha, thumb_size) = match index.items[0].thumbnail {
+            .Some(t) => (t.sha256.clone(), t.size_bytes),
+            .None => (future_item.file.sha256.clone(), 1u64),
+        }
+        let future_dir = std.path.join_in(flavor, root, "future-starter")
+        std.sys.Fs.make_dir_all(future_dir)?
+        // Write index JSON directly with unsupported requires; starter loader hides unsupported items.
+        let future_json = "{\"schema_version\":1,\"items\":[{\"kind\":\"template\",\"id\":\"future-tpl\",\"title\":\"Future\",\"keywords\":{\"en\":[\"future\"]},\"file\":{\"sha256\":\"${future_item.file.sha256}\",\"size_bytes\":${future_item.file.size_bytes},\"width\":540,\"height\":960},\"thumbnail\":{\"sha256\":\"${thumb_sha}\",\"size_bytes\":${thumb_size},\"width\":270,\"height\":480},\"duration\":1411200000,\"requires\":[\"media_slots\",\"future_3d_engine\"],\"slot_count\":2,\"assets\":[],\"author\":\"Zonda\",\"source_page\":\"https://example.org/f\",\"licence\":\"CC0-1.0\",\"licence_page\":\"https://creativecommons.org/publicdomain/zero/1.0/\",\"date_checked\":\"2026-12-28\"}]}"
+        std.sys.Fs.write(std.path.join_in(flavor, future_dir, "index.json"), std.bytes.of_str(future_json))?
+        let future_facts = starter_facts(root, future_dir)
+        let search_future = handle_mcp_library_search(
+            LibrarySearchAsk { query: "future", kind: .Some(.Template), limit: 10 },
+            future_facts,
+            || false,
+        )
+        assert search_future.status == 200u16 && !search_future.body.contains("future-tpl")
+        let apply_future = prepare_template_apply_request(
+            LibraryTemplateApplyRequest { project_dir: proj.clone(), item_id: "future-tpl", file_paths: [photo] },
+            future_facts,
+            policy,
+            || false,
+            .None,
+            0,
+            0,
+            .Some(McpLibraryMeta { room: 1, include_diff: false }),
+        )
+        let .Err(fut_reply) = apply_future else { fail Failure { message: "expected unsupported requires refusal" } }
+        assert fut_reply.status >= 400u16
+        assert tool_shaped("4", fut_reply).body.contains("\"isError\":true")
+
+        // Project stayed completely unchanged through all four adversarial checks.
+        assert project_hashes(proj)? == before_hashes
+    }
+}
+
+test "verify_agent_file_within_project accepts non-canonical alias inside project and rejects leaf & escaping symlinks" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_mcp_verify_path_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let proj = make_test_timed_project(root, "alias-proj", false)?
+        let assets = std.path.join_in(flavor, proj, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let shot = std.path.join_in(flavor, assets, "shot.png")
+        std.sys.Fs.write(shot, td_png(140u8, 64u32, 64u32)?)?
+
+        // Direct canonical path inside project succeeds.
+        assert (try verify_agent_file_within_project(proj, shot)) is .Ok(_)
+
+        // Non-canonical parent alias pointing to the project (mirrors macOS `/var -> /private/var`
+        // or Windows non-verbatim `C:\...` vs `\\?\C:\...`) succeeds when the leaf is a regular file.
+        let alias_proj = std.path.join_in(flavor, root, "proj-alias")
+        if !td_try_symlink(proj, alias_proj)? { return }
+        let aliased_shot = std.path.join_in(flavor, std.path.join_in(flavor, alias_proj, "assets"), "shot.png")
+        assert (try verify_agent_file_within_project(proj, aliased_shot)) is .Ok(_)
+
+        // Intra-project leaf symlink is rejected even though its target is inside `proj`.
+        let leaf_link = std.path.join_in(flavor, assets, "leaf-link.png")
+        assert td_try_symlink(shot, leaf_link)?
+        assert (try verify_agent_file_within_project(proj, leaf_link)) is .Err(.Doc(.PathTraversal { .. }))
+
+        // Escaping directory symlink pointing outside `proj` is rejected.
+        let outside = std.path.join_in(flavor, root, "outside-dir")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write(std.path.join_in(flavor, outside, "escape.png"), td_png(220u8, 64u32, 64u32)?)?
+        let escape_dir = std.path.join_in(flavor, assets, "escape-sub")
+        assert td_try_symlink(outside, escape_dir)?
+        assert (try verify_agent_file_within_project(proj, std.path.join_in(flavor, escape_dir, "escape.png"))) is .Err(.Doc(.PathTraversal { .. }))
+    }
+}
+
+test "closing room A while room B stays open marks room A staged Library edit late and refuses it cleanly" {
+    provide { std.sys.Host } {
+        let flavor = std.path.host_flavor()
+        let td = std.test.TempDir.with_prefix("zondad_mcp_two_room_late_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let (set_dir, index, _) = write_mcp_library_fixture(std.path.join_in(flavor, root, "mcp-lib-set"), false)?
+        let proj = make_test_timed_project(root, "two-room", false)?
+        let staged = std.path.join_in(flavor, root, "staged-sticker.png")
+        std.sys.Fs.write(staged, td_png(200u8, 32u32, 32u32)?)?
+        let _ = set_dir
+
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let room_a = agent_in(chats, proj, "room-a")
+        let room_b = agent_in(chats, proj, "room-b")
+
+        // Room A closes while Room B stays open, keeping the project's ChangeLog alive.
+        chats.with { mut c => c.revoke(room_a) }
+        assert chats.with { mut c => c.logs.len() == 1 && c.seats.len() == 1 }
+
+        let dummy_req = Request { method: .Post, path: LIBRARY_ADD_PATH, query: "", body: std.bytes.Bytes.new(), socket_key: "", limit: MAX_BODY }
+        let work_a = EditWork {
+            who: 1,
+            turn: 1,
+            request: move dummy_req,
+            facts: Facts { pid: 1, stopping: false },
+            library_add: .Some(PreparedLibraryAdd {
+                project_dir: proj.clone(),
+                item: index.items[1].clone(),
+                staged_path: .Some(staged.clone()),
+                mcp_library: .Some(McpLibraryMeta { room: room_a, include_diff: false }),
+            }),
+            mcp_library: .Some(McpLibraryMeta { room: room_a, include_diff: false }),
+        }
+        let started_a = chats.with { mut c => c.start_work(proj, work_a) }
+        // Even though Room B keeps a Watch alive on `proj`, Room A has no seat (`sight is .None`),
+        // so `late` MUST be true to refuse Room A's staged Library commit!
+        assert started_a.late
+        assert started_a.watch is .Some(_)
+        if move started_a.watch is .Some(w) {
+            assert w.sight is .None
+            chats.with { mut c => c.keep_watch(move w) }
+        }
+        if work_a.library_add is .Some(prep) { prep.discard_staged() }
+        assert !(std.sys.Fs.exists(staged) ?? true)
+
+        // Meanwhile Room B's own staged Library edit is NOT late and receives its active Sight.
+        let dummy_req_b = Request { method: .Post, path: LIBRARY_ADD_PATH, query: "", body: std.bytes.Bytes.new(), socket_key: "", limit: MAX_BODY }
+        let work_b = EditWork {
+            who: 2,
+            turn: 2,
+            request: move dummy_req_b,
+            facts: Facts { pid: 1, stopping: false },
+            mcp_library: .Some(McpLibraryMeta { room: room_b, include_diff: false }),
+        }
+        let started_b = chats.with { mut c => c.start_work(proj, work_b) }
+        assert !started_b.late
+        if move started_b.watch is .Some(w) {
+            assert w.sight is .Some(_)
+            chats.with { mut c => c.keep_watch(move w) }
+        }
+    }
+}
