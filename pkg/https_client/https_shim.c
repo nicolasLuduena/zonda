@@ -572,6 +572,7 @@ typedef struct {
     bool timed_out;
     bool ssrf_socket_mismatch;
     bool dns_attempted;
+    bool socket_opened_pinned;
     bool oom;
 
     long http_status;
@@ -650,37 +651,31 @@ static curl_socket_t zonda_pinned_opensocket(
         return CURL_SOCKET_BAD;
     }
 
+    curl_socket_t sock = CURL_SOCKET_BAD;
 #if defined(_WIN32)
     SOCKET s = WSASocketW(
-        address->family,
-        address->socktype,
-        address->protocol,
-        NULL,
-        0,
-        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
+        address->family, address->socktype, address->protocol,
+        NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
     );
-    if (s == INVALID_SOCKET) {
-        return CURL_SOCKET_BAD;
-    }
-    return (curl_socket_t)s;
+    if (s != INVALID_SOCKET) sock = (curl_socket_t)s;
 #elif defined(__linux__)
     int fd = socket(address->family, address->socktype | SOCK_CLOEXEC, address->protocol);
-    if (fd < 0) {
-        return CURL_SOCKET_BAD;
-    }
-    return fd;
+    if (fd >= 0) sock = fd;
 #else
     int fd = socket(address->family, address->socktype, address->protocol);
-    if (fd < 0) {
-        return CURL_SOCKET_BAD;
+    if (fd >= 0) {
+        int flags = fcntl(fd, F_GETFD);
+        if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+            close(fd);
+        } else {
+            sock = fd;
+        }
     }
-    int flags = fcntl(fd, F_GETFD);
-    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
-        close(fd);
-        return CURL_SOCKET_BAD;
-    }
-    return fd;
 #endif
+    if (sock != CURL_SOCKET_BAD) {
+        ctx->socket_opened_pinned = true;
+    }
+    return sock;
 }
 
 static int zonda_xferinfo_cb(
@@ -901,10 +896,6 @@ static int32_t classify_curl_result(HttpsReqCtx *ctx, CURLcode code, uint8_t *er
         set_err(err_ptr, err_cap, "outbound socket target did not match SSRF-validated IP address");
         return HTTPS_ERR_SSRF_BLOCKED;
     }
-    if (ctx->dns_attempted) {
-        set_err(err_ptr, err_cap, "unexpected secondary DNS lookup blocked by SSRF pinning");
-        return HTTPS_ERR_SSRF_BLOCKED;
-    }
     if (ctx->body_overflow) {
         set_err(err_ptr, err_cap, "HTTP response body exceeded maximum allowed byte size");
         return HTTPS_ERR_PAYLOAD_TOO_LARGE;
@@ -922,7 +913,15 @@ static int32_t classify_curl_result(HttpsReqCtx *ctx, CURLcode code, uint8_t *er
         return HTTPS_ERR_TIMEOUT;
     }
     if (code == CURLE_OK) {
+        if (!ctx->socket_opened_pinned) {
+            set_err(err_ptr, err_cap, "HTTP transfer completed without opening an SSRF-verified socket");
+            return HTTPS_ERR_SSRF_BLOCKED;
+        }
         return HTTPS_OK;
+    }
+    if (ctx->dns_attempted) {
+        set_err(err_ptr, err_cap, "unexpected secondary DNS lookup blocked by SSRF pinning");
+        return HTTPS_ERR_SSRF_BLOCKED;
     }
 
     // Use curl_easy_strerror / sanitized curl_err (never echoes request headers or query secrets).
@@ -1068,8 +1067,7 @@ int32_t zonda_https_req_start(
         snprintf(url, url_cap, "%s://%s:%u%s", ctx->is_https ? "https" : "http", host, (unsigned)port, path_query);
     }
 
-    // Build `CURLOPT_RESOLVE` entry pinning `host:port:pinned_ip` unconditionally
-    // (even for IP literals, so libcurl hits its resolve cache and never invokes the resolver).
+    // Permanent `CURLOPT_RESOLVE` entry (no `+` prefix, so slow >60s downloads never expire it).
     {
         char resolve_entry[512];
         const char *h_open = host_needs_brackets ? "[" : "";
@@ -1077,12 +1075,8 @@ int32_t zonda_https_req_start(
         const char *ip_open = pinned_is_v6 ? "[" : "";
         const char *ip_close = pinned_is_v6 ? "]" : "";
         snprintf(
-            resolve_entry,
-            sizeof(resolve_entry),
-            "+%s%s%s:%u:%s%s%s",
-            h_open, host, h_close,
-            (unsigned)port,
-            ip_open, pinned_ip, ip_close
+            resolve_entry, sizeof(resolve_entry), "%s%s%s:%u:%s%s%s",
+            h_open, host, h_close, (unsigned)port, ip_open, pinned_ip, ip_close
         );
         ctx->resolve_list = curl_slist_append(NULL, resolve_entry);
         if (!ctx->resolve_list) {
@@ -1180,7 +1174,8 @@ int32_t zonda_https_req_start(
     SETOPT(CURLOPT_FRESH_CONNECT, 1L);
     SETOPT(CURLOPT_NETRC, (long)CURL_NETRC_IGNORED);
 
-    // DNS pinning + anti-rebinding socket gate.
+    // DNS pinning + anti-rebinding socket gate (Alt-Svc, HSTS, and DoH stay at disabled defaults).
+    SETOPT(CURLOPT_IPRESOLVE, (long)(ctx->pinned_af == AF_INET6 ? CURL_IPRESOLVE_V6 : CURL_IPRESOLVE_V4));
     SETOPT(CURLOPT_RESOLVE, ctx->resolve_list);
     SETOPT(CURLOPT_RESOLVER_START_FUNCTION, zonda_block_dns_resolver);
     SETOPT(CURLOPT_RESOLVER_START_DATA, ctx);
@@ -1192,6 +1187,8 @@ int32_t zonda_https_req_start(
         SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
         SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
         SETOPT(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
+        // Disable TLS ALPN on HTTP/1.1-only requests so USE_HTTPSRR=ON builds skip HTTPS-RR DNS.
+        SETOPT(CURLOPT_SSL_ENABLE_ALPN, 0L);
         if (ca_pem_len > 0 && ca_pem_ptr) {
             // Isolate trust strictly to the caller-provided PEM CA bundle (no system CA fallback).
             SETOPT(CURLOPT_CAINFO, NULL);
