@@ -191,3 +191,67 @@ test "the settings opened while something is held let go of it, and what is set 
         assert s.app.desk.overlay is .None
     }
 }
+
+test "left and right pane collapsed states persist across restarts, keep custom widths, merge across windows, and default to open for older files" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = own_folder("zonda-window-panes")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/$WINDOW_FILE_NAME"
+
+        // Older window.json without left_open / right_open defaults both to true.
+        std.sys.write_text(path, "{\"version\":1,\"look\":\"dark\",\"left_width\":304,\"right_width\":360}")?
+        let old = window_over(dir)?
+        assert old.desk.layout.is_left_open() && old.desk.layout.is_right_open()
+        assert widths(old) == (304.0, 360.0)
+
+        // Invalid types or unknown fields in window.json are rejected cleanly.
+        for bad in [
+            "{\"version\":1,\"look\":\"dark\",\"left_width\":304,\"right_width\":360,\"left_open\":\"no\"}"
+            "{\"version\":1,\"look\":\"dark\",\"left_width\":304,\"right_width\":360,\"right_open\":0}"
+            "{\"version\":1,\"look\":\"dark\",\"left_width\":304,\"right_width\":360,\"left_open\":false,\"extra\":true}"
+        ] {
+            assert decode_window_settings(bad) is .None
+        }
+
+        // Auto-collapsing in a narrow window must NOT persist left_open = false.
+        std.sys.Fs.remove(path)?
+        let narrow = window_over(dir)?
+        narrow.fit_width(800.0)
+        assert !narrow.desk.layout.is_left_open()
+        narrow.keep_window()
+        assert read_window_settings(dir) is .None
+
+        // Resizing left pane to a custom width, then collapsing both panes, persists all values.
+        let s = window_over(dir)?
+        s.desk.mirror = .Some(mirror(DIR)?)
+        s.on_splitter(.LeftCenter, .Step { dx: 64.0 }, 1280.0)
+        let custom_left = s.desk.layout.wished_widths().0
+        s.on(Msg.LeftPane { open: false, window_w: 1280.0 }, mut ui.Cmds.new<Msg>())
+        s.on(Msg.RightPane { open: false, window_w: 1280.0 }, mut ui.Cmds.new<Msg>())
+        s.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { left_width: custom_left.round().to_u32_sat(), left_open: false, right_open: false })
+        assert (std.sys.Fs.lstat(path)?.mode & 0o777u16) == 0o600u16
+
+        // Restarting restores both collapsed states AND the custom left width when expanded again.
+        let again = window_over(dir)?
+        again.desk.mirror = .Some(mirror(DIR)?)
+        again.fit_width(1280.0)
+        assert !again.desk.layout.is_left_open() && !again.desk.layout.is_right_open()
+        again.on(Msg.LeftPane { open: true, window_w: 1280.0 }, mut ui.Cmds.new<Msg>())
+        assert again.desk.layout.is_left_open() && again.desk.layout.resolved_widths().left == custom_left
+        again.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { left_width: custom_left.round().to_u32_sat(), left_open: true, right_open: false })
+
+        // Two concurrent windows preserve each other's pane toggle changes.
+        assert write_window_settings(dir, WindowSettings {})
+        let win_a = window_over(dir)?
+        let win_b = window_over(dir)?
+        win_a.desk.mirror = .Some(mirror(DIR)?)
+        win_b.desk.mirror = .Some(mirror(DIR)?)
+        win_a.on(Msg.LeftPane { open: false, window_w: 1280.0 }, mut ui.Cmds.new<Msg>())
+        win_a.keep_window()
+        win_b.on(Msg.RightPane { open: false, window_w: 1280.0 }, mut ui.Cmds.new<Msg>())
+        win_b.keep_window()
+        assert read_window_settings(dir) == .Some(WindowSettings { left_open: false, right_open: false })
+    }
+}

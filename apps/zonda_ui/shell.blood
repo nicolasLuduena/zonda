@@ -63,8 +63,8 @@ pub enum Msg {
 struct Awaited { id: u64, from: PanelId, tag: str, route: str = "", edits: bool, is_copy_doc_save: bool = false }
 
 /// The panels with text fields in the left pane, and in the right one.
-priv const LEFT_FIELDS: [PanelId; 4] = [.Projects, .Layers, .Media, .Brand]
-priv const RIGHT_FIELDS: [PanelId; 4] = [.Chat, .CopyDocs, .Transcript, .Inspector]
+const LEFT_FIELDS: [PanelId; 4] = [.Projects, .Layers, .Media, .Brand]
+const RIGHT_FIELDS: [PanelId; 4] = [.Chat, .CopyDocs, .Transcript, .Inspector]
 
 /// An ask that needs the world outside, waiting for the next `pump`.
 priv struct Errand { from: PanelId, ask: Ask }
@@ -165,23 +165,8 @@ impl ui.App<Msg> for Shell {
             .Escape => s.escape(mut cmds)
             .Bar(scope) => s.open_bar(scope)
             .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.forget_typing(LEFT_FIELDS); s.leave_project_tab(); s.mind_media_library() }
-            .LeftPane { open, window_w } => { s.desk.layout.set_viewport_width(window_w); s.desk.layout.set_left_open(open); if !open { s.forget_typing(LEFT_FIELDS) }; s.leave_project_tab(); s.mind_media_library() }
-            .RightPane { open, window_w } => {
-                if s.desk.mirror is .None { return }
-                let changed = s.desk.layout.is_right_open() != open
-                s.desk.layout.set_viewport_width(window_w)
-                s.desk.layout.set_right_open(open)
-                if changed { s.desk.text.selection = .None }
-                if !open {
-                    if s.dragging is .Some((.CenterRight, _)) { s.dragging = .None }
-                    s.forget_typing(RIGHT_FIELDS)
-                    if zonda_ui.panels.chat.has_open_popover(s.panels.chat) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds) }
-                    if s.panels.chat.is_naming() { s.say_to(.Chat(.CancelRename), mut cmds) }
-                    if s.panels.inspector.is_pulling() { s.say_to(.Inspector(.DropPull), mut cmds) }
-                    s.panels.inspector.picker = .None
-                }
-                s.tell(.Some(.Chat), .SelectionChanged)
-            }
+            .LeftPane { open, window_w } => s.set_left_pane(open, window_w, mut cmds)
+            .RightPane { open, window_w } => s.set_right_pane(open, window_w, mut cmds)
             .Tab(tab) => s.choose_tab(tab)
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
@@ -275,60 +260,13 @@ priv fn Shell.show_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
     s.tell(.Some(.Chat), .SelectionChanged)
 }
 
-priv fn Shell.choose_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
+fn Shell.choose_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
     s.tab_chosen = true
     if !s.desk.layout.is_right_open() {
         s.desk.layout.set_right_open(true)
         s.desk.text.selection = .None
     }
     s.show_tab(tab)
-}
-
-/// Where each panel is that a command can bring up.
-fn Shell.show_section(mut s: Shell, section: zonda.layout.ResourceSection) {
-    match section {
-        .Deliverables | .Layers => s.show_left(.Project)
-        .Media => s.show_left(.Media)
-        .BrandPresets => {
-            s.let_go()
-            s.choose_tab(.Inspector)
-        }
-        .Skills => {
-            s.choose_tab(.Chat)
-            s.panels.chat.open_skills()
-        }
-    }
-}
-
-priv fn Shell.show_left(mut s: Shell, tab: zonda.layout.LeftTab) {
-    s.desk.layout.set_left_open(true)
-    s.desk.layout.selection.left_tab = tab
-    s.leave_project_tab()
-    s.mind_media_library()
-}
-
-/// Fetches the Library index and visible thumbnails when the Media tab is opened.
-priv fn Shell.mind_media_library(mut s: Shell) {
-    if !s.desk.layout.is_left_open() || s.desk.layout.selection.left_tab != .Media { return }
-    s.out.speak_for(.Media)
-    s.panels.media.on_media_opened(s.desk, mut s.out)
-}
-
-/// Without the Project tab, a new name that was being typed there is given up, as with Escape.
-priv fn Shell.leave_project_tab(mut s: Shell) {
-    if s.desk.layout.is_left_open() && s.desk.layout.selection.left_tab == .Project { return }
-    s.out.speak_for(.Projects)
-    s.panels.projects.leave(mut s.out)
-}
-
-/// The window is `w` wide now. A left pane that closes for want of room is left as with its button.
-fn Shell.fit_width(mut s: Shell, w: f32) {
-    let was_open = s.desk.layout.is_left_open()
-    s.desk.layout.set_viewport_width(w)
-    if !was_open || s.desk.layout.is_left_open() { return }
-    s.forget_typing(LEFT_FIELDS)
-    s.leave_project_tab()
-    s.settle()
 }
 
 priv fn transport_id() -> ui.Id { ui.key("window").child("page").child("workspace-body").child(zonda.layout.PaneSlot.Canvas.element_key()).child("slot-video-transport") }
@@ -390,7 +328,7 @@ priv fn Shell.follow_list(mut s: Shell, pane: Option<ui.Rect>, list: Option<ui.R
 }
 
 /// Nothing is picked any more.
-priv fn Shell.let_go(mut s: Shell) {
+fn Shell.let_go(mut s: Shell) {
     s.do_ask(.Canvas, .SelectLayer(.None))
     s.panels.canvas.manipulation.selected_layer_id = .None
     s.panels.timeline.let_go()
@@ -594,10 +532,10 @@ priv fn Shell.end_all_drags(mut s: Shell) {
     s.panels.player.volume_held = false
 }
 
-priv fn Shell.say_to(mut s: Shell, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) { s.panels.on(msg, s.desk, mut s.out, mut cmds) }
+fn Shell.say_to(mut s: Shell, move msg: PanelMsg, mut cmds: ui.Cmds<Msg>) { s.panels.on(msg, s.desk, mut s.out, mut cmds) }
 
 /// A field that went away can't say any more that it lost the keyboard. One in another pane keeps it.
-priv fn Shell.forget_typing(mut s: Shell, gone: [PanelId]) {
+fn Shell.forget_typing(mut s: Shell, gone: [PanelId]) {
     let .Some(one) = s.typing_in else { return }
     for id in gone { if id == one { s.desk.typing = false } }
 }
