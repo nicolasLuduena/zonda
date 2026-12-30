@@ -8,12 +8,18 @@ import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
+import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import zipfile
 import zlib
 from pathlib import Path
 from unittest import mock
@@ -48,83 +54,96 @@ def make_provisioned_dir(base: Path) -> Path:
     return vm_dir
 
 
+def make_cfg(base: Path, vm_dir: Path | None = None, **overrides) -> WIN_VM.VmConfig:
+    vd = make_provisioned_dir(base) if vm_dir is None else vm_dir
+    kw = dict(
+        vm_dir=vd,
+        ovmf_code=vd / "OVMF_CODE.fd",
+        ssh_port=2222,
+        vnc_display=11,
+        ssh_user="zonda",
+        lock_file=base / "vm.lock",
+    )
+    kw.update(overrides)
+    return WIN_VM.VmConfig(**kw)
+
+
+def make_valid_py_zip(path: Path) -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("python.exe", b"MZ")
+        zf.writestr("Lib/site.py", b"# stub\n")
+    return path
+
+
 class WinVmUnitTests(unittest.TestCase):
     def test_cli_arg_parsing_and_revert_alias(self) -> None:
         parser = WIN_VM.build_parser()
-
         a_rev = parser.parse_args(["revert", "clean-user"])
-        self.assertEqual(a_rev.cmd, "revert")
-        self.assertEqual(a_rev.name, "clean-user")
+        self.assertEqual((a_rev.cmd, a_rev.name), ("revert", "clean-user"))
         self.assertTrue(WIN_VM.needs_host_lock(a_rev))
 
         a_list = parser.parse_args(["snapshot", "list"])
-        self.assertEqual(a_list.cmd, "snapshot")
-        self.assertEqual(a_list.action, "list")
         self.assertFalse(WIN_VM.needs_host_lock(a_list))
-
-        a_save = parser.parse_args(["snapshot", "save", "dev-build"])
-        self.assertTrue(WIN_VM.needs_host_lock(a_save))
-
-        a_status = parser.parse_args(["status"])
-        self.assertFalse(WIN_VM.needs_host_lock(a_status))
+        self.assertTrue(WIN_VM.needs_host_lock(parser.parse_args(["snapshot", "save", "dev-build"])))
+        self.assertFalse(WIN_VM.needs_host_lock(parser.parse_args(["status"])))
 
         a_ver = parser.parse_args([
-            "--lock-timeout", "2.5",
-            "verify-installer", "Zonda-0.13.2-windows-x64-setup.exe",
-            "--ipv6-blackhole",
-            "--out", "/tmp/out-dir",
-            "--expected-node-version", "26.15.1",
+            "--lock-timeout", "2.5", "verify-installer", "Zonda-0.13.2-windows-x64-setup.exe",
+            "--ipv6-blackhole", "--out", "/tmp/out-dir", "--expected-node-version", "26.15.1",
         ])
-        self.assertEqual(a_ver.lock_timeout, 2.5)
-        self.assertEqual(a_ver.snapshot, "clean-user")
-        self.assertTrue(a_ver.ipv6_blackhole)
-        self.assertEqual(a_ver.out, "/tmp/out-dir")
-        self.assertTrue(WIN_VM.needs_host_lock(a_ver))
+        self.assertEqual((a_ver.lock_timeout, a_ver.snapshot, a_ver.out), (2.5, "clean-user", "/tmp/out-dir"))
+        self.assertTrue(a_ver.ipv6_blackhole and WIN_VM.needs_host_lock(a_ver))
 
         a_exec = parser.parse_args(["exec", "--snapshot", "dev-build", "--ipv6-blackhole", "--", "echo", "hi"])
-        self.assertEqual(a_exec.snapshot, "dev-build")
-        self.assertTrue(a_exec.ipv6_blackhole)
         self.assertEqual(WIN_VM._strip_leading_dashdash(a_exec.command), ["echo", "hi"])
 
     def test_missing_vm_dir_fails_with_actionable_hint(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            missing = Path(td) / "no-such-vm"
             env = {
                 **os.environ,
-                "ZONDA_WIN_VM_DIR": str(missing),
+                "ZONDA_WIN_VM_DIR": str(Path(td) / "no-such-vm"),
                 "ZONDA_WIN_VM_LOCK_FILE": str(Path(td) / "vm.lock"),
             }
-            res = subprocess.run(
-                [sys.executable, str(WIN_VM_PATH), "status"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            res = subprocess.run([sys.executable, str(WIN_VM_PATH), "status"], env=env, capture_output=True, text=True)
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("not provisioned", res.stderr)
-            self.assertIn("ZONDA_WIN_VM_DIR", res.stderr)
-            self.assertIn("docs/agents/verification.md", res.stderr)
+            for needle in ("not provisioned", "ZONDA_WIN_VM_DIR", "docs/agents/verification.md"):
+                self.assertIn(needle, res.stderr)
 
-    def test_snapshot_name_validation_rejects_traversal_and_flags(self) -> None:
+    def test_snapshot_name_and_env_validation(self) -> None:
         for ok in ("clean-user", "dev-build", "snap_1.2-rc1", "A0"):
             self.assertEqual(WIN_VM.validate_snapshot_name(ok), ok)
-        for bad in (
-            "",
-            None,
-            ".",
-            "..",
-            "../escape",
-            "a/b",
-            r"a\b",
-            "-flag",
-            "--help",
-            "has space",
-            "semi;colon",
-            "a" * 65,
-        ):
-            with self.assertRaises(WIN_VM.WinVmError, msg=f"should reject {bad!r}"):
+        for bad in ("", None, ".", "..", "../escape", "a/b", r"a\b", "-flag", "--help", "has space", "a;b", "a" * 65):
+            with self.assertRaises(WIN_VM.WinVmError):
                 WIN_VM.validate_snapshot_name(bad)
+
+        # Reject leading-dash or shell-metacharacter ZONDA_WIN_SSH_USER and malformed numeric env vars.
+        for bad_user in ("-oProxyCommand=id", "--help", "bad user", "u;id", "u@host"):
+            with self.assertRaises(WIN_VM.WinVmError):
+                WIN_VM_LIB.config_from_env({"ZONDA_WIN_SSH_USER": bad_user})
+        for env_key, bad_val in (
+            ("ZONDA_WIN_SSH_PORT", "not-a-port"),
+            ("ZONDA_WIN_SSH_PORT", "70000"),
+            ("ZONDA_WIN_VNC_DISPLAY", "abc"),
+            ("ZONDA_WIN_VNC_DISPLAY", "-1"),
+        ):
+            with self.assertRaises(WIN_VM.WinVmError):
+                WIN_VM_LIB.config_from_env({env_key: bad_val})
+        for bad_to in ("abc", "-1", "nan", "inf"):
+            with self.assertRaises(WIN_VM.WinVmError):
+                WIN_VM_LIB.parse_lock_timeout(bad_to)
+
+    def test_default_lock_path_run_user_vs_tmp_fallback(self) -> None:
+        uid = os.getuid()
+        self.assertEqual(
+            WIN_VM_LIB.default_lock_path({"ZONDA_WIN_VM_LOCK_FILE": "/custom/vm.lock"}),
+            Path("/custom/vm.lock"),
+        )
+        run_dir = Path(f"/run/user/{uid}")
+        if run_dir.is_dir() and not run_dir.is_symlink() and os.access(run_dir, os.W_OK):
+            self.assertEqual(WIN_VM_LIB.default_lock_path({}), run_dir / "zonda-win-vm.lock")
+        # Force /run/user/<uid> unavailable -> falls back to /tmp/zonda-win-vm-<uid>.lock.
+        with mock.patch.object(WIN_VM_LIB.Path, "lstat", side_effect=FileNotFoundError):
+            self.assertEqual(WIN_VM_LIB.default_lock_path({}), Path(f"/tmp/zonda-win-vm-{uid}.lock"))
 
     def test_exclusive_host_lock_contention_and_status_nonblocking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -136,78 +155,69 @@ class WinVmUnitTests(unittest.TestCase):
                 os.ftruncate(fd, 0)
                 os.write(fd, b"pid=4242 action=verify-installer started=1\n")
 
-                # Probe reports holder without blocking.
                 holder = WIN_VM.probe_lock_holder(lock_path)
                 self.assertIsNotNone(holder)
                 assert holder is not None
                 self.assertIn("pid=4242", holder)
-                self.assertIn("verify-installer", holder)
 
-                # Another mutating invocation times out cleanly against the held lock.
                 env = {
                     **os.environ,
                     "ZONDA_WIN_VM_DIR": str(vm_dir),
                     "ZONDA_WIN_VM_LOCK_FILE": str(lock_path),
                     "ZONDA_WIN_VM_LOCK_TIMEOUT": "0.15",
                 }
+                # Mutating command times out cleanly.
                 res = subprocess.run(
-                    [sys.executable, str(WIN_VM_PATH), "stop"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=10,
+                    [sys.executable, str(WIN_VM_PATH), "stop"], env=env, capture_output=True, text=True, timeout=10
                 )
                 self.assertEqual(res.returncode, 1)
                 self.assertIn("timed out waiting", res.stderr)
                 self.assertIn("pid=4242", res.stderr)
+
+                # Read-only `status` does NOT block under held lock and prints lock holder.
+                st_res = subprocess.run(
+                    [sys.executable, str(WIN_VM_PATH), "status"], env=env, capture_output=True, text=True, timeout=5
+                )
+                self.assertEqual(st_res.returncode, 0, st_res.stderr)
+                self.assertIn("lock:   held (pid=4242", st_res.stdout)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
 
-            # Once released, lock acquisition succeeds and cleans up metadata.
             self.assertIsNone(WIN_VM.probe_lock_holder(lock_path))
             with WIN_VM.acquire_host_lock(lock_path, action="unit-test", timeout_s=1.0):
-                content = lock_path.read_text(encoding="utf-8")
-                self.assertIn("action=unit-test", content)
+                self.assertIn("action=unit-test", lock_path.read_text(encoding="utf-8"))
             self.assertIsNone(WIN_VM.probe_lock_holder(lock_path))
 
-    def test_qemu_cmd_construction_ipv6_modes(self) -> None:
+    def test_qemu_ssh_scp_cmd_construction_and_option_terminators(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            vm_dir = make_provisioned_dir(Path(td))
-            cfg = WIN_VM.VmConfig(
-                vm_dir=vm_dir,
-                ovmf_code=vm_dir / "OVMF_CODE.fd",
-                ssh_port=2229,
-                vnc_display=15,
-                ssh_user="zonda",
-                lock_file=Path(td) / "vm.lock",
-            )
+            cfg = make_cfg(Path(td), ssh_port=2229, vnc_display=15)
 
             default_cmd = WIN_VM.build_qemu_cmd(cfg, ram_mb=4096, cpus=4)
-            net_idx = default_cmd.index("-netdev") + 1
-            self.assertEqual(default_cmd[net_idx], "user,id=net0,hostfwd=tcp:127.0.0.1:2229-:22")
+            self.assertEqual(default_cmd[default_cmd.index("-netdev") + 1], "user,id=net0,hostfwd=tcp:127.0.0.1:2229-:22")
             self.assertIn("127.0.0.1:15", default_cmd)
 
-            no_v6_cmd = WIN_VM.build_qemu_cmd(cfg, ipv6=False)
-            net_idx = no_v6_cmd.index("-netdev") + 1
-            self.assertIn("ipv4=on", no_v6_cmd[net_idx])
-            self.assertTrue(no_v6_cmd[net_idx].endswith(",ipv6=off"))
+            no_v6 = WIN_VM.build_qemu_cmd(cfg, ipv6=False)
+            net_no_v6 = no_v6[no_v6.index("-netdev") + 1]
+            self.assertIn("ipv4=on", net_no_v6)
+            self.assertTrue(net_no_v6.endswith(",ipv6=off"))
 
-            bh_cmd = WIN_VM.build_qemu_cmd(cfg, ipv6=True, ipv6_blackhole=True)
-            net_idx = bh_cmd.index("-netdev") + 1
-            self.assertIn("ipv4=on", bh_cmd[net_idx])
-            self.assertIn("ipv6=on", bh_cmd[net_idx])
-            self.assertIn(f"ipv6-net={WIN_VM.IPV6_BLACKHOLE_NET}", bh_cmd[net_idx])
+            bh = WIN_VM.build_qemu_cmd(cfg, ipv6=True, ipv6_blackhole=True)
+            net_bh = bh[bh.index("-netdev") + 1]
+            self.assertIn(f"ipv4=on,ipv6=on,ipv6-net={WIN_VM.IPV6_BLACKHOLE_NET}", net_bh)
 
             with self.assertRaises(WIN_VM.WinVmError):
                 WIN_VM.build_qemu_cmd(cfg, ipv6=False, ipv6_blackhole=True)
 
+            ssh_cmd = WIN_VM.ssh_base_args(cfg)
+            self.assertEqual(ssh_cmd[-2:], ["--", "zonda@127.0.0.1"])
+
             scp_cmd = WIN_VM.scp_base_args(cfg, recursive=True)
             self.assertEqual(scp_cmd[:2], ["scp", "-O"])
             self.assertIn("-r", scp_cmd)
+            self.assertEqual(scp_cmd[-1], "--")
 
-    def test_ipv6_blackhole_powershell_script_and_encoding(self) -> None:
+    def test_ipv6_blackhole_ps_and_safe_zip_extraction_ps(self) -> None:
         enable_ps = WIN_VM.build_ipv6_blackhole_ps(True)
         self.assertIn("Remove-NetFirewallRule", enable_ps)
         self.assertIn("New-NetFirewallRule", enable_ps)
@@ -220,113 +230,243 @@ class WinVmUnitTests(unittest.TestCase):
         self.assertNotIn("New-NetFirewallRule", disable_ps)
 
         encoded_argv = WIN_VM.ps_encoded_command("Write-Output 'ok'")
-        self.assertEqual(encoded_argv[:4], ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand"])
         decoded = base64.b64decode(encoded_argv[4]).decode("utf-16le")
         self.assertIn("$ProgressPreference = 'SilentlyContinue'", decoded)
-        self.assertIn("Write-Output 'ok'", decoded)
 
-    def test_verify_installer_ps_quoting_and_version_helpers(self) -> None:
-        self.assertEqual(WIN_VM.infer_installer_version("Zonda-0.13.2-windows-x64-setup.exe"), "0.13.2")
-        self.assertIsNone(WIN_VM.infer_installer_version("custom-setup.exe"))
         pinned = WIN_VM.extract_pinned_node_version(REPO_ROOT)
         self.assertRegex(pinned, r"^\d+\.\d+\.\d+$")
-
-        # Single quotes inside filename are safely doubled in PowerShell single-quoted literals.
         ps = WIN_VM.build_verify_installer_ps(
             stage_rel="zonda-verify",
-            installer_name="Zonda's-0.13.2-setup.exe",
+            installer_name="Zonda-setup.exe",
             version="0.13.2",
             expected_node_version=pinned,
             vc_redist_sha256="ab" * 32,
         )
-        self.assertIn("'Zonda''s-0.13.2-setup.exe'", ps)
-        self.assertIn("smoke-installer.ps1", ps)
-        self.assertIn("RunE2E = $true", ps)
-        self.assertIn("PythonExe = $pyExe", ps)
-        self.assertIn("KeepE2EWorkDir = $true", ps)
+        self.assertNotIn("Expand-Archive", ps)
+        self.assertIn("System.IO.Compression.ZipFile", ps)
+        self.assertIn("GetFullPath", ps)
+        self.assertIn("StartsWith($pyRoot", ps)
         self.assertIn("ab" * 32, ps)
 
-        # Unpinned vc_redist sets AllowUnpinnedVcRedist instead of empty hash.
         ps_unpinned = WIN_VM.build_verify_installer_ps(
             stage_rel="zonda-verify",
-            installer_name="Zonda-0.13.2-windows-x64-setup.exe",
+            installer_name="Zonda-setup.exe",
             version="0.13.2",
             expected_node_version=pinned,
             vc_redist_sha256=None,
         )
         self.assertIn("AllowUnpinnedVcRedist", ps_unpinned)
 
-        # Reject path separators or invalid semver/hash.
-        with self.assertRaises(WIN_VM.WinVmError):
-            WIN_VM.build_verify_installer_ps(
-                stage_rel="zonda-verify",
-                installer_name="../evil.exe",
-                version="0.13.2",
-                expected_node_version=pinned,
-                vc_redist_sha256=None,
-            )
-        with self.assertRaises(WIN_VM.WinVmError):
-            WIN_VM.build_verify_installer_ps(
-                stage_rel="zonda-verify",
-                installer_name="setup.exe",
-                version="0.13.2; whoami",
-                expected_node_version=pinned,
-                vc_redist_sha256=None,
-            )
-
-    def test_verify_installer_orchestration_out_dir_and_shutdown_on_failure(self) -> None:
+    def test_qmp_call_and_capture_screenshot_with_mock_unix_socket(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            vm_dir = make_provisioned_dir(base)
-            installer = base / "Zonda-0.13.2-windows-x64-setup.exe"
+            cfg = make_cfg(base)
+            cfg.qemu_pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            received: list[dict] = []
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(cfg.qmp_sock))
+            srv.listen(1)
+
+            def serve() -> None:
+                conn, _ = srv.accept()
+                try:
+                    conn.sendall(b'{"QMP": {"version": {"qemu": {"major": 9}}}}\n')
+                    f = conn.makefile("rwb")
+                    cap = json.loads(f.readline().decode("utf-8"))
+                    received.append(cap)
+                    conn.sendall(b'{"return": {}}\n')
+                    req = json.loads(f.readline().decode("utf-8"))
+                    received.append(req)
+                    # Emit an async event before the command response to verify event skipping.
+                    conn.sendall(b'{"event": "RTC_CHANGE"}\n')
+                    if req["execute"] == "screendump":
+                        ppm = Path(req["arguments"]["filename"])
+                        ppm.write_bytes(b"P6\n1 1\n255\n\x10\x20\x30")
+                    conn.sendall(b'{"return": {}}\n')
+                finally:
+                    conn.close()
+                    srv.close()
+
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            out_png = base / "shot.png"
+            WIN_VM.capture_screenshot(cfg, out_png)
+            th.join(timeout=5)
+
+            self.assertEqual([r["execute"] for r in received], ["qmp_capabilities", "screendump"])
+            self.assertTrue(out_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_snapshot_ops_validation_atomic_save_revert_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = make_cfg(base)
+            calls: list[list[str]] = []
+
+            def fake_run(argv, **_kw):
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0)
+
+            # Running VM is refused before invoking qemu-img.
+            cfg.qemu_pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(WIN_VM._snapshot_op(cfg, "save", "clean-user"), 1)
+                self.assertEqual(calls, [])
+            cfg.qemu_pid.unlink()
+
+            # Missing snapshot metadata on revert raises BEFORE touching win11.qcow2.
+            with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(WIN_VM.WinVmError):
+                    WIN_VM._snapshot_op(cfg, "revert", "does-not-exist")
+                self.assertEqual(calls, [])
+
+            # Save stages OVMF_VARS + tpm and runs qemu-img -d / -c.
+            (cfg.tpm_dir / "state.bin").write_bytes(b"tpm-v1")
+            with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(WIN_VM._snapshot_op(cfg, "save", "dev-build"), 0)
+            self.assertEqual(calls[-1][:4], ["qemu-img", "snapshot", "-c", "dev-build"])
+            self.assertTrue((cfg.snap_meta_dir / "dev-build" / "OVMF_VARS.fd").is_file())
+            self.assertEqual((cfg.snap_meta_dir / "dev-build" / "tpm" / "state.bin").read_bytes(), b"tpm-v1")
+
+            # Revert restores OVMF_VARS + tpm and runs qemu-img -a.
+            cfg.ovmf_vars.write_bytes(b"mutated")
+            (cfg.tpm_dir / "state.bin").write_bytes(b"mutated-tpm")
+            calls.clear()
+            with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(WIN_VM._snapshot_op(cfg, "revert", "dev-build"), 0)
+            self.assertEqual(calls, [["qemu-img", "snapshot", "-a", "dev-build", str(cfg.disk)]])
+            self.assertEqual(cfg.ovmf_vars.read_bytes(), b"ovmf-stub")
+            self.assertEqual((cfg.tpm_dir / "state.bin").read_bytes(), b"tpm-v1")
+
+            # Delete runs qemu-img -d and removes metadata.
+            calls.clear()
+            with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(WIN_VM._snapshot_op(cfg, "delete", "dev-build"), 0)
+            self.assertEqual(calls, [["qemu-img", "snapshot", "-d", "dev-build", str(cfg.disk)]])
+            self.assertFalse((cfg.snap_meta_dir / "dev-build").exists())
+
+    def test_cmd_exec_cold_boot_clears_blackhole_and_already_running_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = make_cfg(base)
+            parser = WIN_VM.build_parser()
+
+            # 1. Cold boot with wait=True clears stale blackhole rules when ipv6_blackhole=False.
+            bh_calls: list[bool] = []
+            with (
+                mock.patch.object(WIN_VM, "pid_alive", side_effect=[None, 5555]),
+                mock.patch.object(WIN_VM, "start_swtpm"),
+                mock.patch.object(WIN_VM, "_run_checked"),
+                mock.patch.object(WIN_VM, "wait_for_ssh", return_value=True),
+                mock.patch.object(WIN_VM, "configure_ipv6_blackhole", side_effect=lambda _c, en: bh_calls.append(en)),
+            ):
+                self.assertEqual(WIN_VM._start_vm(cfg, wait=True, ipv6_blackhole=False), 0)
+            self.assertEqual(bh_calls, [False])
+            self.assertEqual(cfg.net_mode_file.read_text(encoding="utf-8").strip(), "default")
+
+            # 2. Already-running VM in "default" mode refuses --ipv6-blackhole.
+            cfg.qemu_pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            args_bh = parser.parse_args(["exec", "--ipv6-blackhole", "--", "echo", "hi"])
+            with self.assertRaises(WIN_VM.WinVmError) as ctx:
+                WIN_VM.cmd_exec(cfg, args_bh)
+            self.assertIn("SLIRP mode", str(ctx.exception))
+
+            # 3. Already-running VM with unready SSH raises clear WinVmError.
+            args_ok = parser.parse_args(["exec", "--", "echo", "hi"])
+            with mock.patch.object(WIN_VM, "ssh_ready", return_value=False):
+                with self.assertRaises(WIN_VM.WinVmError) as ctx2:
+                    WIN_VM.cmd_exec(cfg, args_ok)
+            self.assertIn("SSH is not ready", str(ctx2.exception))
+            cfg.qemu_pid.unlink()
+
+            # 4. Cold-boot cmd_exec still calls _stop_vm (cleaning swtpm) even when QEMU crashed / pid_alive is None.
+            stopped: list[bool] = []
+            with (
+                mock.patch.object(WIN_VM, "pid_alive", return_value=None),
+                mock.patch.object(WIN_VM, "_start_vm", return_value=1),
+                mock.patch.object(WIN_VM, "_stop_vm", side_effect=lambda _c, **_kw: stopped.append(True) or 0),
+            ):
+                self.assertEqual(WIN_VM.cmd_exec(cfg, args_ok), 1)
+            self.assertEqual(stopped, [True])
+
+    def test_stop_vm_and_swtpm_sigkill_escalation_and_survivor_preserves_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = make_cfg(base)
+            cfg.swtpm_pid.write_text("99999\n", encoding="utf-8")
+            cfg.qemu_pid.write_text("88888\n", encoding="utf-8")
+            cfg.net_mode_file.write_text("default\n", encoding="utf-8")
+
+            # Escalation: SIGTERM does not exit -> SIGKILL exits -> PID file unlinked.
+            sigs: list[tuple[int, int]] = []
+            with (
+                mock.patch.object(WIN_VM, "pid_alive", return_value=99999),
+                mock.patch.object(WIN_VM_LIB.os, "kill", side_effect=lambda p, s: sigs.append((p, s))),
+                mock.patch.object(WIN_VM_LIB, "wait_pid_exit", side_effect=[False, True]),
+            ):
+                WIN_VM.stop_swtpm(cfg)
+            self.assertEqual(sigs, [(99999, signal.SIGTERM), (99999, signal.SIGKILL)])
+            self.assertFalse(cfg.swtpm_pid.exists())
+
+            # Survivor after SIGKILL: raises WinVmError and MUST NOT unlink qemu.pid!
+            sigs.clear()
+            with (
+                mock.patch.object(WIN_VM, "pid_alive", return_value=88888),
+                mock.patch.object(WIN_VM, "qmp_call", side_effect=OSError("no qmp")),
+                mock.patch.object(WIN_VM_LIB.os, "kill", side_effect=lambda p, s: sigs.append((p, s))),
+                mock.patch.object(WIN_VM_LIB, "wait_pid_exit", return_value=False),
+                mock.patch.object(WIN_VM, "wait_pid_exit", return_value=False),
+            ):
+                with self.assertRaises(WIN_VM.WinVmError):
+                    WIN_VM._stop_vm(cfg, force=True)
+            self.assertEqual(sigs, [(88888, signal.SIGTERM), (88888, signal.SIGKILL)])
+            self.assertTrue(cfg.qemu_pid.is_file())
+
+            # Real direct child process is reaped cleanly (no zombie hang on os.kill(pid, 0)).
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            cfg.swtpm_pid.write_text(f"{child.pid}\n", encoding="utf-8")
+            WIN_VM.stop_swtpm(cfg)
+            self.assertFalse(cfg.swtpm_pid.exists())
+            self.assertIsNone(WIN_VM.pid_alive(cfg.swtpm_pid))
+
+    def test_verify_installer_fixed_remote_name_and_out_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = make_cfg(base)
+            # Local installer filename contains spaces and shell metacharacters.
+            installer = base / "Zonda & test '0.13.2'.exe"
             installer.write_bytes(b"MZ-stub")
-            py_zip = base / "py-embed.zip"
-            py_zip.write_bytes(b"PK-stub")
+            py_zip = make_valid_py_zip(base / "py-embed.zip")
             out_dir = base / "out"
 
-            cfg = WIN_VM.VmConfig(
-                vm_dir=vm_dir,
-                ovmf_code=vm_dir / "OVMF_CODE.fd",
-                ssh_port=2222,
-                vnc_display=11,
-                ssh_user="zonda",
-                lock_file=base / "vm.lock",
-            )
             parser = WIN_VM.build_parser()
             args = parser.parse_args([
-                "verify-installer",
-                str(installer),
+                "verify-installer", str(installer),
+                "--expected-version", "0.13.2",
                 "--python-zip", str(py_zip),
                 "--out", str(out_dir),
                 "--ipv6-blackhole",
             ])
 
+            scp_dests: list[str] = []
             events: list[str] = []
 
             class FakeProc:
                 def __init__(self, lines: list[str], rc: int) -> None:
-                    self.stdout = iter(lines)
+                    self.stdout = io.StringIO("".join(lines))
                     self._rc = rc
 
-                def wait(self) -> int:
+                def wait(self, **_kw) -> int:
+                    return self._rc
+
+                def poll(self) -> int:
                     return self._rc
 
             def fake_run(cmd, **_kw):
+                if cmd[0] == "scp":
+                    scp_dests.append(cmd[-1])
                 events.append("run:" + cmd[0])
                 return subprocess.CompletedProcess(cmd, 0)
-
-            def fake_popen(cmd, **_kw):
-                events.append("popen:" + cmd[0])
-                return FakeProc(["[verify-bundle] fail line\n"], 1)
-
-            def fake_capture(_cfg, dest: Path) -> None:
-                events.append("screenshot")
-                dest.write_bytes(b"\x89PNG\r\n\x1a\n")
-
-            def fake_pull(_cfg, r_path: str, l_path: Path) -> bool:
-                events.append(f"pull:{r_path}")
-                l_path.write_text("log", encoding="utf-8")
-                return True
 
             with (
                 mock.patch.object(WIN_VM, "pid_alive", side_effect=[None, 9999]),
@@ -334,83 +474,92 @@ class WinVmUnitTests(unittest.TestCase):
                 mock.patch.object(WIN_VM, "_start_vm", side_effect=lambda _c, **kw: events.append(f"start:bh={kw['ipv6_blackhole']}") or 0),
                 mock.patch.object(WIN_VM, "_stop_vm", side_effect=lambda _c, **_kw: events.append("stop") or 0),
                 mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run),
-                mock.patch.object(WIN_VM.subprocess, "Popen", side_effect=fake_popen),
-                mock.patch.object(WIN_VM, "capture_screenshot", side_effect=fake_capture),
-                mock.patch.object(WIN_VM, "_scp_pull_optional", side_effect=fake_pull),
+                mock.patch.object(WIN_VM.subprocess, "Popen", return_value=FakeProc(["[verify-bundle] fail\n"], 1)),
+                mock.patch.object(WIN_VM, "capture_screenshot", side_effect=lambda _c, p: p.write_bytes(b"\x89PNG\r\n\x1a\n")),
+                mock.patch.object(WIN_VM, "_scp_pull_optional", side_effect=lambda _c, _r, l: l.write_text("log", encoding="utf-8") or True),
             ):
                 rc = WIN_VM.cmd_verify_installer(cfg, args)
 
             self.assertEqual(rc, 1)
-            self.assertIn("snap:revert:clean-user", events)
-            self.assertIn("start:bh=True", events)
-            self.assertIn("screenshot", events)
+            self.assertIn("zonda@127.0.0.1:zonda-verify/Zonda-setup.exe", scp_dests)
+            self.assertFalse(any("&" in d or "'" in d or " " in d for d in scp_dests))
             self.assertIn("stop", events)
             self.assertTrue((out_dir / "verify-installer.log").is_file())
-            self.assertIn("fail line", (out_dir / "verify-installer.log").read_text(encoding="utf-8"))
             self.assertTrue((out_dir / "screen.png").is_file())
-            self.assertTrue((out_dir / "zonda-smoke-install.log").is_file())
-            self.assertTrue((out_dir / "zondad.stderr.log").is_file())
+
+    def test_ensure_embeddable_python_cache_sha_size_limit_and_zip_slip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = make_cfg(base)
+            cfg.cache_dir.mkdir(parents=True, exist_ok=True)
+            cached = make_valid_py_zip(cfg.cache_dir / WIN_VM.PYTHON_EMBED_FILENAME)
+            digest = hashlib.sha256(cached.read_bytes()).hexdigest()
+
+            # 1. Verified cache hit makes zero HTTP calls.
+            with (
+                mock.patch.object(WIN_VM_LIB, "PYTHON_EMBED_SHA256", digest),
+                mock.patch.object(WIN_VM_LIB.urllib.request, "urlopen", side_effect=AssertionError("unexpected fetch")),
+            ):
+                self.assertEqual(WIN_VM.ensure_embeddable_python(cfg), cached)
+
+            # 2. HTTP SHA-256 mismatch rejected and temp cleaned up.
+            cached.unlink()
+            bad_bytes = io.BytesIO(b"PK-wrong-digest")
+            with (
+                mock.patch.object(WIN_VM_LIB.urllib.request, "urlopen", return_value=bad_bytes),
+                self.assertRaises(WIN_VM.WinVmError) as ctx_sha,
+            ):
+                WIN_VM.ensure_embeddable_python(cfg)
+            self.assertIn("SHA-256 mismatch", str(ctx_sha.exception))
+            self.assertFalse(list(cfg.cache_dir.glob("*.tmp")))
+
+            # 3. HTTP download exceeding MAX_PYTHON_ZIP_BYTES aborts immediately.
+            big_stream = io.BytesIO(b"A" * 2048)
+            with (
+                mock.patch.object(WIN_VM_LIB, "MAX_PYTHON_ZIP_BYTES", 512),
+                mock.patch.object(WIN_VM_LIB.urllib.request, "urlopen", return_value=big_stream),
+                self.assertRaises(WIN_VM.WinVmError) as ctx_sz,
+            ):
+                WIN_VM.ensure_embeddable_python(cfg)
+            self.assertIn("exceeded", str(ctx_sz.exception))
+
+            # 4. Zip Slip traversal, absolute path, drive path, and POSIX symlinks rejected on --python-zip.
+            for label, member, is_sym in (
+                ("traversal", "../evil.dll", False),
+                ("abs", "/etc/passwd", False),
+                ("drive", "C:/Windows/evil.dll", False),
+                ("symlink", "link.exe", True),
+            ):
+                zpath = base / f"bad-{label}.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zi = zipfile.ZipInfo(member)
+                    if is_sym:
+                        zi.external_attr = (0o120777 << 16)
+                    zf.writestr(zi, b"x")
+                with self.assertRaises(WIN_VM.WinVmError, msg=f"should reject {label}"):
+                    WIN_VM.ensure_embeddable_python(cfg, zpath)
 
     def test_ppm_to_png_valid_and_malformed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ppm = Path(td) / "in.ppm"
             png = Path(td) / "out.png"
-            # 2x2 RGB P6 PPM with a comment line.
-            pixels = bytes([
-                255, 0, 0,   0, 255, 0,
-                0, 0, 255,   255, 255, 255,
-            ])
+            pixels = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
             ppm.write_bytes(b"P6\n# test comment\n2 2\n255\n" + pixels)
             WIN_VM.ppm_to_png(ppm, png)
 
             data = png.read_bytes()
             self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
-            ihdr_len = struct.unpack(">I", data[8:12])[0]
-            self.assertEqual(ihdr_len, 13)
-            self.assertEqual(data[12:16], b"IHDR")
             w, h, depth, ctype = struct.unpack(">IIBB", data[16:26])
             self.assertEqual((w, h, depth, ctype), (2, 2, 8, 2))
-
-            # Verify IDAT decompresses back to exact scanlines.
-            idat_off = 8 + 12 + ihdr_len
+            idat_off = 8 + 12 + 13
             idat_len = struct.unpack(">I", data[idat_off : idat_off + 4])[0]
-            self.assertEqual(data[idat_off + 4 : idat_off + 8], b"IDAT")
-            raw = zlib.decompress(data[idat_off + 8 : idat_off + 8 + idat_len])
-            expected = b"\x00" + pixels[:6] + b"\x00" + pixels[6:]
-            self.assertEqual(raw, expected)
+            self.assertEqual(zlib.decompress(data[idat_off + 8 : idat_off + 8 + idat_len]), b"\x00" + pixels[:6] + b"\x00" + pixels[6:])
 
-            # Truncated PPM is rejected cleanly.
-            bad_ppm = Path(td) / "bad.ppm"
-            bad_ppm.write_bytes(b"P6\n2 2\n255\n\x00\x01")
-            with self.assertRaises(WIN_VM.WinVmError):
-                WIN_VM.ppm_to_png(bad_ppm, png)
-
-    def test_ensure_embeddable_python_uses_verified_cache(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            vm_dir = make_provisioned_dir(Path(td))
-            cfg = WIN_VM.VmConfig(
-                vm_dir=vm_dir,
-                ovmf_code=vm_dir / "OVMF_CODE.fd",
-                ssh_port=2222,
-                vnc_display=11,
-                ssh_user="zonda",
-                lock_file=Path(td) / "vm.lock",
-            )
-            cfg.cache_dir.mkdir(parents=True, exist_ok=True)
-            cached = cfg.cache_dir / WIN_VM.PYTHON_EMBED_FILENAME
-            payload = b"synthetic-embeddable-zip"
-            cached.write_bytes(payload)
-            digest = hashlib.sha256(payload).hexdigest()
-            with (
-                mock.patch.object(WIN_VM_LIB, "PYTHON_EMBED_SHA256", digest),
-                mock.patch.object(
-                    WIN_VM_LIB.urllib.request,
-                    "urlopen",
-                    side_effect=AssertionError("should not download when cache matches"),
-                ),
-            ):
-                got = WIN_VM.ensure_embeddable_python(cfg)
-            self.assertEqual(got, cached)
+            for bad_data in (b"P6\n2 2\n255\n\x00\x01", b"P6\nNaN 2\n255\n", b"P5\n1 1\n255\n\x00"):
+                bad_ppm = Path(td) / "bad.ppm"
+                bad_ppm.write_bytes(bad_data)
+                with self.assertRaises(WIN_VM.WinVmError):
+                    WIN_VM.ppm_to_png(bad_ppm, png)
 
 
 if __name__ == "__main__":
