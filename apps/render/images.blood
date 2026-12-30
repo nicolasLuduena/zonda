@@ -62,15 +62,31 @@ pub fn validate_no_traversal(path: str) fails { RenderError } {
 }
 
 fn path_is_within(child: str, root: str) -> bool {
-    if child == root { return true }
-    if root == "/" { return child.starts_with("/") }
-    if std.path.host_flavor() is .Windows {
-        if root.ends_with("\\") || root.ends_with("/") {
-            return child.starts_with(root)
+    zonda.doc.path_starts_with(child, root)
+}
+
+fn strip_host_export_prefix_for(path: str, base: str, is_win: bool) -> Option<str> {
+    if is_win {
+        let np = path.replace("\\", "/")
+        let nb = base.replace("\\", "/")
+        if nb.ends_with("/") {
+            if np.starts_with(nb) { .Some("${np[nb.len()..]}") } else { .None }
+        } else if np.starts_with("${nb}/") {
+            .Some("${np[nb.len() + 1u64..]}")
+        } else {
+            .None
         }
-        return child.starts_with("${root}/") || child.starts_with("${root}\\")
+    } else if base.ends_with("/") {
+        if path.starts_with(base) { .Some("${path[base.len()..]}") } else { .None }
+    } else if path.starts_with("${base}/") {
+        .Some("${path[base.len() + 1u64..]}")
+    } else {
+        .None
     }
-    child.starts_with("${root}/")
+}
+
+priv fn strip_host_export_prefix(path: str, base: str) -> Option<str> {
+    strip_host_export_prefix_for(path, base, std.os.target() is .Windows)
 }
 
 /// Validates a project-relative asset path under `assets/` and resolves it safely inside
@@ -159,7 +175,7 @@ fn verify_existing_child_no_symlink(
     child_name: str,
     err_path: str,
 ) -> Option<(str, std.sys.FileKind)> needs { std.sys.Fs } fails { RenderError } {
-    let candidate = std.path.join(root_canonical, child_name)
+    let candidate = zonda.doc.join_path(root_canonical, child_name)
     match (try std.sys.Fs.lstat(candidate)) {
         .Err(e) => {
             if e.kind is .NotFound { return .None }
@@ -201,17 +217,13 @@ pub fn resolve_export_target_path(project_dir: str, output_path: str) -> str nee
         fail RenderError.Io { path: canon_project, message: "project path is not a directory" }
     }
 
-    let exports_cand = std.path.join(canon_project, "exports")
-    let raw_exports = std.path.join(project_dir, "exports")
+    let exports_cand = zonda.doc.join_path(canon_project, "exports")
+    let raw_exports = zonda.doc.join_path(project_dir, "exports")
     let rel: str = if std.path.is_abs_in(std.path.host_flavor(), output_path) {
-        if output_path.starts_with("${exports_cand}/") {
-            "${output_path[exports_cand.len() + 1u64..]}"
-        } else if output_path.starts_with("${exports_cand}\\") {
-            "${output_path[exports_cand.len() + 1u64..]}"
-        } else if output_path.starts_with("${raw_exports}/") {
-            "${output_path[raw_exports.len() + 1u64..]}"
-        } else if output_path.starts_with("${raw_exports}\\") {
-            "${output_path[raw_exports.len() + 1u64..]}"
+        if strip_host_export_prefix(output_path, exports_cand) is .Some(r) {
+            r
+        } else if strip_host_export_prefix(output_path, raw_exports) is .Some(r) {
+            r
         } else {
             fail RenderError.PathTraversal { path: output_path.clone() }
         }
@@ -240,7 +252,7 @@ pub fn resolve_export_target_path(project_dir: str, output_path: str) -> str nee
     while idx < segments.len() {
         let seg = segments[idx]
         if missing_ancestor {
-            current = std.path.join(current, seg)
+            current = zonda.doc.join_path(current, seg)
         } else {
             match verify_existing_child_no_symlink(current, seg, output_path)? {
                 .Some((existing, kind)) => {
@@ -263,7 +275,7 @@ pub fn resolve_export_target_path(project_dir: str, output_path: str) -> str nee
                 },
                 .None => {
                     missing_ancestor = true
-                    current = std.path.join(current, seg)
+                    current = zonda.doc.join_path(current, seg)
                 },
             }
         }
@@ -285,7 +297,7 @@ pub fn ensure_export_parent_dirs(project_dir: str, parent_dir: str) needs { std.
         fail RenderError.Io { path: canon_project, message: "project path is not a directory" }
     }
 
-    let exports_cand = std.path.join(canon_project, "exports")
+    let exports_cand = zonda.doc.join_path(canon_project, "exports")
     let exports_root: str = match verify_existing_child_no_symlink(canon_project, "exports", exports_cand)? {
         .Some((existing, kind)) => {
             if !(kind is .Dir) {
@@ -311,16 +323,20 @@ pub fn ensure_export_parent_dirs(project_dir: str, parent_dir: str) needs { std.
         },
     }
 
-    if parent_dir == exports_root { return }
-    if !parent_dir.starts_with("${exports_root}/") {
+    let same_root = if std.os.target() is .Windows {
+        parent_dir.replace("\\", "/") == exports_root.replace("\\", "/")
+    } else {
+        parent_dir == exports_root
+    }
+    if same_root { return }
+    let .Some(rel_parent) = strip_host_export_prefix(parent_dir, exports_root) else {
         fail RenderError.PathTraversal { path: parent_dir.clone() }
     }
-    let rel_parent = "${parent_dir[exports_root.len() + 1u64..]}"
     let segments = validate_export_relative_segments(rel_parent)?
 
     let current = exports_root.clone()
     for seg in segments {
-        let child_cand = std.path.join(current, seg)
+        let child_cand = zonda.doc.join_path(current, seg)
         match verify_existing_child_no_symlink(current, seg, parent_dir)? {
             .Some((existing, kind)) => {
                 if !path_is_within(existing, exports_root) {

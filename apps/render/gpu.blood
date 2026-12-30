@@ -31,22 +31,74 @@ pub struct OffscreenGpu {
     lost_cached: bool = false
 }
 
-priv fn host_wgpu_backend() -> u32 {
-    match std.os.target() {
+/// One ordered adapter request candidate tried by `OffscreenGpu.new()`.
+@derive(Eq, Show, Copy)
+pub struct AdapterAttempt {
+    pub backend_type: u32
+    pub power_preference: u32
+    pub force_fallback: u32
+}
+
+/// Returns the primary native wgpu backend for `target` (Vulkan on Linux, Metal on macOS,
+/// D3D12 on Windows, `BACKEND_UNDEFINED` elsewhere).
+pub fn preferred_wgpu_backend(target: std.os.Os) -> u32 {
+    match target {
         .Linux => BACKEND_VULKAN,
         .MacOs => BACKEND_METAL,
         .Windows => BACKEND_D3D12,
-        _ => 0u32,
+        _ => BACKEND_UNDEFINED,
     }
 }
 
-priv fn read_handle_result(cell: u64, is_device: bool) -> Option<u64> needs { std.Unsafe } {
+/// Builds the ordered adapter request plan for `preferred_backend`:
+/// 1. Preferred native backend, high-performance hardware adapter.
+/// 2. Preferred native backend, low-power software fallback (e.g. WARP on Windows, lavapipe on Linux).
+/// 3. If `preferred_backend != BACKEND_UNDEFINED`, any backend hardware then software fallback.
+pub fn adapter_request_plan_for_backend(preferred_backend: u32) -> Vec<AdapterAttempt> {
+    let plan: Vec<AdapterAttempt> = []
+    if preferred_backend != BACKEND_UNDEFINED {
+        plan.push(AdapterAttempt { backend_type: preferred_backend, power_preference: POWER_HIGH, force_fallback: 0u32 })
+        plan.push(AdapterAttempt { backend_type: preferred_backend, power_preference: POWER_LOW, force_fallback: 1u32 })
+    }
+    plan.push(AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_HIGH, force_fallback: 0u32 })
+    plan.push(AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_LOW, force_fallback: 1u32 })
+    plan
+}
+
+/// Builds the ordered adapter request plan for `target`.
+pub fn adapter_request_plan(target: std.os.Os) -> Vec<AdapterAttempt> {
+    adapter_request_plan_for_backend(preferred_wgpu_backend(target))
+}
+
+/// Seam for probing one adapter candidate so `OffscreenGpu.new()` and unit tests share the exact
+/// same adapter-selection loop and fallback order.
+pub service AdapterProbe {
+    fn request(attempt: AdapterAttempt) -> u64
+}
+
+/// Walks `adapter_request_plan(target)` in order and returns the first non-zero adapter handle.
+pub fn select_adapter_for_target(target: std.os.Os) -> u64 needs { AdapterProbe } {
+    for attempt in adapter_request_plan(target) {
+        let adapter = AdapterProbe.request(attempt)
+        if adapter != 0u64 { return adapter }
+    }
+    0u64
+}
+
+priv layer WgpuAdapterProbe(instance: u64): AdapterProbe needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
+    fn request(attempt: AdapterAttempt) -> u64 {
+        request_adapter_once(instance, attempt)
+    }
+}
+
+priv fn read_handle_result(cell: u64, is_device: bool) -> Option<u64> needs { Memory, std.Unsafe } {
+    if Memory.wgpu_result_done(cell) == 0u32 { return .None }
     if is_device {
         let res = std.ffi.Ptr.from_raw<DeviceResult>(cell).read()
-        if res.done != 0u32 { .Some(res.device) } else { .None }
+        .Some(res.device)
     } else {
         let res = std.ffi.Ptr.from_raw<AdapterResult>(cell).read()
-        if res.done != 0u32 { .Some(res.adapter) } else { .None }
+        .Some(res.adapter)
     }
 }
 
@@ -71,15 +123,18 @@ priv fn poll_handle_result(instance: u64, cell: u64, is_device: bool) -> u64 nee
 
 priv fn request_adapter_once(
     instance: u64,
-    power_pref: u32,
-    fallback: u32,
+    attempt: AdapterAttempt,
 ) -> u64 needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
     let cell = Memory.alloc(std.mem.size_of<AdapterResult>())
     if cell == 0u64 { return 0u64 }
     std.ffi.MutPtr.from_raw<AdapterResult>(cell).write(AdapterResult {})
     let _ = Wgpu.request_adapter(
         instance,
-        RequestAdapterOptions { power_preference: power_pref, force_fallback: fallback, backend_type: host_wgpu_backend() },
+        RequestAdapterOptions {
+            power_preference: attempt.power_preference,
+            force_fallback: attempt.force_fallback,
+            backend_type: attempt.backend_type,
+        },
         move CallbackInfo { callback: WgpuCallbacks.on_adapter().raw(), user1: cell },
     )
     poll_handle_result(instance, cell, false)
@@ -105,13 +160,13 @@ priv fn request_device_once(
     poll_handle_result(instance, cell, true)
 }
 
-/// Initializes a headless offscreen wgpu device (high-performance first, software fallback second).
+/// Initializes a headless offscreen wgpu device (hardware first, software fallback second,
+/// then backend-agnostic fallback if the native backend has no adapter).
 pub fn OffscreenGpu.new() -> OffscreenGpu needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let instance = Wgpu.create_instance(InstanceDesc {})
     if instance == 0u64 { fail RenderError.NoAdapter }
-    let adapter = request_adapter_once(instance, POWER_HIGH, 0u32)
-    if adapter == 0u64 {
-        adapter = request_adapter_once(instance, POWER_LOW, 1u32)
+    let adapter = provide { WgpuAdapterProbe(instance) } {
+        select_adapter_for_target(std.os.target())
     }
     if adapter == 0u64 {
         Wgpu.drop_instance(instance)
@@ -164,12 +219,9 @@ pub fn OffscreenGpu.adapter_info(g: OffscreenGpu) -> Option<Adapter> needs { Wgp
 /// Returns `true` if the GPU device has been lost or destroyed.
 pub fn OffscreenGpu.is_lost(mut g: OffscreenGpu) -> bool needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
     if g.lost_cached || g.device == 0u64 { return true }
-    if g.lost_ptr != 0u64 {
-        let lf = std.ffi.Ptr.from_raw<LostFlag>(g.lost_ptr).read()
-        if lf.lost != 0u32 {
-            g.lost_cached = true
-            return true
-        }
+    if g.lost_ptr != 0u64 && Memory.wgpu_is_lost(g.lost_ptr) != 0u32 {
+        g.lost_cached = true
+        return true
     }
     let s = Scratch.new()
     let alive = probe_device_alive(g.device, g.queue, g.probe_buf, mut s)
