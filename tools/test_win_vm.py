@@ -174,12 +174,21 @@ class WinVmUnitTests(unittest.TestCase):
                 self.assertIn("timed out waiting", res.stderr)
                 self.assertIn("pid=4242", res.stderr)
 
-                # Read-only `status` does NOT block under held lock and prints lock holder.
+                # Read-only `status` does NOT block under held lock and tolerates missing qemu-img.
+                env_no_qemu = {**env, "PATH": ""}
                 st_res = subprocess.run(
-                    [sys.executable, str(WIN_VM_PATH), "status"], env=env, capture_output=True, text=True, timeout=5
+                    [sys.executable, str(WIN_VM_PATH), "status"], env=env_no_qemu, capture_output=True, text=True, timeout=5
                 )
                 self.assertEqual(st_res.returncode, 0, st_res.stderr)
                 self.assertIn("lock:   held (pid=4242", st_res.stdout)
+                self.assertIn("(qemu-img not installed)", st_res.stdout)
+
+                # `snapshot list` fails cleanly when qemu-img is absent on PATH.
+                ls_res = subprocess.run(
+                    [sys.executable, str(WIN_VM_PATH), "snapshot", "list"], env=env_no_qemu, capture_output=True, text=True, timeout=5
+                )
+                self.assertEqual(ls_res.returncode, 1)
+                self.assertIn("qemu-img not found on PATH", ls_res.stderr)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
@@ -428,6 +437,11 @@ class WinVmUnitTests(unittest.TestCase):
             WIN_VM.stop_swtpm(cfg)
             self.assertFalse(cfg.swtpm_pid.exists())
             self.assertIsNone(WIN_VM.pid_alive(cfg.swtpm_pid))
+
+            # Non-positive PIDs (0, -1) are never probed with os.kill.
+            for bad_pid in ("0", "-1", "-42"):
+                cfg.qemu_pid.write_text(f"{bad_pid}\n", encoding="utf-8")
+                self.assertIsNone(WIN_VM.pid_alive(cfg.qemu_pid))
 
     def test_verify_installer_fixed_remote_name_and_out_collection(self) -> None:
         with tempfile.TemporaryDirectory() as td:

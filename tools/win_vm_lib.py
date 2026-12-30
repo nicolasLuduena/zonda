@@ -113,6 +113,8 @@ def pid_alive(pid_file: Path) -> int | None:
         return None
     try:
         pid = int(pid_file.read_text(encoding="utf-8").strip())
+        if pid <= 0:
+            return None
         _reap_if_child(pid)
         os.kill(pid, 0)
         return pid
