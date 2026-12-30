@@ -1160,10 +1160,22 @@ def main(argv: list[str]) -> int:
             shutil.copy2(src, bin_out / name)
 
         # 2b. Stage Mozilla CA bundle beside libcurl-x64.dll for fresh Windows 11 TLS verification.
-        libcurl_dirs = [
-            src.parent for name, src in sorted(dlls.items()) if name.lower().startswith("libcurl")
-        ]
-        ca_bundle_src = find_ca_bundle([*libcurl_dirs, *search_dirs])
+        #     Restrict discovery strictly to explicit trusted locations (never ambient PATH).
+        env_ca_bundle = os.environ.get("ZONDA_CURL_CA_BUNDLE")
+        if env_ca_bundle:
+            ca_bundle_src = Path(env_ca_bundle)
+            validate_ca_bundle_file(ca_bundle_src, "ZONDA_CURL_CA_BUNDLE")
+        else:
+            libcurl_dirs = [
+                src.parent
+                for name, src in sorted(dlls.items())
+                if name.lower().startswith("libcurl")
+            ]
+            ca_search_dirs: list[Path] = [*libcurl_dirs, *args.dll_dir]
+            env_curl_bin = os.environ.get("ZONDA_CURL_BIN")
+            if env_curl_bin:
+                ca_search_dirs.append(Path(env_curl_bin))
+            ca_bundle_src = find_ca_bundle(ca_search_dirs)
         shutil.copy2(ca_bundle_src, bin_out / CA_BUNDLE_NAME)
 
         # 3. Stage Zonda MIT licence, third-party notices, and font/FFmpeg licences.

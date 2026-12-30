@@ -49,6 +49,7 @@ CURL_CA_BUNDLE_URL = f"https://curl.se/ca/cacert-{CURL_CA_BUNDLE_DATE}.pem"
 CURL_CA_BUNDLE_SHA256 = (
     "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
 )
+MAX_CURL_CA_BUNDLE_BYTES = 4 * 1024 * 1024
 
 SHORTLIB_STAMP_VERSION = "shortlib-v1"
 REQUIRED_FFMPEG_BASES = ("avcodec", "avformat", "avutil", "swscale", "swresample")
@@ -398,10 +399,12 @@ def ensure_curl_ca_bundle(curl_dir: Path) -> Path:
     stamp_file = bin_dir / ".curl-ca-bundle.sha256"
 
     if (
-        bundle_out.is_file()
-        and bundle_out.stat().st_size > 0
+        not bundle_out.is_symlink()
+        and bundle_out.is_file()
+        and 0 < bundle_out.stat().st_size <= MAX_CURL_CA_BUNDLE_BYTES
         and stamp_file.is_file()
         and stamp_file.read_text(encoding="utf-8", errors="ignore").strip() == CURL_CA_BUNDLE_SHA256
+        and blood.sha256_file(bundle_out) == CURL_CA_BUNDLE_SHA256
     ):
         return bundle_out
 
@@ -422,6 +425,9 @@ def ensure_curl_ca_bundle(curl_dir: Path) -> Path:
             timeout=120,
             user_agent="zonda-win-sdks/1",
         )
+        size = tmp_path.stat().st_size
+        if size == 0 or size > MAX_CURL_CA_BUNDLE_BYTES:
+            die(f"downloaded {CURL_CA_BUNDLE_NAME} has invalid size ({size} bytes)")
         raw = tmp_path.read_bytes()
         begin_idx = raw.find(b"-----BEGIN CERTIFICATE-----")
         end_idx = raw.find(b"-----END CERTIFICATE-----", max(0, begin_idx))

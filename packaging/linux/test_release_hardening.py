@@ -1917,8 +1917,15 @@ exit 1
             self.assertIn("bin/curl-ca-bundle.crt", zf.namelist())
             self.assertEqual(zf.read("bin/curl-ca-bundle.crt").decode("utf-8"), fake_ca_pem)
 
-        # Missing or invalid curl-ca-bundle.crt fails closed during staging.
+        # Missing or invalid curl-ca-bundle.crt fails closed during staging, and ambient PATH is never searched.
         (dll_dir / "curl-ca-bundle.crt").unlink()
+        decoy_path_dir = self.tmp / "ambient-path-decoy"
+        decoy_path_dir.mkdir()
+        (decoy_path_dir / "curl-ca-bundle.crt").write_text(fake_ca_pem, encoding="utf-8")
+        decoy_env = os.environ.copy()
+        decoy_env.pop("ZONDA_CURL_CA_BUNDLE", None)
+        decoy_env.pop("ZONDA_CURL_BIN", None)
+        decoy_env["PATH"] = f"{decoy_path_dir}{os.pathsep}{decoy_env.get('PATH', '')}"
         res_no_ca = subprocess.run(
             [
                 sys.executable,
@@ -1932,12 +1939,40 @@ exit 1
                 str(dll_dir),
                 "--no-smoke",
             ],
+            env=decoy_env,
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertNotEqual(res_no_ca.returncode, 0)
         self.assertIn("curl-ca-bundle.crt", res_no_ca.stderr)
+
+        # Invalid explicit ZONDA_CURL_CA_BUNDLE fails closed without falling back.
+        bad_env_ca = self.tmp / "bad-env-ca.crt"
+        bad_env_ca.write_text("not a pem", encoding="utf-8")
+        bad_ca_env = decoy_env.copy()
+        bad_ca_env["ZONDA_CURL_CA_BUNDLE"] = str(bad_env_ca)
+        res_bad_env_ca = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--bin-dir",
+                str(bin_dir),
+                "--stage-dir",
+                str(self.tmp / "stage-bad-env-ca"),
+                "--dll-dir",
+                str(dll_dir),
+                "--no-smoke",
+            ],
+            env=bad_ca_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad_env_ca.returncode, 0)
+        self.assertIn("valid PEM", res_bad_env_ca.stderr)
+
         (dll_dir / "curl-ca-bundle.crt").write_text("not a pem", encoding="utf-8")
         res_bad_ca = subprocess.run(
             [
@@ -2091,6 +2126,37 @@ exit 1
         )
         self.assertEqual(res_backslash.returncode, 0, res_backslash.stdout + res_backslash.stderr)
         self.assertTrue((self.tmp / "stage-backslash" / "bin" / "zonda-ui.exe").is_file())
+
+        # --from-archive fails closed when bin/curl-ca-bundle.crt is missing or invalid PEM.
+        for label, ca_payload, expected_err in (
+            ("missing-ca", None, "curl-ca-bundle.crt"),
+            ("invalid-ca", "not a pem", "valid PEM"),
+        ):
+            bad_ca_zip = self.tmp / f"from-archive-{label}.zip"
+            with zipfile.ZipFile(unsigned_zip, "r") as src_zf, zipfile.ZipFile(bad_ca_zip, "w") as dst_zf:
+                for info in src_zf.infolist():
+                    if info.filename == "bin/curl-ca-bundle.crt":
+                        if ca_payload is not None:
+                            dst_zf.writestr(info, ca_payload.encode("utf-8"))
+                        continue
+                    dst_zf.writestr(info, src_zf.read(info.filename))
+            res_bad_arc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(WIN_STAGE_BUNDLE),
+                    "--from-archive",
+                    str(bad_ca_zip),
+                    "--stage-dir",
+                    str(self.tmp / f"stage-from-{label}"),
+                    "--no-smoke",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_bad_arc.returncode, 0, f"expected {label} archive to fail")
+            self.assertIn(expected_err, res_bad_arc.stderr)
 
         # --from-archive rejects POSIX symlink entries (S_IFLNK) fail-closed.
         symlink_zip = self.tmp / "symlink.zip"

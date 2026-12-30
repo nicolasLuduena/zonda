@@ -5,6 +5,7 @@ stamp caching, and /DELAYLOAD: + MSYS2_ENV_CONV_EXCL environment generation."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import os
@@ -97,12 +98,10 @@ class FetchWinSdksTests(unittest.TestCase):
         (curl / "include" / "curl" / "curl.h").write_text("/* curl */\n", encoding="utf-8")
         (curl / ".sha256").write_text(f"{win_sdks.CURL_SHA256}\n", encoding="utf-8")
         (curl / "bin" / "libcurl-x64.dll").write_bytes(b"MZ-fake-curl-dll")
-        (curl / "bin" / win_sdks.CURL_CA_BUNDLE_NAME).write_text(
-            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
-            encoding="utf-8",
-        )
+        pem = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        (curl / "bin" / win_sdks.CURL_CA_BUNDLE_NAME).write_bytes(pem)
         (curl / "bin" / ".curl-ca-bundle.sha256").write_text(
-            f"{win_sdks.CURL_CA_BUNDLE_SHA256}\n", encoding="utf-8"
+            f"{hashlib.sha256(pem).hexdigest()}\n", encoding="utf-8"
         )
         if with_def:
             (curl / "bin" / "libcurl-x64.def").write_text(
@@ -284,6 +283,7 @@ class FetchWinSdksTests(unittest.TestCase):
         curl_dir = self.tmp / "curl-ca-test"
         (curl_dir / "bin").mkdir(parents=True)
         valid_pem = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        valid_sha = hashlib.sha256(valid_pem).hexdigest()
         dl_calls: list[tuple[str, str]] = []
 
         def fake_dl(url, dest, expected_sha256, *, timeout=120, user_agent=""):
@@ -291,6 +291,7 @@ class FetchWinSdksTests(unittest.TestCase):
             dest.write_bytes(valid_pem)
 
         with (
+            mock.patch.object(win_sdks, "CURL_CA_BUNDLE_SHA256", valid_sha),
             mock.patch.object(win_sdks.blood, "download_file", side_effect=fake_dl),
             mock.patch("sys.stderr", io.StringIO()),
         ):
@@ -298,12 +299,29 @@ class FetchWinSdksTests(unittest.TestCase):
             self.assertEqual(bundle_path, curl_dir / "bin" / win_sdks.CURL_CA_BUNDLE_NAME)
             self.assertEqual(bundle_path.read_bytes(), valid_pem)
             self.assertEqual(len(dl_calls), 1)
-            self.assertEqual(dl_calls[0], (win_sdks.CURL_CA_BUNDLE_URL, win_sdks.CURL_CA_BUNDLE_SHA256))
+            self.assertEqual(dl_calls[0], (win_sdks.CURL_CA_BUNDLE_URL, valid_sha))
 
-            # Second call hits .curl-ca-bundle.sha256 stamp cache without re-downloading.
+            # Second call verifies SHA-256 and hits cache without re-downloading.
             bundle_path2 = win_sdks.ensure_curl_ca_bundle(curl_dir)
             self.assertEqual(bundle_path2, bundle_path)
             self.assertEqual(len(dl_calls), 1)
+
+            # Corrupted/tampered bundle is re-downloaded even when .curl-ca-bundle.sha256 still matches.
+            bundle_path.write_bytes(b"-----BEGIN CERTIFICATE-----\nEVIL\n-----END CERTIFICATE-----\n")
+            bundle_path3 = win_sdks.ensure_curl_ca_bundle(curl_dir)
+            self.assertEqual(bundle_path3.read_bytes(), valid_pem)
+            self.assertEqual(len(dl_calls), 2)
+
+            # Symlink at bundle_out is rejected and atomically replaced even if target SHA-256 matches.
+            external_copy = self.tmp / "external-ca.crt"
+            external_copy.write_bytes(valid_pem)
+            bundle_path.unlink()
+            bundle_path.symlink_to(external_copy)
+            self.assertTrue(bundle_path.is_symlink())
+            bundle_path4 = win_sdks.ensure_curl_ca_bundle(curl_dir)
+            self.assertFalse(bundle_path4.is_symlink())
+            self.assertEqual(bundle_path4.read_bytes(), valid_pem)
+            self.assertEqual(len(dl_calls), 3)
 
         # Non-PEM payload fails closed without leaving a bundle or stamp behind.
         bad_dir = self.tmp / "curl-ca-bad"
@@ -321,6 +339,22 @@ class FetchWinSdksTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 1)
         self.assertFalse((bad_dir / "bin" / win_sdks.CURL_CA_BUNDLE_NAME).exists())
         self.assertFalse((bad_dir / "bin" / ".curl-ca-bundle.sha256").exists())
+
+        # Oversized payload (> MAX_CURL_CA_BUNDLE_BYTES) fails closed before reading into memory.
+        big_dir = self.tmp / "curl-ca-big"
+        (big_dir / "bin").mkdir(parents=True)
+
+        def fake_big_dl(url, dest, expected_sha256, *, timeout=120, user_agent=""):
+            dest.write_bytes(b"A" * (win_sdks.MAX_CURL_CA_BUNDLE_BYTES + 1))
+
+        with (
+            mock.patch.object(win_sdks.blood, "download_file", side_effect=fake_big_dl),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                win_sdks.ensure_curl_ca_bundle(big_dir)
+            self.assertEqual(cm.exception.code, 1)
+        self.assertFalse((big_dir / "bin" / win_sdks.CURL_CA_BUNDLE_NAME).exists())
 
     def test_delayload_env_helpers_and_github_env_export(self) -> None:
         self.assertEqual(
@@ -358,8 +392,10 @@ class FetchWinSdksTests(unittest.TestCase):
             "LINK": "/INCREMENTAL:NO",
             "MSYS2_ENV_CONV_EXCL": "CUSTOM_VAR",
         }
+        fake_pem_sha = (curl_dest / "bin" / ".curl-ca-bundle.sha256").read_text(encoding="utf-8").strip()
         with (
             mock.patch.dict(os.environ, env_patch, clear=False),
+            mock.patch.object(win_sdks, "CURL_CA_BUNDLE_SHA256", fake_pem_sha),
             mock.patch.object(win_sdks, "find_dlltool", return_value=fake_dlltool),
             mock.patch.object(win_sdks.subprocess, "run", side_effect=fake_run),
             mock.patch("sys.stderr", io.StringIO()),

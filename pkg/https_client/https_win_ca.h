@@ -54,6 +54,9 @@ static inline bool zonda_pem_bundle_looks_valid(const uint8_t *data, size_t len)
 }
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <curl/curl.h>
 
