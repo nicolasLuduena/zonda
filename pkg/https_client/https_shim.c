@@ -70,6 +70,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "https_win_ca.h"
+
 // Status codes returned to Blood.
 enum ZondaHttpsStatus {
     HTTPS_OK = 0,
@@ -575,6 +577,7 @@ typedef struct {
     bool tcp_connected;
     bool allow_ipv6_literal_parse;
     bool ipv6_literal_parsed;
+    bool loaded_win_ca_bundle;
     bool oom;
 
     long ssl_options;
@@ -1218,19 +1221,22 @@ int32_t zonda_https_req_start(
             struct curl_blob blob = { .data = (void *)ca_pem_ptr, .len = ca_pem_len, .flags = CURL_BLOB_COPY };
             SETOPT(CURLOPT_CAINFO_BLOB, &blob);
         } else {
-            // On Windows, `packaging/windows/stage-bundle.py` intentionally stages `libcurl*.dll`
-            // (LibreSSL + Win32 CryptoAPI) without a `.crt` bundle so Windows uses its native
-            // certificate store via `CURLSSLOPT_NATIVE_CA`.
+            // On Windows, combine the staged Mozilla CA bundle (`curl-ca-bundle.crt` beside the
+            // executable or loaded `libcurl-x64.dll`) with `CURLSSLOPT_NATIVE_CA` so fresh
+            // Windows 11 installs verify public hosts before Root CA auto-update populates `ROOT`,
+            // while still honoring custom enterprise/OS roots from the Windows certificate store.
 #if defined(_WIN32)
             ctx->ssl_options = tls_ssl_options_for_platform(true, 0, true);
+            sc = zonda_win_configure_system_ca(ctx->easy, ctx->ssl_options, &ctx->loaded_win_ca_bundle);
+            if (sc != CURLE_OK) goto opt_err;
 #else
             ctx->ssl_options = tls_ssl_options_for_platform(true, 0, false);
-#endif
             if (ctx->ssl_options != 0L) {
                 SETOPT(CURLOPT_CAINFO, NULL);
                 SETOPT(CURLOPT_CAPATH, NULL);
                 SETOPT(CURLOPT_SSL_OPTIONS, ctx->ssl_options);
             }
+#endif
         }
     }
 

@@ -173,6 +173,17 @@ is absent on the target Windows system.
 - Redistributed unmodified under the Microsoft Visual Studio Distributable Code terms
   (<https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution>).
 
+## Mozilla CA Certificate Bundle (`curl-ca-bundle.crt`) — MPL-2.0
+
+Prebuilt Windows releases stage the Mozilla CA certificate bundle extracted by curl as
+`bin/curl-ca-bundle.crt` alongside `libcurl-x64.dll` so TLS verification succeeds on fresh
+Windows installations before Windows Automatic Root Certificates Update populates the local
+`ROOT` certificate store.
+
+- Source: <https://curl.se/ca/cacert-2026-12-03.pem> (extracted from Mozilla NSS `certdata.txt`)
+- SHA-256: `e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12`
+- Licensed under the Mozilla Public License, Version 2.0 (<https://www.mozilla.org/en-US/MPL/2.0/>)
+
 ## Bloodshot — MIT License
 
 The blend modes and track mattes in `apps/render/composite.wgsl` (and its copy in `apps/render/composite_wgsl.blood`) are

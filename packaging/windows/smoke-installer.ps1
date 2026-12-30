@@ -25,6 +25,7 @@ $requiredFiles = @(
   'bin\zonda-ui.exe',
   'bin\zondad.exe',
   'bin\zonda.exe',
+  'bin\curl-ca-bundle.crt',
   'share\doc\zonda-ui\LICENSE',
   'share\doc\zonda-ui\LICENSE-CC0-1.0.txt',
   'share\zonda-ui\library\index.json',
