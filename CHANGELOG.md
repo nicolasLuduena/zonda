@@ -2,6 +2,17 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.14.0] - 2026-12-30
+
+### Features
+
+- Elevated the Zonda UI visual craft to Apple HIG-inspired sculpted surfaces across Dark (Studio Graphite) and Light (Alabaster) looks: neutral palettes with tonal blue accent continuity, directional top-lit glass panes, recessed segmented tab bars and chat composer wells with lifted controls, Spotlight-style command bar, framed thumbnails, calmer canvas/timeline chrome, and full WCAG AA contrast.
+
+### Fixes & Improvements
+
+- Fixed Windows x64 offscreen wgpu rendering and export (`zonda export --mp4` / `--png`, live canvas, and previews) by moving WebGPU async callbacks to C ABI shims for by-value `WGPUStringView` parameters and adding backend-agnostic adapter fallback on Windows 11 hardware and WARP/headless systems.
+- Fixed TLS certificate verification on fresh Windows 11 installations before Windows Automatic Root Certificates Update populates the local `ROOT` certificate store by staging the pinned Mozilla CA bundle (`bin/curl-ca-bundle.crt`) alongside `libcurl-x64.dll` and combining it with `CURLSSLOPT_NATIVE_CA` (preserving custom enterprise/system Windows roots and strict `custom_ca_pem` isolation).
+
 ## [0.13.2] - 2026-12-30
 
 ### Fixes & Improvements
