@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.13.2] - 2026-12-30
+
+### Fixes & Improvements
+
+- Fixed Windows and dual-stack HTTPS downloads by falling back across SSRF-validated IPv6/IPv4 addresses on pre-response TCP connect failures within a single wall-clock timeout budget and enabling the Windows native CA store (`CURLSSLOPT_NATIVE_CA`) for bundled `libcurl-x64.dll` system-CA requests.
+
 ## [0.13.1] - 2026-12-29
 
 ### Fixes & Improvements
