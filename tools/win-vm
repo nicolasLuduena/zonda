@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+"""On-demand local Windows 11 QEMU/KVM VM manager for Zonda QA."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from win_vm_lib import (  # noqa: E402
+    IPV6_BLACKHOLE_NET,
+    PYTHON_EMBED_FILENAME,
+    REMOTE_INSTALLER_NAME,
+    SEMVER_RE,
+    SHA256_RE,
+    VmConfig,
+    WinVmError,
+    acquire_host_lock,
+    build_ipv6_blackhole_ps,
+    build_qemu_cmd,
+    build_verify_installer_ps,
+    config_from_env,
+    ensure_embeddable_python,
+    extract_pinned_node_version,
+    infer_installer_version,
+    ipv6_mode_label,
+    parse_lock_timeout,
+    ppm_to_png,
+    probe_lock_holder,
+    ps_encoded_command,
+    ps_single_quote,
+    repo_root,
+    require_provisioned,
+    running_ipv6_mode,
+    scp_base_args,
+    ssh_base_args,
+    validate_snapshot_name,
+)
+from win_vm_proc import (  # noqa: E402
+    capture_screenshot,
+    check_running_ipv6_compat as _check_running_ipv6_compat,
+    clear_pid_files,
+    pid_alive,
+    qmp_call,
+    record_pid_meta,
+    run_checked as _run_checked,
+    stream_cmd_to_log as _stream_cmd_to_log,
+    terminate_pid,
+    wait_pid_exit,
+)
+
+LOCKED_COMMANDS = frozenset({
+    "start",
+    "stop",
+    "ssh",
+    "scp",
+    "revert",
+    "screenshot",
+    "exec",
+    "verify-installer",
+})
+
+VERIFY_OUT_ARTIFACTS = (
+    "verify-installer.log",
+    "zonda-smoke-install.log",
+    "verify-report.json",
+    "zondad.stdout.log",
+    "zondad.stderr.log",
+    "ui-snap.png",
+    "ui-tree.json",
+    "screen.png",
+)
+
+
+def _qemu_alive(cfg: VmConfig) -> int | None:
+    return pid_alive(cfg.qemu_pid, expected_groups=(("qemu-system",), (str(cfg.disk), str(cfg.qmp_sock))))
+
+
+def _swtpm_alive(cfg: VmConfig) -> int | None:
+    return pid_alive(cfg.swtpm_pid, expected_groups=(("swtpm",), (str(cfg.tpm_sock),)))
+
+
+def start_swtpm(cfg: VmConfig) -> None:
+    if _swtpm_alive(cfg):
+        return
+    cfg.tpm_dir.mkdir(parents=True, exist_ok=True)
+    cfg.tpm_sock.unlink(missing_ok=True)
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = cfg.logs_dir / "swtpm.log"
+    with log_path.open("ab") as lf:
+        proc = subprocess.Popen(
+            [
+                "swtpm", "socket",
+                "--tpmstate", f"dir={cfg.tpm_dir}",
+                "--ctrl", f"type=unixio,path={cfg.tpm_sock}",
+                "--tpm2",
+                "--log", "level=1",
+            ],
+            stdout=lf,
+            stderr=lf,
+            start_new_session=True,
+        )
+    cfg.swtpm_pid.write_text(f"{proc.pid}\n", encoding="utf-8")
+    record_pid_meta(cfg.swtpm_pid, proc.pid)
+    for _ in range(50):
+        if cfg.tpm_sock.exists():
+            return
+        time.sleep(0.1)
+    stop_swtpm(cfg)
+    raise WinVmError(f"swtpm socket did not appear at {cfg.tpm_sock}")
+
+
+def stop_swtpm(cfg: VmConfig) -> None:
+    pid = _swtpm_alive(cfg)
+    if pid is not None:
+        terminate_pid(pid, "swtpm", cfg.swtpm_pid, term_wait_s=3.0, kill_wait_s=2.0)
+    clear_pid_files(cfg.swtpm_pid)
+    cfg.tpm_sock.unlink(missing_ok=True)
+
+
+def ssh_ready(cfg: VmConfig) -> bool:
+    try:
+        res = subprocess.run(
+            ssh_base_args(cfg) + ["echo ok"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return res.returncode == 0 and "ok" in res.stdout
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def wait_for_ssh(cfg: VmConfig, timeout_s: int = 180) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if _qemu_alive(cfg) is None:
+            return False
+        if ssh_ready(cfg):
+            return True
+        time.sleep(3)
+    return False
+
+
+def configure_ipv6_blackhole(cfg: VmConfig, enabled: bool) -> None:
+    cmd = ssh_base_args(cfg) + ps_encoded_command(build_ipv6_blackhole_ps(enabled))
+    res = subprocess.run(cmd, check=False, timeout=60)
+    if res.returncode != 0:
+        raise WinVmError(
+            f"failed to {'enable' if enabled else 'clear'} guest IPv6 blackhole firewall rule (exit {res.returncode})"
+        )
+
+
+def _start_vm(
+    cfg: VmConfig,
+    *,
+    install_media: bool = False,
+    ram_mb: int = 8192,
+    cpus: int = 8,
+    ipv6: bool = True,
+    ipv6_blackhole: bool = False,
+    wait: bool = False,
+    timeout_s: int = 180,
+) -> int:
+    require_provisioned(cfg, need_disk=True, need_ovmf_vars=True, need_ssh_key=not install_media, need_ovmf_code=True)
+    if cfg.revert_marker.is_file():
+        snap_hint = cfg.revert_marker.read_text(encoding="utf-8", errors="replace").strip() or "<snapshot>"
+        raise WinVmError(
+            f"incomplete snapshot revert detected ({cfg.revert_marker}); "
+            f"run 'tools/win-vm revert {snap_hint}' before booting"
+        )
+    mode = ipv6_mode_label(ipv6=ipv6, ipv6_blackhole=ipv6_blackhole)
+    existing = _qemu_alive(cfg)
+    if existing is not None:
+        _check_running_ipv6_compat(cfg, existing, ipv6=ipv6, ipv6_blackhole=ipv6_blackhole)
+        print(f"VM is already running (pid {existing})")
+        if ssh_ready(cfg):
+            configure_ipv6_blackhole(cfg, ipv6_blackhole)
+        elif wait or ipv6_blackhole:
+            raise WinVmError("VM is already running but SSH is not ready")
+        return 0
+    for sock in (cfg.qmp_sock, cfg.qga_sock):
+        sock.unlink(missing_ok=True)
+    start_swtpm(cfg)
+    cmd = build_qemu_cmd(
+        cfg,
+        install_media=install_media,
+        ram_mb=ram_mb,
+        cpus=cpus,
+        ipv6=ipv6,
+        ipv6_blackhole=ipv6_blackhole,
+    )
+    try:
+        _run_checked(cmd, "QEMU launch")
+    except WinVmError:
+        for sock in (cfg.qmp_sock, cfg.qga_sock):
+            sock.unlink(missing_ok=True)
+        stop_swtpm(cfg)
+        raise
+    qpid = _qemu_alive(cfg)
+    if qpid is not None:
+        record_pid_meta(cfg.qemu_pid, qpid)
+    cfg.net_mode_file.write_text(f"{mode}\n", encoding="utf-8")
+    print(
+        f"Started zonda-win11 (pid {qpid}, "
+        f"VNC 127.0.0.1:{5900 + cfg.vnc_display}, SSH 127.0.0.1:{cfg.ssh_port})"
+    )
+    if install_media:
+        for _ in range(12):
+            time.sleep(0.8)
+            try:
+                qmp_call(cfg, "send-key", {"keys": [{"type": "qcode", "data": "spc"}]})
+            except Exception:
+                pass
+        print("Sent boot keystrokes for Windows 11 ISO.")
+        return 0
+    if wait or ipv6_blackhole:
+        print("Waiting for SSH...")
+        if not wait_for_ssh(cfg, timeout_s=timeout_s):
+            print("Timed out waiting for SSH", file=sys.stderr)
+            return 1
+        print("SSH is ready.")
+        configure_ipv6_blackhole(cfg, ipv6_blackhole)
+    return 0
+
+
+def _stop_vm(cfg: VmConfig, *, force: bool = False, timeout_s: int = 90) -> int:
+    pid = _qemu_alive(cfg)
+    if pid is None:
+        clear_pid_files(cfg.qemu_pid)
+        cfg.net_mode_file.unlink(missing_ok=True)
+        for sock in (cfg.qmp_sock, cfg.qga_sock):
+            sock.unlink(missing_ok=True)
+        stop_swtpm(cfg)
+        print("VM is already stopped.")
+        return 0
+    if not force:
+        try:
+            if ssh_ready(cfg):
+                subprocess.run(
+                    ssh_base_args(cfg) + ["shutdown /s /t 0"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            else:
+                qmp_call(cfg, "system_powerdown")
+        except Exception:
+            try:
+                qmp_call(cfg, "system_powerdown")
+            except Exception:
+                pass
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if _qemu_alive(cfg) is None:
+                break
+            time.sleep(1)
+    if _qemu_alive(cfg) is not None:
+        try:
+            qmp_call(cfg, "quit")
+        except Exception:
+            pass
+        wait_pid_exit(pid, 3.0)
+    if _qemu_alive(cfg) is not None:
+        terminate_pid(pid, "QEMU", cfg.qemu_pid, term_wait_s=5.0, kill_wait_s=3.0)
+    clear_pid_files(cfg.qemu_pid)
+    cfg.net_mode_file.unlink(missing_ok=True)
+    for sock in (cfg.qmp_sock, cfg.qga_sock):
+        sock.unlink(missing_ok=True)
+    stop_swtpm(cfg)
+    print("VM stopped.")
+    return 0
+
+
+def _read_disk_snapshot_tag(meta: Path, snap: str) -> str:
+    tag_file = meta / "disk_snapshot.txt"
+    if tag_file.is_file():
+        return validate_snapshot_name(tag_file.read_text(encoding="utf-8").strip())
+    return snap
+
+
+def _snapshot_op(cfg: VmConfig, action: str, name: str | None) -> int:
+    require_provisioned(cfg, need_disk=True, need_ovmf_vars=action != "list", need_ssh_key=False)
+    if action == "list":
+        try:
+            return subprocess.run(["qemu-img", "snapshot", "-l", "-U", str(cfg.disk)], check=False).returncode
+        except FileNotFoundError as exc:
+            raise WinVmError("qemu-img not found on PATH") from exc
+    snap = validate_snapshot_name(name)
+    if _qemu_alive(cfg) is not None:
+        print(
+            "Stop the VM before saving/reverting/deleting snapshots so disk, OVMF_VARS, and TPM stay in sync.",
+            file=sys.stderr,
+        )
+        return 1
+    meta = cfg.snap_meta_dir / snap
+    if action == "save":
+        if not cfg.tpm_dir.is_dir():
+            raise WinVmError(f"cannot save snapshot {snap!r}: missing TPM state directory {cfg.tpm_dir}")
+        cfg.snap_meta_dir.mkdir(parents=True, exist_ok=True)
+        old_tag = _read_disk_snapshot_tag(meta, snap) if meta.is_dir() else None
+        suffix = f"-{time.time_ns()}"
+        new_tag = f"{snap[: 64 - len(suffix)]}{suffix}" if old_tag is not None else snap
+        stage_meta = cfg.snap_meta_dir / f".{snap}.stage.{os.getpid()}"
+        old_meta = cfg.snap_meta_dir / f".{snap}.old.{os.getpid()}"
+        shutil.rmtree(stage_meta, ignore_errors=True)
+        shutil.rmtree(old_meta, ignore_errors=True)
+        created_tag = False
+        try:
+            stage_meta.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cfg.ovmf_vars, stage_meta / "OVMF_VARS.fd")
+            shutil.copytree(cfg.tpm_dir, stage_meta / "tpm")
+            (stage_meta / "disk_snapshot.txt").write_text(f"{new_tag}\n", encoding="utf-8")
+            _run_checked(["qemu-img", "snapshot", "-c", new_tag, str(cfg.disk)], f"qemu-img snapshot save {snap}")
+            created_tag = True
+            if meta.exists():
+                os.replace(meta, old_meta)
+            os.replace(stage_meta, meta)
+        except Exception:
+            if not meta.exists() and old_meta.exists():
+                os.replace(old_meta, meta)
+            shutil.rmtree(stage_meta, ignore_errors=True)
+            if created_tag:
+                subprocess.run(
+                    ["qemu-img", "snapshot", "-d", new_tag, str(cfg.disk)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            raise
+        shutil.rmtree(old_meta, ignore_errors=True)
+        if old_tag is not None and old_tag != new_tag:
+            subprocess.run(
+                ["qemu-img", "snapshot", "-d", old_tag, str(cfg.disk)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        print(f"Saved snapshot '{snap}' (disk + OVMF_VARS + TPM state).")
+        return 0
+    if action == "revert":
+        snap_ovmf = meta / "OVMF_VARS.fd"
+        snap_tpm = meta / "tpm"
+        if not meta.is_dir() or not snap_ovmf.is_file() or not snap_tpm.is_dir():
+            raise WinVmError(
+                f"incomplete snapshot state for {snap!r}: expected {snap_ovmf} and {snap_tpm}"
+            )
+        disk_tag = _read_disk_snapshot_tag(meta, snap)
+        tmp_ovmf = cfg.vm_dir / f".OVMF_VARS.fd.revert.{os.getpid()}"
+        tmp_tpm = cfg.vm_dir / f".tpm.revert.{os.getpid()}"
+        old_tpm = cfg.vm_dir / f".tpm.old.{os.getpid()}"
+        shutil.rmtree(tmp_tpm, ignore_errors=True)
+        shutil.rmtree(old_tpm, ignore_errors=True)
+        tmp_ovmf.unlink(missing_ok=True)
+        try:
+            shutil.copy2(snap_ovmf, tmp_ovmf)
+            shutil.copytree(snap_tpm, tmp_tpm)
+            cfg.revert_marker.write_text(f"{snap}\n", encoding="utf-8")
+            _run_checked(["qemu-img", "snapshot", "-a", disk_tag, str(cfg.disk)], f"qemu-img snapshot revert {snap}")
+            os.replace(tmp_ovmf, cfg.ovmf_vars)
+            if cfg.tpm_dir.exists():
+                os.replace(cfg.tpm_dir, old_tpm)
+            os.replace(tmp_tpm, cfg.tpm_dir)
+            shutil.rmtree(old_tpm, ignore_errors=True)
+            cfg.revert_marker.unlink(missing_ok=True)
+        except Exception:
+            if not cfg.tpm_dir.exists() and old_tpm.exists():
+                os.replace(old_tpm, cfg.tpm_dir)
+            tmp_ovmf.unlink(missing_ok=True)
+            shutil.rmtree(tmp_tpm, ignore_errors=True)
+            raise
+        print(f"Reverted to snapshot '{snap}' (disk + OVMF_VARS + TPM state).")
+        return 0
+    if action == "delete":
+        disk_tag = _read_disk_snapshot_tag(meta, snap) if meta.is_dir() else snap
+        _run_checked(["qemu-img", "snapshot", "-d", disk_tag, str(cfg.disk)], f"qemu-img snapshot delete {snap}")
+        if meta.exists():
+            shutil.rmtree(meta)
+        print(f"Deleted snapshot '{snap}'.")
+        return 0
+    return 1
+
+
+def _strip_leading_dashdash(cmd: list[str]) -> list[str]:
+    return cmd[1:] if cmd and cmd[0] == "--" else cmd
+
+
+def _scp_pull_optional(cfg: VmConfig, remote_rel: str, local_dst: Path) -> bool:
+    local_dst.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        scp_base_args(cfg) + [f"{cfg.ssh_user}@127.0.0.1:{remote_rel}", str(local_dst)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=60,
+    )
+    return res.returncode == 0 and local_dst.is_file()
+
+
+def cmd_status(cfg: VmConfig, _args: argparse.Namespace) -> int:
+    require_provisioned(cfg, need_disk=True, need_ovmf_vars=False, need_ssh_key=False)
+    qpid = _qemu_alive(cfg)
+    tpid = _swtpm_alive(cfg)
+    holder = probe_lock_holder(cfg.lock_file)
+    print(f"vm_dir: {cfg.vm_dir}")
+    print(f"lock:   {'held (' + holder + ')' if holder else 'free'} ({cfg.lock_file})")
+    print(f"qemu:   {'running (pid ' + str(qpid) + ')' if qpid else 'stopped'}")
+    print(f"swtpm:  {'running (pid ' + str(tpid) + ')' if tpid else 'stopped'}")
+    if qpid:
+        mode = running_ipv6_mode(cfg, qpid) or "unknown"
+        print(f"net:    {mode}")
+        print(f"vnc:    127.0.0.1:{5900 + cfg.vnc_display}")
+        print(f"ssh:    127.0.0.1:{cfg.ssh_port} ({'ready' if ssh_ready(cfg) else 'not ready'})")
+    print("\nSnapshots:")
+    try:
+        subprocess.run(["qemu-img", "snapshot", "-l", "-U", str(cfg.disk)], check=False)
+    except FileNotFoundError:
+        print("(qemu-img not installed)")
+    return 0
+
+
+def cmd_start(cfg: VmConfig, args: argparse.Namespace) -> int:
+    return _start_vm(
+        cfg,
+        install_media=args.install_media,
+        ram_mb=args.ram,
+        cpus=args.cpus,
+        ipv6=not args.no_ipv6,
+        ipv6_blackhole=args.ipv6_blackhole,
+        wait=args.wait,
+        timeout_s=args.timeout,
+    )
+
+
+def cmd_stop(cfg: VmConfig, args: argparse.Namespace) -> int:
+    return _stop_vm(cfg, force=args.force, timeout_s=args.timeout)
+
+
+def cmd_ssh(cfg: VmConfig, args: argparse.Namespace) -> int:
+    require_provisioned(cfg, need_disk=True, need_ovmf_vars=False, need_ssh_key=True)
+    return subprocess.run(ssh_base_args(cfg) + _strip_leading_dashdash(args.command), check=False).returncode
+
+
+def cmd_scp(cfg: VmConfig, args: argparse.Namespace) -> int:
+    require_provisioned(cfg, need_disk=True, need_ovmf_vars=False, need_ssh_key=True)
+    cmd = scp_base_args(cfg, recursive=args.recursive) + [args.src, args.dst]
+    return subprocess.run(cmd, check=False).returncode
+
+
+def cmd_snapshot(cfg: VmConfig, args: argparse.Namespace) -> int:
+    return _snapshot_op(cfg, args.action, args.name)
+
+
+def cmd_revert(cfg: VmConfig, args: argparse.Namespace) -> int:
+    return _snapshot_op(cfg, "revert", args.name)
+
+
+def cmd_screenshot(cfg: VmConfig, args: argparse.Namespace) -> int:
+    require_provisioned(cfg, need_disk=True, need_ovmf_vars=False, need_ssh_key=False)
+    out = Path(args.out).resolve()
+    capture_screenshot(cfg, out)
+    print(f"Saved screenshot to {out}")
+    return 0
+
+
+def cmd_exec(cfg: VmConfig, args: argparse.Namespace) -> int:
+    command = _strip_leading_dashdash(args.command)
+    if not command:
+        print("Command required", file=sys.stderr)
+        return 2
+    ipv6_mode_label(ipv6=not args.no_ipv6, ipv6_blackhole=args.ipv6_blackhole)
+    require_provisioned(cfg, need_disk=True, need_ovmf_vars=True, need_ssh_key=True, need_ovmf_code=True)
+    if args.snapshot:
+        validate_snapshot_name(args.snapshot)
+        if _qemu_alive(cfg) is not None:
+            _stop_vm(cfg, force=False, timeout_s=90)
+        rc = _snapshot_op(cfg, "revert", args.snapshot)
+        if rc != 0:
+            return rc
+    existing = _qemu_alive(cfg)
+    started_here = existing is None
+    try:
+        if started_here:
+            rc = _start_vm(
+                cfg,
+                install_media=False,
+                ram_mb=args.ram,
+                cpus=args.cpus,
+                ipv6=not args.no_ipv6,
+                ipv6_blackhole=args.ipv6_blackhole,
+                wait=True,
+                timeout_s=180,
+            )
+            if rc != 0:
+                return rc
+        else:
+            assert existing is not None
+            _check_running_ipv6_compat(cfg, existing, ipv6=not args.no_ipv6, ipv6_blackhole=args.ipv6_blackhole)
+            if not ssh_ready(cfg):
+                raise WinVmError(f"VM (pid {existing}) is running but SSH is not ready")
+            configure_ipv6_blackhole(cfg, args.ipv6_blackhole)
+        return subprocess.run(ssh_base_args(cfg) + command, check=False).returncode
+    finally:
+        if started_here and not args.keep_running:
+            _stop_vm(cfg, force=False, timeout_s=90)
+
+
+def cmd_verify_installer(cfg: VmConfig, args: argparse.Namespace) -> int:
+    ipv6_mode_label(ipv6=not args.no_ipv6, ipv6_blackhole=args.ipv6_blackhole)
+    require_provisioned(cfg, need_disk=True, need_ovmf_vars=True, need_ssh_key=True, need_ovmf_code=True)
+    validate_snapshot_name(args.snapshot)
+
+    installer = Path(args.installer).resolve()
+    if not installer.is_file():
+        raise WinVmError(f"installer not found: {installer}")
+
+    root = repo_root()
+    verify_py = root / "packaging" / "verify-installed-bundle.py"
+    smoke_ps1 = root / "packaging" / "windows" / "smoke-installer.ps1"
+    for req in (verify_py, smoke_ps1):
+        if not req.is_file():
+            raise WinVmError(f"missing canonical verification script: {req}")
+
+    version = args.expected_version or infer_installer_version(installer.name)
+    if not version or not SEMVER_RE.fullmatch(version):
+        raise WinVmError(f"could not infer semver from {installer.name!r}; pass --expected-version X.Y.Z")
+    expected_node = (
+        args.expected_node_version if args.expected_node_version is not None else extract_pinned_node_version(root)
+    )
+    if expected_node and not SEMVER_RE.fullmatch(expected_node):
+        raise WinVmError(f"invalid --expected-node-version {expected_node!r}")
+    if args.vc_redist_sha256 and not SHA256_RE.fullmatch(args.vc_redist_sha256):
+        raise WinVmError(f"invalid --vc-redist-sha256 {args.vc_redist_sha256!r}")
+
+    py_zip = ensure_embeddable_python(cfg, Path(args.python_zip) if args.python_zip else None)
+    out_dir = Path(args.out).resolve() if args.out else None
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name in VERIFY_OUT_ARTIFACTS:
+            (out_dir / name).unlink(missing_ok=True)
+
+    if _qemu_alive(cfg) is not None:
+        _stop_vm(cfg, force=False, timeout_s=90)
+    rc = _snapshot_op(cfg, "revert", args.snapshot)
+    if rc != 0:
+        return rc
+
+    stage_rel = "zonda-verify"
+    collected: list[Path] = []
+    try:
+        rc = _start_vm(
+            cfg,
+            install_media=False,
+            ram_mb=args.ram,
+            cpus=args.cpus,
+            ipv6=not args.no_ipv6,
+            ipv6_blackhole=args.ipv6_blackhole,
+            wait=True,
+            timeout_s=180,
+        )
+        if rc != 0:
+            return rc
+        prep_ps = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$stage = Join-Path $env:USERPROFILE {ps_single_quote(stage_rel)}\n"
+            "if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }\n"
+            "New-Item -ItemType Directory -Force -Path (Join-Path $stage 'packaging\\windows') | Out-Null\n"
+        )
+        prep = subprocess.run(ssh_base_args(cfg) + ps_encoded_command(prep_ps), check=False, timeout=60)
+        if prep.returncode != 0:
+            return prep.returncode
+
+        uploads = [
+            (installer, f"{stage_rel}/{REMOTE_INSTALLER_NAME}"),
+            (verify_py, f"{stage_rel}/packaging/verify-installed-bundle.py"),
+            (smoke_ps1, f"{stage_rel}/packaging/windows/smoke-installer.ps1"),
+            (py_zip, f"{stage_rel}/python-embed.zip"),
+        ]
+        for local_src, remote_dst in uploads:
+            up = subprocess.run(
+                scp_base_args(cfg) + [str(local_src), f"{cfg.ssh_user}@127.0.0.1:{remote_dst}"],
+                check=False,
+                timeout=300,
+            )
+            if up.returncode != 0:
+                print(f"scp failed for {local_src} -> {remote_dst}", file=sys.stderr)
+                return up.returncode
+
+        verify_ps = build_verify_installer_ps(
+            stage_rel=stage_rel,
+            installer_name=REMOTE_INSTALLER_NAME,
+            version=version,
+            expected_node_version=expected_node,
+            vc_redist_sha256=args.vc_redist_sha256,
+        )
+        ssh_cmd = ssh_base_args(cfg) + ps_encoded_command(verify_ps)
+        if out_dir is None:
+            return subprocess.run(ssh_cmd, check=False).returncode
+        log_path = out_dir / "verify-installer.log"
+        collected.append(log_path)
+        return _stream_cmd_to_log(ssh_cmd, log_path)
+    finally:
+        if out_dir is not None and _qemu_alive(cfg) is not None:
+            try:
+                screen_path = out_dir / "screen.png"
+                capture_screenshot(cfg, screen_path)
+                collected.append(screen_path)
+            except Exception as exc:
+                print(f"[win-vm] warning: screenshot capture failed: {exc}", file=sys.stderr)
+            pull_map = [
+                (f"{stage_rel}/work/zonda-smoke-install.log", out_dir / "zonda-smoke-install.log"),
+                (f"{stage_rel}/work/verify-report.json", out_dir / "verify-report.json"),
+                (f"{stage_rel}/work/zonda-smoke-e2e/zondad.stdout.log", out_dir / "zondad.stdout.log"),
+                (f"{stage_rel}/work/zonda-smoke-e2e/zondad.stderr.log", out_dir / "zondad.stderr.log"),
+                (f"{stage_rel}/work/zonda-smoke-e2e/ui/snap.png", out_dir / "ui-snap.png"),
+                (f"{stage_rel}/work/zonda-smoke-e2e/ui/tree.json", out_dir / "ui-tree.json"),
+            ]
+            for r_path, l_path in pull_map:
+                try:
+                    if _scp_pull_optional(cfg, r_path, l_path):
+                        collected.append(l_path)
+                except Exception as exc:
+                    print(f"[win-vm] warning: failed to pull {r_path}: {exc}", file=sys.stderr)
+            if collected:
+                print("\nCollected verification artifacts:")
+                for item in collected:
+                    print(f"  - {item}")
+        if not args.keep_running:
+            _stop_vm(cfg, force=False, timeout_s=90)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="On-demand Zonda Windows 11 QEMU/KVM VM manager")
+    p.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=None,
+        help="Max seconds to wait for the exclusive host VM lock (default: wait until free, or ZONDA_WIN_VM_LOCK_TIMEOUT)",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_start = sub.add_parser("start", help="Boot the VM headless")
+    p_start.add_argument("--install-media", action="store_true", help="Attach Windows 11 + autounattend ISOs")
+    p_start.add_argument("--ram", type=int, default=8192)
+    p_start.add_argument("--cpus", type=int, default=8)
+    p_start.add_argument("--no-ipv6", action="store_true", help="Disable QEMU SLIRP IPv6")
+    p_start.add_argument("--ipv6-blackhole", action="store_true", help="Keep IPv6 AAAA preferred but block outbound global 2000::/3")
+    p_start.add_argument("--wait", action="store_true", help="Wait until SSH responds")
+    p_start.add_argument("--timeout", type=int, default=180)
+    p_start.set_defaults(func=cmd_start)
+
+    p_stop = sub.add_parser("stop", help="Shut down VM and swtpm cleanly")
+    p_stop.add_argument("--force", action="store_true")
+    p_stop.add_argument("--timeout", type=int, default=90)
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_status = sub.add_parser("status", help="Show VM, host-lock, and snapshot status")
+    p_status.set_defaults(func=cmd_status)
+
+    p_ssh = sub.add_parser("ssh", help="Run a command over SSH in the Windows VM")
+    p_ssh.add_argument("command", nargs=argparse.REMAINDER)
+    p_ssh.set_defaults(func=cmd_ssh)
+
+    p_scp = sub.add_parser("scp", help="Copy files to/from the VM (use zonda@127.0.0.1:path)")
+    p_scp.add_argument("-r", "--recursive", action="store_true")
+    p_scp.add_argument("src")
+    p_scp.add_argument("dst")
+    p_scp.set_defaults(func=cmd_scp)
+
+    p_snap = sub.add_parser("snapshot", help="Manage consistent disk+OVMF+TPM snapshots")
+    p_snap.add_argument("action", choices=["save", "revert", "delete", "list"])
+    p_snap.add_argument("name", nargs="?")
+    p_snap.set_defaults(func=cmd_snapshot)
+
+    p_rev = sub.add_parser("revert", help="Revert VM to a consistent snapshot (alias for 'snapshot revert')")
+    p_rev.add_argument("name")
+    p_rev.set_defaults(func=cmd_revert)
+
+    p_shot = sub.add_parser("screenshot", help="Capture VM display to PNG")
+    p_shot.add_argument("out")
+    p_shot.set_defaults(func=cmd_screenshot)
+
+    p_exec = sub.add_parser("exec", help="Boot a snapshot on demand, run a command, and shut down")
+    p_exec.add_argument("--snapshot", default=None, help="Snapshot to revert to before booting (e.g. clean-user or dev-build)")
+    p_exec.add_argument("--ram", type=int, default=8192)
+    p_exec.add_argument("--cpus", type=int, default=8)
+    p_exec.add_argument("--no-ipv6", action="store_true", help="Disable QEMU SLIRP IPv6")
+    p_exec.add_argument("--ipv6-blackhole", action="store_true", help="Keep IPv6 AAAA preferred but block outbound global 2000::/3")
+    p_exec.add_argument("--keep-running", action="store_true")
+    p_exec.add_argument("command", nargs=argparse.REMAINDER)
+    p_exec.set_defaults(func=cmd_exec)
+
+    p_ver = sub.add_parser(
+        "verify-installer",
+        help="Revert clean-user, run canonical installed-bundle E2E verification, collect logs/screenshot, shut down",
+    )
+    p_ver.add_argument("installer", help="Path to Zonda-*-windows-x64-setup.exe")
+    p_ver.add_argument("--snapshot", default="clean-user")
+    p_ver.add_argument("--expected-version", default=None, help="Expected semver (inferred from filename by default)")
+    p_ver.add_argument("--expected-node-version", default=None, help="Expected managed Node semver (default: PINNED_NODE_VERSION)")
+    p_ver.add_argument("--vc-redist-sha256", default=None, help="Optional pinned vc_redist.x64.exe SHA-256 to assert")
+    p_ver.add_argument("--python-zip", default=None, help="Optional local Windows embeddable Python zip for clean-user")
+    p_ver.add_argument("--out", default=None, help="Host directory to collect installer/daemon logs and screenshots")
+    p_ver.add_argument("--ram", type=int, default=8192)
+    p_ver.add_argument("--cpus", type=int, default=8)
+    p_ver.add_argument("--no-ipv6", action="store_true", help="Disable QEMU SLIRP IPv6")
+    p_ver.add_argument("--ipv6-blackhole", action="store_true", help="Keep IPv6 AAAA preferred but block outbound global 2000::/3")
+    p_ver.add_argument("--keep-running", action="store_true")
+    p_ver.set_defaults(func=cmd_verify_installer)
+
+    return p
+
+
+def needs_host_lock(args: argparse.Namespace) -> bool:
+    if args.cmd in LOCKED_COMMANDS:
+        return True
+    if args.cmd == "snapshot" and args.action != "list":
+        return True
+    return False
+
+
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    raise SystemExit(143)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "snapshot" and args.action != "list" and not args.name:
+        parser.error("snapshot name required")
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        cfg = config_from_env()
+        lock_timeout = args.lock_timeout
+        if lock_timeout is None:
+            lock_timeout = parse_lock_timeout(os.environ.get("ZONDA_WIN_VM_LOCK_TIMEOUT"))
+        elif not math.isfinite(lock_timeout) or lock_timeout < 0:
+            raise WinVmError(f"invalid --lock-timeout={lock_timeout!r}: must be >= 0")
+
+        if needs_host_lock(args):
+            action = args.cmd if args.cmd != "snapshot" else f"snapshot:{args.action}"
+            with acquire_host_lock(cfg.lock_file, action=action, timeout_s=lock_timeout):
+                return args.func(cfg, args)
+        return args.func(cfg, args)
+    except WinVmError as exc:
+        print(f"win-vm: error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -22,11 +22,11 @@ Blood loads the entire workspace even for one package, so run from the smallest 
 
 `tools/blood` is the pinned `0.0.25` toolchain (fetches toolchain, `wgpu-native`, HarfBuzz into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`). Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood.
 
-Live tests in `pkg/acp/acceptance_client_tests.blood` require `tools/build-bin mock_acp.main -o out/zonda-mock-acp` (`out/` or absolute `ZONDA_MOCK_ACP_BIN`); `apps/zonda_ui` live tests also need `zondad` and `zonda-mock-media-tool` (`docs/agents/verification.md`). The daemon searches only beside itself and on `PATH`.
+Live tests in `pkg/acp/acceptance_client_tests.blood` need `tools/build-bin mock_acp.main -o out/zonda-mock-acp` (`out/` or `ZONDA_MOCK_ACP_BIN`); `apps/zonda_ui` live tests also need `zondad` and `zonda-mock-media-tool` (`docs/agents/verification.md`). The daemon searches beside itself and on `PATH`.
 
-Blood `0.0.25` tracks freshness via `StatCacheV3`, not `git`; uncommitted files only cause `tools/build-bin` to bypass its clean-tree binary cache and `tools/warm-store` to miss dirty edits (Windows disables `StatCacheV3`).
+Blood `0.0.25` uses `StatCacheV3`, not `git`; dirty files bypass `tools/build-bin` cache and `tools/warm-store` (Windows disables `StatCacheV3`).
 
-Build stores live outside the checkout at `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/stores/<workspace>/.blood`. Concurrent builds in one workspace end the first with `superseded by a newer owner`. A new checkout's first build clones the nearest clean store via `tools/warm-store` (~1 s via reflink) and prunes deleted checkouts; set `BLOOD_DB` outside the checkout to start empty.
+Build stores live at `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/stores/<workspace>/.blood` (concurrent builds supersede the first). First build clones via `tools/warm-store` (~1 s reflink); set `BLOOD_DB` outside the checkout to start empty.
 
 ## Blood inner-loop tools
 
@@ -36,19 +36,25 @@ Build stores live outside the checkout at `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zon
 
 ## Sharing the machine
 
-- **Prefix heavy commands with `tools/heavy`**: `blood build`, `blood test`, `blood check`, `blood lint`, `ci-test` (`../tools/heavy` from `pkg/`). Bounds builds/tests to `ZONDA_HEAVY_BLOOD_SLOTS` (`2`), checks/lints to `ZONDA_HEAVY_CHECK_SLOTS` (`2`), serializes `vendor/blood/pkg/ui` and `ci-test` (`1` slot each), and defers per-phase `BLOOD_JOBS` to `BLOOD_JOBSERVER` (opt-in cap via `ZONDA_HEAVY_FORCE_BLOOD_JOBS=1`) under fixed locks under `/run/user/<uid>/zonda-heavy-*.lock` (fallback `/tmp/zonda-heavy-<uid>-*.lock`).
-- **Build binaries with `tools/build-bin ENTRY -o out/BIN`** (`zondad.main`, `mock_acp.main`, `mock_media_tool.main`, `zonda_ui.main`, `zonda_cli.main`) instead of raw `tools/blood build`. Clean scoped inputs share `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/bin/` via lock-recheck + atomic publish; dirty trees bypass safely.
-- **Skip `vendor/blood/pkg/ui` tests** unless `vendor/blood/` changed (1,300+ tests, ~5 GB RAM). Keep workspace loading under 4 GB (upstream all-packages peaks at 18 GB).
-- **Track PIDs**: stop spawned test servers by saved PID (avoid `pgrep -f`). Route GUI/audio under test to `XDG_RUNTIME_DIR=/tmp/zv`.
+- **Prefix heavy commands with `tools/heavy`**: `blood build`, `blood test`, `blood check`, `blood lint`, `ci-test` (`../tools/heavy` from `pkg/`). Bounds builds/tests (`ZONDA_HEAVY_BLOOD_SLOTS=2`), checks/lints (`ZONDA_HEAVY_CHECK_SLOTS=2`), serializes `vendor/blood/pkg/ui` and `ci-test`, and defers `BLOOD_JOBS` to `BLOOD_JOBSERVER` (opt-in `ZONDA_HEAVY_FORCE_BLOOD_JOBS=1`) under `/run/user/<uid>/zonda-heavy-*.lock` (fallback `/tmp/zonda-heavy-<uid>-*.lock`).
+- **Build binaries with `tools/build-bin ENTRY -o out/BIN`** (`zondad.main`, `mock_acp.main`, `mock_media_tool.main`, `zonda_ui.main`, `zonda_cli.main`) instead of raw `tools/blood build`; clean trees share `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/bin/`, dirty trees bypass.
+- **Skip `vendor/blood/pkg/ui` tests** unless `vendor/blood/` changed (1,300+ tests, ~5 GB RAM). Keep workspace loading under 4 GB.
+- **Track PIDs**: stop spawned servers by saved PID (avoid `pgrep -f`). Route test GUI/audio to `XDG_RUNTIME_DIR=/tmp/zv`.
 
 ## Private desktop (`tools/desk`)
 
-Isolated headless Sway desk (private D-Bus, PipeWire speaker+mic, virtual input, real `xdg-desktop-portal-gtk`):
+Isolated headless Sway desk (private D-Bus, PipeWire, virtual input, `xdg-desktop-portal-gtk`):
 
-- **Scripted**: `tools/desk run TEST.desk --app BIN --project DIR --out OUT` (`summary.json`, shots, `failure.png` on failure).
-- **Compare**: `tools/desk compare TEST.desk --project DIR --app-a a=CMD --app-b b=CMD --out OUT` (`side-by-side/*.png`).
+- **Scripted / Compare**: `tools/desk run TEST.desk --app BIN --project DIR --out OUT` (`summary.json`, shots, `failure.png`); `tools/desk compare TEST.desk --project DIR --app-a a=CMD --app-b b=CMD --out OUT`.
 - **Interactive**: `id=$(tools/desk start --size 1280x800 --hz 120 --scale 1 --layout us)` then `exec`, `input`, `shot`, `record`, `sync`, `dialog`, `diff`, `stop "$id"`.
-- **Verbs**: `screen`, `layout`, `start`, `wait (window|change|still|text|file|sound|exit)`, `press`, `keys`, `hold`, `type`, `move`, `click`, `drag`, `scroll`, `shot`, `record-start`/`-stop`, `sync-start`/`-stop`, `dialog-choose`, `expect (shot|diff|text|file|sound|sync|exit)`. Coords `x,y` or `50%,80%` are window-relative (`screen:x,y` for full output). Parallel-safe; pass `--no-portal` without file dialogs.
+- **Verbs**: `screen`, `layout`, `start`, `wait`, `press`, `keys`, `hold`, `type`, `move`, `click`, `drag`, `scroll`, `shot`, `record-start`/`-stop`, `sync-start`/`-stop`, `dialog-choose`, `expect`. Coords `x,y` or `50%,80%` are window-relative (`screen:x,y` full output). Parallel-safe; pass `--no-portal` without file dialogs.
+
+## Local Windows 11 VM (`tools/win-vm`)
+
+On-demand headless Windows 11 QEMU/KVM VM (`/mnt/agent-land/zonda-win11`, `ZONDA_WIN_VM_DIR`; exclusive lock `/run/user/<uid>/zonda-win-vm.lock`; auto power-off):
+
+- **Run when changing** Windows/cross-platform code (C FFI, `pkg/https_client`, `pkg/acp`, `packaging/windows/`, `apps/zondad` OS/process/socket/path code) or verifying a Windows RC installer (`docs/agents/verification.md`).
+- **Commands**: `tools/win-vm exec --snapshot dev-build [--ipv6-blackhole] -- <cmd>`, `tools/win-vm verify-installer <SETUP.exe> --out <OUT> [--ipv6-blackhole]`, `status`, `revert <snap>`, `start`/`stop`.
 
 ## Review & issue guardrails
 

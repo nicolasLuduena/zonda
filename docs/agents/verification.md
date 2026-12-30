@@ -35,6 +35,7 @@ Suites with tier `ci` run on GitHub for every pull request. Tests skipped on CPU
 | `build-binaries` | `tools/build-bin zondad.main -o out/zondad && tools/build-bin zonda_ui.main -o out/zonda_ui && tools/build-bin zonda_cli.main -o out/zonda_cli` | `local`, `ci` |
 | `daemon-soak` | `harness/soak/run check out/zondad` | `local`, `ci` |
 | `ui-desk-smoke` | Headless Sway `tools/desk run <FLOW.desk> --app out/zonda_ui --project <DIR> --out <OUT>` | `local` |
+| `win-vm-verify` | Local Windows 11 QEMU/KVM VM `tools/win-vm verify-installer <SETUP.exe> --out <OUT>` (and `tools/win-vm exec --snapshot dev-build ...`) | `local` |
 | `tool-self-tests` | `tools/test-tools` | `local`, `ci` |
 | `release-scripts` | `python3 scripts/test_release_changeset.py && packaging/linux/test-install` | `local`, `ci` |
 
@@ -45,3 +46,21 @@ Suites with tier `ci` run on GitHub for every pull request. Tests skipped on CPU
   - **Same-process, same-format headless renders** (e.g., offscreen PNG export vs. golden): **exact** pixel equality.
   - **Cross-format or cross-process comparisons**: **max per-channel Δ ≤ 2/255** or **PSNR ≥ 45 dB**.
   - **Lossy codecs** (H.264 MP4, JPG, WebP): decoded frame comparison against golden within explicit codec-appropriate tolerances.
+
+### Local Windows 11 QEMU/KVM VM (`tools/win-vm`)
+
+On machines with `/mnt/agent-land/zonda-win11` provisioned (overridable via `ZONDA_WIN_VM_DIR`), `tools/win-vm` manages an on-demand headless Windows 11 Pro QEMU/KVM + `swtpm` TPM 2.0 test VM that stays completely powered off (`qemu: stopped`, `swtpm: stopped`) whenever idle.
+
+- **Snapshots (consistent disk + `OVMF_VARS.fd` + TPM state):**
+  - `clean-user`: bare Windows 11 Pro with zero dev tools or extra `PATH` entries (no Python, LLVM, or Visual Studio). Strictly for verifying the real `Zonda-*-windows-x64-setup.exe` installer, `vc_redist.x64.exe`, delay-loaded DLLs, `System32`-only `PATH` execution, real `nodejs.org` managed Node download, FFmpeg MP4 export/probe, `zonda-ui.exe` headless smoke, and clean uninstall. Never mutate or re-save `clean-user` during normal test runs.
+  - `dev-build`: Windows 11 Pro with Git, Python 3.12, LLVM (`clang`/`lld-link`/`llvm-dlltool`/`llvm-readobj`), Inno Setup 6, and VS 2022 Build Tools (`VCTools`) for fast local iteration on Windows C FFI, `pkg/https_client`, `pkg/acp`, `apps/zondad`, or `packaging/windows/` without waiting for GitHub Actions.
+- **Core commands:**
+  - `tools/win-vm status` — non-blocking check of QEMU/swtpm PIDs, exclusive host lock status, SSH readiness, and snapshots.
+  - `tools/win-vm start [--wait] [--no-ipv6|--ipv6-blackhole]` / `tools/win-vm stop [--force]` — boot headless or shut down cleanly.
+  - `tools/win-vm revert <clean-user|dev-build>` (alias for `tools/win-vm snapshot revert <name>`) and `tools/win-vm snapshot {list,save,revert,delete} [name]`.
+  - `tools/win-vm exec --snapshot dev-build [--ipv6-blackhole] [--keep-running] -- <cmd...>` — reverts, boots, runs a command over SSH, and shuts down automatically on exit/error.
+  - `tools/win-vm verify-installer <path-to-setup.exe> [--out <DIR>] [--ipv6-blackhole] [--expected-version X.Y.Z] [--expected-node-version X.Y.Z] [--vc-redist-sha256 <HEX>]` — reverts `clean-user`, stages the installer + `packaging/windows/smoke-installer.ps1` + `packaging/verify-installed-bundle.py` + a SHA-256-verified Windows embeddable Python zip extracted outside `PATH`, runs full installed-bundle E2E under `System32`-only `PATH`, collects `verify-installer.log`, `zonda-smoke-install.log`, `verify-report.json`, `zondad.{stdout,stderr}.log`, `ui-snap.png`, `ui-tree.json`, and VM `screen.png` into `--out`, and powers the VM off in `finally`.
+  - `tools/win-vm screenshot <OUT.png>` / `tools/win-vm ssh <cmd...>` / `tools/win-vm scp [-r] <src> <dst>`.
+- **Dual-stack broken-IPv6 fault mode (`--ipv6-blackhole`):** Available on `start`, `exec`, and `verify-installer`. Assigns a global-unicast RFC 3849 SLIRP prefix (`2001:db8:530::/64`) so Windows `getaddrinfo` ranks `AAAA` ahead of `A` while applying guest Windows Firewall outbound block rules on `2000::/3` (leaving `::1` loopback and UDP/53 DNS intact), deterministically reproducing dual-stack IPv6-to-IPv4 fallback locally.
+- **Exclusive host lock:** All mutating/lifecycle subcommands acquire an exclusive `flock` lock at `/run/user/<uid>/zonda-win-vm.lock` (fallback `/tmp/zonda-win-vm-<uid>.lock`, overridable via `ZONDA_WIN_VM_LOCK_FILE` and `--lock-timeout` / `ZONDA_WIN_VM_LOCK_TIMEOUT`) so concurrent agents never collide booting or reverting the VM. `status` and `snapshot list` never block.
+- **When to run:** Whenever modifying Windows/cross-platform-sensitive code (C FFI, `pkg/https_client`, `pkg/acp`, `packaging/windows/`, `apps/zondad` OS/process/socket/path code) or verifying a Windows RC installer on a host where `/mnt/agent-land/zonda-win11` is available. Always confirm `tools/win-vm status` shows `qemu: stopped` and `swtpm: stopped` afterward.
