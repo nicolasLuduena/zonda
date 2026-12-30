@@ -379,7 +379,20 @@ static int test_windows_native_ca_and_clock(uint16_t port) {
         &h_custom, err, sizeof(err)
     ) == HTTPS_OK);
     CHECK(((HttpsReqCtx *)(uintptr_t)h_custom)->ssl_options == 0L);
+    CHECK(((HttpsReqCtx *)(uintptr_t)h_custom)->loaded_win_ca_bundle == false);
     zonda_https_req_destroy(h_custom);
+
+    // 2b. PEM bundle validator accepts real PEM framing and rejects empty, truncated, NUL, or oversized data.
+    CHECK(zonda_pem_bundle_looks_valid((const uint8_t *)fake_pem, strlen(fake_pem)) == true);
+    CHECK(zonda_pem_bundle_looks_valid(NULL, 0) == false);
+    CHECK(zonda_pem_bundle_looks_valid((const uint8_t *)"not a pem", 9) == false);
+    const char *missing_end = "-----BEGIN CERTIFICATE-----\nMIIB\n";
+    CHECK(zonda_pem_bundle_looks_valid((const uint8_t *)missing_end, strlen(missing_end)) == false);
+    const char *wrong_order = "-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n";
+    CHECK(zonda_pem_bundle_looks_valid((const uint8_t *)wrong_order, strlen(wrong_order)) == false);
+    const uint8_t nul_pem[] = "-----BEGIN CERTIFICATE-----\0-----END CERTIFICATE-----\n";
+    CHECK(zonda_pem_bundle_looks_valid(nul_pem, sizeof(nul_pem) - 1) == false);
+    CHECK(zonda_pem_bundle_looks_valid((const uint8_t *)fake_pem, ZONDA_WIN_CA_BUNDLE_MAX_BYTES + 1) == false);
 
     // 3. Real req_start without custom CA PEM matches platform policy.
     uint64_t h_sys = 0;

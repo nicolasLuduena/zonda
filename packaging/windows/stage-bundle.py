@@ -4,7 +4,7 @@
 Layout produced inside <stage-dir>:
   bin/zonda-ui.exe, bin/zondad.exe, bin/zonda.exe
   bin/avcodec-*.dll, avformat-*.dll, avutil-*.dll, swscale-*.dll, swresample-*.dll
-  bin/libcurl*.dll
+  bin/libcurl*.dll, bin/curl-ca-bundle.crt
   share/zonda-ui/library/  (the sounds and stickers that work without internet)
   share/doc/zonda-ui/  (LICENSE, THIRD-PARTY-NOTICES.md, font licences, optional LICENSE-FFMPEG.txt)
 """
@@ -48,6 +48,8 @@ REQUIRED_DLL_PREFIXES = (
     "swresample-",
     "libcurl",
 )
+CA_BUNDLE_NAME = "curl-ca-bundle.crt"
+MAX_CA_BUNDLE_BYTES = 4 * 1024 * 1024
 
 PROGRAMS = (
     ("zonda-ui.exe", "zonda_ui.exe", "zonda-ui"),
@@ -293,6 +295,32 @@ def find_dlls(search_dirs: list[Path]) -> dict[str, Path]:
             die(f"required DLL matching '{prefix}*.dll' not found in: {dirs_desc}")
         found[match.name] = match
     return found
+
+
+def validate_ca_bundle_file(path: Path, label: str = CA_BUNDLE_NAME) -> None:
+    if path.is_symlink() or not path.is_file():
+        die(f"missing or non-regular CA bundle file {label}: {path}")
+    size = path.stat().st_size
+    if size == 0 or size > MAX_CA_BUNDLE_BYTES:
+        die(f"invalid CA bundle size ({size} bytes) for {label}: {path}")
+    raw = path.read_bytes()
+    begin_idx = raw.find(b"-----BEGIN CERTIFICATE-----")
+    end_idx = raw.find(b"-----END CERTIFICATE-----", max(0, begin_idx))
+    if begin_idx < 0 or end_idx < 0 or b"\x00" in raw:
+        die(f"CA bundle {label} does not appear to be valid PEM: {path}")
+
+
+def find_ca_bundle(search_dirs: list[Path]) -> Path:
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        cand = d / CA_BUNDLE_NAME
+        if cand.exists() or cand.is_symlink():
+            validate_ca_bundle_file(cand, f"bin/{CA_BUNDLE_NAME}")
+            return cand
+    dirs_desc = ", ".join(str(d) for d in search_dirs) or "(none)"
+    die(f"required CA bundle '{CA_BUNDLE_NAME}' not found in: {dirs_desc}")
+    raise AssertionError("unreachable")
 
 
 def find_signtool() -> str:
@@ -798,6 +826,7 @@ def safe_extract_unsigned_archive(archive_path: Path, stage_dir: Path) -> dict[s
         lower = name.lower()
         if "x264" in lower or "x265" in lower:
             die(f"refusing unsigned archive containing GPL codec DLL {name} (ADR-0006)")
+    validate_ca_bundle_file(bin_out / CA_BUNDLE_NAME, f"unsigned archive bin/{CA_BUNDLE_NAME}")
     if not (stage_dir / "share" / "doc" / "zonda-ui" / "LICENSE").is_file():
         die("unsigned archive missing share/doc/zonda-ui/LICENSE")
     starter_library = _load_sibling_module("../starter_library.py")
@@ -1129,6 +1158,13 @@ def main(argv: list[str]) -> int:
             if "x264" in lower or "x265" in lower:
                 die(f"refusing to stage GPL codec DLL {name} (ADR-0006)")
             shutil.copy2(src, bin_out / name)
+
+        # 2b. Stage Mozilla CA bundle beside libcurl-x64.dll for fresh Windows 11 TLS verification.
+        libcurl_dirs = [
+            src.parent for name, src in sorted(dlls.items()) if name.lower().startswith("libcurl")
+        ]
+        ca_bundle_src = find_ca_bundle([*libcurl_dirs, *search_dirs])
+        shutil.copy2(ca_bundle_src, bin_out / CA_BUNDLE_NAME)
 
         # 3. Stage Zonda MIT licence, third-party notices, and font/FFmpeg licences.
         root_license = repo_root / "LICENSE"

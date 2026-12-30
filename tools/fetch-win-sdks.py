@@ -43,6 +43,13 @@ CURL_URL = f"https://curl.se/windows/dl-{CURL_VERSION}/{CURL_ZIP}"
 CURL_SHA256 = "0dde57adcdb805c3eb0a1200d944527c19c16bddc84c5465ce3efdad7b4e4064"
 CURL_ROOT_NAME = f"curl-{CURL_VERSION}-win64-mingw"
 
+CURL_CA_BUNDLE_DATE = "2026-12-03"
+CURL_CA_BUNDLE_NAME = "curl-ca-bundle.crt"
+CURL_CA_BUNDLE_URL = f"https://curl.se/ca/cacert-{CURL_CA_BUNDLE_DATE}.pem"
+CURL_CA_BUNDLE_SHA256 = (
+    "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
+)
+
 SHORTLIB_STAMP_VERSION = "shortlib-v1"
 REQUIRED_FFMPEG_BASES = ("avcodec", "avformat", "avutil", "swscale", "swresample")
 ALL_FFMPEG_BASES = (
@@ -383,6 +390,55 @@ def ensure_libcurl_import_lib(curl_dir: Path) -> Path:
     return lib_out
 
 
+def ensure_curl_ca_bundle(curl_dir: Path) -> Path:
+    """Download and SHA-256-verify the pinned Mozilla CA bundle into `curl_dir/bin/curl-ca-bundle.crt`."""
+    bin_dir = curl_dir / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    bundle_out = bin_dir / CURL_CA_BUNDLE_NAME
+    stamp_file = bin_dir / ".curl-ca-bundle.sha256"
+
+    if (
+        bundle_out.is_file()
+        and bundle_out.stat().st_size > 0
+        and stamp_file.is_file()
+        and stamp_file.read_text(encoding="utf-8", errors="ignore").strip() == CURL_CA_BUNDLE_SHA256
+    ):
+        return bundle_out
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".curl-ca-bundle.", suffix=".crt.tmp", dir=str(bin_dir)
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        print(
+            f"fetch-win-sdks: downloading {CURL_CA_BUNDLE_NAME} ({CURL_CA_BUNDLE_URL})",
+            file=sys.stderr,
+        )
+        blood.download_file(
+            CURL_CA_BUNDLE_URL,
+            tmp_path,
+            CURL_CA_BUNDLE_SHA256,
+            timeout=120,
+            user_agent="zonda-win-sdks/1",
+        )
+        raw = tmp_path.read_bytes()
+        begin_idx = raw.find(b"-----BEGIN CERTIFICATE-----")
+        end_idx = raw.find(b"-----END CERTIFICATE-----", max(0, begin_idx))
+        if begin_idx < 0 or end_idx < 0 or b"\x00" in raw:
+            die(f"downloaded {CURL_CA_BUNDLE_NAME} does not appear to be a valid PEM bundle")
+        os.replace(tmp_path, bundle_out)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    _write_stamp_atomic(stamp_file, CURL_CA_BUNDLE_SHA256)
+    return bundle_out
+
+
 def discover_delayload_dlls(ffmpeg_bin: Path, curl_bin: Path) -> list[str]:
     """Return sorted runtime DLL basenames to pass to `/DELAYLOAD:<dll>`."""
     dlls: list[str] = []
@@ -482,6 +538,7 @@ def main(argv: list[str]) -> int:
         "include/curl/curl.h",
     )
     ensure_libcurl_import_lib(curl_dir)
+    curl_ca_bundle = ensure_curl_ca_bundle(curl_dir)
 
     inc_dirs = [ffmpeg_dir / "include", curl_dir / "include"]
     lib_dirs = [ffmpeg_dir / "lib", curl_dir / "lib"]
@@ -497,6 +554,7 @@ def main(argv: list[str]) -> int:
         "ZONDA_FFMPEG_LICENSE": str(ffmpeg_lic),
         "ZONDA_CURL_DIR": str(curl_dir),
         "ZONDA_CURL_BIN": str(curl_bin),
+        "ZONDA_CURL_CA_BUNDLE": str(curl_ca_bundle),
         "ZONDA_WIN_DELAYLOAD_DLLS": ",".join(delayload_dlls),
         "ZONDA_WIN_DELAYLOAD_FLAGS": " ".join(delayload_flags),
         "INCLUDE": join_env_paths(inc_dirs, os.environ.get("INCLUDE", "")),

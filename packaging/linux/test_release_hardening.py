@@ -1304,7 +1304,7 @@ done
 mkdir -p "$dir/bin" "$dir/share/doc/zonda-ui" "$dir/share/zonda-ui/library"
 cd "$dir"
 printf '%s\\n' '{{"schema_version":1,"items":[{{"id":"demo","file":{{"sha256":"{media_sha}","size_bytes":1}}}}]}}' > share/zonda-ui/library/index.json
-touch share/zonda-ui/library/{media_sha} share/zonda-ui/library/LICENSE-CC0-1.0.txt share/doc/zonda-ui/LICENSE-CC0-1.0.txt bin/zonda-ui.exe bin/zondad.exe share/doc/zonda-ui/LICENSE share/doc/zonda-ui/LICENSE-FFMPEG.txt
+touch share/zonda-ui/library/{media_sha} share/zonda-ui/library/LICENSE-CC0-1.0.txt share/doc/zonda-ui/LICENSE-CC0-1.0.txt bin/zonda-ui.exe bin/zondad.exe bin/curl-ca-bundle.crt share/doc/zonda-ui/LICENSE share/doc/zonda-ui/LICENSE-FFMPEG.txt
 {extra_cmd}
 for dll in avcodec-63 avformat-63 avutil-61 swscale-10 swresample-7 libcurl-x64; do touch "bin/$dll.dll"; done
 printf '%s\\n' '#!/bin/bash' "{version_script}" > bin/zonda.exe
@@ -1366,6 +1366,7 @@ rm -f "{omit}"
             "missing starter media file": ({"omit": f"share/zonda-ui/library/{'11' * 32}"}, "missing 1 of 1 media"),
             "extra starter library file": ({"extra_library_file": "stray.txt"}, "has 4 file(s), expected 3"),
             "missing DLL": ({"omit": "bin/libcurl-x64.dll"}, "libcurl*.dll"),
+            "missing CA bundle": ({"omit": "bin/curl-ca-bundle.crt"}, "curl-ca-bundle.crt"),
             "no log, stale one present": ({"write_log": False}, "wrote no log"),
             "other redistributable": ({"digest": "cd" * 32}, "does not embed the expected"),
         }
@@ -1694,6 +1695,10 @@ class WindowsDelayLoadAndStagingTests(unittest.TestCase):
             "libcurl-x64.dll",
         ):
             (dll_dir / dll).write_bytes(b"MZ-fake-dll-" + dll.encode("ascii"))
+        (dll_dir / "curl-ca-bundle.crt").write_text(
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+            encoding="utf-8",
+        )
 
         stub_bin = self.tmp / "iscc-stub"
         stub_bin.mkdir()
@@ -1854,6 +1859,8 @@ exit 1
             "libcurl-x64.dll",
         ):
             (dll_dir / dll).write_bytes(b"MZ-fake-dll-" + dll.encode("ascii"))
+        fake_ca_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        (dll_dir / "curl-ca-bundle.crt").write_text(fake_ca_pem, encoding="utf-8")
 
         ff_lic = self.tmp / "LICENSE-FFMPEG.txt"
         ff_lic.write_text("GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3\n", encoding="utf-8")
@@ -1907,6 +1914,51 @@ exit 1
             names = {n for n in zf.namelist() if n.startswith("share/zonda-ui/library/") and not n.endswith("/")}
             self.assertEqual(names, {f"share/zonda-ui/library/{p.name}" for p in (REPO / "packaging/library").iterdir()})
             self.assertIn("share/doc/zonda-ui/LICENSE-CC0-1.0.txt", zf.namelist())
+            self.assertIn("bin/curl-ca-bundle.crt", zf.namelist())
+            self.assertEqual(zf.read("bin/curl-ca-bundle.crt").decode("utf-8"), fake_ca_pem)
+
+        # Missing or invalid curl-ca-bundle.crt fails closed during staging.
+        (dll_dir / "curl-ca-bundle.crt").unlink()
+        res_no_ca = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--bin-dir",
+                str(bin_dir),
+                "--stage-dir",
+                str(self.tmp / "stage-no-ca"),
+                "--dll-dir",
+                str(dll_dir),
+                "--no-smoke",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_no_ca.returncode, 0)
+        self.assertIn("curl-ca-bundle.crt", res_no_ca.stderr)
+        (dll_dir / "curl-ca-bundle.crt").write_text("not a pem", encoding="utf-8")
+        res_bad_ca = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_STAGE_BUNDLE),
+                "--bin-dir",
+                str(bin_dir),
+                "--stage-dir",
+                str(self.tmp / "stage-bad-ca"),
+                "--dll-dir",
+                str(dll_dir),
+                "--no-smoke",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad_ca.returncode, 0)
+        self.assertIn("valid PEM", res_bad_ca.stderr)
+        (dll_dir / "curl-ca-bundle.crt").write_text(fake_ca_pem, encoding="utf-8")
 
         # Eager import causes --verify-delayload to fail closed.
         res_bad = subprocess.run(
@@ -1994,6 +2046,7 @@ exit 1
                 "libcurl-x64.dll",
             ):
                 zf.writestr(f"bin\\{dll}", b"MZ-fake-dll")
+            zf.writestr("bin\\curl-ca-bundle.crt", fake_ca_pem)
             zf.writestr("share\\doc\\zonda-ui\\LICENSE", "MIT\n")
             for path in (REPO / "packaging/library").iterdir():
                 if path.name != "index.json":
@@ -2413,6 +2466,8 @@ class ReleaseWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("--allow-vcredist", self._job_text(jobs["build-windows-bins"]))
         self.assertIn("--check-runtime-deps", win_verify_run)
         self.assertIn("--allow-vcredist", win_verify_run)
+        self.assertIn(r"bin\curl-ca-bundle.crt", win_verify_run)
+        self.assertIn(r"bin\curl-ca-bundle.crt", WIN_SMOKE_INSTALLER.read_text(encoding="utf-8"))
 
         # bundle-windows picks and verifies vc_redist.x64.exe once and hands over its digest.
         # sign-windows checks it before importing secrets and bundles that file. verify-windows
