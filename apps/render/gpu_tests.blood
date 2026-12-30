@@ -30,28 +30,56 @@ test "adapter request plan prefers native hardware then native software then bac
     assert undef[1] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_LOW, force_fallback: 1u32 }
 }
 
-priv fn stub_hardware_d3d12(a: AdapterAttempt) -> u64 {
-    if a.backend_type == BACKEND_D3D12 && a.force_fallback == 0u32 { 101u64 }
-    else if a.backend_type == BACKEND_D3D12 && a.force_fallback == 1u32 { 202u64 }
-    else { 303u64 }
+priv layer FakeAdapterProbe(mode: u32, seen: std.sync.Shared<std.sync.Mutex<Vec<AdapterAttempt>>>): AdapterProbe {
+    fn request(a: AdapterAttempt) -> u64 {
+        std.sync.Shared.with_mutex<Vec<AdapterAttempt>, ()>(seen, |mut log: Vec<AdapterAttempt>| {
+            log.push(a)
+        })
+        if mode == 1u32 {
+            if a.backend_type == BACKEND_D3D12 && a.force_fallback == 0u32 { 101u64 }
+            else if a.backend_type == BACKEND_D3D12 && a.force_fallback == 1u32 { 202u64 }
+            else { 303u64 }
+        } else if mode == 2u32 {
+            if a.backend_type == BACKEND_D3D12 && a.force_fallback == 1u32 { 202u64 } else { 0u64 }
+        } else if mode == 3u32 {
+            if a.backend_type == BACKEND_UNDEFINED && a.force_fallback == 1u32 { 404u64 } else { 0u64 }
+        } else {
+            0u64
+        }
+    }
 }
 
-priv fn stub_warp_only_d3d12(a: AdapterAttempt) -> u64 {
-    if a.backend_type == BACKEND_D3D12 && a.force_fallback == 1u32 { 202u64 } else { 0u64 }
+priv fn run_fake_probe(mode: u32, target: std.os.Os) -> (u64, Vec<AdapterAttempt>) {
+    let seen = std.sync.Shared.new_mutex<Vec<AdapterAttempt>>([])
+    defer { std.sync.Shared.release_mutex<Vec<AdapterAttempt>>(move seen) }
+    let got = provide { FakeAdapterProbe(mode, seen) } { select_adapter_for_target(target) }
+    let log = std.sync.Shared.with_mutex<Vec<AdapterAttempt>, Vec<AdapterAttempt>>(seen, |mut xs: Vec<AdapterAttempt>| {
+        let out: Vec<AdapterAttempt> = []
+        for x in xs { out.push(x) }
+        out
+    })
+    (got, log)
 }
 
-priv fn stub_undefined_fallback_only(a: AdapterAttempt) -> u64 {
-    if a.backend_type == BACKEND_UNDEFINED && a.force_fallback == 1u32 { 404u64 } else { 0u64 }
-}
+test "select_adapter_for_target prefers hardware, short-circuits, and falls back in exact order" {
+    let (hw_got, hw_seen) = run_fake_probe(1u32, .Windows)
+    assert hw_got == 101u64
+    assert hw_seen.len() == 1u64
+    assert hw_seen[0] == AdapterAttempt { backend_type: BACKEND_D3D12, power_preference: POWER_HIGH, force_fallback: 0u32 }
 
-priv fn stub_no_adapter(_a: AdapterAttempt) -> u64 { 0u64 }
+    let (warp_got, warp_seen) = run_fake_probe(2u32, .Windows)
+    assert warp_got == 202u64
+    assert warp_seen.len() == 2u64
+    assert warp_seen[0].force_fallback == 0u32 && warp_seen[1].force_fallback == 1u32
 
-test "select_adapter_from_plan prefers hardware over software fallback and falls back cleanly" {
-    let win = adapter_request_plan(.Windows)
-    assert select_adapter_from_plan(win.view_of(), stub_hardware_d3d12) == 101u64
-    assert select_adapter_from_plan(win.view_of(), stub_warp_only_d3d12) == 202u64
-    assert select_adapter_from_plan(win.view_of(), stub_undefined_fallback_only) == 404u64
-    assert select_adapter_from_plan(win.view_of(), stub_no_adapter) == 0u64
+    let (any_got, any_seen) = run_fake_probe(3u32, .Windows)
+    assert any_got == 404u64
+    assert any_seen.len() == 4u64
+    assert any_seen[3] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_LOW, force_fallback: 1u32 }
+
+    let (none_got, none_seen) = run_fake_probe(0u32, .Windows)
+    assert none_got == 0u64
+    assert none_seen.len() == 4u64
 }
 
 test "wgpu callback payload struct sizes match C ABI shims in wgpu_callbacks.c" {

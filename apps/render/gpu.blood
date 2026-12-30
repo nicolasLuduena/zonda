@@ -70,22 +70,35 @@ pub fn adapter_request_plan(target: std.os.Os) -> Vec<AdapterAttempt> {
     adapter_request_plan_for_backend(preferred_wgpu_backend(target))
 }
 
-/// Walks `attempts` in order and returns the first non-zero adapter handle produced by `request`.
-pub fn select_adapter_from_plan(attempts: [AdapterAttempt], request: fn(AdapterAttempt) -> u64) -> u64 {
-    for attempt in attempts {
-        let adapter = request(attempt)
+/// Seam for probing one adapter candidate so `OffscreenGpu.new()` and unit tests share the exact
+/// same adapter-selection loop and fallback order.
+pub service AdapterProbe {
+    fn request(attempt: AdapterAttempt) -> u64
+}
+
+/// Walks `adapter_request_plan(target)` in order and returns the first non-zero adapter handle.
+pub fn select_adapter_for_target(target: std.os.Os) -> u64 needs { AdapterProbe } {
+    for attempt in adapter_request_plan(target) {
+        let adapter = AdapterProbe.request(attempt)
         if adapter != 0u64 { return adapter }
     }
     0u64
 }
 
-priv fn read_handle_result(cell: u64, is_device: bool) -> Option<u64> needs { std.Unsafe } {
+priv layer WgpuAdapterProbe(instance: u64): AdapterProbe needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
+    fn request(attempt: AdapterAttempt) -> u64 {
+        request_adapter_once(instance, attempt)
+    }
+}
+
+priv fn read_handle_result(cell: u64, is_device: bool) -> Option<u64> needs { Memory, std.Unsafe } {
+    if Memory.wgpu_result_done(cell) == 0u32 { return .None }
     if is_device {
         let res = std.ffi.Ptr.from_raw<DeviceResult>(cell).read()
-        if res.done != 0u32 { .Some(res.device) } else { .None }
+        .Some(res.device)
     } else {
         let res = std.ffi.Ptr.from_raw<AdapterResult>(cell).read()
-        if res.done != 0u32 { .Some(res.adapter) } else { .None }
+        .Some(res.adapter)
     }
 }
 
@@ -152,10 +165,8 @@ priv fn request_device_once(
 pub fn OffscreenGpu.new() -> OffscreenGpu needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
     let instance = Wgpu.create_instance(InstanceDesc {})
     if instance == 0u64 { fail RenderError.NoAdapter }
-    let adapter: u64 = 0u64
-    for attempt in adapter_request_plan(std.os.target()) {
-        adapter = request_adapter_once(instance, attempt)
-        if adapter != 0u64 { break }
+    let adapter = provide { WgpuAdapterProbe(instance) } {
+        select_adapter_for_target(std.os.target())
     }
     if adapter == 0u64 {
         Wgpu.drop_instance(instance)
@@ -208,12 +219,9 @@ pub fn OffscreenGpu.adapter_info(g: OffscreenGpu) -> Option<Adapter> needs { Wgp
 /// Returns `true` if the GPU device has been lost or destroyed.
 pub fn OffscreenGpu.is_lost(mut g: OffscreenGpu) -> bool needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
     if g.lost_cached || g.device == 0u64 { return true }
-    if g.lost_ptr != 0u64 {
-        let lf = std.ffi.Ptr.from_raw<LostFlag>(g.lost_ptr).read()
-        if lf.lost != 0u32 {
-            g.lost_cached = true
-            return true
-        }
+    if g.lost_ptr != 0u64 && Memory.wgpu_is_lost(g.lost_ptr) != 0u32 {
+        g.lost_cached = true
+        return true
     }
     let s = Scratch.new()
     let alive = probe_device_alive(g.device, g.queue, g.probe_buf, mut s)

@@ -145,32 +145,26 @@ pub fn frame_from_doc(frame: zonda.doc.EvaluatedFrame) -> EvaluatedFrame {
 // Symlink-safe, directory-refusing export path validation & atomic writing
 // ============================================================================
 
-/// Strips redundant trailing `/` and `/.` components from a directory path string
-/// (preserving `/` as root and `.` as current dir).
-priv fn trim_trailing_dir_dots(path: str) -> str {
+priv fn is_win_drive_root(s: str) -> bool { s.len() == 3u64 && s[1..2] == ":" && (s.ends_with("/") || s.ends_with("\\")) }
+
+fn trim_trailing_dir_dots_for(path: str, is_win: bool) -> str {
     let cur = path.clone()
-    let is_win = std.os.target() is .Windows
     loop {
-        if cur.len() > 1u64 && (cur.ends_with("/") || (is_win && cur.ends_with("\\") && !(cur.len() == 3u64 && cur[1..2] == ":"))) {
-            cur = "${cur[..cur.len() - 1u64]}"
-            continue
-        }
+        if is_win && is_win_drive_root(cur) { break }
+        if cur.len() > 1u64 && (cur.ends_with("/") || (is_win && cur.ends_with("\\"))) { cur = "${cur[..cur.len() - 1u64]}"; continue }
         if cur == "/." { cur = "/"; continue }
-        if cur.len() > 2u64 && (cur.ends_with("/.") || (is_win && cur.ends_with("\\."))) {
-            cur = "${cur[..cur.len() - 2u64]}"
-            continue
-        }
+        if is_win && cur.len() == 4u64 && cur[1..2] == ":" && (cur.ends_with("/.") || cur.ends_with("\\.")) { cur = "${cur[..3]}"; continue }
+        if cur.len() > 2u64 && (cur.ends_with("/.") || (is_win && cur.ends_with("\\."))) { cur = "${cur[..cur.len() - 2u64]}"; continue }
         break
     }
     cur
 }
 
-priv fn split_last_component(path: str) -> Option<(str, str)> {
-    let clean = trim_trailing_dir_dots(path)
-    let is_win = std.os.target() is .Windows
-    if clean.is_empty() || clean == "/" || clean == "." || (is_win && clean.len() <= 3u64 && clean.contains(":")) {
-        return .None
-    }
+priv fn trim_trailing_dir_dots(path: str) -> str { trim_trailing_dir_dots_for(path, std.os.target() is .Windows) }
+
+fn split_last_component_for(path: str, is_win: bool) -> Option<(str, str)> {
+    let clean = trim_trailing_dir_dots_for(path, is_win)
+    if clean.is_empty() || clean == "/" || clean == "." || (is_win && clean.len() <= 3u64 && clean.contains(":")) { return .None }
     let bytes = std.bytes.of_str(clean)
     let idx = bytes.len()
     while idx > 0u64 {
@@ -178,10 +172,18 @@ priv fn split_last_component(path: str) -> Option<(str, str)> {
         if bytes[idx] == '/' || (is_win && bytes[idx] == '\\') {
             let name = "${clean[idx + 1u64..]}"
             let parent_raw = if idx == 0u64 { "/" } else if is_win && idx == 2u64 && bytes[1] == ':' { "${clean[..3]}" } else { "${clean[..idx]}" }
-            return .Some((trim_trailing_dir_dots(parent_raw), name))
+            return .Some((trim_trailing_dir_dots_for(parent_raw, is_win), name))
         }
     }
     .Some((".", clean))
+}
+
+priv fn split_last_component(path: str) -> Option<(str, str)> { split_last_component_for(path, std.os.target() is .Windows) }
+
+fn relative_subpath_for(parent_dir: str, canonical_base: str, is_win: bool) -> str {
+    let prefix_len = if canonical_base.ends_with("/") || (is_win && canonical_base.ends_with("\\")) { canonical_base.len() } else { canonical_base.len() + 1u64 }
+    let rel_raw = "${parent_dir[prefix_len..]}"
+    if is_win { rel_raw.replace("\\", "/") } else { rel_raw }
 }
 
 /// Inspects an explicit `output_dir` without creating any directories, returning
@@ -399,9 +401,7 @@ pub fn ensure_explicit_export_parent_dirs(
     if !path_is_within(parent_dir, canonical_base) {
         fail RenderError.PathTraversal { path: parent_dir.clone() }
     }
-    let prefix_len = if canonical_base == "/" { 1u64 } else { canonical_base.len() + 1u64 }
-    let rel_raw = "${parent_dir[prefix_len..]}"
-    let rel_parent = if std.os.target() is .Windows { rel_raw.replace("\\", "/") } else { rel_raw }
+    let rel_parent = relative_subpath_for(parent_dir, canonical_base, std.os.target() is .Windows)
     let segments = validate_export_relative_segments(rel_parent)?
 
     let dir_cur = canonical_base.clone()
