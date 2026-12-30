@@ -8,8 +8,8 @@ priv fn contrast(a: ui.Color, b: ui.Color) -> f32 { kit.contrast(a, b) }
 /// it stands in the window: in a pane, and in a box inside of it.
 priv struct Pieces { look: kit.Look, state: kit.VisualState = .Auto, chosen: bool = false }
 
-/// The pieces that can be chosen, by name.
-priv const CHOICES: [str; 7] = ["btn-chosen", "icon-toggle", "icon-main-toggle", "chip", "row", "row-two", "tab-0"]
+/// The pieces that can be chosen, by name (excluding `tab-0`, which lifts as a neutral segmented thumb).
+priv const CHOICES: [str; 6] = ["btn-chosen", "icon-toggle", "icon-main-toggle", "chip", "row", "row-two"]
 /// Those that have no box of their own at rest.
 priv const FLAT: [str; 7] = ["btn-ButtonKind.Quiet", "icon-ButtonKind.Quiet", "row", "row-two", "tab-0", "item", "item-danger"]
 priv const FILLED: [str; 6] = ["btn-ButtonKind.Secondary", "btn-ButtonKind.Danger", "icon-ButtonKind.Secondary", "icon-ButtonKind.Danger", "chip", "btn-boxed"]
@@ -71,10 +71,7 @@ priv fn node_of(mut s: probe.Stage<Pieces, TestMsg>, name: str) -> u64 fails { s
     fail std.Malformed { at: 0 }
 }
 
-priv fn look_of(mut s: probe.Stage<Pieces, TestMsg>, name: str) -> ui.Style fails { std.Malformed } {
-    let i = node_of(mut s, name)?
-    s.scene.slab.v.decl.style_of(i)
-}
+priv fn look_of(mut s: probe.Stage<Pieces, TestMsg>, name: str) -> ui.Style fails { std.Malformed } { s.scene.slab.v.decl.style_of(node_of(mut s, name)?) }
 
 /// The fill of a solid piece, which stands in its outline.
 priv fn face_of(mut s: probe.Stage<Pieces, TestMsg>, name: str) -> ui.Style fails { std.Malformed } {
@@ -102,6 +99,8 @@ test "every piece says each state in the same way, in both looks" {
             assert look_of(mut hover, name)?.bg == .Some(if name.ends_with("Danger") { t.status_error_soft } else { t.bg_surface_hover })
         }
         for name in CHOICES { assert look_of(mut chosen, name)?.bg == .Some(t.accent_soft) && look_of(mut chosen, name)?.hover_bg == .Some(t.accent_soft) }
+        let tab_chosen = look_of(mut chosen, "tab-0")?
+        assert tab_chosen.bg == .Some(if t.look is .Light { t.bg_surface } else { t.bg_surface_raised }) && tab_chosen.gradient is .Some(_) && tab_chosen.shadow_alpha == t.thumb_shade
         for name in SOLID {
             // Its fill is drawn back from the outline, and what it stands on is seen between the two.
             for one in [look_of(mut focus, name)?, look_of(mut pressed, name)?] { assert one.bg == .Some(clear) && one.hover_bg == .Some(clear) }
@@ -118,7 +117,6 @@ test "every piece says each state in the same way, in both looks" {
             let names: [str] = if list == 0 { FLAT } else if list == 1 { FILLED } else if list == 2 { WELLS } else { SOLID }
             for name in names {
                 let st = look_of(mut rest, name)?
-                // One outline, for the keyboard and a press. It takes no room, for it is there at rest too.
                 assert st.border_w == kit.OUTLINE_W && st.border == .Some(clear) && st.pressed_border == .Some(t.accent)
                 for one in [look_of(mut focus, name)?, look_of(mut pressed, name)?] { assert one.border == .Some(t.accent) && one.border_w == kit.OUTLINE_W }
                 // What a state is shown with is what it looks like in use.
@@ -139,21 +137,22 @@ priv fn read_words<A>(mut s: probe.Stage<A, TestMsg>, t: kit.Theme) -> u64 fails
     let read: u64 = 0
     for i in 0..d.len() {
         if d.text_len[i] == 0u32 { continue }
-        let ground = t.bg_canvas
-        let strength: f32 = 1.0
-        let at = i
-        let found = false
+        let grounds: Vec<ui.Color> = []
+        let (strength, at) = (1.0f32, i)
         loop {
             let st = d.style_of(at)
             strength = strength * st.opacity
-            if !found && st.bg is .Some(c) && c.a > 0.0 { ground = c; found = true }
+            if grounds.is_empty() && st.gradient is .Some(g) { grounds = [g.from, g.to] }
+            else if grounds.is_empty() && st.bg is .Some(c) && c.a > 0.0 { grounds = [c] }
             if d.parent[at] == ui.NO_NODE { break }
             at = d.parent[at].to_u64()
         }
-        let ink = d.style_of(i).color ?? t.text_primary
-        let mix = ui.Color { r: ink.r * strength + ground.r * (1.0 - strength), g: ink.g * strength + ground.g * (1.0 - strength), b: ink.b * strength + ground.b * (1.0 - strength), a: 1.0 }
-        let least: f32 = if shown.elements[i].disabled { 3.0 } else { 4.5 }
-        if contrast(mix, ground) < least - 0.005 { dbg("${t.look}: ${shown.elements[i].path} ${contrast(mix, ground)}"); fail std.Malformed { at: i } }
+        if grounds.is_empty() { grounds = [t.bg_canvas] }
+        let (ink, least): (ui.Color, f32) = (d.style_of(i).color ?? t.text_primary, if shown.elements[i].disabled { 3.0 } else { 4.5 })
+        for g in grounds {
+            let mix = ui.Color { r: ink.r * strength + g.r * (1.0 - strength), g: ink.g * strength + g.g * (1.0 - strength), b: ink.b * strength + g.b * (1.0 - strength), a: 1.0 }
+            if contrast(mix, g) < least - 0.005 { dbg("${t.look}: ${shown.elements[i].path} ${contrast(mix, g)}"); fail std.Malformed { at: i } }
+        }
         read += 1
     }
     read
@@ -243,11 +242,11 @@ test "a corner inside another is the outer one minus the room between them" {
     let round: u64 = 0
     for i in 0..d.len() {
         let st = d.style_of(i)
-        // Only Play is round.
-        if !(st.corners is .Rounded) { round += 1; continue }
+        // Only Play is round; interactive controls use continuous squircles.
+        if st.corners is .Capsule | .Circle { round += 1; continue }
         if st.radius == 0.0 { continue }
-        // Nothing is a pill, and every corner is one of the three.
-        assert st.radius == kit.RADIUS_PANE || st.radius == kit.RADIUS_CONTROL || st.radius == kit.RADIUS_SMALL
+        // Nothing is a pill, and every corner is one of the canonical radii.
+        assert st.radius == kit.RADIUS_PANE || st.radius == kit.RADIUS_WELL || st.radius == kit.RADIUS_CONTROL || st.radius == kit.RADIUS_SMALL
         let at = i
         while d.parent[at] != ui.NO_NODE {
             at = d.parent[at].to_u64()

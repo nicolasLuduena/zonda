@@ -6,24 +6,30 @@ The idea: a quiet workbench. The picture is the only loud thing on screen, panes
 
 ## Colour
 
-Take colours only from `desk.theme`. Every token is opaque, has one job, and exists in the dark and the light look. `kit_tests.blood` checks that each pair that carries words has a contrast of at least 4.5 to 1, and `zonda_ui`'s `contrast_tests.blood` measures every word in the window, at rest and under the pointer. Show new states there.
+Take colours only from `desk.theme`. Neutral Studio Graphite (Dark) and Alabaster (Light) palettes keep the chrome quiet so the artwork leads. Every surface and text token has one job and exists in both looks. `kit_tests.blood` checks that each pair carrying words meets WCAG AA (>= 4.5:1 normal, >= 3.0:1 disabled), and `zonda_ui`'s `contrast_tests.blood` measures every word in the window, at rest and under the pointer. Show new states there.
 
 | Token | Its job |
 |---|---|
-| `bg_canvas` | The stage: what the panes float on |
-| `bg_surface` | A pane, a menu, a dialog |
-| `bg_surface_raised` | A button, a code block |
-| `bg_surface_hover` | Whatever the pointer is over |
-| `bg_input` | What you type into |
-| `accent`, `accent_ink` | The one main action, and letters on it; where the keyboard is |
-| `accent_soft` | Behind what is chosen: a row, a tab, a chip, a button that stays on |
-| `text_primary`, `text_secondary`, `text_muted` | Content; what matters less; hints and headings |
+| `bg_canvas` | The stage: what the panes float on (`0x0F1012` Dark, `0xE7E9ED` Light) |
+| `bg_surface` | A pane, a menu, a dialog (`0x1B1C20` Dark, `0xFFFFFF` Light) |
+| `bg_surface_raised` | A button, a code block, bottom stop of lit cards (`0x292B31` Dark, `0xF0F2F5` Light) |
+| `bg_surface_hover` | Whatever the pointer is over (`0x32353C` Dark, `0xE4E7ED` Light) |
+| `bg_input`, `bg_input_shade` | What you type into and the top shade of recessed wells (`0x131418`/`0x0D0E11` Dark, `0xEFF1F4`/`0xE8EAEF` Light) |
+| `bg_lit` | Top catch-light stop for lifted thumbs and controls (`0x35373F` Dark, `0xFFFFFF` Light) |
+| `border_subtle`, `border_strong` | Hairlines and thumbnail insets; field hover edges and scroll thumbs |
+| `accent`, `accent_hover`, `accent_ink` | The one main action (tonal blue continuity on rest and hover—no white/black inversion, always `0xFFFFFF` ink at >= 4.5:1) |
+| `accent_text` | Accent-coloured words, links, active indices, status text, and the slim playhead (`0x74AEFF` Dark, `0x005CE0` Light, >= 4.5:1 on surfaces) |
+| `accent_soft` | Behind what is chosen: a row, a chip, a toggle button that stays on |
+| `pane_rim`, `glass_rim`, `accent_rim` | Directional lit glass rims and subtle floating contour edges |
+| `shade`, `pane_shade`, `thumb_shade` | Shadow opacities for floating overlays, Light-mode panes, and lifted thumbs/thumbnails |
+| `text_primary`, `text_secondary`, `text_muted` | Content; what matters less; hints and quiet metadata |
 | `text_disabled` | Words on what can't be used now: 3 to 1 or more |
 | `status_ok`, `status_warn`, `status_error` | Done; needs a look; failed or can't be undone. Each has a `_soft` for behind a message |
 | `accent_rose`, `accent_blush` | Sound and captions on the timeline, nowhere else |
 
-- One accent-filled button in a region at most. In the top bar it is Export.
+- One accent-filled button in a region at most. In the top bar it is Export (`ButtonSize.Md`).
 - Never write a colour in a panel. The exception is what the document holds: page colours, swatches, safe zones.
+- Use `t.accent_text` (never `t.accent`) for accent-coloured text on pane/row surfaces so Dark mode stays >= 4.5:1.
 - Don't check only the dark look.
 
 ## Values
@@ -32,23 +38,30 @@ Every panel in `apps/zonda_ui` is made of the pieces of `apps/kit`, and no panel
 
 | | Values |
 |---|---|
-| Corners | `RADIUS_PANE` 16: panes, menus, dialogs, drawers, the command bar. `RADIUS_CONTROL` 8: what is pressed, typed into or chosen, and boxes inside a pane. `RADIUS_SMALL` 4: small marks, and controls inside such a box |
+| Corners | `RADIUS_PANE` 16: panes, menus, dialogs, drawers. `RADIUS_WELL` 12: recessed wells (segmented tab tracks, chat composer, Spotlight command bar, user chat bubbles). `RADIUS_CONTROL` 8: controls, fields, rows, and `in_well` pills inside a `RADIUS_WELL` box. `RADIUS_SMALL` 4: small marks, framed thumbnails, and `in_box` controls inside a `RADIUS_CONTROL` box |
 | Gaps and padding | `SPACE_HAIR` 2, `SPACE_XS` 4, `SPACE_SM` 8, `SPACE_MD` 12, `SPACE_LG` 16, `SPACE_XL` 24 |
 | Between panes, and to the window's edge | `SPACE_GAP` 8, from `pkg/layout` |
+| Shadows | `PANE_SHADOW_BLUR` 22 / `PANE_SHADOW_DY` 5 (Light panes); `THUMB_SHADOW_BLUR` 5 / `THUMB_SHADOW_DY` 1 (thumbs, `in_well` pills, framed thumbnails); `FLOAT_BLUR` 36 / `FLOAT_DY` 12 (menus, popovers, dialogs, drawers) |
 | Letters | `TYPE_TINY_PT` 11, `TYPE_SMALL_PT` 12, `TYPE_UI_PT` and `TYPE_BODY_PT` 13, `TYPE_NAME_PT` and `TYPE_BAR_PT` 15, `TYPE_TITLE_PT` 18 |
-| Heights | `CONTROL_SM` 24 in rows, `CONTROL_MD` 28, `CONTROL_LG` 32 for fields, tabs, rows and the end of a form. `ROW_TWO_LINES` 48 |
+| Heights | `CONTROL_SM` 24 in rows, `CONTROL_MD` 28 (buttons, segmented tabs, top-bar Export), `CONTROL_LG` 32 for fields, rows and dialog footer actions. `ROW_TWO_LINES` 48. Top bar `TOP_BAR_H` 52, command bar `BAR_H` 36 |
 | Icons | `ICON_ARROW` 12 beside words, `ICON_ROW` 14 in a row and a button 24 high, `ICON_BUTTON` 16 in a larger button, `ICON_MAIN` 18 for a Play 32 high |
 | Lines | `OUTLINE_W` 2, `HAIRLINE_W` 1 |
 
-## Shape and room
+## Shape, surfaces, and room
 
-- **A corner inside another is the outer one minus the room between them** (`kit.inner_corner`), and never less than 4. So what stands 8 inside a pane's corner has 8, and what stands in a box inside a pane has 4: Send in the message box, a button in a banner. Say `in_box: true` for those.
-- Nothing is a pill. Only what is truly round is round: Play, the button that rotates on the canvas, sliders, switches, scroll bars, dots, and the project bubble (`32px` circle in the top bar, `22px` in lists — deliberate circular exception for identity).
-- Panes have no border. The gap between them is the splitter; it shows only under the pointer or the keyboard.
-- Only what floats over the panes has a shadow (`kit.float_style`). A menu has no scrim; a dialog has one.
+- **Canonical surface recipes (`apps/kit/theme.blood`)**:
+  - `kit.pane_style(t)`: in Dark, directional top-lit `glass: .Surface` (`glass_rim`, `sheen: 0.25`, `corner: 0.2`, `wash: 0.004`) with no uniform 1 px outline; in Light, soft ambient shadow (`PANE_SHADOW_BLUR/DY`, `pane_shade: 0.10`) with subtle `pane_rim`. Panes keep circular corners (`CornerShape.Rounded`) so `clip_children: true` scroll clipping matches the pane contour.
+  - `kit.bar_style(t)`: Spotlight-style floating command bar (`RADIUS_WELL`, `CornerShape.Squircle`, `glass: .Flat`) with interactive hover/press states and a uniform `2 pt` `OUTLINE_W` focus/press ring in both looks.
+  - `kit.well_style(t)`: recessed vertical gradient well (`bg_input_shade -> bg_input`, `RADIUS_WELL`, `.Squircle`, borderless at rest) for segmented tab tracks and the chat composer.
+  - `kit.lit_fill(t)` & `kit.said_style(t)`: subtle top-lit vertical gradient for lifted thumbs inside wells and user chat bubbles.
+  - `kit.picture_style(t)`: framed thumbnail container (`1 px` `border_subtle` inset + `THUMB_SHADOW_BLUR/DY` contact shadow) so dark artwork never vanishes into dark rows.
+  - `kit.float_style(t)`: overlays float with `FLOAT_BLUR`/`FLOAT_DY`, circular `CornerShape.Rounded` corners by default (compatible with `clip_children: true` drawers and sheets), and soft `fade_enter: true` (`enter_dy: 6.0`), without `fade_exit` so drawers and dialogs dismiss immediately without lingering over the canvas. Unclipped popovers and `menu_card` opt into `CornerShape.Squircle` in `apps/kit/overlay.blood`.
+- **Continuous squircles and optical cap-height centering**: interactive controls (`apps/kit/states.blood`), banners, badges, tooltips, unclipped popovers, and menus use `CornerShape.Squircle` and `TextTrim.Cap` for single-line labels. Clipping containers (`clip_children: true`: panes, drawers, text areas, chat bubbles, timeline clips) keep circular `.Rounded` corners so clipping matches the contour, and multiline editors keep `TextTrim.None`. Interactive controls leave `animate: false` because `Style.animate` couples FLIP X/Y geometry springs and non-text-color rebuild interpolation in `pkg/ui` (while Paint-path hover/press states do not read `Style.animate`). Left and right pane scroll containers use `scroll_fade_top: 12u8`.
+- **A corner inside another is the outer one minus the room between them** (`kit.inner_corner`), and never less than 4. What stands `SPACE_XS` (4) inside a `RADIUS_WELL` (12) well has `RADIUS_CONTROL` (8, `in_well: true`); what stands inside a `RADIUS_CONTROL` (8) box has `RADIUS_SMALL` (4, `in_box: true`).
+- Nothing is a pill except what is truly round or a floating status pill: Play, the canvas rotate button, sliders, switches, scroll bars, dots, the project bubble (`32px` circle in the top bar, `22px` in lists), and the Lit Glass `preview_says` pill (`glass: .Pill`, `corners: .Capsule`, `accent_rim`).
+- Side panes use `zonda_ui.PANE_PAD` (`SPACE_MD`, 12 pt) at their edge, `zonda_ui.WORDS_IN` (`SPACE_SM`, 8 pt) before words that stand in no piece, and `zonda_ui.pane_room` for the inner width.
 - No box that only groups. Use room: 4 between related controls, 8 inside a group, 12 to 16 between groups.
 - A heading, a field and a row keep 8 free before their words, so that words below each other start on one line.
-- In a pane, `zonda_ui.PANE_PAD` is the 8 at its edge, `zonda_ui.WORDS_IN` the 8 before words that stand in no piece, and `zonda_ui.pane_room` what is left between the edges.
 - A piece knows how wide it is: `kit.button_width`, `chip_width`, `badge_width`, and `ButtonSize.pad`. Don't add its padding by hand.
 
 ## States
@@ -80,13 +93,13 @@ A value that can only be read, like a size or a path, is a `zonda_ui.readout`: i
 
 | Use | For |
 |---|---|
-| `kit.button_primary` | The one main action of a region |
-| `kit.button_secondary` | Other actions that need to be seen |
+| `kit.button_primary` | The one main action of a region (solid blue with directional `accent_rim` catch-light) |
+| `kit.button_secondary` | Other actions that need to be seen; set `in_well: true` when lifted inside a shaded well |
 | `kit.button_quiet` | Actions beside a heading or in a row |
 | `kit.button_danger` | What can't be undone |
-| `kit.icon_button` | A button with an icon, where a word has no room or everyone knows the icon . `in_row` for one in a row, and `is_seen: false` while nobody is there |
-| `kit.tab_bar` | Tabs of a pane |
-| `kit.section_heading` | What the things below it are, how many, and an action at the end |
+| `kit.icon_button` | A button with an icon, where a word has no room or everyone knows the icon. `in_row` for one in a row, `in_well` inside a shaded well, and `is_seen: false` while nobody is there |
+| `kit.tab_bar` | Recessed segmented control (`well_style` track, `TAB_H = CONTROL_MD`) with an elevated neutral thumb (`lit_fill` + contact shadow), reserving blue accent for primary actions |
+| `kit.section_heading` | Calm `font_small_medium()` + `text_secondary` heading with optional count and trailing action |
 | `kit.list_row`, `kit.row` | Anything chosen from a list; `row` for one that holds something else than words |
 | `kit.row_style`, `button_style`, `bare_style` | The look of a box that a panel has to fill itself: a row that is dragged or has buttons of its own, a button that holds more than words, a picture or a slider that is pressed |
 | `kit.text_field` with `zonda_ui.field_keys`, or `zonda_ui.line_field` | One line to type, with Enter and with Ctrl+Z kept from the project |
