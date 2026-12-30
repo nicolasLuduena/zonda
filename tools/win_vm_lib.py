@@ -7,12 +7,9 @@ import base64
 import contextlib
 import fcntl
 import hashlib
-import json
 import math
 import os
 import re
-import signal
-import socket
 import struct
 import sys
 import time
@@ -99,101 +96,8 @@ class VmConfig:
     def logs_dir(self) -> Path: return self.vm_dir / "logs"
     @property
     def cache_dir(self) -> Path: return self.vm_dir / "cache"
-
-
-def _reap_if_child(pid: int) -> None:
-    try:
-        os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        pass
-
-
-def pid_alive(pid_file: Path) -> int | None:
-    if not pid_file.is_file():
-        return None
-    try:
-        pid = int(pid_file.read_text(encoding="utf-8").strip())
-        if pid <= 0:
-            return None
-        _reap_if_child(pid)
-        os.kill(pid, 0)
-        return pid
-    except (ValueError, ProcessLookupError, PermissionError, OSError):
-        return None
-
-
-def wait_pid_exit(pid: int, timeout_s: float) -> bool:
-    deadline = time.monotonic() + max(0.0, timeout_s)
-    while True:
-        _reap_if_child(pid)
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            return False
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.1)
-
-
-def terminate_pid(
-    pid: int,
-    label: str,
-    pid_file: Path,
-    *,
-    term_wait_s: float = 3.0,
-    kill_wait_s: float = 2.0,
-) -> None:
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    if wait_pid_exit(pid, term_wait_s):
-        return
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    if wait_pid_exit(pid, kill_wait_s):
-        return
-    raise WinVmError(
-        f"{label} (pid {pid}) did not exit after SIGTERM/SIGKILL; leaving {pid_file} intact"
-    )
-
-
-def qmp_call(cfg: VmConfig, cmd: str, arguments: dict | None = None, timeout: float = 5.0) -> dict:
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect(str(cfg.qmp_sock))
-    try:
-        def recv_line() -> dict:
-            buf = bytearray()
-            while True:
-                ch = s.recv(1)
-                if not ch:
-                    raise RuntimeError("QMP closed")
-                if ch == b"\n":
-                    return json.loads(buf.decode("utf-8"))
-                buf.extend(ch)
-
-        recv_line()
-        s.sendall(b'{"execute":"qmp_capabilities"}\n')
-        while True:
-            msg = recv_line()
-            if "return" in msg or "error" in msg:
-                break
-        payload: dict[str, object] = {"execute": cmd}
-        if arguments is not None:
-            payload["arguments"] = arguments
-        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        while True:
-            msg = recv_line()
-            if "event" in msg:
-                continue
-            return msg
-    finally:
-        s.close()
+    @property
+    def revert_marker(self) -> Path: return self.vm_dir / "revert.in-progress"
 
 
 def repo_root() -> Path:

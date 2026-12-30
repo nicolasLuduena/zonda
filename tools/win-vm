@@ -35,19 +35,27 @@ from win_vm_lib import (  # noqa: E402
     infer_installer_version,
     ipv6_mode_label,
     parse_lock_timeout,
-    pid_alive,
     ppm_to_png,
     probe_lock_holder,
     ps_encoded_command,
     ps_single_quote,
-    qmp_call,
     repo_root,
     require_provisioned,
     running_ipv6_mode,
     scp_base_args,
     ssh_base_args,
-    terminate_pid,
     validate_snapshot_name,
+)
+from win_vm_proc import (  # noqa: E402
+    capture_screenshot,
+    check_running_ipv6_compat as _check_running_ipv6_compat,
+    clear_pid_files,
+    pid_alive,
+    qmp_call,
+    record_pid_meta,
+    run_checked as _run_checked,
+    stream_cmd_to_log as _stream_cmd_to_log,
+    terminate_pid,
     wait_pid_exit,
 )
 
@@ -62,16 +70,28 @@ LOCKED_COMMANDS = frozenset({
     "verify-installer",
 })
 
+VERIFY_OUT_ARTIFACTS = (
+    "verify-installer.log",
+    "zonda-smoke-install.log",
+    "verify-report.json",
+    "zondad.stdout.log",
+    "zondad.stderr.log",
+    "ui-snap.png",
+    "ui-tree.json",
+    "screen.png",
+)
 
-def _run_checked(argv: list[str], label: str) -> None:
-    try:
-        subprocess.run(argv, check=True)
-    except (subprocess.CalledProcessError, OSError) as exc:
-        raise WinVmError(f"{label} failed: {exc}") from exc
+
+def _qemu_alive(cfg: VmConfig) -> int | None:
+    return pid_alive(cfg.qemu_pid, expected_groups=(("qemu-system",), (str(cfg.disk), str(cfg.qmp_sock))))
+
+
+def _swtpm_alive(cfg: VmConfig) -> int | None:
+    return pid_alive(cfg.swtpm_pid, expected_groups=(("swtpm",), (str(cfg.tpm_sock),)))
 
 
 def start_swtpm(cfg: VmConfig) -> None:
-    if pid_alive(cfg.swtpm_pid):
+    if _swtpm_alive(cfg):
         return
     cfg.tpm_dir.mkdir(parents=True, exist_ok=True)
     cfg.tpm_sock.unlink(missing_ok=True)
@@ -91,6 +111,7 @@ def start_swtpm(cfg: VmConfig) -> None:
             start_new_session=True,
         )
     cfg.swtpm_pid.write_text(f"{proc.pid}\n", encoding="utf-8")
+    record_pid_meta(cfg.swtpm_pid, proc.pid)
     for _ in range(50):
         if cfg.tpm_sock.exists():
             return
@@ -100,10 +121,10 @@ def start_swtpm(cfg: VmConfig) -> None:
 
 
 def stop_swtpm(cfg: VmConfig) -> None:
-    pid = pid_alive(cfg.swtpm_pid)
+    pid = _swtpm_alive(cfg)
     if pid is not None:
         terminate_pid(pid, "swtpm", cfg.swtpm_pid, term_wait_s=3.0, kill_wait_s=2.0)
-    cfg.swtpm_pid.unlink(missing_ok=True)
+    clear_pid_files(cfg.swtpm_pid)
     cfg.tpm_sock.unlink(missing_ok=True)
 
 
@@ -125,7 +146,7 @@ def ssh_ready(cfg: VmConfig) -> bool:
 def wait_for_ssh(cfg: VmConfig, timeout_s: int = 180) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if pid_alive(cfg.qemu_pid) is None:
+        if _qemu_alive(cfg) is None:
             return False
         if ssh_ready(cfg):
             return True
@@ -142,35 +163,6 @@ def configure_ipv6_blackhole(cfg: VmConfig, enabled: bool) -> None:
         )
 
 
-def _check_running_ipv6_compat(cfg: VmConfig, pid: int, *, ipv6: bool, ipv6_blackhole: bool) -> None:
-    want = ipv6_mode_label(ipv6=ipv6, ipv6_blackhole=ipv6_blackhole)
-    cur = running_ipv6_mode(cfg, pid)
-    if want == "ipv6-blackhole" and cur != "ipv6-blackhole":
-        raise WinVmError(
-            f"VM (pid {pid}) is already running in SLIRP mode {cur or 'unknown'!r} without "
-            f"ipv6-net={IPV6_BLACKHOLE_NET}; stop or pass --snapshot to reboot with --ipv6-blackhole"
-        )
-    if want == "no-ipv6" and cur != "no-ipv6":
-        raise WinVmError(
-            f"VM (pid {pid}) is already running in SLIRP mode {cur or 'unknown'!r} with IPv6 enabled; "
-            "stop or pass --snapshot to reboot with --no-ipv6"
-        )
-
-
-def capture_screenshot(cfg: VmConfig, out: Path) -> None:
-    if pid_alive(cfg.qemu_pid) is None:
-        raise WinVmError("VM is not running")
-    ppm = cfg.logs_dir / f"screen-{os.getpid()}.ppm"
-    ppm.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        res = qmp_call(cfg, "screendump", {"filename": str(ppm)})
-        if "error" in res:
-            raise WinVmError(f"screendump failed: {res}")
-        ppm_to_png(ppm, out)
-    finally:
-        ppm.unlink(missing_ok=True)
-
-
 def _start_vm(
     cfg: VmConfig,
     *,
@@ -183,8 +175,14 @@ def _start_vm(
     timeout_s: int = 180,
 ) -> int:
     require_provisioned(cfg, need_disk=True, need_ovmf_vars=True, need_ssh_key=not install_media, need_ovmf_code=True)
+    if cfg.revert_marker.is_file():
+        snap_hint = cfg.revert_marker.read_text(encoding="utf-8", errors="replace").strip() or "<snapshot>"
+        raise WinVmError(
+            f"incomplete snapshot revert detected ({cfg.revert_marker}); "
+            f"run 'tools/win-vm revert {snap_hint}' before booting"
+        )
     mode = ipv6_mode_label(ipv6=ipv6, ipv6_blackhole=ipv6_blackhole)
-    existing = pid_alive(cfg.qemu_pid)
+    existing = _qemu_alive(cfg)
     if existing is not None:
         _check_running_ipv6_compat(cfg, existing, ipv6=ipv6, ipv6_blackhole=ipv6_blackhole)
         print(f"VM is already running (pid {existing})")
@@ -211,9 +209,12 @@ def _start_vm(
             sock.unlink(missing_ok=True)
         stop_swtpm(cfg)
         raise
+    qpid = _qemu_alive(cfg)
+    if qpid is not None:
+        record_pid_meta(cfg.qemu_pid, qpid)
     cfg.net_mode_file.write_text(f"{mode}\n", encoding="utf-8")
     print(
-        f"Started zonda-win11 (pid {pid_alive(cfg.qemu_pid)}, "
+        f"Started zonda-win11 (pid {qpid}, "
         f"VNC 127.0.0.1:{5900 + cfg.vnc_display}, SSH 127.0.0.1:{cfg.ssh_port})"
     )
     if install_media:
@@ -236,9 +237,9 @@ def _start_vm(
 
 
 def _stop_vm(cfg: VmConfig, *, force: bool = False, timeout_s: int = 90) -> int:
-    pid = pid_alive(cfg.qemu_pid)
+    pid = _qemu_alive(cfg)
     if pid is None:
-        cfg.qemu_pid.unlink(missing_ok=True)
+        clear_pid_files(cfg.qemu_pid)
         cfg.net_mode_file.unlink(missing_ok=True)
         for sock in (cfg.qmp_sock, cfg.qga_sock):
             sock.unlink(missing_ok=True)
@@ -264,24 +265,31 @@ def _stop_vm(cfg: VmConfig, *, force: bool = False, timeout_s: int = 90) -> int:
                 pass
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            if pid_alive(cfg.qemu_pid) is None:
+            if _qemu_alive(cfg) is None:
                 break
             time.sleep(1)
-    if pid_alive(cfg.qemu_pid) is not None:
+    if _qemu_alive(cfg) is not None:
         try:
             qmp_call(cfg, "quit")
         except Exception:
             pass
         wait_pid_exit(pid, 3.0)
-    if pid_alive(cfg.qemu_pid) is not None:
+    if _qemu_alive(cfg) is not None:
         terminate_pid(pid, "QEMU", cfg.qemu_pid, term_wait_s=5.0, kill_wait_s=3.0)
-    cfg.qemu_pid.unlink(missing_ok=True)
+    clear_pid_files(cfg.qemu_pid)
     cfg.net_mode_file.unlink(missing_ok=True)
     for sock in (cfg.qmp_sock, cfg.qga_sock):
         sock.unlink(missing_ok=True)
     stop_swtpm(cfg)
     print("VM stopped.")
     return 0
+
+
+def _read_disk_snapshot_tag(meta: Path, snap: str) -> str:
+    tag_file = meta / "disk_snapshot.txt"
+    if tag_file.is_file():
+        return validate_snapshot_name(tag_file.read_text(encoding="utf-8").strip())
+    return snap
 
 
 def _snapshot_op(cfg: VmConfig, action: str, name: str | None) -> int:
@@ -292,7 +300,7 @@ def _snapshot_op(cfg: VmConfig, action: str, name: str | None) -> int:
         except FileNotFoundError as exc:
             raise WinVmError("qemu-img not found on PATH") from exc
     snap = validate_snapshot_name(name)
-    if pid_alive(cfg.qemu_pid) is not None:
+    if _qemu_alive(cfg) is not None:
         print(
             "Stop the VM before saving/reverting/deleting snapshots so disk, OVMF_VARS, and TPM stay in sync.",
             file=sys.stderr,
@@ -303,30 +311,44 @@ def _snapshot_op(cfg: VmConfig, action: str, name: str | None) -> int:
         if not cfg.tpm_dir.is_dir():
             raise WinVmError(f"cannot save snapshot {snap!r}: missing TPM state directory {cfg.tpm_dir}")
         cfg.snap_meta_dir.mkdir(parents=True, exist_ok=True)
+        old_tag = _read_disk_snapshot_tag(meta, snap) if meta.is_dir() else None
+        suffix = f"-{time.time_ns()}"
+        new_tag = f"{snap[: 64 - len(suffix)]}{suffix}" if old_tag is not None else snap
         stage_meta = cfg.snap_meta_dir / f".{snap}.stage.{os.getpid()}"
         old_meta = cfg.snap_meta_dir / f".{snap}.old.{os.getpid()}"
         shutil.rmtree(stage_meta, ignore_errors=True)
         shutil.rmtree(old_meta, ignore_errors=True)
+        created_tag = False
         try:
             stage_meta.mkdir(parents=True, exist_ok=True)
             shutil.copy2(cfg.ovmf_vars, stage_meta / "OVMF_VARS.fd")
             shutil.copytree(cfg.tpm_dir, stage_meta / "tpm")
-            subprocess.run(
-                ["qemu-img", "snapshot", "-d", snap, str(cfg.disk)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            _run_checked(["qemu-img", "snapshot", "-c", snap, str(cfg.disk)], f"qemu-img snapshot save {snap}")
+            (stage_meta / "disk_snapshot.txt").write_text(f"{new_tag}\n", encoding="utf-8")
+            _run_checked(["qemu-img", "snapshot", "-c", new_tag, str(cfg.disk)], f"qemu-img snapshot save {snap}")
+            created_tag = True
             if meta.exists():
                 os.replace(meta, old_meta)
             os.replace(stage_meta, meta)
-            shutil.rmtree(old_meta, ignore_errors=True)
         except Exception:
             if not meta.exists() and old_meta.exists():
                 os.replace(old_meta, meta)
             shutil.rmtree(stage_meta, ignore_errors=True)
+            if created_tag:
+                subprocess.run(
+                    ["qemu-img", "snapshot", "-d", new_tag, str(cfg.disk)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
             raise
+        shutil.rmtree(old_meta, ignore_errors=True)
+        if old_tag is not None and old_tag != new_tag:
+            subprocess.run(
+                ["qemu-img", "snapshot", "-d", old_tag, str(cfg.disk)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
         print(f"Saved snapshot '{snap}' (disk + OVMF_VARS + TPM state).")
         return 0
     if action == "revert":
@@ -336,6 +358,7 @@ def _snapshot_op(cfg: VmConfig, action: str, name: str | None) -> int:
             raise WinVmError(
                 f"incomplete snapshot state for {snap!r}: expected {snap_ovmf} and {snap_tpm}"
             )
+        disk_tag = _read_disk_snapshot_tag(meta, snap)
         tmp_ovmf = cfg.vm_dir / f".OVMF_VARS.fd.revert.{os.getpid()}"
         tmp_tpm = cfg.vm_dir / f".tpm.revert.{os.getpid()}"
         old_tpm = cfg.vm_dir / f".tpm.old.{os.getpid()}"
@@ -345,12 +368,14 @@ def _snapshot_op(cfg: VmConfig, action: str, name: str | None) -> int:
         try:
             shutil.copy2(snap_ovmf, tmp_ovmf)
             shutil.copytree(snap_tpm, tmp_tpm)
-            _run_checked(["qemu-img", "snapshot", "-a", snap, str(cfg.disk)], f"qemu-img snapshot revert {snap}")
+            cfg.revert_marker.write_text(f"{snap}\n", encoding="utf-8")
+            _run_checked(["qemu-img", "snapshot", "-a", disk_tag, str(cfg.disk)], f"qemu-img snapshot revert {snap}")
             os.replace(tmp_ovmf, cfg.ovmf_vars)
             if cfg.tpm_dir.exists():
                 os.replace(cfg.tpm_dir, old_tpm)
             os.replace(tmp_tpm, cfg.tpm_dir)
             shutil.rmtree(old_tpm, ignore_errors=True)
+            cfg.revert_marker.unlink(missing_ok=True)
         except Exception:
             if not cfg.tpm_dir.exists() and old_tpm.exists():
                 os.replace(old_tpm, cfg.tpm_dir)
@@ -360,7 +385,8 @@ def _snapshot_op(cfg: VmConfig, action: str, name: str | None) -> int:
         print(f"Reverted to snapshot '{snap}' (disk + OVMF_VARS + TPM state).")
         return 0
     if action == "delete":
-        _run_checked(["qemu-img", "snapshot", "-d", snap, str(cfg.disk)], f"qemu-img snapshot delete {snap}")
+        disk_tag = _read_disk_snapshot_tag(meta, snap) if meta.is_dir() else snap
+        _run_checked(["qemu-img", "snapshot", "-d", disk_tag, str(cfg.disk)], f"qemu-img snapshot delete {snap}")
         if meta.exists():
             shutil.rmtree(meta)
         print(f"Deleted snapshot '{snap}'.")
@@ -386,8 +412,8 @@ def _scp_pull_optional(cfg: VmConfig, remote_rel: str, local_dst: Path) -> bool:
 
 def cmd_status(cfg: VmConfig, _args: argparse.Namespace) -> int:
     require_provisioned(cfg, need_disk=True, need_ovmf_vars=False, need_ssh_key=False)
-    qpid = pid_alive(cfg.qemu_pid)
-    tpid = pid_alive(cfg.swtpm_pid)
+    qpid = _qemu_alive(cfg)
+    tpid = _swtpm_alive(cfg)
     holder = probe_lock_holder(cfg.lock_file)
     print(f"vm_dir: {cfg.vm_dir}")
     print(f"lock:   {'held (' + holder + ')' if holder else 'free'} ({cfg.lock_file})")
@@ -459,12 +485,12 @@ def cmd_exec(cfg: VmConfig, args: argparse.Namespace) -> int:
     require_provisioned(cfg, need_disk=True, need_ovmf_vars=True, need_ssh_key=True, need_ovmf_code=True)
     if args.snapshot:
         validate_snapshot_name(args.snapshot)
-        if pid_alive(cfg.qemu_pid) is not None:
+        if _qemu_alive(cfg) is not None:
             _stop_vm(cfg, force=False, timeout_s=90)
         rc = _snapshot_op(cfg, "revert", args.snapshot)
         if rc != 0:
             return rc
-    existing = pid_alive(cfg.qemu_pid)
+    existing = _qemu_alive(cfg)
     started_here = existing is None
     try:
         if started_here:
@@ -490,46 +516,6 @@ def cmd_exec(cfg: VmConfig, args: argparse.Namespace) -> int:
     finally:
         if started_here and not args.keep_running:
             _stop_vm(cfg, force=False, timeout_s=90)
-
-
-def _stream_cmd_to_log(cmd: list[str], log_path: Path) -> int:
-    with log_path.open("w", encoding="utf-8", errors="replace") as lf:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                lf.write(line)
-            return proc.wait()
-        except BaseException:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:
-                        pass
-            raise
-        finally:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
 
 
 def cmd_verify_installer(cfg: VmConfig, args: argparse.Namespace) -> int:
@@ -563,8 +549,10 @@ def cmd_verify_installer(cfg: VmConfig, args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve() if args.out else None
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
+        for name in VERIFY_OUT_ARTIFACTS:
+            (out_dir / name).unlink(missing_ok=True)
 
-    if pid_alive(cfg.qemu_pid) is not None:
+    if _qemu_alive(cfg) is not None:
         _stop_vm(cfg, force=False, timeout_s=90)
     rc = _snapshot_op(cfg, "revert", args.snapshot)
     if rc != 0:
@@ -625,7 +613,7 @@ def cmd_verify_installer(cfg: VmConfig, args: argparse.Namespace) -> int:
         collected.append(log_path)
         return _stream_cmd_to_log(ssh_cmd, log_path)
     finally:
-        if out_dir is not None and pid_alive(cfg.qemu_pid) is not None:
+        if out_dir is not None and _qemu_alive(cfg) is not None:
             try:
                 screen_path = out_dir / "screen.png"
                 capture_screenshot(cfg, screen_path)
@@ -641,8 +629,11 @@ def cmd_verify_installer(cfg: VmConfig, args: argparse.Namespace) -> int:
                 (f"{stage_rel}/work/zonda-smoke-e2e/ui/tree.json", out_dir / "ui-tree.json"),
             ]
             for r_path, l_path in pull_map:
-                if _scp_pull_optional(cfg, r_path, l_path):
-                    collected.append(l_path)
+                try:
+                    if _scp_pull_optional(cfg, r_path, l_path):
+                        collected.append(l_path)
+                except Exception as exc:
+                    print(f"[win-vm] warning: failed to pull {r_path}: {exc}", file=sys.stderr)
             if collected:
                 print("\nCollected verification artifacts:")
                 for item in collected:

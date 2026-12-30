@@ -40,6 +40,7 @@ def load_win_vm_module():
 
 WIN_VM = load_win_vm_module()
 import win_vm_lib as WIN_VM_LIB  # noqa: E402
+import win_vm_proc as WIN_VM_PROC  # noqa: E402
 
 
 def make_provisioned_dir(base: Path) -> Path:
@@ -300,7 +301,9 @@ class WinVmUnitTests(unittest.TestCase):
             th = threading.Thread(target=serve, daemon=True)
             th.start()
             out_png = base / "shot.png"
-            WIN_VM.capture_screenshot(cfg, out_png)
+            fake_cmd = (["qemu-system-x86_64", f"file={cfg.disk}"], False)
+            with mock.patch.object(WIN_VM_PROC, "proc_cmdline", return_value=fake_cmd):
+                WIN_VM.capture_screenshot(cfg, out_png)
             th.join(timeout=5)
 
             self.assertEqual([r["execute"] for r in received], ["qmp_capabilities", "screendump"])
@@ -318,7 +321,11 @@ class WinVmUnitTests(unittest.TestCase):
 
             # Running VM is refused before invoking qemu-img.
             cfg.qemu_pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
-            with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
+            fake_cmd = (["qemu-system-x86_64", f"file={cfg.disk}"], False)
+            with (
+                mock.patch.object(WIN_VM_PROC, "proc_cmdline", return_value=fake_cmd),
+                mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run),
+            ):
                 self.assertEqual(WIN_VM._snapshot_op(cfg, "save", "clean-user"), 1)
                 self.assertEqual(calls, [])
             cfg.qemu_pid.unlink()
@@ -329,29 +336,66 @@ class WinVmUnitTests(unittest.TestCase):
                     WIN_VM._snapshot_op(cfg, "revert", "does-not-exist")
                 self.assertEqual(calls, [])
 
-            # Save stages OVMF_VARS + tpm and runs qemu-img -d / -c.
+            # Save stages OVMF_VARS + tpm + disk_snapshot.txt and runs qemu-img -c.
             (cfg.tpm_dir / "state.bin").write_bytes(b"tpm-v1")
             with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
                 self.assertEqual(WIN_VM._snapshot_op(cfg, "save", "dev-build"), 0)
-            self.assertEqual(calls[-1][:4], ["qemu-img", "snapshot", "-c", "dev-build"])
+            self.assertEqual(calls, [["qemu-img", "snapshot", "-c", "dev-build", str(cfg.disk)]])
             self.assertTrue((cfg.snap_meta_dir / "dev-build" / "OVMF_VARS.fd").is_file())
             self.assertEqual((cfg.snap_meta_dir / "dev-build" / "tpm" / "state.bin").read_bytes(), b"tpm-v1")
+            self.assertEqual((cfg.snap_meta_dir / "dev-build" / "disk_snapshot.txt").read_text(encoding="utf-8").strip(), "dev-build")
 
-            # Revert restores OVMF_VARS + tpm and runs qemu-img -a.
+            # Overwriting an existing snapshot creates a fresh unique tag FIRST and preserves the old one on failure.
+            cfg.ovmf_vars.write_bytes(b"ovmf-v2")
+            calls.clear()
+            with (
+                mock.patch.object(WIN_VM_PROC.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "qemu-img")),
+                self.assertRaises(WIN_VM.WinVmError),
+            ):
+                WIN_VM._snapshot_op(cfg, "save", "dev-build")
+            self.assertEqual((cfg.snap_meta_dir / "dev-build" / "OVMF_VARS.fd").read_bytes(), b"ovmf-stub")
+            self.assertEqual((cfg.snap_meta_dir / "dev-build" / "disk_snapshot.txt").read_text(encoding="utf-8").strip(), "dev-build")
+
+            # Successful overwrite creates fresh tag, commits metadata, then deletes old tag.
+            calls.clear()
+            with (
+                mock.patch.object(WIN_VM_PROC.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run),
+            ):
+                self.assertEqual(WIN_VM._snapshot_op(cfg, "save", "dev-build"), 0)
+            new_tag = (cfg.snap_meta_dir / "dev-build" / "disk_snapshot.txt").read_text(encoding="utf-8").strip()
+            self.assertNotEqual(new_tag, "dev-build")
+            self.assertTrue(new_tag.startswith("dev-build-"))
+            self.assertEqual(calls[0][:4], ["qemu-img", "snapshot", "-c", new_tag])
+            self.assertEqual(calls[-1][:4], ["qemu-img", "snapshot", "-d", "dev-build"])
+
+            # Revert uses disk_snapshot.txt, clears revert.in-progress on success, and restores files.
             cfg.ovmf_vars.write_bytes(b"mutated")
             (cfg.tpm_dir / "state.bin").write_bytes(b"mutated-tpm")
             calls.clear()
-            with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(WIN_VM_PROC.subprocess, "run", side_effect=fake_run):
                 self.assertEqual(WIN_VM._snapshot_op(cfg, "revert", "dev-build"), 0)
-            self.assertEqual(calls, [["qemu-img", "snapshot", "-a", "dev-build", str(cfg.disk)]])
-            self.assertEqual(cfg.ovmf_vars.read_bytes(), b"ovmf-stub")
-            self.assertEqual((cfg.tpm_dir / "state.bin").read_bytes(), b"tpm-v1")
+            self.assertEqual(calls, [["qemu-img", "snapshot", "-a", new_tag, str(cfg.disk)]])
+            self.assertEqual(cfg.ovmf_vars.read_bytes(), b"ovmf-v2")
+            self.assertFalse(cfg.revert_marker.exists())
 
-            # Delete runs qemu-img -d and removes metadata.
+            # Failed revert leaves revert.in-progress marker and blocks _start_vm.
+            with (
+                mock.patch.object(WIN_VM_PROC.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "qemu-img")),
+                self.assertRaises(WIN_VM.WinVmError),
+            ):
+                WIN_VM._snapshot_op(cfg, "revert", "dev-build")
+            self.assertTrue(cfg.revert_marker.is_file())
+            with self.assertRaises(WIN_VM.WinVmError) as ctx_rev:
+                WIN_VM._start_vm(cfg)
+            self.assertIn("tools/win-vm revert dev-build", str(ctx_rev.exception))
+            cfg.revert_marker.unlink()
+
+            # Delete uses disk_snapshot.txt and removes metadata.
             calls.clear()
-            with mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(WIN_VM_PROC.subprocess, "run", side_effect=fake_run):
                 self.assertEqual(WIN_VM._snapshot_op(cfg, "delete", "dev-build"), 0)
-            self.assertEqual(calls, [["qemu-img", "snapshot", "-d", "dev-build", str(cfg.disk)]])
+            self.assertEqual(calls, [["qemu-img", "snapshot", "-d", new_tag, str(cfg.disk)]])
             self.assertFalse((cfg.snap_meta_dir / "dev-build").exists())
 
     def test_cmd_exec_cold_boot_clears_blackhole_and_already_running_guards(self) -> None:
@@ -375,14 +419,19 @@ class WinVmUnitTests(unittest.TestCase):
 
             # 2. Already-running VM in "default" mode refuses --ipv6-blackhole.
             cfg.qemu_pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            fake_cmd = (["qemu-system-x86_64", f"file={cfg.disk}"], False)
             args_bh = parser.parse_args(["exec", "--ipv6-blackhole", "--", "echo", "hi"])
-            with self.assertRaises(WIN_VM.WinVmError) as ctx:
-                WIN_VM.cmd_exec(cfg, args_bh)
+            with mock.patch.object(WIN_VM_PROC, "proc_cmdline", return_value=fake_cmd):
+                with self.assertRaises(WIN_VM.WinVmError) as ctx:
+                    WIN_VM.cmd_exec(cfg, args_bh)
             self.assertIn("SLIRP mode", str(ctx.exception))
 
             # 3. Already-running VM with unready SSH raises clear WinVmError.
             args_ok = parser.parse_args(["exec", "--", "echo", "hi"])
-            with mock.patch.object(WIN_VM, "ssh_ready", return_value=False):
+            with (
+                mock.patch.object(WIN_VM_PROC, "proc_cmdline", return_value=fake_cmd),
+                mock.patch.object(WIN_VM, "ssh_ready", return_value=False),
+            ):
                 with self.assertRaises(WIN_VM.WinVmError) as ctx2:
                     WIN_VM.cmd_exec(cfg, args_ok)
             self.assertIn("SSH is not ready", str(ctx2.exception))
@@ -410,8 +459,8 @@ class WinVmUnitTests(unittest.TestCase):
             sigs: list[tuple[int, int]] = []
             with (
                 mock.patch.object(WIN_VM, "pid_alive", return_value=99999),
-                mock.patch.object(WIN_VM_LIB.os, "kill", side_effect=lambda p, s: sigs.append((p, s))),
-                mock.patch.object(WIN_VM_LIB, "wait_pid_exit", side_effect=[False, True]),
+                mock.patch.object(WIN_VM_PROC.os, "kill", side_effect=lambda p, s: sigs.append((p, s))),
+                mock.patch.object(WIN_VM_PROC, "wait_pid_exit", side_effect=[False, True]),
             ):
                 WIN_VM.stop_swtpm(cfg)
             self.assertEqual(sigs, [(99999, signal.SIGTERM), (99999, signal.SIGKILL)])
@@ -422,8 +471,8 @@ class WinVmUnitTests(unittest.TestCase):
             with (
                 mock.patch.object(WIN_VM, "pid_alive", return_value=88888),
                 mock.patch.object(WIN_VM, "qmp_call", side_effect=OSError("no qmp")),
-                mock.patch.object(WIN_VM_LIB.os, "kill", side_effect=lambda p, s: sigs.append((p, s))),
-                mock.patch.object(WIN_VM_LIB, "wait_pid_exit", return_value=False),
+                mock.patch.object(WIN_VM_PROC.os, "kill", side_effect=lambda p, s: sigs.append((p, s))),
+                mock.patch.object(WIN_VM_PROC, "wait_pid_exit", return_value=False),
                 mock.patch.object(WIN_VM, "wait_pid_exit", return_value=False),
             ):
                 with self.assertRaises(WIN_VM.WinVmError):
@@ -434,9 +483,29 @@ class WinVmUnitTests(unittest.TestCase):
             # Real direct child process is reaped cleanly (no zombie hang on os.kill(pid, 0)).
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
             cfg.swtpm_pid.write_text(f"{child.pid}\n", encoding="utf-8")
-            WIN_VM.stop_swtpm(cfg)
+            fake_swtpm_cmd = (["swtpm", "socket", f"path={cfg.tpm_sock}"], False)
+            with mock.patch.object(WIN_VM_PROC, "proc_cmdline", return_value=fake_swtpm_cmd):
+                WIN_VM.stop_swtpm(cfg)
             self.assertFalse(cfg.swtpm_pid.exists())
             self.assertIsNone(WIN_VM.pid_alive(cfg.swtpm_pid))
+
+            # PID reuse (unrelated cmdline or changed start time) is treated as NOT our VM process.
+            cfg.qemu_pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            self.assertIsNone(WIN_VM._qemu_alive(cfg))
+            WIN_VM_PROC.pid_meta_path(cfg.qemu_pid).write_text(f"{os.getpid()} 1\n", encoding="utf-8")
+            with (
+                mock.patch.object(WIN_VM_PROC, "proc_start_time", return_value="999999"),
+                mock.patch.object(WIN_VM_PROC, "proc_cmdline", return_value=(["qemu-system-x86_64", str(cfg.disk)], False)),
+            ):
+                self.assertIsNone(WIN_VM._qemu_alive(cfg))
+
+            # EPERM on os.kill(pid, 0) does NOT falsely report stopped when process identity matches.
+            WIN_VM_PROC.pid_meta_path(cfg.qemu_pid).unlink(missing_ok=True)
+            with (
+                mock.patch.object(WIN_VM_PROC.os, "kill", side_effect=PermissionError),
+                mock.patch.object(WIN_VM_PROC, "proc_cmdline", return_value=(["qemu-system-x86_64", str(cfg.disk)], False)),
+            ):
+                self.assertEqual(WIN_VM._qemu_alive(cfg), os.getpid())
 
             # Non-positive PIDs (0, -1) are never probed with os.kill.
             for bad_pid in ("0", "-1", "-42"):
@@ -452,6 +521,10 @@ class WinVmUnitTests(unittest.TestCase):
             installer.write_bytes(b"MZ-stub")
             py_zip = make_valid_py_zip(base / "py-embed.zip")
             out_dir = base / "out"
+            out_dir.mkdir()
+            # Pre-populate a stale known artifact (must be cleared) and an unrelated user file (must survive).
+            (out_dir / "verify-report.json").write_text("stale", encoding="utf-8")
+            (out_dir / "keep-me.txt").write_text("preserve", encoding="utf-8")
 
             parser = WIN_VM.build_parser()
             args = parser.parse_args([
@@ -482,15 +555,21 @@ class WinVmUnitTests(unittest.TestCase):
                 events.append("run:" + cmd[0])
                 return subprocess.CompletedProcess(cmd, 0)
 
+            def flaky_pull(_c, r_path: str, l_path: Path) -> bool:
+                if "verify-report.json" in r_path:
+                    raise subprocess.TimeoutExpired(cmd="scp", timeout=60)
+                l_path.write_text("log", encoding="utf-8")
+                return True
+
             with (
                 mock.patch.object(WIN_VM, "pid_alive", side_effect=[None, 9999]),
                 mock.patch.object(WIN_VM, "_snapshot_op", side_effect=lambda _c, a, n: events.append(f"snap:{a}:{n}") or 0),
                 mock.patch.object(WIN_VM, "_start_vm", side_effect=lambda _c, **kw: events.append(f"start:bh={kw['ipv6_blackhole']}") or 0),
                 mock.patch.object(WIN_VM, "_stop_vm", side_effect=lambda _c, **_kw: events.append("stop") or 0),
                 mock.patch.object(WIN_VM.subprocess, "run", side_effect=fake_run),
-                mock.patch.object(WIN_VM.subprocess, "Popen", return_value=FakeProc(["[verify-bundle] fail\n"], 1)),
+                mock.patch.object(WIN_VM_PROC.subprocess, "Popen", return_value=FakeProc(["[verify-bundle] fail\n"], 1)),
                 mock.patch.object(WIN_VM, "capture_screenshot", side_effect=lambda _c, p: p.write_bytes(b"\x89PNG\r\n\x1a\n")),
-                mock.patch.object(WIN_VM, "_scp_pull_optional", side_effect=lambda _c, _r, l: l.write_text("log", encoding="utf-8") or True),
+                mock.patch.object(WIN_VM, "_scp_pull_optional", side_effect=flaky_pull),
             ):
                 rc = WIN_VM.cmd_verify_installer(cfg, args)
 
@@ -498,6 +577,8 @@ class WinVmUnitTests(unittest.TestCase):
             self.assertIn("zonda@127.0.0.1:zonda-verify/Zonda-setup.exe", scp_dests)
             self.assertFalse(any("&" in d or "'" in d or " " in d for d in scp_dests))
             self.assertIn("stop", events)
+            self.assertFalse((out_dir / "verify-report.json").exists())
+            self.assertEqual((out_dir / "keep-me.txt").read_text(encoding="utf-8"), "preserve")
             self.assertTrue((out_dir / "verify-installer.log").is_file())
             self.assertTrue((out_dir / "screen.png").is_file())
 
