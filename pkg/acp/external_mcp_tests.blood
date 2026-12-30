@@ -232,6 +232,7 @@ test "external_mcp redacts secrets in redacted views and Show output" {
 
 test "external_mcp save and load enforce 0700/0600, symlink/FIFO/size/depth limits, and command symlink check" {
     provide { std.sys.Host } {
+        let is_win = std.os.target() is .Windows
         let td = std.test.TempDir.with_prefix("zonda_ext_mcp_")?
         defer std.test.TempDir.close_quiet(move td)
         let cfg = std.path.join(td.path(), "cfg")
@@ -245,54 +246,59 @@ test "external_mcp save and load enforce 0700/0600, symlink/FIFO/size/depth limi
         reg.upsert(stdio_server("local", "zonda-helper", ["--read"], [("TOKEN", "$${env:LOCAL_TOKEN}")], false))?
 
         let saved_path = reg.save(cfg)?
-        let dir_st = std.sys.Fs.lstat(cfg)?
-        if dir_st.mode != 0u16 {
-            assert (dir_st.mode & 0o777u16) == 0o700u16
-        }
-        let st = std.sys.Fs.lstat(saved_path)?
-        if st.mode != 0u16 {
-            assert (st.mode & 0o777u16) == 0o600u16
+        if !is_win {
+            let dir_st = std.sys.Fs.lstat(cfg)?
+            if dir_st.mode != 0u16 {
+                assert (dir_st.mode & 0o777u16) == 0o700u16
+            }
+            let st = std.sys.Fs.lstat(saved_path)?
+            if st.mode != 0u16 {
+                assert (st.mode & 0o777u16) == 0o600u16
+            }
         }
 
         let reloaded = ExternalMcpRegistry.load(cfg)?
         assert reloaded == reg
 
-        // Loose permissions (0644, 0666) rejected on load
-        for bad_mode in [0o644u32, 0o666u32] {
+        // Loose permissions (0644, 0666) rejected on load (POSIX mode bits)
+        if !is_win {
+            for bad_mode in [0o644u32, 0o666u32] {
+                {
+                    let fd = std.sys.Fs.open(saved_path, .Read)?
+                    defer { std.sys.Fs.close_quiet(move fd) }
+                    std.sys.set_file_mode(fd, bad_mode)?
+                }
+                assert (try ExternalMcpRegistry.load(cfg)) is .Err(.InvalidExternalMcp { field: "permissions", .. })
+            }
+            // Restore 0600
             {
                 let fd = std.sys.Fs.open(saved_path, .Read)?
                 defer { std.sys.Fs.close_quiet(move fd) }
-                std.sys.set_file_mode(fd, bad_mode)?
+                std.sys.set_file_mode(fd, 0o600u32)?
             }
-            assert (try ExternalMcpRegistry.load(cfg)) is .Err(.InvalidExternalMcp { field: "permissions", .. })
+            assert ExternalMcpRegistry.load(cfg)? == reg
         }
-        // Restore 0600
-        {
-            let fd = std.sys.Fs.open(saved_path, .Read)?
-            defer { std.sys.Fs.close_quiet(move fd) }
-            std.sys.set_file_mode(fd, 0o600u32)?
-        }
-        assert ExternalMcpRegistry.load(cfg)? == reg
 
         // Traversal rejected
         assert (try ExternalMcpRegistry.load("${cfg}/../cfg")) is .Err(.PathTraversal { .. })
 
-        // Symlink config_dir rejected (load & save, bare and trailing slash)
-        let link_cfg = std.path.join(td.path(), "link_cfg")
-        std.sys.Fs.symlink(cfg, link_cfg)?
-        assert (try ExternalMcpRegistry.load(link_cfg)) is .Err(.PathTraversal { .. })
-        assert (try ExternalMcpRegistry.load("${link_cfg}/")) is .Err(.PathTraversal { .. })
-        assert (try reg.save(link_cfg)) is .Err(.PathTraversal { .. })
+        // Symlink config_dir and external-mcp.json rejected on load & save (POSIX symlinks)
+        if !is_win {
+            let link_cfg = std.path.join(td.path(), "link_cfg")
+            std.sys.Fs.symlink(cfg, link_cfg)?
+            assert (try ExternalMcpRegistry.load(link_cfg)) is .Err(.PathTraversal { .. })
+            assert (try ExternalMcpRegistry.load("${link_cfg}/")) is .Err(.PathTraversal { .. })
+            assert (try reg.save(link_cfg)) is .Err(.PathTraversal { .. })
 
-        // Symlink external-mcp.json rejected on load AND save
-        let cfg2 = std.path.join(td.path(), "cfg2")
-        std.sys.Fs.make_dir_all(cfg2)?
-        let target_file = std.path.join(td.path(), "outside.json")
-        std.sys.write_text(target_file, "{\"schema_version\":1,\"servers\":[]}")?
-        let link_file = std.path.join(cfg2, EXTERNAL_MCP_FILE_NAME)
-        std.sys.Fs.symlink(target_file, link_file)?
-        assert (try ExternalMcpRegistry.load(cfg2)) is .Err(.PathTraversal { .. })
-        assert (try reg.save(cfg2)) is .Err(.PathTraversal { .. })
+            let cfg2 = std.path.join(td.path(), "cfg2")
+            std.sys.Fs.make_dir_all(cfg2)?
+            let target_file = std.path.join(td.path(), "outside.json")
+            std.sys.write_text(target_file, "{\"schema_version\":1,\"servers\":[]}")?
+            let link_file = std.path.join(cfg2, EXTERNAL_MCP_FILE_NAME)
+            std.sys.Fs.symlink(target_file, link_file)?
+            assert (try ExternalMcpRegistry.load(cfg2)) is .Err(.PathTraversal { .. })
+            assert (try reg.save(cfg2)) is .Err(.PathTraversal { .. })
+        }
 
         // Non-regular file (directory at external-mcp.json) rejected on load & save
         let cfg_dir_file = std.path.join(td.path(), "cfg_dir_file")
@@ -314,7 +320,7 @@ test "external_mcp save and load enforce 0700/0600, symlink/FIFO/size/depth limi
             let fd = std.sys.Fs.open(big_file, .Truncate)?
             defer { std.sys.Fs.close_quiet(move fd) }
             std.sys.Fs.write_all(fd, huge.view_of())?
-            std.sys.set_file_mode(fd, 0o600u32)?
+            if !is_win { std.sys.set_file_mode(fd, 0o600u32)? }
         }
         assert (try ExternalMcpRegistry.load(cfg_big)) is .Err(.FileTooLarge { .. })
 
@@ -327,40 +333,43 @@ test "external_mcp save and load enforce 0700/0600, symlink/FIFO/size/depth limi
             let fd = std.sys.Fs.open(deep_file, .Truncate)?
             defer { std.sys.Fs.close_quiet(move fd) }
             std.sys.Fs.write_all(fd, std.bytes.of_str(deep_json))?
-            std.sys.set_file_mode(fd, 0o600u32)?
+            if !is_win { std.sys.set_file_mode(fd, 0o600u32)? }
         }
         assert (try ExternalMcpRegistry.load(cfg_deep)) is .Err(.NestingTooDeep { .. })
 
-        // Symlinked stdio command resolving to /bin/sh rejected (both absolute path and bare name on PATH)
-        let bin_dir = std.path.join(td.path(), "bin")
-        std.sys.Fs.make_dir_all(bin_dir)?
-        let sneaky_link = std.path.join(bin_dir, "my-safe-tool")
-        std.sys.Fs.symlink("/bin/sh", sneaky_link)?
-        let sneaky_srv = stdio_server("sneaky", sneaky_link, [], [])
-        assert (try sneaky_srv.validate_command_on_disk()) is .Err(.InvalidExternalMcp { field: "command", .. })
-        let sneaky_bare = stdio_server("sneaky-bare", "my-safe-tool", [], [])
-        assert (try sneaky_bare.validate_command_on_disk_with_path(.Some(bin_dir.clone()))) is .Err(.InvalidExternalMcp { field: "command", .. })
-
-        // Non-directory (ENOTDIR) and unreadable (EACCES) PATH entries are skipped like POSIX execvp:
-        // benign bare commands succeed, while a symlinked shell later in PATH is still caught.
+        // Non-directory PATH entries are skipped cleanly on all platforms.
         let file_in_path = std.path.join(td.path(), "not-a-dir")
         std.sys.write_text(file_in_path, "regular file")?
-        let locked_dir = std.path.join(td.path(), "locked-bin")
-        std.sys.Fs.create_dir_mode(locked_dir, 0o700u32)?
-        let locked_fd = std.sys.Fs.open(locked_dir, .Read)?
-        defer {
-            let _ = try std.sys.set_file_mode(locked_fd, 0o700u32)
-            std.sys.Fs.close_quiet(move locked_fd)
-        }
-        std.sys.set_file_mode(locked_fd, 0o000u32)?
-        let mixed_path = "$file_in_path:$locked_dir:$bin_dir"
         let benign_bare = stdio_server("benign-bare", "zonda-helper", [], [])
-        assert (try benign_bare.validate_command_on_disk_with_path(.Some(mixed_path.clone()))) is .Ok(_)
-        assert (try sneaky_bare.validate_command_on_disk_with_path(.Some(mixed_path))) is .Err(.InvalidExternalMcp { field: "command", .. })
+        assert (try benign_bare.validate_command_on_disk_with_path(.Some(file_in_path.clone()))) is .Ok(_)
 
-        let sneaky_reg = ExternalMcpRegistry.empty()
-        sneaky_reg.upsert(sneaky_srv)?
-        assert (try sneaky_reg.save(std.path.join(td.path(), "cfg_sneaky"))) is .Err(.InvalidExternalMcp { field: "command", .. })
+        // Symlinked stdio command resolving to /bin/sh and unreadable (EACCES) PATH entries (POSIX).
+        if !is_win {
+            let bin_dir = std.path.join(td.path(), "bin")
+            std.sys.Fs.make_dir_all(bin_dir)?
+            let sneaky_link = std.path.join(bin_dir, "my-safe-tool")
+            std.sys.Fs.symlink("/bin/sh", sneaky_link)?
+            let sneaky_srv = stdio_server("sneaky", sneaky_link, [], [])
+            assert (try sneaky_srv.validate_command_on_disk()) is .Err(.InvalidExternalMcp { field: "command", .. })
+            let sneaky_bare = stdio_server("sneaky-bare", "my-safe-tool", [], [])
+            assert (try sneaky_bare.validate_command_on_disk_with_path(.Some(bin_dir.clone()))) is .Err(.InvalidExternalMcp { field: "command", .. })
+
+            let locked_dir = std.path.join(td.path(), "locked-bin")
+            std.sys.Fs.create_dir_mode(locked_dir, 0o700u32)?
+            let locked_fd = std.sys.Fs.open(locked_dir, .Read)?
+            defer {
+                let _ = try std.sys.set_file_mode(locked_fd, 0o700u32)
+                std.sys.Fs.close_quiet(move locked_fd)
+            }
+            std.sys.set_file_mode(locked_fd, 0o000u32)?
+            let mixed_path = "$file_in_path:$locked_dir:$bin_dir"
+            assert (try benign_bare.validate_command_on_disk_with_path(.Some(mixed_path.clone()))) is .Ok(_)
+            assert (try sneaky_bare.validate_command_on_disk_with_path(.Some(mixed_path))) is .Err(.InvalidExternalMcp { field: "command", .. })
+
+            let sneaky_reg = ExternalMcpRegistry.empty()
+            sneaky_reg.upsert(sneaky_srv)?
+            assert (try sneaky_reg.save(std.path.join(td.path(), "cfg_sneaky"))) is .Err(.InvalidExternalMcp { field: "command", .. })
+        }
     }
 }
 

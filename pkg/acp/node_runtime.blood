@@ -333,7 +333,11 @@ pub fn find_existing_managed_node(
 priv fn take_node_runtime_lock(
     agents_dir: str,
     timeout_ns: u64,
+    stopped: || -> bool,
 ) -> std.os.Fd needs { std.sys.Clock, std.sys.Fs } fails { AgentInstallError } {
+    if stopped() {
+        fail AgentInstallError.RuntimeFailed { detail: "Node.js runtime install was cancelled" }
+    }
     let path = std.path.join(agents_dir, ".runtime-lock-node")
     let opened = try {
         std.sys.Fs.make_dir_all(agents_dir)?
@@ -342,14 +346,21 @@ priv fn take_node_runtime_lock(
     let fd = match move opened { .Ok(fd) => move fd, .Err(e) => fail managed_io_error(path, e) }
     let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
     loop {
+        if stopped() {
+            std.sys.Fs.close_quiet(move fd)
+            fail AgentInstallError.RuntimeFailed { detail: "Node.js runtime install was cancelled" }
+        }
         match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
             .Ok(_) => return fd,
             .Err(e) => {
-                if e.kind is .WouldBlock && std.sys.Clock.now() < deadline {
+                if e.kind is .WouldBlock && std.sys.Clock.now() < deadline && !stopped() {
                     std.sys.Clock.sleep(std.time.millis(100))
                     continue
                 }
                 std.sys.Fs.close_quiet(move fd)
+                if stopped() {
+                    fail AgentInstallError.RuntimeFailed { detail: "Node.js runtime install was cancelled" }
+                }
                 if e.kind is .WouldBlock {
                     fail AgentInstallError.TimedOut { seconds: timeout_ns / 1_000_000_000 }
                 }
@@ -411,6 +422,26 @@ pub fn ensure_managed_node_with_spec(
     timeout_ns: u64,
     fetch: |str, u64, u64| -> Result<Vec<u8>, AgentInstallError>,
 ) -> ManagedNodeRuntime needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
+    ensure_managed_node_with_spec_until(
+        agents_dir,
+        sibling_dir,
+        spec,
+        timeout_ns,
+        |url, max_bytes, budget_ns, _stopped| fetch(url, max_bytes, budget_ns),
+        || -> bool { false },
+    )?
+}
+
+/// Cancellable variant of [[ensure_managed_node_with_spec]] that observes `stopped()` while
+/// waiting on the runtime lock as well as during archive fetching.
+pub fn ensure_managed_node_with_spec_until(
+    agents_dir: str,
+    sibling_dir: Option<str>,
+    spec: NodeRuntimeSpec,
+    timeout_ns: u64,
+    fetch: |str, u64, u64, || -> bool| -> Result<Vec<u8>, AgentInstallError>,
+    stopped: || -> bool,
+) -> ManagedNodeRuntime needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { AgentInstallError } {
     if !is_safe_managed_version(spec.version) {
         fail AgentInstallError.RuntimeFailed {
             detail: "unsafe Node.js runtime version `${spec.version}`",
@@ -419,18 +450,24 @@ pub fn ensure_managed_node_with_spec(
     if find_existing_managed_node_for_version(agents_dir, sibling_dir, spec.version) is .Some(existing) {
         return existing
     }
+    if stopped() {
+        fail AgentInstallError.RuntimeFailed { detail: "Node.js runtime install was cancelled" }
+    }
     if timeout_ns == 0u64 {
         fail AgentInstallError.TimedOut { seconds: 0 }
     }
-    let lock = take_node_runtime_lock(agents_dir, timeout_ns)?
+    let lock = take_node_runtime_lock(agents_dir, timeout_ns, stopped)?
     defer { std.sys.Fs.close_quiet(move lock) }
 
     // Re-check after acquiring lock so concurrent installs serialize and reuse.
     if find_existing_managed_node_for_version(agents_dir, sibling_dir, spec.version) is .Some(existing) {
         return existing
     }
+    if stopped() {
+        fail AgentInstallError.RuntimeFailed { detail: "Node.js runtime install was cancelled" }
+    }
 
-    let fetched = fetch(spec.url, DEFAULT_MAX_ARCHIVE_BYTES, timeout_ns)
+    let fetched = fetch(spec.url, DEFAULT_MAX_ARCHIVE_BYTES, timeout_ns, stopped)
     let archive = match move fetched {
         .Ok(bytes) => bytes,
         .Err(err) => fail err,

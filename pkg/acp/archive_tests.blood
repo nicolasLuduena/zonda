@@ -264,28 +264,29 @@ test "archive extract_tar_gz extracts files, dirs, exec modes, safe relative sym
         let root = tmp.path().clone()
         defer std.r#test.TempDir.close_quiet(move tmp)
 
-        let archive = build_test_tar_gz([
+        let entries: Vec<TestTarEntry> = [
             tar_dir_entry("node-v26.15.1-linux-x64/"),
             tar_dir_entry("node-v26.15.1-linux-x64/bin/"),
             tar_file_entry("node-v26.15.1-linux-x64/bin/node", 0o755u32, "#!/bin/sh\necho v26.15.1\n"),
             tar_file_entry("node-v26.15.1-linux-x64/lib/node_modules/npm/bin/npm-cli.js", 0o755u32, "#!/bin/sh\necho 11.0.0\n"),
             tar_file_entry("node-v26.15.1-linux-x64/README.md", 0o644u32, "hello node"),
-            tar_symlink_entry("node-v26.15.1-linux-x64/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js"),
-        ])
+        ]
+        if !(std.os.target() is .Windows) { entries.push(tar_symlink_entry("node-v26.15.1-linux-x64/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js")) }
+        let archive = build_test_tar_gz(entries)
         let digest = sha256_hex(archive.view_of())
         let dest = std.path.join(root, "out")
-        let stats = extract_tar_gz(archive.view_of(), dest, ExtractOptions {
-            strip_components: 1u64,
-            expected_sha256: .Some(digest),
-        })?
+        let stats = extract_tar_gz(archive.view_of(), dest, ExtractOptions { strip_components: 1u64, expected_sha256: .Some(digest) })?
 
-        assert stats.entries == 6u64
+        assert stats.entries == (if std.os.target() is .Windows { 5u64 } else { 6u64 })
         assert stats.extracted_bytes > 0u64
         assert std.sys.Fs.read_text(std.path.join(dest, "README.md"))? == "hello node"
         assert std.sys.Fs.read_text(std.path.join(dest, "bin/node"))? == "#!/bin/sh\necho v26.15.1\n"
 
         // Executable bits preserved on bin/node (0o755) and absent on README.md (0o644).
-        if !(std.os.target() is .Windows) {
+        if std.os.target() is .Windows {
+            let sym_tgz = build_test_tar_gz([tar_symlink_entry("top/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js")])
+            assert (try extract_tar_gz(sym_tgz.view_of(), std.path.join(root, "sym_win"), ExtractOptions { strip_components: 1u64 })) is .Err(.UnsupportedEntry { .. })
+        } else {
             let node_st = std.sys.Fs.stat(std.path.join(dest, "bin/node"))?
             assert (node_st.mode & 0o111u16) != 0u16
             let readme_st = std.sys.Fs.stat(std.path.join(dest, "README.md"))?
@@ -477,7 +478,7 @@ test "archive adversarial: escaping symlink, absolute symlink, and symlink-paren
             tar_file_entry("top/link_dir/payload.txt", 0o644u32, "pwned"),
         ])
         let chain_res = try extract_tar_gz(chain.view_of(), std.path.join(root, "chain"), ExtractOptions { strip_components: 1u64 })
-        assert chain_res is .Err(.UnsafePath { .. })
+        if std.os.target() is .Windows { assert chain_res is .Err(.UnsupportedEntry { .. }) } else { assert chain_res is .Err(.UnsafePath { .. }) }
 
         // Escaping hardlink in tar.
         let hlink = build_test_tar_gz([
@@ -598,7 +599,7 @@ test "archive adversarial: 2-symlink chain escape is rejected" {
             tar_symlink_entry("a/b/c/link2", "link1/../../outside"),
         ])
         let res = try extract_tar_gz(archive.view_of(), std.path.join(root, "out"), ExtractOptions {})
-        assert res is .Err(.UnsafeLink { .. })
+        if std.os.target() is .Windows { assert res is .Err(.UnsupportedEntry { .. }) } else { assert res is .Err(.UnsafeLink { .. }) }
     }
 }
 

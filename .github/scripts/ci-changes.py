@@ -27,6 +27,7 @@ ALL_JOBS = (
     "apps_ui",
     "programs",
     "cross_platform_pure",
+    "cross_platform_runtime",
     "cross_platform_build",
     "workflows",
 )
@@ -75,6 +76,7 @@ KIT_PACKAGES = {"kit", "kit_gallery", "probe", "probe_demo"}
 DAEMON_CLI_PACKAGES = {"zondad", "zonda_cli", "library_publish", "mock_acp", "mock_media_tool"}
 UI_PACKAGES = {"zonda_ui"}
 RELEASE_BIN_PACKAGES = {"zondad", "zonda_cli", "zonda_ui"}
+RUNTIME_XP_PACKAGES = {"zonda.https_client", "zonda.acp", "zondad", "mock_acp", "mock_media_tool"}
 
 
 def parse_workspace_graph(repo_root: Path) -> tuple[dict[str, set[str]], dict[str, str]]:
@@ -151,6 +153,7 @@ def compute_affected_jobs(
     ui_closure = transitive_deps(UI_PACKAGES | {"zondad", "mock_acp", "mock_media_tool"}, deps_by_pkg)
     cli_ui_closure = transitive_deps({"zonda_cli", "zonda_ui", "zonda.catalog"}, deps_by_pkg)
     release_bin_closure = transitive_deps(RELEASE_BIN_PACKAGES, deps_by_pkg)
+    runtime_xp_closure = transitive_deps(RUNTIME_XP_PACKAGES, deps_by_pkg)
 
     result = {job: False for job in ALL_JOBS}
 
@@ -186,7 +189,7 @@ def compute_affected_jobs(
 
         # Vendored blood/ui libraries affect every non-pure app and release binary.
         if path.startswith("vendor/"):
-            for job in (*LINUX_ALL_JOBS, "cross_platform_build"):
+            for job in (*LINUX_ALL_JOBS, "cross_platform_runtime", "cross_platform_build"):
                 result[job] = True  # zondad links render/ui
             continue
 
@@ -201,7 +204,7 @@ def compute_affected_jobs(
 
         # Pure workspace manifest or vendored pure packages under pkg/vendor/.
         if path == "pkg/workspace.blood" or path.startswith("pkg/vendor/"):
-            for job in (*LINUX_ALL_JOBS, "cross_platform_pure", "cross_platform_build"):
+            for job in (*LINUX_ALL_JOBS, "cross_platform_pure", "cross_platform_runtime", "cross_platform_build"):
                 result[job] = True
             continue
 
@@ -226,6 +229,8 @@ def compute_affected_jobs(
                     result["apps_ui"] = True
                 if pkg_name in cli_ui_closure:
                     result["programs"] = True
+                if pkg_name in runtime_xp_closure:
+                    result["cross_platform_runtime"] = True
                 if pkg_name in release_bin_closure:
                     result["cross_platform_build"] = True
                 continue
@@ -243,6 +248,7 @@ def compute_affected_jobs(
             continue
 
         if path == "tools/build-macos-ffmpeg.sh":
+            result["cross_platform_runtime"] = True
             result["cross_platform_build"] = True
             result["programs"] = True
             continue

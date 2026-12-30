@@ -631,7 +631,7 @@ test "session_context_delivery_deduplicates_fingerprint_and_falls_back_when_over
 // --- Process-hygiene / zero-orphan proofs ---
 
 test "close_kills_entire_agent_process_group_including_grandchildren" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } { if std.os.target() is .Windows { return () }
         let tmp = std.r#test.TempDir.with_prefix("zonda-a2-pgid")?
         defer tmp.close_quiet()
         let pid_file = tmp.join("grandchild.pid")?
@@ -688,20 +688,19 @@ test "close_kills_entire_agent_process_group_including_grandchildren" {
 }
 
 test "killing_parent_with_sigkill_leaves_zero_orphaned_mock_agent_processes" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } { if std.os.target() is .Windows { return () }
         let tmp = std.r#test.TempDir.with_prefix("zonda-a2-orphan")?
         defer tmp.close_quiet()
         let dir = tmp.path()
         let mock_bin = built_mock_acp()?
         let mock_pid_file = tmp.join("mock.pid")?
 
-        // A parent process that starts zonda-mock-acp, drives initialize + session/new + [slow]
-        // prompt while holding the stdin pipe open, prints READY, and sleeps until SIGKILLed.
-        // `exec`, because a shell such as dash would leave the sleep behind with the pipe open.
-        let parent_script = r#"set -e; mkfifo "$1/in.fifo" "$1/out.fifo"; "$2" < "$1/in.fifo" > "$1/out.fifo" 2>/dev/null & mpid=$!; exec 3>"$1/in.fifo"; exec 4<"$1/out.fifo"; printf '%s\n' "$mpid" > "$3"; printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"zonda","version":"0.3.0"},"clientCapabilities":{}}}\n' >&3; read -r _ <&4; printf '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"%s","mcpServers":[]}}\n' "$1" >&3; read -r _ <&4; printf '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"mock-session-1","prompt":[{"type":"text","text":"[slow] orphan proof"}]}}\n' >&3; read -r _ <&4; printf 'READY\n'; exec sleep 60"#
+        // A parent process that starts zonda-mock-acp over a real OS pipe, drives initialize +
+        // session/new + [slow] prompt while holding stdin open, prints READY, and sleeps until SIGKILLed.
+        let parent_script = r#"import json, subprocess, sys, time; d, b, pf = sys.argv[1], sys.argv[2], sys.argv[3]; p = subprocess.Popen([b], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); open(pf, 'w').write(str(p.pid)); [(p.stdin.write((json.dumps(m) + '\n').encode()), p.stdin.flush(), p.stdout.readline()) for m in ({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':1,'clientInfo':{'name':'zonda','version':'0.3.0'},'clientCapabilities':{}}},{'jsonrpc':'2.0','id':2,'method':'session/new','params':{'cwd':d,'mcpServers':[]}},{'jsonrpc':'2.0','id':3,'method':'session/prompt','params':{'sessionId':'mock-session-1','prompt':[{'type':'text','text':'[slow] orphan proof'}]}})]; sys.stdout.write('READY\n'); sys.stdout.flush(); time.sleep(60)"#
 
-        let cmd = std.sys.command("sh")
-        cmd.args = ["-c", parent_script, "_", dir.clone(), mock_bin, mock_pid_file.clone()]
+        let cmd = std.sys.command("python3")
+        cmd.args = ["-c", parent_script, dir.clone(), mock_bin, mock_pid_file.clone()]
         cmd.cwd = dir.clone()
         let parent = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Null,
@@ -808,7 +807,7 @@ test "prompt_blocks_enforce_attachment_cap_and_outbound_limits_and_deliver_attac
 }
 
 test "unknown_client_rpc_gets_method_not_found_and_env_overrides_reach_agent" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } { if std.os.target() is .Windows { return () }
         let tmp = std.r#test.TempDir.with_prefix("zonda-a2-clientrpc")?
         defer tmp.close_quiet()
 
@@ -1201,7 +1200,7 @@ priv fn told_in_turn(mut session: AcpSession, prompt: str, context: ClientSessio
 
 test "a moved playhead or another selection reaches the agent without the skills and the voice" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
-        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, "/tmp", [])?
+        let td = std.r#test.TempDir.with_prefix("zonda-a2-sel")?; defer td.close_quiet(); let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, td.path(), [])?
         defer session.close()
         let ask = "[acp-echo-context]"
 
@@ -1230,7 +1229,7 @@ test "a moved playhead or another selection reaches the agent without the skills
 
 test "a changed title, language, voice or skill sends the session context again, without the selection" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
-        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, "/tmp", [])?
+        let td = std.r#test.TempDir.with_prefix("zonda-a2-ctx")?; defer td.close_quiet(); let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, td.path(), [])?
         defer session.close()
         let ask = "[acp-echo-context]"
         // An agent that was never told of a selection hears nothing of there being none.
@@ -1253,7 +1252,7 @@ test "a prompt that leaves no room for the session context still brings the sele
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
         let limits = AcpLimits.default()
         limits.max_outbound_prompt_bytes = 4096
-        let session = AcpSession.spawn(mock_profile([], limits)?, "/tmp", [])?
+        let td = std.r#test.TempDir.with_prefix("zonda-a2-room")?; defer td.close_quiet(); let session = AcpSession.spawn(mock_profile([], limits)?, td.path(), [])?
         defer session.close()
         let context = split_context("Launch", "en", "VOICE-1", "SKILL-1", clip_at("clip-1", 10))?
 
@@ -1288,7 +1287,7 @@ test "what went with a turn that was refused, failed or cancelled goes again wit
         let one = split_context("Launch", "en", "VOICE-1", "SKILL-1", clip_at("clip-1", 10))?
         let two = split_context("Launch", "en", "VOICE-2", "SKILL-1", clip_at("clip-2", 20))?
         for spoiled in ["[refusal]", "[rpc-error]", "[slow]"] {
-            let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, "/tmp", [])?
+            let td = std.r#test.TempDir.with_prefix("zonda-a2-spoil")?; defer td.close_quiet(); let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, td.path(), [])?
             defer session.close()
             // In the first turn. The agent may have kept the selection, so it hears that there is none now.
             spoiled_turn(mut session, spoiled, one)?
@@ -1319,7 +1318,7 @@ test "what went with a turn that was refused, failed or cancelled goes again wit
 // --- H1, M2, M3, L5 live regression tests ---
 
 test "idle_stdout_flood_does_not_wedge_start_prompt_and_shutdown_kills_cleanly" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } { if std.os.target() is .Windows { return () }
         let tmp = std.r#test.TempDir.with_prefix("zonda-a2-h1-flood")?
         defer tmp.close_quiet()
 
@@ -1394,7 +1393,7 @@ test "queued_items_stays_bounded_during_rpc_wait_under_session_update_burst" {
 }
 
 test "stderr_flood_over_1mib_succeeds_and_keeps_bounded_4kib_tail" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } { if std.os.target() is .Windows { return () }
         let tmp = std.r#test.TempDir.with_prefix("zonda-a2-m2-stderr")?
         defer tmp.close_quiet()
 
@@ -1454,7 +1453,7 @@ test "stderr_flood_over_1mib_succeeds_and_keeps_bounded_4kib_tail" {
 }
 
 test "profile_env_path_override_runs_custom_echo_binary_not_parent_path" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } { if std.os.target() is .Windows { return () }
         let tmp = std.r#test.TempDir.with_prefix("zonda-a2-m3-path")?
         defer tmp.close_quiet()
 
