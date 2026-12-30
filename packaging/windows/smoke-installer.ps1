@@ -4,13 +4,22 @@ param(
   [Parameter(Mandatory)][string]$Installer,
   [Parameter(Mandatory)][string]$Version,
   # SHA-256 of the vc_redist.x64.exe that the installer must embed.
-  [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$VcRedistSha256,
+  [ValidatePattern('^$|^[0-9a-fA-F]{64}$')][string]$VcRedistSha256 = '',
   [Parameter(Mandatory)][string]$WorkDir,
   [switch]$RunE2E,
   [ValidatePattern('^$|^[0-9]+\.[0-9]+\.[0-9]+$')][string]$ExpectedNodeVersion = '',
+  [string]$PythonExe = 'python',
+  [switch]$KeepE2EWorkDir,
+  [string]$E2EJsonReport = '',
+  [switch]$AllowUnpinnedVcRedist,
   [int]$UninstallTimeoutSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($VcRedistSha256) -and -not $AllowUnpinnedVcRedist) {
+  Write-Output '::error::VcRedistSha256 is required unless -AllowUnpinnedVcRedist is explicitly passed.'
+  exit 1
+}
 
 $requiredFiles = @(
   'bin\zonda-ui.exe',
@@ -90,11 +99,15 @@ if (Test-Path -LiteralPath $libraryIndex -PathType Leaf) {
 }
 
 # zonda.iss logs the digest its compiler took of the embedded file.
-$digestLine = "Bundled vc_redist.x64.exe SHA-256: $($VcRedistSha256.ToLowerInvariant())"
 if (-not (Test-Path -LiteralPath $installLog -PathType Leaf)) {
   $errors += 'Installer wrote no log, so its vc_redist.x64.exe cannot be checked'
-} elseif (-not (Select-String -LiteralPath $installLog -SimpleMatch $digestLine -Quiet)) {
-  $errors += "Installer does not embed the expected vc_redist.x64.exe (log lacks '$digestLine')"
+} elseif (-not [string]::IsNullOrWhiteSpace($VcRedistSha256)) {
+  $digestLine = "Bundled vc_redist.x64.exe SHA-256: $($VcRedistSha256.ToLowerInvariant())"
+  if (-not (Select-String -LiteralPath $installLog -SimpleMatch $digestLine -Quiet)) {
+    $errors += "Installer does not embed the expected vc_redist.x64.exe (log lacks '$digestLine')"
+  }
+} elseif (-not (Select-String -LiteralPath $installLog -Pattern 'Bundled vc_redist\.x64\.exe SHA-256:\s*[0-9a-fA-F]{64}' -Quiet)) {
+  $errors += 'Installer log lacks a valid Bundled vc_redist.x64.exe SHA-256 line'
 }
 
 $zonda = Join-Path $binDir 'zonda.exe'
@@ -131,11 +144,14 @@ if ($RunE2E) {
     if (-not [string]::IsNullOrWhiteSpace($ExpectedNodeVersion)) {
       $e2eArgs += @('--expected-node-version', $ExpectedNodeVersion)
     }
-    & python @e2eArgs
+    if (-not [string]::IsNullOrWhiteSpace($E2EJsonReport)) {
+      $e2eArgs += @('--json-report', $E2EJsonReport)
+    }
+    & $PythonExe @e2eArgs
     if ($LASTEXITCODE -ne 0) {
       $errors += "Installed-bundle E2E verification failed under System32-only PATH (exit=$LASTEXITCODE)"
     }
-    if (Test-Path -LiteralPath $e2eWorkDir) {
+    if (-not $KeepE2EWorkDir -and (Test-Path -LiteralPath $e2eWorkDir)) {
       Remove-Item -LiteralPath $e2eWorkDir -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
