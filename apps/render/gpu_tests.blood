@@ -1,0 +1,76 @@
+/// Regression tests for offscreen wgpu adapter selection order, fallback policy,
+/// C callback payload ABI sizes, and headless `OffscreenGpu` initialization/readback.
+namespace render
+
+test "adapter request plan prefers native hardware then native software then backend-agnostic fallback" {
+    let win = adapter_request_plan(.Windows)
+    assert win.len() == 4u64
+    assert win[0] == AdapterAttempt { backend_type: BACKEND_D3D12, power_preference: POWER_HIGH, force_fallback: 0u32 }
+    assert win[1] == AdapterAttempt { backend_type: BACKEND_D3D12, power_preference: POWER_LOW, force_fallback: 1u32 }
+    assert win[2] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_HIGH, force_fallback: 0u32 }
+    assert win[3] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_LOW, force_fallback: 1u32 }
+
+    let linux = adapter_request_plan(.Linux)
+    assert linux.len() == 4u64
+    assert linux[0] == AdapterAttempt { backend_type: BACKEND_VULKAN, power_preference: POWER_HIGH, force_fallback: 0u32 }
+    assert linux[1] == AdapterAttempt { backend_type: BACKEND_VULKAN, power_preference: POWER_LOW, force_fallback: 1u32 }
+    assert linux[2] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_HIGH, force_fallback: 0u32 }
+    assert linux[3] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_LOW, force_fallback: 1u32 }
+
+    let mac = adapter_request_plan(.MacOs)
+    assert mac.len() == 4u64
+    assert mac[0] == AdapterAttempt { backend_type: BACKEND_METAL, power_preference: POWER_HIGH, force_fallback: 0u32 }
+    assert mac[1] == AdapterAttempt { backend_type: BACKEND_METAL, power_preference: POWER_LOW, force_fallback: 1u32 }
+    assert mac[2] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_HIGH, force_fallback: 0u32 }
+    assert mac[3] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_LOW, force_fallback: 1u32 }
+
+    let undef = adapter_request_plan_for_backend(BACKEND_UNDEFINED)
+    assert undef.len() == 2u64
+    assert undef[0] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_HIGH, force_fallback: 0u32 }
+    assert undef[1] == AdapterAttempt { backend_type: BACKEND_UNDEFINED, power_preference: POWER_LOW, force_fallback: 1u32 }
+}
+
+priv fn stub_hardware_d3d12(a: AdapterAttempt) -> u64 {
+    if a.backend_type == BACKEND_D3D12 && a.force_fallback == 0u32 { 101u64 }
+    else if a.backend_type == BACKEND_D3D12 && a.force_fallback == 1u32 { 202u64 }
+    else { 303u64 }
+}
+
+priv fn stub_warp_only_d3d12(a: AdapterAttempt) -> u64 {
+    if a.backend_type == BACKEND_D3D12 && a.force_fallback == 1u32 { 202u64 } else { 0u64 }
+}
+
+priv fn stub_undefined_fallback_only(a: AdapterAttempt) -> u64 {
+    if a.backend_type == BACKEND_UNDEFINED && a.force_fallback == 1u32 { 404u64 } else { 0u64 }
+}
+
+priv fn stub_no_adapter(_a: AdapterAttempt) -> u64 { 0u64 }
+
+test "select_adapter_from_plan prefers hardware over software fallback and falls back cleanly" {
+    let win = adapter_request_plan(.Windows)
+    assert select_adapter_from_plan(win.view_of(), stub_hardware_d3d12) == 101u64
+    assert select_adapter_from_plan(win.view_of(), stub_warp_only_d3d12) == 202u64
+    assert select_adapter_from_plan(win.view_of(), stub_undefined_fallback_only) == 404u64
+    assert select_adapter_from_plan(win.view_of(), stub_no_adapter) == 0u64
+}
+
+test "wgpu callback payload struct sizes match C ABI shims in wgpu_callbacks.c" {
+    assert std.mem.size_of<StringView>() == 16u64
+    assert std.mem.size_of<AdapterResult>() == 16u64
+    assert std.mem.size_of<DeviceResult>() == 16u64
+    assert std.mem.size_of<MapResult>() == 8u64
+    assert std.mem.size_of<ScopeResult>() == 12u64
+    assert std.mem.size_of<LostFlag>() == 8u64
+    assert std.mem.size_of<ScopeMessage>() == 24u64
+}
+
+test "OffscreenGpu initializes via C ABI callbacks, reports adapter info, and survives alive probe" {
+    provide { Wgpu, Memory, WgpuCallbacks, std.Unsafe } {
+        let gpu = OffscreenGpu.new()?
+        assert gpu.device() != 0u64
+        assert gpu.queue() != 0u64
+        assert !gpu.is_lost()
+        assert gpu.adapter_info() is .Some(_)
+        gpu.close()
+    }
+}

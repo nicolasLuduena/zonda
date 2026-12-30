@@ -149,16 +149,14 @@ pub fn frame_from_doc(frame: zonda.doc.EvaluatedFrame) -> EvaluatedFrame {
 /// (preserving `/` as root and `.` as current dir).
 priv fn trim_trailing_dir_dots(path: str) -> str {
     let cur = path.clone()
+    let is_win = std.os.target() is .Windows
     loop {
-        if cur.len() > 1u64 && cur.ends_with("/") {
+        if cur.len() > 1u64 && (cur.ends_with("/") || (is_win && cur.ends_with("\\") && !(cur.len() == 3u64 && cur[1..2] == ":"))) {
             cur = "${cur[..cur.len() - 1u64]}"
             continue
         }
-        if cur == "/." {
-            cur = "/"
-            continue
-        }
-        if cur.len() > 2u64 && cur.ends_with("/.") {
+        if cur == "/." { cur = "/"; continue }
+        if cur.len() > 2u64 && (cur.ends_with("/.") || (is_win && cur.ends_with("\\."))) {
             cur = "${cur[..cur.len() - 2u64]}"
             continue
         }
@@ -169,18 +167,18 @@ priv fn trim_trailing_dir_dots(path: str) -> str {
 
 priv fn split_last_component(path: str) -> Option<(str, str)> {
     let clean = trim_trailing_dir_dots(path)
-    if clean.is_empty() || clean == "/" || clean == "." {
+    let is_win = std.os.target() is .Windows
+    if clean.is_empty() || clean == "/" || clean == "." || (is_win && clean.len() <= 3u64 && clean.contains(":")) {
         return .None
     }
     let bytes = std.bytes.of_str(clean)
     let idx = bytes.len()
     while idx > 0u64 {
         idx -= 1u64
-        if bytes[idx] == '/' {
+        if bytes[idx] == '/' || (is_win && bytes[idx] == '\\') {
             let name = "${clean[idx + 1u64..]}"
-            let parent_raw = if idx == 0u64 { "/" } else { "${clean[..idx]}" }
-            let parent = trim_trailing_dir_dots(parent_raw)
-            return .Some((parent, name))
+            let parent_raw = if idx == 0u64 { "/" } else if is_win && idx == 2u64 && bytes[1] == ':' { "${clean[..3]}" } else { "${clean[..idx]}" }
+            return .Some((trim_trailing_dir_dots(parent_raw), name))
         }
     }
     .Some((".", clean))
@@ -255,7 +253,7 @@ priv fn inspect_explicit_output_dir(
                 while idx > 0u64 {
                     idx -= 1u64
                     let seg = reversed_missing[idx].clone()
-                    resolved_base = std.path.join(resolved_base, seg)
+                    resolved_base = zonda.doc.join_path(resolved_base, seg)
                     missing_tail.push(move seg)
                 }
                 let exists = missing_tail.is_empty()
@@ -297,7 +295,7 @@ pub fn resolve_explicit_export_target_path(
     while idx < segments.len() {
         let seg = segments[idx]
         if missing_ancestor {
-            current = std.path.join(current, seg)
+            current = zonda.doc.join_path(current, seg)
         } else {
             match verify_existing_child_no_symlink(current, seg, rel_path)? {
                 .Some((existing, kind)) => {
@@ -320,7 +318,7 @@ pub fn resolve_explicit_export_target_path(
                 },
                 .None => {
                     missing_ancestor = true
-                    current = std.path.join(current, seg)
+                    current = zonda.doc.join_path(current, seg)
                 },
             }
         }
@@ -341,7 +339,7 @@ priv struct VerifiedSubdirSpec {
 priv fn create_verified_subdir(
     spec: VerifiedSubdirSpec,
 ) -> str needs { std.sys.Fs } fails { RenderError } {
-    let child_cand = std.path.join(spec.parent_canon, spec.seg)
+    let child_cand = zonda.doc.join_path(spec.parent_canon, spec.seg)
     match verify_existing_child_no_symlink(spec.parent_canon, spec.seg, spec.err_path)? {
         .Some((existing, kind)) => {
             if !path_is_within(existing, spec.root_canon) {
@@ -395,14 +393,15 @@ pub fn ensure_explicit_export_parent_dirs(
     }
     let canonical_base = current
 
-    if parent_dir == canonical_base {
+    if parent_dir == canonical_base || (std.os.target() is .Windows && parent_dir.replace("\\", "/") == canonical_base.replace("\\", "/")) {
         return
     }
     if !path_is_within(parent_dir, canonical_base) {
         fail RenderError.PathTraversal { path: parent_dir.clone() }
     }
     let prefix_len = if canonical_base == "/" { 1u64 } else { canonical_base.len() + 1u64 }
-    let rel_parent = "${parent_dir[prefix_len..]}"
+    let rel_raw = "${parent_dir[prefix_len..]}"
+    let rel_parent = if std.os.target() is .Windows { rel_raw.replace("\\", "/") } else { rel_raw }
     let segments = validate_export_relative_segments(rel_parent)?
 
     let dir_cur = canonical_base.clone()
