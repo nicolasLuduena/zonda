@@ -73,3 +73,50 @@ test "context overflow turn error constant and compact protocol types round-trip
     let decoded: ChatCompactResponse = std.json.decode<ChatCompactResponse>(resp_json)?
     assert decoded == resp
 }
+
+test "ChatStore refuses a chat with more compactions than a person could have made" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats-many-ctx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = ChatStore.new(dir.path())?
+        std.sys.Fs.make_dir_all(store.chats_dir())?
+        // A chat that somebody else made: its file is far below the size limit.
+        let marker = "{\"compacted_at\":\"x\"}"
+        for (count, is_taken) in [(256u64, true), (257, false), (60_000, false)] {
+            let raw = "{\"schema_version\":1,\"id\":\"chat-many\",\"project_dir\":${std.json.encode(dir.path())},\"profile\":\"mock\",\"title\":null,\"compactions\":[${std.text.join([marker.clone() for _ in 0u64..count], ",")}],\"created_at\":\"2026-12-24T10:00:00Z\",\"updated_at\":\"2026-12-24T10:00:00Z\",\"turns\":[]}"
+            std.sys.write_text(join_host_path(store.chats_dir(), "chat-many.json"), raw)?
+            assert (try store.load_thread("chat-many")).is_ok() == is_taken
+        }
+
+        let thread = ChatThread.new("chat-save", dir.path(), .Mock, .None, "2026-12-24T10:00:00Z")?
+        for i in 0u64..257 { thread.compactions.push(CompactionMarker { compacted_at: "t${i}" }) }
+        assert (try store.save_thread(thread)).is_err()
+    }
+}
+
+test "what a chat can recap and compact, and when it was compacted after its last turn" {
+    let turn = ChatTurn { turn_id: "turn-1", turn_index: 1, prompt: "Ask", assistant_text: "Done", status: .Completed, started_at: "2026-12-24T10:00:00Z" }
+    let refused = ChatTurn { status: .Failed, assistant_text: " \n", ..turn.clone() }
+    let signed_out = ChatTurn { error: .Some(SIGNED_OUT_TURN_ERROR), ..refused.clone() }
+    let too_large = ChatTurn { error: .Some(CONTEXT_OVERFLOW_TURN_ERROR), ..refused.clone() }
+    let half_done = ChatTurn { assistant_text: "Half", ..too_large.clone() }
+    assert is_recappable_turn(turn) && is_recappable_turn(refused) && is_recappable_turn(half_done)
+    assert !is_recappable_turn(signed_out) && !is_recappable_turn(too_large)
+
+    let chat = ChatThread.new("chat", "/p", .Mock, .None, "2026-12-24T10:00:00Z")?
+    assert !chat.has_compactable_turns() && !chat.ended_with_compaction()
+    chat.turns = [signed_out]
+    assert !chat.has_compactable_turns()
+    // An agent that was full has a session to compact, though nothing of the turn is told again.
+    chat.turns.push(too_large)
+    assert chat.has_compactable_turns()
+
+    let marker = CompactionMarker { compacted_at: "t0", after_turn_id: .Some("turn-1") }
+    chat.add_compaction(marker)
+    chat.add_compaction(marker)
+    assert chat.compactions == [marker] && chat.ended_with_compaction()
+    chat.turns.push(ChatTurn { turn_id: "turn-2", ..turn.clone() })
+    assert !chat.ended_with_compaction()
+    for i in 1u64..=zonda.acp.DEFAULT_MAX_COMPACTIONS_PER_THREAD { chat.add_compaction(CompactionMarker { compacted_at: "t${i}" }) }
+    assert chat.compactions.len() == zonda.acp.DEFAULT_MAX_COMPACTIONS_PER_THREAD && chat.compactions[0].compacted_at == "t1"
+}
