@@ -79,7 +79,7 @@ Every piece says its state in the same way (`apps/kit/states.blood`), in both lo
 |---|---|
 | At rest | Flat matte fill (with `1 pt` `control_hairline` on `.Secondary`, `in_well`, and active rail pills), or none |
 | Pointed at | `bg_surface_hover` (or `rail_hover_bg` on inactive rail icons); what throws something away `status_error_soft`; a field gets an edge instead, for its fill says that one types there |
-| Pressed | The fill as at rest, and an `accent` Ruby border/outline |
+| Pressed | The fill as at rest, and an outline in `accent`: `1 pt` where there is a hairline at rest (`.Secondary`, `in_well`, the chosen tab, the command bar), `2 pt` on everything else. `ui` changes the colour of an edge with the state, not its width |
 | On the keyboard | The same as pressed: `ui` has one set of colours for both. The outline takes no room, so nothing moves |
 | Chosen | `accent_soft` behind `text_primary`, also under the pointer |
 | Off | Words in `text_disabled` (>= 3.0:1). `.Primary`, `.Secondary`, and `in_well` buttons keep a `1 pt` `border_subtle` hairline so disabled controls never dissolve into wells |
