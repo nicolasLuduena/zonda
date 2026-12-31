@@ -94,6 +94,10 @@ pub linear struct AcpSession {
     priv session_config: SessionConfigState
     /// The last title the agent sent that nobody has taken yet.
     priv sent_title: Option<str>
+    /// The latest context window occupancy reported by the agent for this session.
+    priv latest_usage: Option<ContextUsage>
+    /// The last context usage the agent sent while idle (e.g. after reopen) that nobody has taken yet.
+    priv sent_usage: Option<ContextUsage>
     priv active_turn: Option<ActiveTurn>
     priv pending_permissions: Map<str, PendingPermission>
     priv next_permission: u64
@@ -270,6 +274,8 @@ pub fn AcpSession.launch(
         told_workspace: .Nothing,
         session_config: SessionConfigState { options: [] },
         sent_title: .None,
+        latest_usage: .None,
+        sent_usage: .None,
         active_turn: .None,
         pending_permissions: Map.new(),
         next_permission: 0,
@@ -908,6 +914,13 @@ pub fn AcpSession.respond_permission(
 /// `Some("")` takes back what it sent before.
 pub fn AcpSession.take_sent_title(mut s: AcpSession) -> Option<str> { std.mem.replace(mut s.sent_title, .None) }
 
+/// The latest context window usage reported by the agent for this session, if any.
+pub fn AcpSession.latest_usage(s: AcpSession) -> Option<ContextUsage> { s.latest_usage.clone() }
+
+/// Takes the last context usage the agent sent while idle (for example right after `session/resume`)
+/// since the last call.
+pub fn AcpSession.take_sent_usage(mut s: AcpSession) -> Option<ContextUsage> { std.mem.replace(mut s.sent_usage, .None) }
+
 /// Reads what the agent has sent while no turn runs, without waiting for more. An agent that has
 /// gone leaves the session closed.
 pub fn AcpSession.read_idle(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
@@ -1294,6 +1307,12 @@ priv fn AcpSession.handle_incoming_json(
                             .CurrentModeUpdated { mode_id } => {
                                 let _ = s.session_config.apply_current_mode_update(mode_id)
                             },
+                            .UsageUpdated { usage } => {
+                                s.latest_usage = .Some(usage.clone())
+                                if s.active_turn.is_none() {
+                                    s.sent_usage = .Some(usage.clone())
+                                }
+                            },
                             _ => (),
                         }
                         if s.active_turn.is_some() {
@@ -1353,6 +1372,12 @@ priv fn AcpSession.handle_incoming_json(
                     if stop_reason is .EndTurn | .MaxTokens {
                         if turn.context_fingerprint is .Some(fp) { s.told_context = .Known { fingerprint: fp.clone() } }
                         if turn.workspace_fingerprint is .Some(fp) { s.told_workspace = .Known { fingerprint: fp.clone() } }
+                    }
+                    if s.latest_usage is .Some(base) && value.get_view("result") is .Some(res) {
+                        if merge_prompt_usage_breakdown(res, base) is .Some(enriched) {
+                            s.latest_usage = .Some(enriched.clone())
+                            s.push_queued_control(.Item(.Event(.UsageUpdated { usage: move enriched })))
+                        }
                     }
                     s.push_queued_control(.Item(.Event(.TurnCompleted { stop_reason })))
                     s.push_queued_control(.EndOfTurn)
