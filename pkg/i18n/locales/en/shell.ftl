@@ -20,6 +20,10 @@ switcher-projects-count = { $count ->
     [one] 1 project
    *[other] { $count } projects
 }
+switcher-outputs-count = { $count ->
+    [one] 1 output
+   *[other] { $count } outputs
+}
 switcher-new-project = New Project
 switcher-new-project-placeholder = Project name…
 switcher-default-project-name = Untitled Project
@@ -32,7 +36,7 @@ switcher-open-failed = Could not open project: { $reason }
 switcher-create-failed = Could not create project: { $reason }
 switcher-all-projects = All projects…
 switcher-new-project-menu = New project…
-switcher-open-folder-menu = Open folder…
+switcher-open-folder-menu = Open a folder…
 switcher-needs-approval = Needs approval
 switcher-menu-label = Projects menu
 switcher-project-more = Project options for { $name }
@@ -1145,6 +1149,13 @@ left-pane-hide = Hide the left pane
 left-pane-show = Show the left pane
 right-pane-hide = Hide the right pane
 right-pane-show = Show the right pane
+rail-left-label = Left activity rail
+rail-right-label = Right activity rail
+rail-view-tooltip = { $name } ({ $shortcut })
+rail-view-hide-tooltip = Hide { $name } ({ $shortcut })
+rail-reset-layout = Reset rail layout
+rail-reset-layout-subtitle = Restore default left and right activity rails
+rail-drop-zone-label = Drop here to dock on this side
 switcher-open-tooltip = Switch project, start one, or open a folder
 stage-empty-button = New or open project
 skills-open-tooltip = What the AI knows how to do
@@ -1263,19 +1274,7 @@ media-import-many-notice = { $count ->
 
 # Chat (redesign R1)
 chat-list-tooltip = Past conversations
-chat-list-search = Search conversations
-chat-list-none = No conversation has these words in its name.
 chat-list-empty = No conversations yet.
-chat-list-more = { $count ->
-    [one] 1 more. Search to find it.
-   *[other] { $count } more. Search to find them.
-}
-chat-list-requests = { $count ->
-    [one] 1 request
-   *[other] { $count } requests
-}
-chat-list-nothing-sent = Nothing sent yet
-chat-list-waits = Waiting for your answer
 chat-rename = Rename
 chat-rename-tooltip = Rename this conversation (F2)
 chat-rename-hint = Automatic name

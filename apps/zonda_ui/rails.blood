@@ -1,0 +1,382 @@
+/// Outer Left & Right Activity Rails: 42 pt vertical icon strips at the window edges,
+/// click-to-switch / click-active-to-collapse, cross-rail drag-and-drop with empty-rail
+/// re-docking, keyboard reordering (Alt+Arrows), badges, and tooltips.
+namespace zonda_ui
+
+/// Minimum pointer travel (in logical points) before a press on a rail icon becomes a drag.
+pub const RAIL_DRAG_THRESHOLD: f32 = 5.0
+/// Hit-zone width from each window edge while dragging a rail icon.
+priv const RAIL_DROP_ZONE_W: f32 = zonda.layout.RAIL_WIDTH + 18.0
+
+/// Active drag state for a rail icon.
+@derive(Copy, Eq, Show)
+pub struct RailDrag {
+    pub view: zonda.layout.ToolView
+    pub from_side: zonda.layout.RailSide
+    pub start_x: f32
+    pub start_y: f32
+    pub pointer_x: f32
+    pub pointer_y: f32
+    pub active: bool = false
+    pub target: Option<(zonda.layout.RailSide, u64)> = .None
+    /// True if Escape or an overlay cancelled the drag while the mouse button remained held.
+    pub cancelled: bool = false
+}
+
+/// Canonical 18 px line icon for each workbench view (reused at 16 px in the Command Palette).
+pub fn rail_icon(view: zonda.layout.ToolView) -> kit.Icon {
+    match view {
+        .Project => .RailProject
+        .Media => .RailMedia
+        .Brand => .RailBrand
+        .Chat => .RailChat
+        .Inspector => .RailEdit
+        .CopyDoc => .RailCaption
+        .Transcript => .RailTranscript
+    }
+}
+
+/// Platform shortcut label for each workbench view (`Ctrl+1`..`Ctrl+7`, matching the command bar).
+pub fn rail_shortcut_label(view: zonda.layout.ToolView) -> str {
+    match view {
+        .Project => "Ctrl+1"
+        .Media => "Ctrl+2"
+        .Brand => "Ctrl+3"
+        .Chat => "Ctrl+4"
+        .Inspector => "Ctrl+5"
+        .CopyDoc => "Ctrl+6"
+        .Transcript => "Ctrl+7"
+    }
+}
+
+/// Resolves the hovered drop target `(target_side, insert_gap_index)` for a pointer at `(x, y)`.
+/// Returns `.None` when the pointer is mid-window outside both edge docking zones.
+pub fn rail_drop_target(window_w: f32, x: f32, y: f32, left_count: u64, right_count: u64) -> Option<(zonda.layout.RailSide, u64)> {
+    if !std.f32.is_finite(window_w) || !std.f32.is_finite(x) || !std.f32.is_finite(y) { return .None }
+    let (side, count): (zonda.layout.RailSide, u64) = if x <= RAIL_DROP_ZONE_W {
+        (.Left, left_count)
+    } else if x >= window_w - RAIL_DROP_ZONE_W {
+        (.Right, right_count)
+    } else {
+        return .None
+    }
+    let first_y = TOP_BAR_H + kit.RAIL_TOP_PAD
+    let stride = kit.RAIL_BTN_SIZE + kit.RAIL_ITEM_GAP
+    let rel = std.f32.round((y - first_y) / stride)
+    let clamped = std.num.clamp(std.num.max(rel, 0.0f32).to_u64(), 0u64, count)
+    .Some((side, clamped))
+}
+
+/// Maps a visible insertion gap index (`0..=vis.len()`) back to a full-list index on `side`
+/// so hidden `Transcript` on static compositions stays preserved cleanly.
+priv fn visible_gap_to_full_index(layout: zonda.layout.WorkspaceLayout, side: zonda.layout.RailSide, vis_gap: u64, is_timed: bool) -> u64 {
+    let full = layout.views_on(side)
+    let vis = layout.visible_views(side, is_timed)
+    if vis_gap >= vis.len() { return full.len() }
+    let anchor = vis[vis_gap]
+    for i in 0u64..full.len() {
+        if full[i] == anchor { return i }
+    }
+    full.len()
+}
+
+/// Click on a rail icon: clicking the active & open icon collapses that side; clicking an
+/// inactive or collapsed icon opens/switches that side to `view`.
+fn Shell.on_rail_click(mut s: Shell, view: zonda.layout.ToolView, window_w: f32, mut cmds: ui.Cmds<Msg>) {
+    if s.desk.mirror is .None { return }
+    if view.is_timed_only() && !s.desk.has_timed_view() { return }
+    let side = s.desk.layout.side_of(view)
+    let is_timed = s.desk.has_timed_view()
+    let is_open = s.desk.layout.is_side_open_for(side, is_timed)
+    let active = s.desk.layout.active_view_for(side, is_timed)
+    s.tab_chosen = true
+    if is_open && active == .Some(view) {
+        s.set_side_pane(side, false, window_w, mut cmds)
+    } else {
+        s.show_view_on_side(side, view, window_w, mut cmds)
+    }
+}
+
+/// Drag-and-drop handler for rail icons: enforces > 5 px drag threshold so clicks never misfire,
+/// treats `.End` without threshold crossing as a click, and commits/cancels on drop.
+fn Shell.on_rail_drag(mut s: Shell, view: zonda.layout.ToolView, ev: ui.DragEvent, window_w: f32, mut cmds: ui.Cmds<Msg>) {
+    // What is open over the window covers the rails.
+    if s.desk.mirror is .None || s.desk.overlay is .Some(_) { s.rail_drag = .None; return }
+    let is_timed = s.desk.has_timed_view()
+    match ev.kind {
+        .Start => {
+            s.rail_drag = .Some(RailDrag {
+                view
+                from_side: s.desk.layout.side_of(view)
+                start_x: ev.start_x
+                start_y: ev.start_y
+                pointer_x: ev.x
+                pointer_y: ev.y
+            })
+        }
+        .Move => {
+            let .Some(d) = s.rail_drag else { return }
+            if d.cancelled || d.view != view { return }
+            let moved = std.f32.sqrt(ev.dx * ev.dx + ev.dy * ev.dy)
+            let active = d.active || moved > RAIL_DRAG_THRESHOLD
+            let target: Option<(zonda.layout.RailSide, u64)> = if active {
+                let lc = s.desk.layout.visible_views(.Left, is_timed).len()
+                let rc = s.desk.layout.visible_views(.Right, is_timed).len()
+                rail_drop_target(window_w, ev.x, ev.y, lc, rc)
+            } else {
+                .None
+            }
+            s.rail_drag = .Some(RailDrag { pointer_x: ev.x, pointer_y: ev.y, active, target, ..d })
+        }
+        .End => {
+            let .Some(d) = std.mem.replace(mut s.rail_drag, .None) else { return }
+            if d.cancelled || d.view != view { return }
+            if !d.active {
+                s.on_rail_click(view, window_w, mut cmds)
+                return
+            }
+            let lc = s.desk.layout.visible_views(.Left, is_timed).len()
+            let rc = s.desk.layout.visible_views(.Right, is_timed).len()
+            let target = rail_drop_target(window_w, ev.x, ev.y, lc, rc)
+            if target is .Some((dst_side, vis_gap)) {
+                let full_gap = visible_gap_to_full_index(s.desk.layout, dst_side, vis_gap, is_timed)
+                s.move_view_to(view, dst_side, full_gap, mut cmds)
+            }
+        }
+        .Cancel => { s.rail_drag = .None }
+    }
+}
+
+/// Moves `view` to `dst_side` at `full_gap`, syncing pane cleanup and selection state.
+fn Shell.move_view_to(mut s: Shell, view: zonda.layout.ToolView, dst_side: zonda.layout.RailSide, full_gap: u64, mut cmds: ui.Cmds<Msg>) {
+    s.tab_chosen = true
+    if s.desk.layout.side_of(view) == dst_side { s.desk.layout.move_view(view, dst_side, full_gap); return }
+    s.rearrange(mut cmds) { mut layout => layout.move_view(view, dst_side, full_gap) }
+}
+
+/// Keyboard Alt+Up / Alt+Down reorder of a focused rail icon within its current rail.
+fn Shell.on_rail_reorder(mut s: Shell, view: zonda.layout.ToolView, delta: i64) {
+    let _ = s.desk.layout.move_view_by(view, delta, s.desk.has_timed_view())
+}
+
+/// Keyboard Alt+Left / Alt+Right move of a focused rail icon to the opposite rail.
+fn Shell.on_rail_move_side(mut s: Shell, view: zonda.layout.ToolView, target: zonda.layout.RailSide, mut cmds: ui.Cmds<Msg>) {
+    if s.desk.layout.side_of(view) == target { return }
+    let end_gap = s.desk.layout.views_on(target).len()
+    s.move_view_to(view, target, end_gap, mut cmds)
+}
+
+/// Restores default Left (`[Project, Media, Brand]`) and Right (`[Chat, Edit, Caption, Transcript]`) rails.
+fn Shell.on_reset_rails(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
+    s.rail_drag = .None
+    s.tab_chosen = true
+    s.rearrange(mut cmds) { mut layout => layout.reset_rails() }
+}
+
+/// Tooltip text for a rail icon: `<View> (Ctrl+N)` or `Hide <View> (Ctrl+N)` when active & open.
+priv fn rail_tooltip(s: Shell, view: zonda.layout.ToolView, active_open: bool) -> str {
+    let args = zonda.i18n.Args.new()
+    args.text("name", s.desk.say(view.label_key()))
+    args.text("shortcut", rail_shortcut_label(view))
+    let base = s.desk.say_with(if active_open { "rail-view-hide-tooltip" } else { "rail-view-tooltip" }, args)
+    if view == .Media && missing_media(s) > 0 { "$base — ${missing_words(s)}" } else { base }
+}
+
+/// Renders one outer activity rail (`rail-left` or `rail-right`), collapsing cleanly when empty.
+priv fn view_rail(mut v: ui.View<Msg>, s: Shell, side: zonda.layout.RailSide, rail_w: f32) {
+    if !(rail_w > 0.0) { return }
+    let t = s.desk.theme
+    let is_timed = s.desk.has_timed_view()
+    let views = s.desk.layout.visible_views(side, is_timed)
+    if views.is_empty() { return }
+    let is_open = s.desk.layout.is_side_open_for(side, is_timed)
+    let active = s.desk.layout.active_view_for(side, is_timed)
+    let drag_gap: Option<u64> = match s.rail_drag {
+        .Some(d) if d.active => match d.target {
+            .Some((ts, idx)) if ts == side => .Some(idx)
+            _ => .None
+        }
+        _ => .None
+    }
+    let rail_bg: Option<ui.Color> = if drag_gap is .Some(_) { .Some(t.accent_soft.with_alpha(0.22)) } else { .None }
+    let rail_st = v.style(ui.Style {
+        bg: rail_bg
+        radius: if drag_gap is .Some(_) { kit.RADIUS_CONTROL } else { 0.0 }
+        pad: ui.Insets { top: kit.RAIL_TOP_PAD, bottom: kit.SPACE_SM }
+    })
+    let window_w = v.width()
+    v.col(side.element_key(), ui.Box { w: .Fixed { pt: rail_w }, h: .Fill, align: .Center, gap: kit.RAIL_ITEM_GAP, style: rail_st }) { mut v =>
+        probe.name(mut v, side.element_key())
+        probe.note(mut v, .Role, "tablist")
+        probe.note(mut v, .Label, s.desk.say(if side is .Left { "rail-left-label" } else { "rail-right-label" }))
+        for i in 0u64..views.len() {
+            if drag_gap == .Some(i) { rail_drop_line(mut v, "drop-gap-$i", t) }
+            let view = views[i]
+            let is_active = active == .Some(view)
+            let is_active_open = is_open && is_active
+            let is_dragged = s.rail_drag is .Some(d) && d.active && d.view == view
+            rail_button(mut v, s, view, is_active_open, is_active && !is_open, is_dragged, window_w)
+        }
+        if drag_gap == .Some(views.len()) { rail_drop_line(mut v, "drop-gap-end", t) }
+    }
+}
+
+priv fn rail_drop_line(mut v: ui.View<Msg>, key: str, t: kit.Theme) {
+    let st = v.style(ui.Style { bg: .Some(t.accent), radius: kit.HAIRLINE_W })
+    v.rect(key, ui.Box { w: .Fixed { pt: kit.RAIL_BTN_SIZE }, h: .Fixed { pt: kit.OUTLINE_W }, style: st })
+    v.decorative()
+}
+
+priv fn rail_button(
+    mut v: ui.View<Msg>,
+    s: Shell,
+    view: zonda.layout.ToolView,
+    active_open: bool,
+    active_held: bool,
+    is_dragged: bool,
+    window_w: f32,
+) {
+    let t = s.desk.theme
+    let key = view.element_key()
+    let label = s.desk.say(view.label_key())
+    let tip = rail_tooltip(s, view, active_open)
+    let active_bg = if t.look is .Light { t.bg_surface } else { t.bg_surface_raised }
+    let btn_look = ui.Style {
+        bg: .Some(if active_open { active_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if active_open { active_bg } else { t.rail_hover_bg })
+        pressed_bg: .Some(if active_open { active_bg } else { t.rail_hover_bg })
+        border_w: if active_open { kit.HAIRLINE_W } else { kit.OUTLINE_W }
+        border: .Some(if active_open { t.control_hairline } else { ui.Color.clear() })
+        hover_border: .Some(if active_open { t.control_hairline } else { ui.Color.clear() })
+        pressed_border: .Some(t.accent)
+        radius: kit.RADIUS_CONTROL
+        corners: .Squircle
+        opacity: if is_dragged { 0.35 } else { 1.0 }
+    }
+    let ink = if active_open || active_held { t.text_primary } else { t.text_muted }
+    let missing = if view == .Media { missing_media(s) } else { 0u64 }
+    let waits = view == .Chat && zonda_ui.panels.chat.waits_for_answer(s.panels.chat)
+
+    v.stack("slot-$key", ui.Box { w: .Fixed { pt: kit.RAIL_BTN_SIZE }, h: .Fixed { pt: kit.RAIL_BTN_SIZE } }) { mut v =>
+        v.row(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(btn_look) }) { mut v =>
+            v.on_click(.RailClick { view, window_w })
+            v.on_drag(|ev| .Some(Msg.RailDrag { view, ev, window_w }))
+            v.on_key(.Up, ui.Mods { opt: true }, .RailReorder { view, delta: -1 })
+            v.on_key(.Down, ui.Mods { opt: true }, .RailReorder { view, delta: 1 })
+            v.on_key(.Left, ui.Mods { opt: true }, .RailMoveSide { view, target: .Left })
+            v.on_key(.Right, ui.Mods { opt: true }, .RailMoveSide { view, target: .Right })
+            probe.name(mut v, key)
+            probe.note(mut v, .Role, "tab")
+            probe.note(mut v, .Label, label)
+            probe.note(mut v, .Help, tip)
+            v.describe(ui.SELECTABLE | (if active_open { ui.SELECTED } else { 0u8 }), tip)
+            kit.icon(mut v, "icon", rail_icon(view), kit.ICON_MAIN, ink)
+        }
+        if missing > 0 {
+            rail_count_badge(mut v, "!$missing", t)
+        } else if waits {
+            rail_waiting_dot(mut v, t)
+        }
+    }
+}
+
+/// Compact `!N` Ruby badge with a 2 pt `bg_canvas` cutout ring at top-right of the Media rail button.
+priv fn rail_count_badge(mut v: ui.View<Msg>, text: str, t: kit.Theme) {
+    let font = kit.sans(kit.TYPE_TINY_PT, ui.FACE_SEMIBOLD)
+    let badge_st = v.style(ui.Style {
+        bg: .Some(t.accent)
+        border_w: kit.OUTLINE_W
+        border: .Some(t.bg_canvas)
+        corners: .Capsule
+        pad: ui.Insets.xy(kit.SPACE_XS, 0.0)
+        blocks_input: false
+    })
+    let text_st = v.style(ui.Style { font, color: .Some(t.accent_ink), text_trim: .Cap })
+    v.row("badge-pos", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        v.row("media-missing-badge", ui.Box { w: .Hug, h: .Fixed { pt: kit.SPACE_LG }, align: .Center, justify: .Center, style: badge_st }) { mut v =>
+            probe.name(mut v, "rail-media-badge")
+            v.text("count", text, text_st)
+        }
+    }
+}
+
+/// 7 pt amber waiting dot with a 2 pt `bg_canvas` cutout ring at top-right of the Chat rail button.
+priv fn rail_waiting_dot(mut v: ui.View<Msg>, t: kit.Theme) {
+    let dot_size = kit.RAIL_DOT_SIZE + 2.0 * kit.OUTLINE_W
+    let dot_st = v.style(ui.Style {
+        bg: .Some(t.status_warn)
+        border_w: kit.OUTLINE_W
+        border: .Some(t.bg_canvas)
+        corners: .Circle
+        blocks_input: false
+    })
+    v.row("dot-pos", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        v.rect("rail-chat-waiting-dot", ui.Box { w: .Fixed { pt: dot_size }, h: .Fixed { pt: dot_size }, style: dot_st })
+        probe.name(mut v, "rail-chat-waiting-dot")
+        v.decorative()
+    }
+}
+
+/// Empty-rail edge drop zones and the 36 x 36 pt matte drag ghost (offset beside the rail while
+/// hovering a rail so it never obscures the 2 pt Ruby drop-gap indicator).
+priv fn view_rail_drag_overlay(mut v: ui.View<Msg>, s: Shell, widths: zonda.layout.ResolvedPaneWidths) {
+    let .Some(d) = s.rail_drag else { return }
+    if !d.active { return }
+    let t = s.desk.theme
+    let vw = v.width()
+    let vh = v.height()
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: false })
+
+    v.stack("rail-drag-overlay", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
+        if widths.left_rail == 0.0 {
+            let over = d.target is .Some((.Left, _))
+            empty_rail_zone(mut v, "rail-drop-zone-left", true, over, t, s.desk.say("rail-drop-zone-label"))
+        }
+        if widths.right_rail == 0.0 {
+            let over = d.target is .Some((.Right, _))
+            empty_rail_zone(mut v, "rail-drop-zone-right", false, over, t, s.desk.say("rail-drop-zone-label"))
+        }
+        let ghost = kit.RAIL_GHOST_SIZE
+        let gx = match d.target {
+            .Some((.Left, _)) => zonda.layout.RAIL_WIDTH + kit.SPACE_SM
+            .Some((.Right, _)) => std.num.max(vw - zonda.layout.RAIL_WIDTH - ghost - kit.SPACE_SM, 0.0)
+            .None => std.num.clamp(d.pointer_x - ghost * 0.5, 0.0, std.num.max(vw - ghost, 0.0))
+        }
+        let gy = std.num.clamp(d.pointer_y - ghost * 0.5, TOP_BAR_H, std.num.max(vh - ghost - kit.SPACE_SM, TOP_BAR_H))
+        let ghost_st = v.style(ui.Style {
+            radius: kit.RADIUS_CONTROL
+            corners: .Squircle
+            blocks_input: false
+            ..kit.float_style(t)
+        })
+        v.col("rail-ghost-pos", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: gx, top: gy }, blocks_input: false }) }) { mut v =>
+            v.row("rail-drag-ghost", ui.Box { w: .Fixed { pt: ghost }, h: .Fixed { pt: ghost }, align: .Center, justify: .Center, style: ghost_st }) { mut v =>
+                probe.name(mut v, "rail-drag-ghost")
+                v.decorative()
+                kit.icon(mut v, "icon", rail_icon(d.view), kit.ICON_MAIN, t.text_primary)
+            }
+        }
+    }
+}
+
+priv fn empty_rail_zone(mut v: ui.View<Msg>, key: str, is_left: bool, hovered: bool, t: kit.Theme, label: str) {
+    let zone_st = v.style(ui.Style {
+        bg: .Some(if hovered { t.accent_soft.with_alpha(0.35) } else { t.bg_surface.with_alpha(0.28) })
+        border_w: if hovered { kit.OUTLINE_W } else { kit.HAIRLINE_W }
+        border: .Some(if hovered { t.accent } else { t.border_strong })
+        radius: kit.RADIUS_CONTROL
+        corners: .Squircle
+        blocks_input: false
+    })
+    let wrap_st = v.style(ui.Style {
+        pad: ui.Insets { top: TOP_BAR_H + kit.SPACE_XS, bottom: kit.SPACE_SM, left: kit.SPACE_XS, right: kit.SPACE_XS }
+        blocks_input: false
+    })
+    v.row("$key-wrap", ui.Box { w: .Fill, h: .Fill, justify: if is_left { .Start } else { .End }, style: wrap_st }) { mut v =>
+        v.col(key, ui.Box { w: .Fixed { pt: zonda.layout.RAIL_WIDTH - kit.SPACE_SM }, h: .Fill, style: zone_st }) { mut v =>
+            probe.name(mut v, key)
+            probe.note(mut v, .Label, label)
+            v.decorative()
+        }
+    }
+}

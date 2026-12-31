@@ -1,0 +1,160 @@
+/// The Zonda Wave mark: all three currents (Crest, Ruby, Wake) rendered from the canonical
+/// 120x120 cubic Bezier paths with smooth Gouraud edge-feathered antialiasing so every wave
+/// reads crisply from 24-28 pt in the top bar up to Start Screen and Brand panel hero sizes.
+namespace kit
+
+@derive(Copy)
+priv struct Pt2 { x: f32, y: f32 }
+
+priv fn cubic_at(p0: Pt2, c1: Pt2, c2: Pt2, p1: Pt2, t: f32) -> Pt2 {
+    let u = 1.0 - t
+    let u2 = u * u
+    let u3 = u2 * u
+    let t2 = t * t
+    let t3 = t2 * t
+    Pt2 {
+        x: u3 * p0.x + 3.0 * u2 * t * c1.x + 3.0 * u * t2 * c2.x + t3 * p1.x
+        y: u3 * p0.y + 3.0 * u2 * t * c1.y + 3.0 * u * t2 * c2.y + t3 * p1.y
+    }
+}
+
+priv fn scale_pt(p: Pt2, k: f32) -> Pt2 { Pt2 { x: p.x * k, y: p.y * k } }
+
+priv fn push_tri(mut out: Vec<ui.engine.TriInst>, a: Pt2, b: Pt2, c: Pt2, ia: ui.Color, ib: ui.Color, ic: ui.Color) {
+    out.push(ui.engine.tri_inst(a.x, a.y, b.x, b.y, c.x, c.y, ia, ib, ic, 1.0, ui.engine.NO_CLIP, 0u32))
+}
+
+/// Outward normal for a directed boundary edge `a -> b` assuming clockwise screen-space loop
+/// (y increases downward): left-hand normal `(dy, -dx) / len`.
+priv fn edge_outward(a: Pt2, b: Pt2) -> Pt2 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len <= 1e-6 { return Pt2 { x: 0.0, y: 0.0 } }
+    Pt2 { x: dy / len, y: -dx / len }
+}
+
+/// Emits a solid ribbon triangulated between matching `upper[0..n]` and `lower[0..n]` arcs
+/// (both running left-to-right from shared start tip to shared end tip), surrounded by an
+/// outward Gouraud-feathered alpha fringe (`ink -> ink.with_alpha(0.0)`) so edges stay smooth
+/// without double-blending semi-transparent waves.
+priv fn emit_wave_ribbon(mut out: Vec<ui.engine.TriInst>, upper: [Pt2], lower: [Pt2], ink: ui.Color, feather_px: f32) {
+    let n = upper.len
+    if n < 3u64 || lower.len != n { return }
+    // Interior solid triangle strip.
+    for i in 0u64..(n - 1u64) {
+        let u0 = upper[i]
+        let u1 = upper[i + 1u64]
+        let l0 = lower[i]
+        let l1 = lower[i + 1u64]
+        if i > 0u64 {
+            push_tri(mut out, u0, u1, l0, ink, ink, ink)
+        }
+        // At the last step `u1` and `l1` are the shared right tip, which the triangle above already closes.
+        if i + 1u64 < n - 1u64 {
+            push_tri(mut out, u1, l1, l0, ink, ink, ink)
+        }
+    }
+    if !(feather_px > 0.0) { return }
+    // Build closed clockwise perimeter loop: upper[0..n-1], then lower[n-1..1].
+    let ring: Vec<Pt2> = []
+    for i in 0u64..n { ring.push(upper[i]) }
+    let j = n - 2u64
+    while j >= 1u64 {
+        ring.push(lower[j])
+        j -= 1u64
+    }
+    let m = ring.len()
+    if m < 3u64 { return }
+    let outer: Vec<Pt2> = []
+    for i in 0u64..m {
+        let prev = ring[(i + m - 1u64) % m]
+        let curr = ring[i]
+        let next = ring[(i + 1u64) % m]
+        let n0 = edge_outward(prev, curr)
+        let n1 = edge_outward(curr, next)
+        let sx = n0.x + n1.x
+        let sy = n0.y + n1.y
+        let slen = std.f32.sqrt(sx * sx + sy * sy)
+        let (nx, ny) = if slen > 1e-4 { (sx / slen, sy / slen) } else { (n0.x, n0.y) }
+        outer.push(Pt2 { x: curr.x + nx * feather_px, y: curr.y + ny * feather_px })
+    }
+    let fade = ink.with_alpha(0.0)
+    for i in 0u64..m {
+        let ni = (i + 1u64) % m
+        let a = ring[i]
+        let b = ring[ni]
+        let oa = outer[i]
+        let ob = outer[ni]
+        push_tri(mut out, a, oa, ob, ink, fade, fade)
+        push_tri(mut out, a, ob, b, ink, fade, ink)
+    }
+}
+
+/// Canonical 120x120 Zonda Wave geometry scaled to `size x size` points.
+/// Always emits all three currents:
+/// 1. Crest: `M16 48 C34 22, 68 18, 106 32 C84 36, 62 42, 38 56 C28 62, 18 58, 16 48 Z`
+/// 2. Ruby:  `M14 78 C40 54, 72 50, 104 62 C82 82, 52 94, 22 88 C16 86, 12 82, 14 78 Z`
+/// 3. Wake:  `M48 100 C68 94, 88 86, 106 76 C94 94, 72 104, 48 100 Z`
+pub fn zonda_wave_tris(size: f32, crest: ui.Color, ruby: ui.Color, wake: ui.Color) -> Vec<ui.engine.TriInst> {
+    let out: Vec<ui.engine.TriInst> = []
+    if !std.f32.is_finite(size) || !(size > 0.0) { return out }
+    let k = size / 120.0
+    // Calibrated feather width: subtle 0.55 pt antialiasing edge, scaled down for tiny icons.
+    let feather = std.num.clamp<f32>(size * 0.018, 0.35, 0.65)
+
+    // Wave 1: Crest
+    let n1: u64 = 18u64
+    let u1: Vec<Pt2> = []
+    let l1: Vec<Pt2> = []
+    for i in 0u64..=n1 {
+        let s = i.to_f32() / n1.to_f32()
+        u1.push(scale_pt(cubic_at(Pt2 { x: 16.0, y: 48.0 }, Pt2 { x: 34.0, y: 22.0 }, Pt2 { x: 68.0, y: 18.0 }, Pt2 { x: 106.0, y: 32.0 }, s), k))
+        let bot = if s <= 0.28 {
+            cubic_at(Pt2 { x: 16.0, y: 48.0 }, Pt2 { x: 18.0, y: 58.0 }, Pt2 { x: 28.0, y: 62.0 }, Pt2 { x: 38.0, y: 56.0 }, s / 0.28)
+        } else {
+            cubic_at(Pt2 { x: 38.0, y: 56.0 }, Pt2 { x: 62.0, y: 42.0 }, Pt2 { x: 84.0, y: 36.0 }, Pt2 { x: 106.0, y: 32.0 }, (s - 0.28) / 0.72)
+        }
+        l1.push(scale_pt(bot, k))
+    }
+    emit_wave_ribbon(mut out, u1.view_of(), l1.view_of(), crest, feather)
+
+    // Wave 2: Ruby
+    let n2: u64 = 18u64
+    let u2: Vec<Pt2> = []
+    let l2: Vec<Pt2> = []
+    for i in 0u64..=n2 {
+        let s = i.to_f32() / n2.to_f32()
+        u2.push(scale_pt(cubic_at(Pt2 { x: 14.0, y: 78.0 }, Pt2 { x: 40.0, y: 54.0 }, Pt2 { x: 72.0, y: 50.0 }, Pt2 { x: 104.0, y: 62.0 }, s), k))
+        let bot = if s <= 0.16 {
+            cubic_at(Pt2 { x: 14.0, y: 78.0 }, Pt2 { x: 12.0, y: 82.0 }, Pt2 { x: 16.0, y: 86.0 }, Pt2 { x: 22.0, y: 88.0 }, s / 0.16)
+        } else {
+            cubic_at(Pt2 { x: 22.0, y: 88.0 }, Pt2 { x: 52.0, y: 94.0 }, Pt2 { x: 82.0, y: 82.0 }, Pt2 { x: 104.0, y: 62.0 }, (s - 0.16) / 0.84)
+        }
+        l2.push(scale_pt(bot, k))
+    }
+    emit_wave_ribbon(mut out, u2.view_of(), l2.view_of(), ruby, feather)
+
+    // Wave 3: Wake (always rendered, linear-light calibrated via `t.brand_wake`)
+    let n3: u64 = 14u64
+    let u3: Vec<Pt2> = []
+    let l3: Vec<Pt2> = []
+    for i in 0u64..=n3 {
+        let s = i.to_f32() / n3.to_f32()
+        u3.push(scale_pt(cubic_at(Pt2 { x: 48.0, y: 100.0 }, Pt2 { x: 68.0, y: 94.0 }, Pt2 { x: 88.0, y: 86.0 }, Pt2 { x: 106.0, y: 76.0 }, s), k))
+        l3.push(scale_pt(cubic_at(Pt2 { x: 48.0, y: 100.0 }, Pt2 { x: 72.0, y: 104.0 }, Pt2 { x: 94.0, y: 94.0 }, Pt2 { x: 106.0, y: 76.0 }, s), k))
+    }
+    emit_wave_ribbon(mut out, u3.view_of(), l3.view_of(), wake, feather)
+
+    out
+}
+
+/// Renders the full 3-wave Zonda Wave mark at `size x size` points using `t`'s brand tokens.
+pub fn brand_mark<Msg>(mut v: ui.View<Msg>, key: str, size: f32, t: Theme) {
+    let tris = zonda_wave_tris(size, t.brand_crest, t.brand_ruby, t.brand_wake)
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        probe.name(mut v, key)
+        v.decorative()
+        v.tris(tris.view_of())
+    }
+}

@@ -38,6 +38,16 @@ pub enum Msg {
     /// Shows or collapses the right pane of a window this wide.
     RightPane { open: bool, window_w: f32 }
     Tab(zonda.layout.ChatPaneTab)
+    /// Click or shortcut activation on an outer activity rail view icon.
+    RailClick { view: zonda.layout.ToolView, window_w: f32 }
+    /// Pointer drag on an outer activity rail view icon (>5 px threshold to reorder / cross-rail dock).
+    RailDrag { view: zonda.layout.ToolView, ev: ui.DragEvent, window_w: f32 }
+    /// Keyboard Alt+Up / Alt+Down reorder of a focused rail view icon.
+    RailReorder { view: zonda.layout.ToolView, delta: i64 }
+    /// Keyboard Alt+Left / Alt+Right cross-rail move of a focused rail view icon.
+    RailMoveSide { view: zonda.layout.ToolView, target: zonda.layout.RailSide }
+    /// Restores default Left/Right outer activity rail assignment.
+    ResetRails
     /// `window_w` is the width that the panes had to share in the frame that sent this.
     Splitter { handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32 }
     ResetSplitters
@@ -63,10 +73,6 @@ pub enum Msg {
 /// A request that has no answer yet.
 struct Awaited { id: u64, from: PanelId, tag: str, route: str = "", edits: bool, is_copy_doc_save: bool = false }
 
-/// The panels with text fields in the left pane, and in the right one.
-const LEFT_FIELDS: [PanelId; 4] = [.Projects, .Layers, .Media, .Brand]
-const RIGHT_FIELDS: [PanelId; 4] = [.Chat, .CopyDocs, .Transcript, .Inspector]
-
 /// An ask that needs the world outside, waiting for the next `pump`.
 priv struct Errand { from: PanelId, ask: Ask }
 
@@ -75,6 +81,8 @@ pub struct Shell {
     panels: Panels = Panels {}
     /// The splitter that is being dragged, and how wide its pane was at the start.
     dragging: Option<(zonda.layout.SplitterHandle, f32)> = .None
+    /// Active outer activity rail icon drag state (cross-rail or same-rail reorder).
+    rail_drag: Option<RailDrag> = .None
     /// What has the keyboard and what the pointer is on, as of the last look. See `follow`.
     priv focused: ui.Id = ui.Id.none()
     priv over: ui.Id = ui.Id.none()
@@ -85,8 +93,8 @@ pub struct Shell {
     noted_ns: u64 = 0
     key_presses: Option<Vec<u64>> = .None
     tip: Tip = Tip {}
-    /// The tab to go back to when what was picked on the canvas is let go.
-    priv tab_back: Option<zonda.layout.ChatPaneTab> = .None
+    /// The `(side, view)` to go back to when what was picked on the canvas is let go.
+    priv tab_back: Option<(zonda.layout.RailSide, zonda.layout.ToolView)> = .None
     /// The panel whose text field last got the keyboard.
     priv typing_in: Option<PanelId> = .None
     /// The text field that has the keyboard: see `Shell.note_scene`.
@@ -167,10 +175,15 @@ impl ui.App<Msg> for Shell {
             }
             .Escape => s.escape(mut cmds)
             .Bar(scope) => s.open_bar(scope)
-            .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.forget_typing(LEFT_FIELDS); s.panels.media.clear_typing(); s.leave_project_tab(); s.mind_media_library() }
+            .LeftTab(tab) => { s.tab_chosen = true; s.activate_tool_view(zonda.layout.ToolView.from_left_tab(tab), mut cmds) }
             .LeftPane { open, window_w } => s.set_left_pane(open, window_w, mut cmds)
             .RightPane { open, window_w } => s.set_right_pane(open, window_w, mut cmds)
-            .Tab(tab) => s.choose_tab(tab)
+            .Tab(tab) => s.choose_tab(tab, mut cmds)
+            .RailClick { view, window_w } => s.on_rail_click(view, window_w, mut cmds)
+            .RailDrag { view, ev, window_w } => s.on_rail_drag(view, ev, window_w, mut cmds)
+            .RailReorder { view, delta } => s.on_rail_reorder(view, delta)
+            .RailMoveSide { view, target } => s.on_rail_move_side(view, target, mut cmds)
+            .ResetRails => s.on_reset_rails(mut cmds)
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
             .Undo => s.edit_history("edit.undo", .Undo)
@@ -199,7 +212,7 @@ impl ui.App<Msg> for Shell {
             .Scratch(m) => s.on_scratch_msg(m)
         }
         s.settle()
-        s.follow_pick(pick)
+        s.follow_pick(pick, mut cmds)
         s.tell_bar_of_pick(pick)
         let is_palette = s.desk.overlay == .Some(.Palette)
         if !was_palette && is_palette {
@@ -231,110 +244,35 @@ fn Shell.picked(s: Shell) -> Option<str> {
     s.desk.layout.selection.selected_layer_id.clone()
 }
 
-/// Picking a layer or a clip shows Edit, and letting it go shows the tab from before, unless a tab was
-/// chosen by hand meanwhile.
-fn Shell.follow_pick(mut s: Shell, before: Option<str>) {
+/// Picking a layer or a clip shows Edit on whichever rail owns Inspector (without disturbing the
+/// opposite side or reopening a collapsed pane), and letting it go returns to that rail's prior view.
+fn Shell.follow_pick(mut s: Shell, before: Option<str>, mut cmds: ui.Cmds<Msg>) {
     if s.tab_chosen { s.tab_back = .None; return }
     let now = s.picked()
-    if now is .None { s.follow_loss(before); return }
+    if now is .None { s.follow_loss(before, mut cmds); return }
     if now == before { return }
-    let tab = s.desk.layout.selection.active_chat_tab
-    if tab != .Inspector { s.tab_back = .Some(tab); s.show_tab(.Inspector) }
+    let side = s.desk.layout.side_of(.Inspector)
+    let cur = s.desk.layout.active_view(side)
+    if cur != .Some(.Inspector) {
+        if cur is .Some(prev) { s.tab_back = .Some((side, prev)) }
+        s.switch_view_on_side(side, .Inspector, mut cmds)
+    }
     s.settle()
 }
 
-/// What was picked is gone, let go or taken away by a change of the project: back to the tab from before.
-priv fn Shell.follow_loss(mut s: Shell, before: Option<str>) {
+/// What was picked is gone, let go or taken away by a change of the project: back to that rail's prior view.
+priv fn Shell.follow_loss(mut s: Shell, before: Option<str>, mut cmds: ui.Cmds<Msg>) {
     if before is .None || s.picked() is .Some(_) { return }
-    let .Some(back) = std.mem.replace(mut s.tab_back, .None) else { return }
-    if s.desk.layout.selection.active_chat_tab == .Inspector { s.show_tab(back) }
+    let .Some((back_side, back_view)) = std.mem.replace(mut s.tab_back, .None) else { return }
+    if s.desk.layout.side_of(back_view) == back_side && s.desk.layout.active_view(back_side) == .Some(.Inspector) {
+        s.switch_view_on_side(back_side, back_view, mut cmds)
+    }
     s.settle()
 }
 
-priv fn Shell.show_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
-    let was = s.desk.layout.selection.active_chat_tab
-    if was == tab { return }
-    s.desk.layout.selection.active_chat_tab = tab
-    s.desk.text.selection = .None
-    if !(s.typing_in == .Some(.Chat) && s.panels.chat.is_sidebar_typing()) {
-        s.forget_typing(RIGHT_FIELDS)
-    }
-    // Its buttons go with it, and what they show on the canvas.
-    if was == .Transcript { s.tell(.Some(.Transcript), .SelectionChanged) }
-    s.tell(.Some(.Chat), .SelectionChanged)
-}
-
-fn Shell.choose_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
+fn Shell.choose_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab, mut cmds: ui.Cmds<Msg>) {
     s.tab_chosen = true
-    if !s.desk.layout.is_right_open() {
-        s.desk.layout.set_right_open(true)
-        s.desk.text.selection = .None
-    }
-    s.show_tab(tab)
-}
-
-priv fn transport_id() -> ui.Id { ui.key("window").child("page").child("workspace-body").child(zonda.layout.PaneSlot.Canvas.element_key()).child("slot-video-transport") }
-
-priv fn lanes_id() -> ui.Id { transport_id().child("in").child("timeline").child("timeline-lanes").child("timeline-tracks-container") }
-
-/// The nodes whose place `follow` wants to know.
-fn watched() -> Vec<ui.Id> {
-    [
-        ui.key("window").child("page").child("workspace-body").child("pane-slot-resources").child("pane-resources-scroll")
-        zonda_ui.panels.layers.list_id()
-        zonda_ui.panels.media.list_id()
-        zonda_ui.panels.canvas.viewport_id(false)
-        zonda_ui.panels.canvas.viewport_id(true)
-        transport_id()
-        transport_id().child("in").child("timeline").child("timeline-ruler-row").child("video-playhead-track")
-        zonda_ui.panels.canvas.strip_id()
-        lanes_id()
-        lanes_id().child("timeline-lane-video")
-        zonda_ui.panels.media.hover_card_id()
-        zonda_ui.panels.media.lib_list_id()
-        zonda_ui.panels.projects.switcher_trigger_id()
-        zonda_ui.panels.projects.switcher_menu_id()
-    ]
-}
-
-/// Looks at what the last frame has where, before the next one: which part of a list is seen, what has the
-/// keyboard, and what of the canvas the pointer is at. `under` is of the nodes in `watched`. Says whether
-/// something has to be drawn for it. A widget could hear the pointer by itself (`View.on_input`), but then
-/// every move over it draws the window.
-fn Shell.follow(mut s: Shell, under: probe.Under) -> bool {
-    let media_list: Option<ui.Rect> = if under.places[2] is .Some(r) { .Some(r) } else if under.places.len() > 11 { under.places[11] } else { .None }
-    let changed = s.follow_list(under.places[0], if s.desk.layout.selection.left_tab == .Media { media_list } else { under.places[1] })
-    if (under.over, under.focused) != (s.over, s.focused) {
-        s.over = under.over
-        s.focused = under.focused
-        changed = s.panels.layers.follow(s.desk, s.over, s.focused) || changed
-        changed = s.panels.projects.follow(s.desk, s.over, s.focused) || changed
-        changed = s.panels.palette.follow(s.desk, s.over, s.focused) || changed
-        changed = s.panels.timeline.follow(s.desk, s.over, s.focused) || changed
-    }
-    let canvas = if under.places[3] is .Some(r) { Option<ui.Rect>.Some(r) } else { under.places[4] }
-    let switcher_trigger: Option<ui.Rect> = if under.places.len() > 12 { under.places[12] } else { .None }
-    s.desk.places = Places { left: under.places[0], canvas, ruler: under.places[6], timeline: under.places[5], pages: under.places[7], lanes: under.places[8], first_lane: under.places[9], lies: if canvas is .Some(r) { s.panels.canvas.lies_in(s.desk, r) } else { .None }, part: s.timeline_part(), switcher_trigger }
-    let on_film = !s.panels.player.playing && under.over == zonda_ui.panels.canvas.viewport_id(true)
-    let on_page: Option<ui.Rect> = if under.over == zonda_ui.panels.canvas.viewport_id(false) { under.places[3] } else if on_film { under.places[4] } else { .None }
-    changed = s.panels.canvas.follow_pointer(s.desk, on_page, under.x, under.y) || changed
-    changed = s.panels.chat.follow_message(s.desk, under) || changed
-    changed
-}
-
-/// Remembers which part of the left pane's long list is seen. Says whether other rows have to be there now.
-priv fn Shell.follow_list(mut s: Shell, pane: Option<ui.Rect>, list: Option<ui.Rect>) -> bool {
-    let .Some(at) = list else { return false }
-    let .Some(from) = pane else { return false }
-    let now = (from.y - at.y, from.h)
-    let moved = sight_step(s.desk.seen) != sight_step(.Some(now))
-    s.desk.seen = .Some(now)
-    if moved && s.desk.layout.selection.left_tab == .Media && s.panels.media.library.configured {
-        s.out.speak_for(.Media)
-        s.panels.media.request_visible_library_thumbs(s.desk, mut s.out)
-    }
-    // Of a short list all rows are there already.
-    moved && (if s.desk.layout.selection.left_tab == .Media { s.panels.media.is_long() } else { s.panels.layers.is_long(s.desk) })
+    s.activate_tool_view(zonda.layout.ToolView.from_chat_tab(tab), mut cmds)
 }
 
 /// Nothing is picked any more.
@@ -347,8 +285,13 @@ fn Shell.let_go(mut s: Shell) {
 
 /// What doesn't run in time has no transcript.
 priv fn Shell.leave_transcript(mut s: Shell) {
-    if s.desk.layout.selection.active_chat_tab != .Transcript { return }
-    if s.desk.active_composition_id() is .Some(id) && !s.desk.is_timed(id) { s.show_tab(.Chat) }
+    let side = s.desk.layout.side_of(.Transcript)
+    if s.desk.layout.active_view(side) != .Some(.Transcript) { return }
+    if s.desk.active_composition_id() is .Some(id) && !s.desk.is_timed(id) {
+        if s.desk.layout.active_view_for(side, false) is .Some(fallback) {
+            s.switch_view_on_side(side, fallback, mut ui.Cmds.new<Msg>())
+        }
+    }
 }
 
 /// With a tag that nobody can read the language stays as it is.
@@ -417,19 +360,19 @@ priv fn Shell.go_back_to_unsaved_draft(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
     if s.desk.mirror is .None { return }
     if s.panels.copy_docs.editor.is_dirty() {
         s.panels.copy_docs.editor.set_preview_open(false)
-        s.choose_tab(.CopyDoc)
+        s.choose_tab(.CopyDoc, mut cmds)
         return
     }
     if s.panels.copy_docs.editor.first_reachable_kept_draft() is .Some((deliv_id, copy_doc_id)) {
         s.do_ask(.CopyDocs, .SelectDeliverable(.Some(deliv_id)))
         s.say_to(.CopyDocs(.SelectDoc(copy_doc_id)), mut cmds)
         s.panels.copy_docs.editor.set_preview_open(false)
-        s.choose_tab(.CopyDoc)
+        s.choose_tab(.CopyDoc, mut cmds)
         return
     }
     // Draft lives in another Project or belongs to a removed/replaced Copy Doc:
     // the Copy Doc tab shows `copy-doc-recoverable-panel` at the top.
-    s.choose_tab(.CopyDoc)
+    s.choose_tab(.CopyDoc, mut cmds)
 }
 
 /// Confirms discarding unprotected unsaved Copy Doc drafts and closes the window immediately.
@@ -487,16 +430,19 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(ui.Id.none())
         return
     }
-    if s.panels.chat.shows_list() && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.CloseList), mut cmds); return }
-    if s.panels.chat.sidebar.search_typing && s.desk.layout.is_left_open() {
-        if !zonda.doc.is_blank(s.panels.chat.sidebar.search) { s.say_to(.Chat(.SidebarSearch("")), mut cmds) }
-        s.panels.chat.sidebar.search_typing = false
-        s.desk.typing = false
-        cmds.focus(ui.Id.none())
+    if s.panels.chat.shows_list() && s.desk.mirror is .Some(_) && s.desk.is_view_shown(.Chat) {
+        if s.panels.chat.sidebar.search_typing {
+            if !zonda.doc.is_blank(s.panels.chat.sidebar.search) { s.say_to(.Chat(.SidebarSearch("")), mut cmds) }
+            s.panels.chat.sidebar.search_typing = false
+            s.desk.typing = false
+            cmds.focus(ui.Id.none())
+            return
+        }
+        s.say_to(.Chat(.CloseList), mut cmds)
         return
     }
-    if s.panels.chat.asks_to_go_back() && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.KeepLaterWork), mut cmds); return }
-    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
+    if s.panels.chat.asks_to_go_back() && s.desk.mirror is .Some(_) && s.desk.is_view_shown(.Chat) { s.say_to(.Chat(.KeepLaterWork), mut cmds); return }
+    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.is_view_shown(.Transcript) { s.say_to(.Transcript(.CloseFind), mut cmds); return }
     if !s.desk.typing && s.desk.is_previewing() { s.end_preview(); return }
     if s.desk.over_canvas is .Some(_) { s.close_top(); return }
     // As long as its field is there, a new name is given up, whatever has the keyboard.
@@ -506,7 +452,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         if had_it { s.desk.typing = false; cmds.focus(ui.Id.none()) }
         return
     }
-    let path_shown = s.panels.media.path_for is .Some(_) && s.desk.layout.is_left_open() && s.desk.layout.selection.left_tab == .Media
+    let path_shown = s.panels.media.path_for is .Some(_) && s.desk.is_view_shown(.Media)
     if s.desk.typing {
         // Words that are not kept yet are given up.
         if s.panels.inspector.is_writing() { s.say_to(.Inspector(.DropWords), mut cmds) }
@@ -525,7 +471,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         s.desk.text.selection = .None
         if was_seen { return }
     }
-    if s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript && s.panels.transcript.panel.selection is .Some(_) && !s.panels.transcript.panel.cut_pending {
+    if s.desk.is_view_shown(.Transcript) && s.panels.transcript.panel.selection is .Some(_) && !s.panels.transcript.panel.cut_pending {
         s.say_to(.Transcript(.ClearSelection), mut cmds)
         return
     }
@@ -534,6 +480,8 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
 
 /// Ends the drag that is going on, and says whether there was one.
 priv fn Shell.end_drag(mut s: Shell, mut cmds: ui.Cmds<Msg>) -> bool {
+    // Also a press that isn't a drag yet: it would become one under what opened.
+    if s.rail_drag is .Some(d) && !d.cancelled { s.rail_drag = .Some(RailDrag { active: false, cancelled: true, target: .None, ..d }); return true }
     if s.dragging is .Some(_) { s.dragging = .None; return true }
     if s.desk.text.selection is .Some(sel) && sel.is_held { s.desk.text.selection = .None; return true }
     if s.panels.timeline.is_dragging() { s.say_to(.Timeline(.CancelDrag), mut cmds); return true }
@@ -632,22 +580,22 @@ fn Shell.edit_history(mut s: Shell, command: str, move ask: Ask) {
 
 fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32) {
     s.desk.layout.set_viewport_width(window_w)
-    let open = match handle { .LeftCenter => s.desk.layout.is_left_open(), .CenterRight => s.desk.layout.is_right_open() }
-    if !open {
+    let is_timed = s.desk.has_timed_view()
+    if !s.desk.layout.is_side_open_for(match handle { .LeftCenter => .Left, .CenterRight => .Right }, is_timed) {
         if s.dragging is .Some((h, _)) && h == handle { s.dragging = .None }
         return
     }
-    let widths = s.desk.layout.resolved_widths()
+    let widths = s.desk.layout.resolved_widths_for(is_timed)
     let now = match handle { .LeftCenter => widths.left, .CenterRight => widths.right }
     match event {
         .Start => s.dragging = .Some((handle, now))
-        .Drag { dx } => if s.dragging is .Some((_, from)) { let _ = s.desk.layout.resize_splitter_from_start(handle, from, dx) }
+        .Drag { dx } => if s.dragging is .Some((_, from)) { let _ = s.desk.layout.resize_splitter_from_start(handle, from, dx, is_timed) }
         .End { dx } => {
-            if s.dragging is .Some((_, from)) { let _ = s.desk.layout.resize_splitter_from_start(handle, from, dx) }
+            if s.dragging is .Some((_, from)) { let _ = s.desk.layout.resize_splitter_from_start(handle, from, dx, is_timed) }
             s.dragging = .None
         }
         .Cancel => s.dragging = .None
-        .Step { dx } => { let _ = s.desk.layout.resize_splitter_from_start(handle, now, dx) }
+        .Step { dx } => { let _ = s.desk.layout.resize_splitter_from_start(handle, now, dx, is_timed) }
     }
 }
 
@@ -781,7 +729,7 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
         }
         .Typing(yes) => { s.desk.typing = yes; s.typing_at = ui.Id.none(); if yes { s.typing_in = .Some(from) } }
         .Close => s.close_top()
-        .ShowTab(tab) => s.choose_tab(tab)
+        .ShowTab(tab) => s.choose_tab(tab, mut ui.Cmds.new<Msg>())
         .ShowSection(section) => s.show_section(section)
         .SelectDeliverable(id) => {
             if s.desk.layout.selection.selected_deliverable_id != id {
@@ -875,17 +823,17 @@ fn Shell.forget_film_part(mut s: Shell) {
 
 /// Forgets a selection whose text isn't there any more. That text can't say so itself: `ui` tells only a node
 /// that is still there that it lost the keyboard.
-priv fn Shell.mind_selection(mut s: Shell) {
+fn Shell.mind_selection(mut s: Shell) {
     let .Some(sel) = s.desk.text.selection else { return }
     let owner = sel.owner
     let is_there = if owner.starts_with(zonda_ui.panels.inspector.TEXT_OWNER) {
-        s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Inspector && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
+        s.desk.mirror is .Some(_) && s.desk.is_view_shown(.Inspector) && owner.starts_with(zonda_ui.panels.inspector.text_owner(s.desk))
     } else if owner.starts_with(zonda_ui.panels.chat.TEXT_OWNER) {
-        s.desk.mirror is .Some(_) && (s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat || zonda_ui.panels.chat.waits_for_answer(s.panels.chat) && owner.contains("chat-permission-"))
+        s.desk.mirror is .Some(_) && (s.desk.is_view_shown(.Chat) || zonda_ui.panels.chat.waits_for_answer(s.panels.chat) && owner.contains("chat-permission-"))
     } else if owner.starts_with("transcript/") {
-        s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript
+        s.desk.mirror is .Some(_) && s.desk.is_view_shown(.Transcript)
     } else if owner.starts_with("copy-doc-") {
-        s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .CopyDoc
+        s.desk.mirror is .Some(_) && s.desk.is_view_shown(.CopyDoc)
     } else if owner == "shell-error-banner" {
         s.desk.notice is .Some(_)
     } else if owner.starts_with(HUD_TEXTS) { s.dev.enabled && !s.dev.pending_disable && s.dev.hud_visible && !s.dev.hud_collapsed }
@@ -895,7 +843,7 @@ priv fn Shell.mind_selection(mut s: Shell) {
     else if zonda_ui.panels.settings.section_with(owner) is .Some(at) { s.desk.overlay == .Some(.Settings(at)) && !s.panels.settings.is_searching() }
     else if owner.starts_with(zonda_ui.panels.connect.TEXT_OWNER) {
         // The block is in one place at a time, and a selection doesn't move there with it.
-        (s.desk.mirror is .None || s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat) && s.panels.connect.shows_block(s.desk)
+        (s.desk.mirror is .None || s.desk.is_view_shown(.Chat)) && s.panels.connect.shows_block(s.desk)
             || zonda_ui.panels.connect.is_in_settings(s.desk) && !s.panels.settings.is_searching() && s.panels.connect.has_block(s.desk)
     }
     else if owner.starts_with(zonda_ui.panels.media.ABOUT_TEXT_OWNER) { s.panels.media.shows_about_text(owner) }
@@ -1016,7 +964,7 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
     let widths_changed = s.desk.text.fonts.learn { text, pt, face => sh.measure_text(text, pt, face, "") }
     if fonts_changed || s.desk.font_families.is_empty() { s.desk.font_families = s.panels.media.fonts.families(); s.desk.learn_facts() }
-    let words_changed = if s.desk.layout.is_right_open() { s.panels.inspector.pen.learn(pane_room(s.desk.layout.resolved_widths().right), sh) } else { false }
+    let words_changed = if s.desk.is_view_shown(.Inspector) { s.panels.inspector.pen.learn(pane_room(s.desk.layout.pane_width_of(.Inspector, s.desk.has_timed_view())), sh) } else { false }
     let fit_changed = s.panels.inspector.learn_fit(s.desk, sh)
     let brand_changed = s.panels.brand.tend(s.desk, sh)
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
@@ -1033,7 +981,7 @@ priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool n
 /// Advances Smart Media hover preview and top-bar project switcher hover debounce from `under` and `now_ns`.
 pub fn Shell.follow_hover(mut s: Shell, under: probe.Under, now_ns: u64) -> bool {
     let kb_focused = if under.focus_visible { under.focused } else { ui.Id.none() }
-    let moved = s.panels.media.follow_hover(s.desk, under.over, under.x, under.y, under.places[0], under.places[2], under.places[10], now_ns, under.places[11], kb_focused)
+    let moved = s.panels.media.follow_hover(s.desk, under.over, under.x, under.y, pane_scroll_rect(s, under, .Media), media_list_rect(s, under), place_at(under, 10u64), now_ns, media_lib_list_rect(s, under), kb_focused)
     let trigger_rect: Option<ui.Rect> = if under.places.len() > 12 { under.places[12] } else { .None }
     let menu_rect: Option<ui.Rect> = if under.places.len() > 13 { under.places[13] } else { .None }
     let switcher_blocked = s.desk.overlay is .Some(_)
@@ -1410,7 +1358,7 @@ fn Shell.take_in(mut s: Shell, move news: News) {
     s.reconcile_inpaint_mask_overlay()
     s.settle()
     // News can take a pick away, but only a person makes one, so nothing here brings Edit up.
-    if s.tab_chosen { s.tab_back = .None } else { s.follow_loss(pick) }
+    if s.tab_chosen { s.tab_back = .None } else { s.follow_loss(pick, mut ui.Cmds.new<Msg>()) }
     s.tell_bar_of_pick(pick)
     s.mind_selection()
 }
@@ -1609,6 +1557,11 @@ priv fn shell_msg_name(msg: Msg) -> str {
         .LeftPane { .. } => "LeftPane"
         .RightPane { .. } => "RightPane"
         .Tab(_) => "Tab"
+        .RailClick { .. } => "RailClick"
+        .RailDrag { .. } => "RailDrag"
+        .RailReorder { .. } => "RailReorder"
+        .RailMoveSide { .. } => "RailMoveSide"
+        .ResetRails => "ResetRails"
         .Splitter { .. } => "Splitter"
         .ResetSplitters => "ResetSplitters"
         .Undo => "Undo"

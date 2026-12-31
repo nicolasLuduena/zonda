@@ -69,19 +69,20 @@ priv fn three() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.
     s
 }
 
-test "when a conversation was used last, on the clock of the person" {
+test "the day something happened, on the clock of the person" {
     let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
     desk.now_s = zonda_ui.seconds_of("2026-12-16T12:00:00Z") ?? 0
     for (at, words) in [
-        ("2026-12-16T11:59:30Z", "Just now"), ("2026-12-16T11:55:00Z", "5 minutes ago"), ("2026-12-16T09:00:00Z", "Today")
+        ("2026-12-16T09:00:00Z", "Today")
         ("2026-12-16T01:00:00Z", "Today"), ("2026-12-15T23:00:00Z", "Yesterday"), ("2026-12-13T11:00:00Z", "December 13")
-        ("2025-11-05T11:00:00Z", "November 5, 2025"), ("", ""), ("nonsense and more", "")
+        ("2025-11-05T11:00:00Z", "November 5, 2025")
     ] {
-        assert list_when(at, desk) == words
+        assert zonda_ui.day_words(zonda_ui.seconds_of(at) ?? 0, desk) == words
     }
     // Three hours behind UTC it was still the day before.
     desk.zone = zonda_ui.Zone { steps: [(0, -3 * 3600)] }
-    assert list_when("2026-12-16T01:00:00Z", desk) == "Yesterday" && list_when("2026-12-16T09:00:00Z", desk) == "Today"
+    assert zonda_ui.day_words(zonda_ui.seconds_of("2026-12-16T01:00:00Z") ?? 0, desk) == "Yesterday"
+    assert zonda_ui.day_words(zonda_ui.seconds_of("2026-12-16T09:00:00Z") ?? 0, desk) == "Today"
 }
 
 test "the requests of a day stand under its name, on the clock of the person" {
@@ -107,9 +108,13 @@ test "the requests of a day stand under its name, on the clock of the person" {
 test "the header names the conversation, and its list has the newest first, with when and how much" {
     let s = three()?
     assert s.tree().warnings == []
-    assert s.get("chat-name-btn")?.label == .Some("Poster for spring") && has(mut s, "chat-thread-bar")
-    // Permanent sidebar lists conversations newest-first with compact ages and never raw IDs.
+    assert s.get("chat-name-btn")?.label == .Some("Poster for spring") && !has(mut s, "chat-thread-bar")
+
+    // Clicking the inline conversation switcher opens the full grouped thread list inside Chat.
+    tap(mut s, "chat-name-btn")?
+    assert has(mut s, "chat-list")
     let t = s.tree()
+    assert t.warnings == []
     assert_vertical_order(t, ["chat-group-today", "chat-thread-item-chat-ccc", "chat-group-yesterday", "chat-thread-item-chat-bbb", "chat-group-earlier", "chat-thread-item-chat-aaa"])
     assert s.get("chat-thread-item-chat-aaa")?.selected && !s.get("chat-thread-item-chat-bbb")?.selected
     let words = collect_texts(t)
@@ -119,9 +124,7 @@ test "the header names the conversation, and its list has the newest first, with
     tap(mut s, "chat-thread-item-chat-bbb")?
     assert body_for(s, "/v1/chats/get") is .Some(body) && body.contains("chat-bbb")
 
-    // When the left sidebar is collapsed, clicking the header opens the fallback list and Escape closes it.
-    s.app.desk.layout.set_left_open(false)
-    redrawn(mut s)
+    // Reopening the switcher and pressing Escape closes the list back to the active conversation.
     tap(mut s, "chat-name-btn")?
     assert has(mut s, "chat-list")
     strike(mut s, "Escape")?
@@ -142,7 +145,7 @@ test "many conversations can be searched, whatever the letters' case" {
     assert has(mut s, "chat-list-none") && !has(mut s, "chat-list-rows")
     strike(mut s, "Escape")?
     strike(mut s, "Escape")?
-    assert !has(mut s, "chat-list") && s.app.panels.chat.list_search == ""
+    assert !has(mut s, "chat-list") && s.app.panels.chat.sidebar.search == ""
 }
 
 test "a name is edited in the header: Enter keeps it, and the daemon is told" {
@@ -208,6 +211,7 @@ test "F2 on a row of the list, Rename beside it, and the command bar name a conv
     assert has(mut s, "chat-list") && s.get("chat-thread-item-chat-bbb")?.label is .Some(name) && name.contains("!")
     assert body_for(s, "/v1/chats/rename") is .Some(body) && body.contains("chat-bbb")
 
+    point(mut s, "chat-thread-item-chat-ccc")?
     tap(mut s, "chat-rename-btn-chat-ccc")?
     assert s.app.panels.chat.naming is .Some(n) && n.thread_id == "chat-ccc" && n.text == ""
     // First the name, then the list.
@@ -475,8 +479,8 @@ test "a question from the agent stands on the message box and is answered there"
     })
     redrawn(mut s)
     assert_vertical_order(s.tree(), ["slot-chat-content", "chat-permission-prompt", "chat-composer-bar"])
-    // The permanent sidebar says which conversation needs approval right away.
-    assert collect_texts(s.tree()).contains("Needs approval") && has(mut s, "chat-permission-prompt")
+    // The Chat rail icon shows the waiting dot right away while the permission prompt stands above the composer.
+    assert has(mut s, "rail-chat-waiting-dot") && has(mut s, "chat-permission-prompt")
     s.app.errands.clear()
     tap(mut s, "chat-permission-option-1")?
     assert !has(mut s, "chat-permission-prompt") && body_for(s, "/v1/chats/permission") is .Some(body) && body.contains("\"no\"")
@@ -546,12 +550,12 @@ test "the list and the conversation each keep the place that they were scrolled 
     // The field stays where it is while the list goes by, and the row that comes under the pointer has Rename.
     s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": -400}]")?
     look(mut s)
-    assert !is_seen(mut s, "chat-thread-item-chat-39") && is_seen(mut s, "chat-thread-item-chat-28") && s.get("chat-list-search")?.rect[1] < s.get("slot-chat-content")?.rect[1]
+    assert !is_seen(mut s, "chat-thread-item-chat-39") && is_seen(mut s, "chat-thread-item-chat-26") && s.get("chat-list-search")?.rect[1] < s.get("slot-chat-content")?.rect[1]
     let first = s.app.panels.chat.pointed_name.clone()
     assert first is .Some(_)
     s.play("[{\"type\": \"wheel\", \"key\": \"slot-chat-content\", \"dy\": -200}]")?
     look(mut s)
-    assert s.app.panels.chat.pointed_name is .Some(_) && s.app.panels.chat.pointed_name != first && collect_texts(s.tree()).contains("Rename")
+    assert s.app.panels.chat.pointed_name is .Some(_) && s.app.panels.chat.pointed_name != first && s.tree().elements.any(|e| e.label == .Some("Rename"))
 
     strike(mut s, "Escape")?
     look(mut s)
@@ -648,8 +652,8 @@ test "a field that goes away with the list leaves the shortcuts working" {
     tap(mut s, "chat-list-search")?
     look(mut s)
     assert s.app.desk.typing
-    // Another window deleted some, so there is nothing to search any more.
-    s.app.panels.chat.pane.set_threads([titled("chat-aaa", .Some("Poster"), "2026-12-01T10:00:00Z", 2)])
+    // Another window deleted the threads, so there is nothing to search any more.
+    s.app.panels.chat.pane.set_threads([])
     look(mut s)
     assert !s.app.desk.typing
 }
@@ -702,7 +706,7 @@ test "a search that finds more than the pane holds shows it from the top, and ke
     tap(mut s, "chat-list-search")?
     write_in(mut s, "Banner 3")?
     look(mut s)
-    assert s.app.panels.chat.list_search == "Banner 3" && s.get("chat-list-search")?.focused
+    assert s.app.panels.chat.sidebar.search == "Banner 3" && s.get("chat-list-search")?.focused
     assert is_seen(mut s, "chat-thread-item-chat-39")
 }
 

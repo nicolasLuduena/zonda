@@ -23,7 +23,7 @@ typedef struct { int left, right, top, bottom, count; } Ink;
 static Win open_win(void) {
     Win w = { .g = ui_gpu_create(NULL, W, H, 1.0f), .w = W, .h = H };
     if (!w.g) { fprintf(stderr, "no GPU\n"); exit(2); }
-    static const char sans[] = "apps/kit/fonts/InstrumentSans-Regular.ttf";
+    static const char sans[] = "apps/kit/fonts/HankenGrotesk-Regular.ttf";
     if (!ui_gpu_register_face(w.g, 16, (const uint8_t *)sans, sizeof(sans) - 1, 0)) {
         fprintf(stderr, "no window font\n");
         exit(2);
@@ -241,7 +241,7 @@ static void check_wrapped_rtl_line_order(float pt) {
     const uint32_t WW = 160u, WH = 140u;
     UiGpu *g = ui_gpu_create(NULL, WW, WH, 1.0f);
     if (!g) { fprintf(stderr, "no GPU for wrapped test\n"); exit(2); }
-    static const char sans[] = "apps/kit/fonts/InstrumentSans-Regular.ttf";
+    static const char sans[] = "apps/kit/fonts/HankenGrotesk-Regular.ttf";
     if (!ui_gpu_register_face(g, 16, (const uint8_t *)sans, sizeof(sans) - 1, 0)) {
         fprintf(stderr, "no window font\n");
         exit(2);
@@ -326,7 +326,7 @@ static void check_wrapped_rtl_linear_performance(float pt) {
     const uint32_t WW = 420u, WH = 480u;
     UiGpu *g = ui_gpu_create(NULL, WW, WH, 1.0f);
     if (!g) { fprintf(stderr, "no GPU for wrapped perf test\n"); exit(2); }
-    static const char sans[] = "apps/kit/fonts/InstrumentSans-Regular.ttf";
+    static const char sans[] = "apps/kit/fonts/HankenGrotesk-Regular.ttf";
     if (!ui_gpu_register_face(g, 16, (const uint8_t *)sans, sizeof(sans) - 1, 0)) {
         fprintf(stderr, "no window font\n");
         exit(2);
@@ -385,7 +385,7 @@ static void check_wrapped_rtl_over_128b_token_single_line(float pt) {
     const uint32_t WW = 1280u, WH = 120u;
     UiGpu *g = ui_gpu_create(NULL, WW, WH, 1.0f);
     if (!g) { fprintf(stderr, "no GPU for >128B token test\n"); exit(2); }
-    static const char sans[] = "apps/kit/fonts/InstrumentSans-Regular.ttf";
+    static const char sans[] = "apps/kit/fonts/HankenGrotesk-Regular.ttf";
     if (!ui_gpu_register_face(g, 16, (const uint8_t *)sans, sizeof(sans) - 1, 0)) {
         fprintf(stderr, "no window font\n");
         exit(2);

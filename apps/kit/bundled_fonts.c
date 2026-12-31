@@ -1,4 +1,4 @@
-/* The window's own typeface, embedded directly in the binary via portable C23 #embed
+/* The window's own typefaces (Hanken Grotesk + Piazzolla Medium), embedded directly via portable C23 #embed
  * and registered in-memory across Linux (FreeType), macOS (CoreText), and Windows (DirectWrite). */
 #include <stddef.h>
 #include <stdint.h>
@@ -8,20 +8,27 @@ extern uint64_t blood_ui_font_bytes(
 );
 
 static const unsigned char regular[] = {
-#embed "fonts/InstrumentSans-Regular.ttf"
+#embed "fonts/HankenGrotesk-Regular.ttf"
 };
 static const unsigned char medium[] = {
-#embed "fonts/InstrumentSans-Medium.ttf"
+#embed "fonts/HankenGrotesk-Medium.ttf"
 };
 static const unsigned char semibold[] = {
-#embed "fonts/InstrumentSans-SemiBold.ttf"
+#embed "fonts/HankenGrotesk-SemiBold.ttf"
 };
 static const unsigned char bold[] = {
-#embed "fonts/InstrumentSans-Bold.ttf"
+#embed "fonts/HankenGrotesk-Bold.ttf"
+};
+static const unsigned char display_medium[] = {
+#embed "fonts/Piazzolla-Medium.ttf"
 };
 
 static const struct { const unsigned char *data; size_t size; } files[] = {
-    {regular, sizeof regular}, {medium, sizeof medium}, {semibold, sizeof semibold}, {bold, sizeof bold},
+    {regular, sizeof regular},
+    {medium, sizeof medium},
+    {semibold, sizeof semibold},
+    {bold, sizeof bold},
+    {display_medium, sizeof display_medium},
 };
 
 uint64_t zonda_kit_register_font(uint64_t host, uint64_t face, uint32_t index, uint64_t weight) {

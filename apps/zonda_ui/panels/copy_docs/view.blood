@@ -4,10 +4,21 @@
 /// recoverable-drafts panel.
 namespace zonda_ui.panels.copy_docs
 
-/// Renders the Markdown Copy Doc editor inside `slot-chat-content` when the Copy Doc tab is open.
+/// Contextual `"New"` action for the Caption (Copy Doc) pane header.
+pub fn view_header_action(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let has_deliv = if desk.mirror is .Some(m) {
+        resolve_active_deliverable_id(m.project, desk.layout.selection.selected_deliverable_id) is .Some(_)
+    } else {
+        false
+    }
+    let can_create = has_deliv && !copy_doc_tx_in_flight(s)
+    tool(mut v, COPY_DOC_NEW_BTN_KEY, desk.say("copy-doc-new-btn"), desk.say("copy-doc-new-tooltip"), .Quiet, can_create, desk.theme, Msg.NewDoc)
+}
+
+/// Renders the Markdown Copy Doc editor inside the pane hosting Caption.
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
-    let content_w = std.num.max(zonda_ui.pane_room(zonda_ui.pane_widths(mut v, desk).right), 180.0)
+    let content_w = std.num.max(zonda_ui.pane_room(zonda_ui.pane_width_of(mut v, desk, .CopyDoc)), 180.0)
 
     // Cmd+S / Ctrl+S saves while the Copy Doc tab is active (blocked automatically by drawers).
     for ch in [115u32, 83u32] {
@@ -129,15 +140,12 @@ priv fn view_header(
     desk: zonda_ui.Desk,
 ) {
     let t = desk.theme
-    let new_label = desk.say("copy-doc-new-btn")
-    let new_tooltip = desk.say("copy-doc-new-tooltip")
     let has_active_doc = s.editor.active_copy_doc_id() is .Some(_)
     let is_dirty = has_active_doc && (s.editor.is_dirty() || s.editor.draft_content() != s.editor.committed_content())
     let badge_text = if is_dirty { desk.say("copy-doc-dirty-badge") } else { desk.say("copy-doc-saved-badge") }
     let badge_font = kit.sans(kit.TYPE_SMALL_PT, ui.FACE_MEDIUM)
-    let new_w = kit.button_width(mut v, new_label, zonda_ui.QUIET)
     let badge_w = if has_active_doc { std.f32.ceil(v.measure_text(badge_text, badge_font)) + kit.SPACE_SM } else { 0.0 }
-    let deliv_room = std.num.max(content_w - zonda_ui.WORDS_IN - new_w - badge_w - kit.SPACE_SM, 40.0)
+    let deliv_room = std.num.max(content_w - zonda_ui.WORDS_IN - badge_w - kit.SPACE_SM, 40.0)
 
     v.row("copy-doc-editor-header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM, style: v.style(ui.Style { pad: ui.Insets { left: zonda_ui.WORDS_IN } }) }) { mut v =>
         probe.name(mut v, "copy-doc-editor-header")
@@ -164,8 +172,6 @@ priv fn view_header(
                 zonda_ui.unbroken(mut v, COPY_DOC_DIRTY_BADGE_KEY, badge_text, badge_font, badge_st)
                 probe.name(mut v, COPY_DOC_DIRTY_BADGE_KEY)
             }
-            let can_create = active_deliverable is .Some(_) && !copy_doc_tx_in_flight(s)
-            tool(mut v, COPY_DOC_NEW_BTN_KEY, new_label, new_tooltip, .Quiet, can_create, t, Msg.NewDoc)
         }
     }
 }
@@ -241,37 +247,6 @@ priv fn view_copy_docs_list(
     }
 }
 
-priv fn view_toolbar_groups(
-    mut v: ui.View<Msg>,
-    save_label: str,
-    save_tooltip: str,
-    can_save: bool,
-    revert_label: str,
-    revert_tooltip: str,
-    can_revert: bool,
-    preview_label: str,
-    preview_tooltip: str,
-    preview_open: bool,
-    undo_label: str,
-    can_undo: bool,
-    redo_label: str,
-    can_redo: bool,
-    t: kit.Theme,
-) {
-    v.row("copy-doc-toolbar-primary", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: kit.SPACE_XS }) { mut v =>
-        probe.name(mut v, "copy-doc-toolbar-primary")
-        let save_kind: kit.ButtonKind = if can_save { .Primary } else { .Quiet }
-        tool(mut v, COPY_DOC_SAVE_BTN_KEY, save_label, save_tooltip, save_kind, can_save, t, Msg.Save)
-        tool(mut v, COPY_DOC_REVERT_BTN_KEY, revert_label, revert_tooltip, .Quiet, can_revert, t, Msg.Revert)
-    }
-    v.row("copy-doc-toolbar-history", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: kit.SPACE_XS }) { mut v =>
-        probe.name(mut v, "copy-doc-toolbar-history")
-        tool(mut v, "copy-doc-preview-toggle", preview_label, preview_tooltip, if preview_open { .Selected } else { .Quiet }, true, t, Msg.TogglePreview)
-        tool(mut v, COPY_DOC_UNDO_BTN_KEY, undo_label, "", .Quiet, can_undo, t, Msg.Undo)
-        tool(mut v, COPY_DOC_REDO_BTN_KEY, redo_label, "", .Quiet, can_redo, t, Msg.Redo)
-    }
-}
-
 priv fn view_editor_group(mut v: ui.View<Msg>, s: State, content_w: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
     let has_active_doc = s.editor.active_copy_doc_id() is .Some(_)
@@ -302,23 +277,25 @@ priv fn view_editor_group(mut v: ui.View<Msg>, s: State, content_w: f32, desk: z
         // The bold letters of the ones that are chosen or come next are wider.
         for one in words { single_row_w += kit.button_width(mut v, one, kit.ButtonSpec { kind: .Primary, ..zonda_ui.QUIET }) }
 
-        if single_row_w <= content_w {
+        let history_words = [preview_label.clone(), undo_label.clone(), redo_label.clone()]
+        let history_row_w = 2.0 * kit.SPACE_XS
+        for one in history_words { history_row_w += kit.button_width(mut v, one, kit.ButtonSpec { kind: .Primary, ..zonda_ui.QUIET }) }
+        let fits_one_row = single_row_w <= content_w
+        let bar = Toolbar {
+            save_label, save_tooltip, can_save, revert_label, revert_tooltip, can_revert,
+            preview_label, preview_tooltip, preview_open, undo_label, can_undo, redo_label, can_redo,
+            wrap_history: !fits_one_row && history_row_w > content_w
+        }
+
+        if fits_one_row {
             v.row("copy-doc-toolbar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: kit.SPACE_SM }) { mut v =>
                 probe.name(mut v, "copy-doc-toolbar")
-                view_toolbar_groups(
-                    mut v, save_label, save_tooltip, can_save, revert_label, revert_tooltip, can_revert,
-                    preview_label, preview_tooltip, preview_open, undo_label, can_undo, redo_label, can_redo,
-                    t,
-                )
+                view_toolbar_groups(mut v, bar, t)
             }
         } else {
             v.col("copy-doc-toolbar", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
                 probe.name(mut v, "copy-doc-toolbar")
-                view_toolbar_groups(
-                    mut v, save_label, save_tooltip, can_save, revert_label, revert_tooltip, can_revert,
-                    preview_label, preview_tooltip, preview_open, undo_label, can_undo, redo_label, can_redo,
-                    t,
-                )
+                view_toolbar_groups(mut v, bar, t)
             }
         }
 

@@ -21,7 +21,7 @@ typedef struct { int left, right, top, bottom, count, coloured; } Ink;
 static Win open_at(float scale) {
     Win w = { .g = ui_gpu_create(NULL, W, H, scale), .scale = scale, .w = (uint32_t)lroundf(W * scale), .h = (uint32_t)lroundf(H * scale) };
     if (!w.g) { fprintf(stderr, "no GPU\n"); exit(2); }
-    static const char sans[] = "apps/kit/fonts/InstrumentSans-Regular.ttf";
+    static const char sans[] = "apps/kit/fonts/HankenGrotesk-Regular.ttf";
     if (!ui_gpu_register_face(w.g, 16, (const uint8_t *)sans, sizeof(sans) - 1, 0)) { fprintf(stderr, "no window font\n"); exit(2); }
     return w;
 }
@@ -183,7 +183,7 @@ static void too_long_is_cut_whole(Win w) {
 static void bad_sizes_draw_nothing(void) {
     FT_Library lib;
     UiEmoji e = { 0 }, scalable = { 0 }, empty = { 0 };
-    if (FT_Init_FreeType(&lib) != 0 || !ui_emoji_ready(&e, lib) || FT_New_Face(lib, "apps/kit/fonts/InstrumentSans-Regular.ttf", 0, &scalable.ft) != 0) { fprintf(stderr, "no font\n"); exit(2); }
+    if (FT_Init_FreeType(&lib) != 0 || !ui_emoji_ready(&e, lib) || FT_New_Face(lib, "apps/kit/fonts/HankenGrotesk-Regular.ttf", 0, &scalable.ft) != 0) { fprintf(stderr, "no font\n"); exit(2); }
     FT_Set_Pixel_Sizes(scalable.ft, 0, 32);
     uint32_t gid = FT_Get_Char_Index(e.ft, 0x1F600);
     UiEmojiPic good = ui_emoji_draw(&e, gid, 20);

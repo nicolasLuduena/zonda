@@ -36,35 +36,47 @@ pub fn State.is_long(s: State) -> bool {
 /// The files that are near the visible part.
 fn Grid.shown(g: Grid, desk: zonda_ui.Desk, count: u64) -> (u64, u64) {
     let rows = (count + g.across - 1) / g.across
-    let (first, end) = zonda_ui.rows_in_sight(desk, 0.0, rows, g.row_h(), if count > MANY_FILES { std.num.max(count, 1000) } else { 0 })
+    let (first, end) = zonda_ui.rows_in_sight(desk.seen_media, 0.0, rows, g.row_h(), if count > MANY_FILES { std.num.max(count, 1000) } else { 0 })
     (first * g.across, std.num.min(end * g.across, count))
 }
 
-/// The room in the left pane.
+/// The room in the pane hosting Media.
 priv fn list_room(left: f32) -> f32 { zonda_ui.pane_room(left) }
 
-/// The list of files as a node of the window.
-pub fn list_id() -> ui.Id {
-    ui.key("window").child("page").child("workspace-body").child("pane-slot-resources").child("pane-resources-scroll").child("slot-resources-sections")
-        .child("resource-slot-media-body").child("media").child("smart-media-sidebar-panel").child("smart-media-list")
+priv fn media_panel_id_on(side: zonda.layout.RailSide) -> ui.Id {
+    zonda_ui.side_pane_id(side).child("pane-resources-scroll").child("slot-resources-sections")
+        .child("resource-slot-media-body").child("media").child("smart-media-sidebar-panel")
 }
 
-/// The list of Library tiles as a node of the window.
-pub fn lib_list_id() -> ui.Id {
-    ui.key("window").child("page").child("workspace-body").child("pane-slot-resources").child("pane-resources-scroll").child("slot-resources-sections")
-        .child("resource-slot-media-body").child("media").child("smart-media-sidebar-panel").child("media-library-section").child("media-library-list")
+/// The list of files as a node on `side`.
+pub fn list_id_on(side: zonda.layout.RailSide) -> ui.Id {
+    media_panel_id_on(side).child("smart-media-list")
 }
 
-/// The line to type a path in, for `cmds.focus`.
-fn path_field_id(what: PathFor) -> ui.Id {
+/// Rail-aware list of project media files.
+pub fn list_id_in(desk: zonda_ui.Desk) -> ui.Id {
+    list_id_on(desk.layout.side_of(.Media))
+}
+
+/// The list of Library tiles as a node on `side`.
+pub fn lib_list_id_on(side: zonda.layout.RailSide) -> ui.Id {
+    media_panel_id_on(side).child("media-library-section").child("media-library-list")
+}
+
+/// Rail-aware list of Library tiles.
+pub fn lib_list_id_in(desk: zonda_ui.Desk) -> ui.Id {
+    lib_list_id_on(desk.layout.side_of(.Media))
+}
+
+/// The line to type a path in, for `cmds.focus`, on whichever rail hosts Media.
+fn path_field_id_in(desk: zonda_ui.Desk, what: PathFor) -> ui.Id {
     let key = path_key(what)
-    ui.key("window").child("page").child("workspace-body").child("pane-slot-resources").child("pane-resources-scroll").child("slot-resources-sections")
-        .child("resource-slot-media-body").child("media").child("smart-media-sidebar-panel").child("path").child("$key-box").child(key)
+    media_panel_id_on(desk.layout.side_of(.Media)).child("path").child("$key-box").child(key)
 }
 
 priv fn path_key(what: PathFor) -> str { if what == .Import { "media-import-path-input" } else { "media-relink-path-input" } }
 
-fn grid_of(desk: zonda_ui.Desk) -> Grid { Grid.of(list_room(desk.layout.resolved_widths().left)) }
+fn grid_of(desk: zonda_ui.Desk) -> Grid { Grid.of(list_room(desk.layout.pane_width_of(.Media, desk.has_timed_view()))) }
 
 fn Listed.of(desk: zonda_ui.Desk) -> Listed {
     let .Some(m) = desk.mirror else { return Listed {} }
@@ -113,23 +125,27 @@ fn file_wish(media: zonda.doc.SmartMedia, family: str) -> zonda_ui.FileWish {
     zonda_ui.FileWish { stamp: "${media.sha256} ${media.asset_path} $family", family: family.clone(), media: media.clone() }
 }
 
+/// Contextual `"Import"` action for the Media pane header.
+pub fn view_header_actions(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let busy = s.model.busy
+    kit.button(mut v, "btn-media-import", desk.say(if busy { "media-working" } else { "media-import-short" }), kit.ButtonSpec { kind: .Quiet, size: .Sm, tooltip: desk.say("media-import-tooltip"), disabled: busy }, desk.theme, Msg.BrowseImport)
+}
+
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let t = desk.theme
     v.col("smart-media-sidebar-panel", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }) { mut v =>
         probe.name(mut v, "smart-media-sidebar-panel")
         let .Some(m) = desk.mirror else { return }
+        kit.section_heading(mut v, "media-files-heading", desk.say("media-heading"), "", t) { mut v =>
+            let more = desk.say("media-more")
+            kit.icon_button_anchored(mut v, "btn-media-more", .Dots, more, kit.IconButtonSpec { size: .Sm, tooltip: more.clone() }, t, Msg.OpenMenu(ui.Rect.zero())) { at => Msg.OpenMenu(at) }
+            probe.note(mut v, .Description, more)
+        }
         let own_total = s.listed.files.len()
         let own_count = s.filtered.own_indices.len()
         let lib_count = if s.library.configured { s.filtered.library_indices.len() } else { 0u64 }
         let searching = !zonda.doc.is_blank(s.search_query)
-        let room = list_room(zonda_ui.pane_widths(mut v, desk).left)
-        let heading_full = desk.say("media-heading")
-        let import_label = desk.say(if s.model.busy { "media-working" } else { "media-import-short" })
-        let actions_w = kit.button_width(mut v, import_label, kit.ButtonSpec { kind: .Quiet, size: .Sm }) + kit.SPACE_HAIR + kit.CONTROL_SM
-        let heading_room = std.num.max(room - kit.SPACE_SM - 3.0 * kit.SPACE_XS - actions_w, 32.0)
-        let heading_shown = zonda_ui.cut(mut v, heading_full, kit.font_ui_medium(), heading_room)
-        kit.section_heading(mut v, "heading-media", heading_shown, "", t) { mut v => head_buttons(mut v, s, desk) }
-        if heading_shown != heading_full { probe.note(mut v, .Label, heading_full) }
+        let room = list_room(zonda_ui.pane_width_of(mut v, desk, .Media))
         if own_total > 0 || s.library.configured || searching {
             search_line(mut v, s, desk)
         }
@@ -390,16 +406,6 @@ priv fn about_field(mut v: ui.View<Msg>, key: str, owner: str, label: str, value
             room
             name: .Some("$key-value")
         }, desk, text_msg)
-    }
-}
-
-priv fn head_buttons(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    let busy = s.model.busy
-    v.row("ways", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: kit.SPACE_HAIR }) { mut v =>
-        kit.button(mut v, "btn-media-import", desk.say(if busy { "media-working" } else { "media-import-short" }), kit.ButtonSpec { kind: .Quiet, size: .Sm, tooltip: desk.say("media-import-tooltip"), disabled: busy }, desk.theme, Msg.BrowseImport)
-        let more = desk.say("media-more")
-        kit.icon_button_anchored(mut v, "btn-media-more", .Dots, more, kit.IconButtonSpec { size: .Sm, tooltip: more.clone() }, desk.theme, Msg.OpenMenu(ui.Rect.zero())) { at => Msg.OpenMenu(at) }
-        probe.note(mut v, .Description, more)
     }
 }
 

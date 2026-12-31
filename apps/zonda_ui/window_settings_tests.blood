@@ -284,3 +284,65 @@ test "left and right pane collapsed states persist across restarts, keep custom 
         assert read_window_settings(dir) == .Some(WindowSettings { left_open: false, right_open: false })
     }
 }
+
+test "rail layout persists in window.json and validates old files, duplicates, unknown names, missing views, and empty rails" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = own_folder("zonda-window-rails")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/$WINDOW_FILE_NAME"
+
+        // Older window.json without left_views / right_views gets canonical defaults.
+        std.sys.write_text(path, "{\"version\":1,\"look\":\"dark\",\"left_width\":236,\"right_width\":316}")?
+        let old = window_over(dir)?
+        assert old.desk.layout.views_on(.Left) == [zonda.layout.ToolView.Project, .Media, .Brand]
+        assert old.desk.layout.views_on(.Right) == [zonda.layout.ToolView.Chat, .Inspector, .CopyDoc, .Transcript]
+
+        // Duplicates, unknown view names, and missing views are cleaned up deterministically.
+        std.sys.write_text(
+            path,
+            "{\"version\":1,\"look\":\"dark\",\"left_width\":316,\"right_width\":316,\"left_views\":[\"chat\",\"bogus\",\"project\",\"chat\"],\"right_views\":[\"project\",\"inspector\",\"unknown_view\"]}",
+        )?
+        let cleaned = window_over(dir)?
+        assert cleaned.desk.layout.views_on(.Left) == [zonda.layout.ToolView.Chat, .Project, .Media, .Brand]
+        assert cleaned.desk.layout.views_on(.Right) == [zonda.layout.ToolView.Inspector, .CopyDoc, .Transcript]
+
+        // Moving Chat to Left rail persists across restart, including adaptive wide left width.
+        let s = window_over(dir)?
+        s.desk.layout.reset_rails()
+        s.desk.layout.move_view(.Chat, .Left, 3u64)
+        s.keep_window()
+        let reloaded = window_over(dir)?
+        assert reloaded.desk.layout.views_on(.Left) == [zonda.layout.ToolView.Project, .Media, .Brand, .Chat]
+        assert reloaded.desk.layout.views_on(.Right) == [zonda.layout.ToolView.Inspector, .CopyDoc, .Transcript]
+        assert widths(reloaded).0 == zonda.layout.DEFAULT_RIGHT_WIDTH
+
+        // Intentionally empty left rail round-trips cleanly.
+        for v in [zonda.layout.ToolView.Project, .Media, .Brand, .Chat] {
+            reloaded.desk.layout.move_view(v, .Right, 99u64)
+        }
+        reloaded.keep_window()
+        let empty_left = window_over(dir)?
+        assert empty_left.desk.layout.views_on(.Left).is_empty()
+        assert empty_left.desk.layout.views_on(.Right).len() == 7u64
+        assert !empty_left.desk.layout.is_left_open()
+    }
+}
+
+test "a right pane that was open comes back open when its empty rail is filled again after a restart" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = own_folder("zonda-window-empty-right")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for was_open in [true, false] {
+            assert write_window_settings(dir, WindowSettings {})
+            let s = window_over(dir)?
+            s.desk.layout.set_right_open(was_open)
+            for view in zonda.layout.ALL_TOOL_VIEWS { s.desk.layout.move_view(view, .Left, 99u64) }
+            if !was_open { s.desk.layout.set_right_open(false) }
+            s.keep_window()
+            let again = window_over(dir)?
+            assert again.desk.layout.views_on(.Right).is_empty() && !again.desk.layout.is_right_open()
+            again.desk.layout.reset_rails()
+            assert again.desk.layout.is_right_open() == was_open
+        }
+    }
+}

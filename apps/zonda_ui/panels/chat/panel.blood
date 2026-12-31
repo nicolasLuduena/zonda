@@ -79,15 +79,12 @@ pub struct State {
     pub sidebar: SidebarState = SidebarState {}
     /// The past conversations lie over the open one.
     pub list_open: bool = false
-    pub list_search: str = ""
     pub naming: Option<Naming> = .None
     /// The conversation whose name is pointed at; empty for the one in the header. `note_pointed` says so.
     pub pointed_name: Option<str> = .None
     pub msg_hover: MessageHover = MessageHover {}
     /// A Before or an After heard that it is pointed at. Only so that the turns are drawn anew when that is over.
     heard_turn: bool = false
-    /// The conversations that the list shows, and for what they were sorted out.
-    listed: Listed = Listed {}
     /// The new conversation that the daemon is asked for.
     starting: Option<str> = .None
     /// The conversation has to be scrolled to its end: something was sent, or another one opened.
@@ -193,7 +190,6 @@ pub enum Msg {
     /// Opens the list of conversations, or closes it.
     ToggleList
     CloseList
-    SearchList(str)
     SidebarSearch(str)
     FireSidebarSearch(u64)
     SidebarSearchTyping(bool)
@@ -296,7 +292,7 @@ pub enum Msg {
 
 /// How wide the words of the conversation are. What has a box of its own stands `WORDS_IN` further out on both sides.
 fn chat_body_width<M>(mut v: ui.View<M>, desk: zonda_ui.Desk) -> f32 {
-    std.num.max<f32>(160.0, zonda_ui.pane_room(zonda_ui.pane_widths(mut v, desk).right) - 2.0 * zonda_ui.WORDS_IN)
+    std.num.max<f32>(160.0, zonda_ui.pane_room(zonda_ui.pane_width_of(mut v, desk, .Chat)) - 2.0 * zonda_ui.WORDS_IN)
 }
 
 @overflow(wrap)
@@ -346,7 +342,7 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
 
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let avail_w = chat_body_width(mut v, desk)
-    if s.list_open && !desk.layout.is_left_open() { view_list(mut v, s, desk, avail_w + 2.0 * zonda_ui.WORDS_IN); return }
+    if s.list_open { view_list(mut v, s, desk, avail_w + 2.0 * zonda_ui.WORDS_IN); return }
     let memo_rev = chat_body_memo_rev(s, desk, avail_w, v.height())
     v.col_rev("slot-chat-acp-body", memo_rev, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }) { mut v =>
         probe.name(mut v, "slot-chat-acp-body")
@@ -357,8 +353,10 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     }
 }
 
-/// The right pane. What the chat finds by its id lies in it.
-pub fn pane_id() -> ui.Id { ui.key("window").child("page").child("workspace-body").child("pane-slot-chat") }
+/// The pane container currently hosting `Chat` (Left `pane-slot-resources` or Right `pane-slot-chat`).
+pub fn pane_id_in(desk: zonda_ui.Desk) -> ui.Id {
+    zonda_ui.pane_id_of(desk, .Chat)
+}
 
 /// How much room there is below the last thing said.
 pub const END_PAD: f32 = kit.SPACE_LG
@@ -425,7 +423,7 @@ priv fn State.retire_all_preview_images(mut s: State) {
 /// Measures the characters in the message box that haven't been seen before, with the fonts of the real
 /// window, and forgets the focus of a box that is no longer on screen. Says whether to draw anew.
 priv fn State.look_after_box(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) -> bool needs { ui.WindowHost } {
-    if !desk.layout.is_right_open() || desk.layout.selection.active_chat_tab != .Chat || desk.mirror is .None { s.box_focused = false }
+    if !desk.is_view_shown(.Chat) || desk.mirror is .None { s.box_focused = false }
     if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) }
     if !s.box.is_unmeasured() || !(sh.measure_text("x", kit.TYPE_BODY_PT, kit.FACE_TEXT, "") > 0.0) { return false }
     s.box.learn_widths(mut s.box_widths, 512, |part| sh.measure_text(part, kit.TYPE_BODY_PT, kit.FACE_TEXT, ""))
@@ -738,7 +736,7 @@ priv fn scroll_turns(mut s: State, dy: f32, view_h: f32) {
 /// Updates `s.followed_turn` and snaps `s.turn_scroll_y` when a running or just-sent turn
 /// needs to be brought into view.
 fn apply_follow_running_chat_turn(mut s: State, desk: zonda_ui.Desk) {
-    let on_screen = desk.layout.is_right_open() && desk.layout.selection.active_chat_tab == .Chat
+    let on_screen = desk.is_view_shown(.Chat)
     if follow_running_chat_turn(mut s, on_screen) {
         s.turn_scroll_y = scroll_y_for_followed_turn(s)
     }
@@ -1161,11 +1159,6 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             request_list(desk, mut out)
         }
         .CloseList => s.close_list(mut out)
-        .SearchList(text) => if s.list_search != text {
-            s.list_search = text.clone()
-            // What is found shows from its top, however far the list was scrolled.
-            s.places_left += 1
-        }
         .SidebarSearch(text) => request_sidebar_search(mut s, desk, mut out, mut cmds, text)
         .FireSidebarSearch(seq) => fire_sidebar_search(mut s, desk, mut out, seq)
         .SidebarSearchTyping(yes) => { s.sidebar.search_typing = yes; out.ask(.Typing(yes)) }
@@ -1199,7 +1192,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             if desk.mirror is .None { return }
             s.picked_skill = .Some(skill.clone())
             let _ = s.composer_ui.close_all_notifying(mut out)
-            cmds.focus(composer_input_id())
+            cmds.focus(composer_input_id(desk))
         }
         .DropSkill => s.picked_skill = .None
         .Typing(yes) => out.ask(.Typing(yes))
@@ -1224,7 +1217,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             s.naming = .None
             s.invalidate_pending_pastes()
             out.ask(.ShowTab(.Chat))
-            cmds.focus(composer_input_id())
+            cmds.focus(composer_input_id(desk))
             // An empty conversation is a new one already.
             if !s.is_sending() {
                 // So is one that the daemon is making.
@@ -1433,7 +1426,6 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.going_back = .None
             s.is_reconnecting = false
             s.list_open = false
-            s.list_search = ""
             s.sidebar.reset_for_project()
             s.naming = .None
             s.pointed_name = .None; s.msg_hover.clear()
@@ -1480,9 +1472,9 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             if desk.over_canvas != .Some(.Compare) {
                 s.comparing_turn = .None
             }
-            if !desk.layout.is_right_open() || desk.layout.selection.active_chat_tab != .Chat { s.msg_hover.clear() }
-            if desk.layout.selection.active_chat_tab != .Chat {
-                if s.is_right_pane_naming() { s.naming = .None }
+            if !desk.is_view_shown(.Chat) {
+                s.msg_hover.clear()
+                s.naming = .None
                 let _ = s.composer_ui.close_all_notifying(mut out)
             }
             apply_follow_running_chat_turn(mut s, desk)

@@ -20,6 +20,10 @@ switcher-projects-count = { $count ->
     [one] 1 proyecto
    *[other] { $count } proyectos
 }
+switcher-outputs-count = { $count ->
+    [one] 1 salida
+   *[other] { $count } salidas
+}
 switcher-new-project = Nuevo proyecto
 switcher-new-project-placeholder = Nombre del proyecto…
 switcher-default-project-name = Proyecto sin título
@@ -32,7 +36,7 @@ switcher-open-failed = No se pudo abrir el proyecto: { $reason }
 switcher-create-failed = No se pudo crear el proyecto: { $reason }
 switcher-all-projects = Todos los proyectos…
 switcher-new-project-menu = Nuevo proyecto…
-switcher-open-folder-menu = Abrir carpeta…
+switcher-open-folder-menu = Abrir una carpeta…
 switcher-needs-approval = Necesita aprobación
 switcher-menu-label = Menú de proyectos
 switcher-project-more = Opciones del proyecto { $name }
@@ -1145,6 +1149,13 @@ left-pane-hide = Ocultar el panel izquierdo
 left-pane-show = Mostrar el panel izquierdo
 right-pane-hide = Ocultar el panel derecho
 right-pane-show = Mostrar el panel derecho
+rail-left-label = Barra de actividad izquierda
+rail-right-label = Barra de actividad derecha
+rail-view-tooltip = { $name } ({ $shortcut })
+rail-view-hide-tooltip = Ocultar { $name } ({ $shortcut })
+rail-reset-layout = Restablecer disposición de barras
+rail-reset-layout-subtitle = Restaurar las barras de actividad izquierda y derecha por defecto
+rail-drop-zone-label = Soltar aquí para acoplar en este lado
 switcher-open-tooltip = Cambiar de proyecto, empezar uno o abrir una carpeta
 stage-empty-button = Crear o abrir proyecto
 skills-open-tooltip = Lo que la IA sabe hacer
@@ -1263,19 +1274,7 @@ media-import-many-notice = { $count ->
 
 # Chat (redesign R1)
 chat-list-tooltip = Conversaciones anteriores
-chat-list-search = Buscar conversaciones
-chat-list-none = Ninguna conversación tiene esas palabras en su nombre.
 chat-list-empty = Todavía no hay conversaciones.
-chat-list-more = { $count ->
-    [one] 1 más. Búscala para encontrarla.
-   *[other] { $count } más. Búscalas para encontrarlas.
-}
-chat-list-requests = { $count ->
-    [one] 1 pedido
-   *[other] { $count } pedidos
-}
-chat-list-nothing-sent = Todavía sin pedidos
-chat-list-waits = Espera tu respuesta
 chat-rename = Renombrar
 chat-rename-tooltip = Renombrar esta conversación (F2)
 chat-rename-hint = Nombre automático
