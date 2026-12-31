@@ -1,0 +1,75 @@
+namespace zonda.chats
+
+test "empty context_usage and compactions are omitted from ChatThread JSON and old JSON loads cleanly" {
+    let thread = ChatThread.new("chat-legacy", "/projects/demo", .ClaudeCode, .None, "2026-12-24T10:00:00Z")?
+    let encoded = std.json.encode_pretty<ChatThread>(thread)
+    assert !encoded.contains("context_usage")
+    assert !encoded.contains("compactions")
+
+    // Old thread JSON without the new fields decodes with None and empty compactions.
+    let decoded: ChatThread = std.json.decode<ChatThread>(encoded)?
+    assert decoded.context_usage.is_none()
+    assert decoded.compactions.is_empty()
+}
+
+test "ChatStore round-trips context_usage and compactions and preserves them in without_turns" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats-ctx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = ChatStore.new(dir.path())?
+
+        let thread = ChatThread.new("chat-ctx", dir.path(), .ClaudeCode, .Some("Long chat"), "2026-12-24T10:00:00Z")?
+        thread.context_usage = .Some(zonda.acp.ContextUsage {
+            used_tokens: 162000,
+            size_tokens: 200000,
+            input_tokens: .Some(140000),
+            output_tokens: .Some(2000),
+            cached_read_tokens: .Some(20000),
+            cached_write_tokens: .None,
+        })
+        thread.compactions = [
+            CompactionMarker { compacted_at: "2026-12-24T10:05:00Z", after_turn_id: .Some("turn-2") },
+        ]
+
+        let _ = store.save_thread(thread)?
+        let loaded = store.load_thread("chat-ctx")?
+        assert loaded.context_usage == thread.context_usage
+        assert loaded.compactions == thread.compactions
+
+        let light = loaded.without_turns()
+        assert light.context_usage == thread.context_usage
+        assert light.compactions == thread.compactions
+    }
+}
+
+test "ChatStore rejects persisted context_usage with zero size_tokens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats-bad-ctx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = ChatStore.new(dir.path())?
+        std.sys.Fs.make_dir_all(store.chats_dir())?
+        let raw = "{\"schema_version\":1,\"id\":\"chat-bad\",\"project_dir\":${std.json.encode(dir.path())},\"profile\":\"mock\",\"title\":null,\"context_usage\":{\"used_tokens\":10,\"size_tokens\":0},\"created_at\":\"2026-12-24T10:00:00Z\",\"updated_at\":\"2026-12-24T10:00:00Z\",\"turns\":[]}"
+        std.sys.write_text(join_host_path(store.chats_dir(), "chat-bad.json"), raw)?
+        assert (try store.load_thread("chat-bad")).is_err()
+    }
+}
+
+test "context overflow turn error constant and compact protocol types round-trip" {
+    assert is_context_overflow_error(CONTEXT_OVERFLOW_TURN_ERROR)
+    assert !is_context_overflow_error(INTERRUPTED_TURN_ERROR)
+    assert !is_context_overflow_error("random error")
+
+    let req_json = chat_compact_request_body("/projects/demo", "chat-1")
+    let req: ChatCompactRequest = std.json.decode<ChatCompactRequest>(req_json)?
+    assert req.project_dir == "/projects/demo" && req.thread_id == "chat-1"
+
+    let resp = ChatCompactResponse {
+        project_dir: "/projects/demo",
+        thread_id: "chat-1",
+        compacted: true,
+        marker: .Some(CompactionMarker { compacted_at: "2026-12-24T10:10:00Z", after_turn_id: .Some("turn-3") }),
+    }
+    let resp_json = std.json.encode(resp)
+    let decoded: ChatCompactResponse = std.json.decode<ChatCompactResponse>(resp_json)?
+    assert decoded == resp
+}

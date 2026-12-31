@@ -15,6 +15,14 @@ pub const INTERRUPTED_TURN_ERROR: str = "Zonda stopped before this turn finished
 /// Error text persisted when an ACP agent session closes before completing a turn.
 pub const AGENT_GONE_TURN_ERROR: str = "ACP session closed before turn completion"
 
+/// Error text persisted when an ACP agent refuses a prompt because its context window is full.
+pub const CONTEXT_OVERFLOW_TURN_ERROR: str = "Context window is full"
+
+/// Whether `raw` is a persisted context-overflow turn error message.
+pub fn is_context_overflow_error(raw: str) -> bool {
+    raw == CONTEXT_OVERFLOW_TURN_ERROR
+}
+
 /// Live or persisted display status of a chat thread row.
 @derive(Copy, Eq, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
@@ -438,6 +446,42 @@ pub struct AgentSession {
     pub needs_recap: bool = false
 }
 
+/// Persisted record of a manual or overflow-recovery chat compaction (session rollover).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CompactionMarker {
+    /// RFC 3339 timestamp when compaction completed.
+    pub compacted_at: str
+    /// Turn ID immediately preceding this compaction, or `.None` if compacted before any turn.
+    @std.Json(omit_empty: true) pub after_turn_id: Option<str> = .None
+}
+
+pub const CHAT_COMPACT_PATH: str = "/v1/chats/compact"
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatCompactRequest {
+    pub project_dir: str
+    pub thread_id: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatCompactResponse {
+    pub project_dir: str
+    pub thread_id: str
+    pub compacted: bool
+    @std.Json(omit_empty: true) pub marker: Option<CompactionMarker> = .None
+}
+
+/// Encodes a request body for [[CHAT_COMPACT_PATH]].
+pub fn chat_compact_request_body(project_dir: str, thread_id: str) -> str {
+    std.json.encode(ChatCompactRequest {
+        project_dir: project_dir.clone(),
+        thread_id: thread_id.clone(),
+    })
+}
+
 /// Persisted project-scoped ACP chat thread stored at `<project>/.zonda/chats/<id>.json`.
 @derive(Eq)
 pub struct ChatThread {
@@ -454,6 +498,10 @@ pub struct ChatThread {
     pub agent_title: Option<str> = .None
     pub preferences: ChatThreadPreferences = ChatThreadPreferences {}
     pub agent_session: Option<AgentSession> = .None
+    /// Latest known context window usage reported by the active agent session.
+    pub context_usage: Option<zonda.acp.ContextUsage> = .None
+    /// Chronological compaction (session rollover) markers recorded on this thread.
+    pub compactions: Vec<CompactionMarker> = []
     pub archived: bool = false
     pub created_at: str
     pub updated_at: str
@@ -473,6 +521,8 @@ priv struct ChatThreadOut {
     @std.Json(omit_empty: true) agent_title: Option<str> = .None
     @std.Json(omit_empty: true) preferences: Option<ChatThreadPreferencesWire> = .None
     @std.Json(omit_empty: true) agent_session: Option<AgentSession> = .None
+    @std.Json(omit_empty: true) context_usage: Option<zonda.acp.ContextUsage> = .None
+    @std.Json(omit_empty: true) compactions: Vec<CompactionMarker> = []
     @std.Json(omit_empty: true) archived: Option<bool> = .None
     created_at: str
     updated_at: str
@@ -492,6 +542,8 @@ priv struct ChatThreadIn {
     @std.Json(omit_empty: true) agent_title: Option<str> = .None
     preferences: ChatThreadPreferences = ChatThreadPreferences {}
     agent_session: Option<AgentSession> = .None
+    context_usage: Option<zonda.acp.ContextUsage> = .None
+    compactions: Vec<CompactionMarker> = []
     archived: bool = false
     created_at: str
     updated_at: str
@@ -510,6 +562,8 @@ priv fn ChatThread.to_out(t: ChatThread) -> ChatThreadOut {
         agent_title: t.agent_title.clone(),
         preferences: if t.preferences.is_default() { .None } else { .Some(t.preferences.to_wire()) },
         agent_session: t.agent_session.clone(),
+        context_usage: t.context_usage.clone(),
+        compactions: t.compactions.clone(),
         archived: if t.archived { .Some(true) } else { .None },
         created_at: t.created_at.clone(),
         updated_at: t.updated_at.clone(),
@@ -529,6 +583,8 @@ priv fn ChatThread.from_in(w: ChatThreadIn) -> ChatThread {
         agent_title: w.agent_title.clone(),
         preferences: w.preferences.clone(),
         agent_session: w.agent_session.clone(),
+        context_usage: w.context_usage.clone(),
+        compactions: w.compactions.clone(),
         archived: w.archived,
         created_at: w.created_at.clone(),
         updated_at: w.updated_at.clone(),
@@ -655,6 +711,8 @@ pub fn ChatThread.without_turns(t: ChatThread) -> ChatThread {
         agent_title: t.agent_title.clone(),
         preferences: t.preferences.clone(),
         agent_session: t.agent_session.clone(),
+        context_usage: t.context_usage.clone(),
+        compactions: t.compactions.clone(),
         archived: t.archived,
         created_at: t.created_at.clone(),
         updated_at: t.updated_at.clone(),
