@@ -20,6 +20,10 @@ switcher-projects-count = { $count ->
     [one] 1 project
    *[other] { $count } projects
 }
+switcher-outputs-count = { $count ->
+    [one] 1 output
+   *[other] { $count } outputs
+}
 switcher-new-project = New Project
 switcher-new-project-placeholder = Project name…
 switcher-default-project-name = Untitled Project
