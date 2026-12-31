@@ -16,8 +16,7 @@ Brand constants (`apps/kit/theme.blood`): `BRAND_CREAM` (`0xFDF0D5`), `BRAND_PLU
 | `bg_surface` | A pane, a menu, a dialog, a Matte Spotlight bar (`0x201621` Dark, `0xFFFEFB` Light) |
 | `bg_surface_raised` | A secondary button, a user bubble, a keycap, active dark rail pill (`0x382939` Dark, `0xEFEAE1` Light) |
 | `bg_surface_hover` | Whatever the pointer is over (`0x463547` Dark, `0xE6DDD1` Light) |
-| `bg_input`, `bg_input_shade` | Flat matte recessed wells and inputs (`0x0C070C` Dark, `0xE8E2D7` Light) |
-| `bg_lit` | Matte flat control fill stop (`0x382939` Dark, `0xFFFEFB` Light) |
+| `bg_input` | Flat matte recessed wells and inputs (`0x0C070C` Dark, `0xE8E2D7` Light) |
 | `border_subtle`, `border_strong` | Hairlines and thumbnail insets (`0x3A2D3B`/`0x766877` Dark, `0xDCD5C9`/`0x998694` Light); field hover edges and scroll thumbs |
 | `pane_border`, `control_hairline` | Matte architectural `1 pt` pane border (`0x342735` Dark, `0xD4C8B6` Light) and control hairline (`rgba(0xFFF0F6, 0.08)` Dark, `rgba(0x331832, 0.12)` Light) |
 | `rail_hover_bg` | Subtle hover pill behind inactive outer activity rail icons (`0x382939` Dark, `0xDED3C2` Light) |
