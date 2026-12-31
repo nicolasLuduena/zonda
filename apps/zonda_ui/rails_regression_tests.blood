@@ -1,0 +1,261 @@
+/// What must not go wrong when views share a rail, move between rails, or lose their place: notices stay on
+/// screen, nothing that is hidden keeps the keyboard or a menu, and the shortcuts reach the rail a view is on.
+namespace zonda_ui
+
+priv fn drag_event(kind: ui.DragKind, x: f32, y: f32, from_x: f32, from_y: f32) -> ui.DragEvent {
+    ui.DragEvent { kind, x, y, start_x: from_x, start_y: from_y, dx: x - from_x, dy: y - from_y, rect: ui.Rect.zero() }
+}
+
+/// Four letters of one text, as if the pointer had selected them.
+priv fn picked_letters(owner: str) -> kit.TextSelection {
+    kit.TextSelection { owner: owner.clone(), anchor: kit.TextSpan { from: 0u64, to: 0u64 }, reach: kit.TextSpan { from: 0u64, to: 4u64 }, unit: .Letter, press: (0.0f32, 0.0f32), is_held: false }
+}
+
+/// One step of a drag of the Chat icon that began at `from`.
+priv fn drag_chat_icon(mut s: probe.Stage<Shell, Msg>, kind: ui.DragKind, to: (f32, f32), from: (f32, f32)) {
+    send(mut s, .RailDrag { view: .Chat, ev: drag_event(kind, to.0, to.1, from.0, from.1), window_w: WINDOW_W })
+}
+
+/// Whether these commands take the keyboard from whatever has it.
+priv fn lets_go_of_keys(mut cmds: ui.Cmds<Msg>) -> bool {
+    let lets_go = false
+    cmds.drain(|move e| { if e is .Focus { key } { lets_go = key == ui.Id.none() } })
+    lets_go
+}
+
+/// Sends one message as the window does, and draws.
+priv fn send(mut s: probe.Stage<Shell, Msg>, msg: Msg) {
+    s.app.on(msg, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+}
+
+test "a notice and a waiting question show while a narrow view is open on the rail that has Chat" {
+    for (chat_side, view) in [(zonda.layout.RailSide.Left, zonda.layout.ToolView.Project), (.Left, .Media), (.Left, .Brand), (.Right, .Media)] {
+        let s = window_with_project()?
+        if chat_side is .Left { send(mut s, .RailMoveSide { view: .Chat, target: .Left }) } else { send(mut s, .RailMoveSide { view, target: .Right }) }
+        s.app.desk.notice = .Some(Notice { text: "The disk is full." })
+        if !s.app.desk.is_view_shown(view) { send(mut s, .RailClick { view, window_w: WINDOW_W }) }
+        redraw(mut s)
+        assert s.app.desk.is_view_shown(view) && !s.app.desk.is_view_shown(.Chat)
+        let pane = s.get(if chat_side is .Left { "pane-slot-resources" } else { "pane-slot-chat" })?.rect
+        let shown = s.get("shell-error-banner")?.rect
+        assert shown[0] >= pane[0] && shown[0] + shown[2] <= pane[0] + pane[2] + 0.5
+        assert s.tree().warnings == []
+        // It can be sent away from there.
+        s.play("[{\"key\": \"shell-error-banner-dismiss\"}]")?
+        assert s.app.desk.notice is .None
+    }
+}
+
+test "with a chat menu open the pane shortcut closes the side that Chat is on" {
+    for (side, shift) in [(zonda.layout.RailSide.Right, true), (.Left, false)] {
+        let s = window_with_project()?
+        if side is .Left { send(mut s, .RailMoveSide { view: .Chat, target: .Left }) }
+        s.play("[{\"key\": \"chat-mode-picker-btn\"}]")?
+        assert zonda_ui.panels.chat.has_open_popover(s.app.panels.chat)
+        // The shortcut of the other side does nothing below the menu.
+        send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true, shift: !shift })
+        assert s.app.desk.layout.is_left_open() && s.app.desk.layout.is_right_open()
+        send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true, shift })
+        assert !s.app.desk.layout.is_side_open_for(side, false) && s.app.desk.layout.is_side_open_for(side.other(), false)
+        assert !zonda_ui.panels.chat.has_open_popover(s.app.panels.chat)
+    }
+}
+
+/// Chat with its attach menu open and the keyboard in the menu's search.
+priv fn typing_in_chat_menu() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let s = window_with_project()?
+    s.play("[{\"key\": \"chat-attach-btn\"}]")?
+    s.play("[{\"key\": \"chat-attach-asset-picker\"}]")?
+    assert s.app.desk.typing && zonda_ui.panels.chat.has_open_popover(s.app.panels.chat)
+    s
+}
+
+priv fn holds_nothing_of_chat(s: probe.Stage<Shell, Msg>) -> bool {
+    !s.app.desk.typing && !zonda_ui.panels.chat.has_open_popover(s.app.panels.chat) && !s.app.panels.chat.is_naming() && !s.app.panels.chat.shows_list()
+}
+
+test "a view that another one takes the place of on its rail lets go of the keyboard and its menus" {
+    // Brand lands on the rail of Chat and is shown instead of it, whatever of Chat has the keyboard.
+    for ways in ["chat-composer-input", "chat-attach-btn chat-attach-asset-picker", "chat-list-search"] {
+        let s = window_with_project()?
+        if ways == "chat-list-search" {
+            s.app.panels.chat.pane.set_threads([zonda.chats.ChatThreadSummary { id: "th", profile: .ClaudeCode, title: .Some("Launch"), turn_count: 1u64, created_at: "2026-12-28T00:00:00Z", updated_at: "2026-12-28T00:00:00Z" }])
+            s.app.panels.chat.list_open = true
+        }
+        redraw(mut s)
+        for key in ways.split(" ") { s.play("[{\"key\": \"$key\"}]")? }
+        assert s.app.desk.typing
+        send(mut s, .RailMoveSide { view: .Brand, target: .Right })
+        assert s.app.desk.is_view_shown(.Brand) && !s.app.desk.is_view_shown(.Chat)
+        assert holds_nothing_of_chat(s)
+        // The shortcuts of the window work again.
+        send_key_input(mut s, .Char { ch: 'b' }, ui.Mods { ctrl: true })
+        assert !s.app.desk.layout.is_left_open()
+    }
+}
+
+test "a view that moves to the other rail lets go, also when it leaves its rail empty" {
+    let s = typing_in_chat_menu()?
+    send(mut s, .RailMoveSide { view: .Chat, target: .Left })
+    assert s.app.desk.is_view_shown(.Chat) && holds_nothing_of_chat(s)
+
+    let last = window_with_project()?
+    for view in [zonda.layout.ToolView.Inspector, .CopyDoc, .Transcript] { send(mut last, .RailMoveSide { view, target: .Left }) }
+    last.play("[{\"key\": \"chat-attach-btn\"}]")?
+    last.play("[{\"key\": \"chat-attach-asset-picker\"}]")?
+    assert last.app.desk.typing
+    send(mut last, .RailMoveSide { view: .Chat, target: .Left })
+    assert last.app.desk.layout.views_on(.Right).is_empty() && holds_nothing_of_chat(last)
+}
+
+test "the default rails let go of every view that they hide or move" {
+    // Chat goes from the left rail to the right one.
+    let s = window_with_project()?
+    send(mut s, .RailMoveSide { view: .Chat, target: .Left })
+    s.play("[{\"key\": \"chat-attach-btn\"}]")?
+    s.play("[{\"key\": \"chat-attach-asset-picker\"}]")?
+    assert s.app.desk.typing
+    send(mut s, .ResetRails)
+    assert s.app.desk.layout.side_of(.Chat) == .Right && holds_nothing_of_chat(s)
+
+    // Media stays on its rail, but Project shows instead of it.
+    let media = window_with_project()?
+    send(mut media, .RailClick { view: .Media, window_w: WINDOW_W })
+    media.app.typing_in = .Some(.Media)
+    media.app.desk.typing = true
+    send(mut media, .ResetRails)
+    assert media.app.desk.is_view_shown(.Project) && !media.app.desk.typing
+
+    // What stays where it is keeps the keyboard.
+    let calm = window_with_project()?
+    calm.play("[{\"key\": \"chat-composer-input\"}]")?
+    assert calm.app.desk.typing
+    send(mut calm, .ResetRails)
+    assert calm.app.desk.typing && calm.app.desk.is_view_shown(.Chat)
+}
+
+test "leaving Chat for another view of its rail tells the window to let go of the keyboard" {
+    for msg in [Msg.Tab(.Inspector), .RailClick { view: .Inspector, window_w: WINDOW_W }] {
+        let s = typing_in_chat_menu()?
+        let cmds = ui.Cmds.new<Msg>()
+        s.app.on(msg, mut cmds)
+        assert s.app.desk.is_view_shown(.Inspector) && holds_nothing_of_chat(s)
+        assert lets_go_of_keys(mut cmds)
+    }
+}
+
+test "a press on a rail icon is given up when something opens over the window, before it is a drag as well" {
+    for moved in [0.0f32, 40.0] {
+        let s = window_with_project()?
+        let r = s.get("chat-tab-chat")?.rect
+        let (x, y) = ((r[0] + r[2] * 0.5).to_f32(), (r[1] + r[3] * 0.5).to_f32())
+        drag_chat_icon(mut s, .Start, (x, y), (x, y))
+        if moved > 0.0 { drag_chat_icon(mut s, .Move, (x - moved, y), (x, y)) }
+        s.app.set_overlay(.Some(.Palette))
+        assert s.app.rail_drag is .None || s.app.rail_drag is .Some(d) && d.cancelled && !d.active
+        // The hand goes on to the other rail and lets go there.
+        drag_chat_icon(mut s, .Move, (20.0, y), (x, y))
+        assert !(s.app.rail_drag is .Some(d) && d.active)
+        drag_chat_icon(mut s, .End, (20.0, y), (x, y))
+        assert s.app.rail_drag is .None && s.app.desk.layout.side_of(.Chat) == .Right && s.app.desk.layout.is_right_open()
+        // One that begins below what is open is no drag either.
+        drag_chat_icon(mut s, .Start, (x, y), (x, y))
+        drag_chat_icon(mut s, .Move, (20.0, y), (x, y))
+        drag_chat_icon(mut s, .End, (20.0, y), (x, y))
+        assert s.app.rail_drag is .None && s.app.desk.layout.side_of(.Chat) == .Right
+    }
+}
+
+test "a pane is as wide as the pointer pulls it while the other rail only has Transcript and the page is still" {
+    let s = window_with_project()?
+    for view in [zonda.layout.ToolView.Chat, .Inspector, .CopyDoc] { send(mut s, .RailMoveSide { view, target: .Left }) }
+    assert s.app.desk.layout.views_on(.Right) == [zonda.layout.ToolView.Transcript] && s.tree().find("rail-right") is .None
+    let narrow: f32 = 1000.0
+    let before = s.app.desk.layout.resolved_widths_for(false).left
+    s.app.on_splitter(.LeftCenter, .Start, narrow)
+    s.app.on_splitter(.LeftCenter, .Drag { dx: 400.0 }, narrow)
+    let now = s.app.desk.layout.resolved_widths_for(false)
+    let most = std.num.min(before + 400.0, now.left + now.center - zonda.layout.MIN_CENTER_WIDTH)
+    assert (now.left - std.num.min(most, zonda.layout.MAX_RIGHT_WIDTH)).abs() < 0.5
+    s.app.on_splitter(.LeftCenter, .End { dx: 400.0 }, narrow)
+
+    // The splitter of the rail that doesn't show holds nothing.
+    s.app.on_splitter(.CenterRight, .Start, narrow)
+    assert s.app.dragging is .None
+}
+
+test "a left pane that closes for want of room lets go of the text that was selected in it" {
+    let s = window_with_project()?
+    send(mut s, .RailMoveSide { view: .Chat, target: .Left })
+    s.app.desk.text.selection = .Some(picked_letters("${zonda_ui.panels.chat.TEXT_OWNER}t1/body"))
+    s.app.panels.chat.comparing_turn = .Some(("thread", "t1"))
+    s.app.fit_width(860.0)
+    assert !s.app.desk.layout.is_left_open()
+    assert s.app.desk.text.selection is .None && s.app.panels.chat.comparing_turn is .None
+
+    // What is selected on the right stays when only Project closes.
+    let other = window_with_project()?
+    other.app.desk.text.selection = .Some(picked_letters("${zonda_ui.panels.chat.TEXT_OWNER}t1/body"))
+    other.app.fit_width(860.0)
+    assert !other.app.desk.layout.is_left_open() && other.app.desk.text.selection is .Some(_)
+}
+
+test "Ctrl+1 to Ctrl+7 open each view on its rail, the open one closes, and typing keeps the digits" {
+    let s = window_with_project()?
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+    redraw(mut s)
+    let views = zonda.layout.ALL_TOOL_VIEWS
+    for i in 0u64..views.len {
+        let side = s.app.desk.layout.side_of(views[i])
+        let was_shown = s.app.desk.is_view_shown(views[i])
+        send_key_input(mut s, .Char { ch: (49u64 + i).to_u32() }, ui.Mods { ctrl: true })
+        assert s.app.desk.is_view_shown(views[i]) == !was_shown
+        if was_shown { send_key_input(mut s, .Char { ch: (49u64 + i).to_u32() }, ui.Mods { ctrl: true }) }
+        assert s.app.desk.is_view_shown(views[i]) && s.app.desk.layout.is_side_open_for(side, true)
+        assert rail_shortcut_label(views[i]) == "Ctrl+${i + 1}"
+    }
+    // A still page has no Transcript, so its key does nothing.
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("a-poster")
+    redraw(mut s)
+    if !s.app.desk.is_view_shown(.Chat) { send(mut s, .RailClick { view: .Chat, window_w: WINDOW_W }) }
+    send_key_input(mut s, .Char { ch: '7' }, ui.Mods { ctrl: true })
+    assert s.app.desk.is_view_shown(.Chat) && !s.app.desk.is_view_shown(.Transcript)
+    s.play("[{\"key\": \"chat-composer-input\"}]")?
+    send_key_input(mut s, .Char { ch: '5' }, ui.Mods { ctrl: true })
+    assert s.app.desk.is_view_shown(.Chat)
+}
+
+/// Tabs on until this rail icon has the keyboard.
+priv fn focus_icon(mut s: probe.Stage<Shell, Msg>, key: str) -> bool fails { probe.Refused } {
+    for _ in 0u64..80 {
+        if s.get(key)?.focused { return true }
+        send_key_input(mut s, .Tab)
+    }
+    false
+}
+
+test "Alt and the arrows move the rail icon that has the keyboard, and nothing without it" {
+    let s = window_with_project()?
+    let start = s.app.desk.layout.views_on(.Left)
+    send_key_input(mut s, .Down, ui.Mods { opt: true })
+    assert s.app.desk.layout.views_on(.Left) == start
+
+    assert focus_icon(mut s, "left-tab-project")?
+    send_key_input(mut s, .Up, ui.Mods { opt: true })
+    assert s.app.desk.layout.views_on(.Left) == start
+    send_key_input(mut s, .Down, ui.Mods { opt: true })
+    assert s.app.desk.layout.views_on(.Left) == [zonda.layout.ToolView.Media, .Project, .Brand]
+    assert s.get("left-tab-project")?.focused
+    send_key_input(mut s, .Up, ui.Mods { opt: true })
+    assert s.app.desk.layout.views_on(.Left) == start
+
+    // Already on that side.
+    send_key_input(mut s, .Left, ui.Mods { opt: true })
+    assert s.app.desk.layout.views_on(.Left) == start
+    send_key_input(mut s, .Right, ui.Mods { opt: true })
+    assert s.app.desk.layout.side_of(.Project) == .Right && s.app.desk.is_view_shown(.Project)
+    assert focus_icon(mut s, "left-tab-project")?
+    send_key_input(mut s, .Left, ui.Mods { opt: true })
+    assert s.app.desk.layout.side_of(.Project) == .Left && s.app.desk.is_view_shown(.Project)
+}
