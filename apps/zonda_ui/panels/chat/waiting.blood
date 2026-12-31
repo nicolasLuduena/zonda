@@ -32,7 +32,13 @@ struct WaitingRequest {
 struct DraftPlace { project_dir: str, thread_id: Option<str> = .None }
 
 /// What stood in the message box when its chat was left.
-priv struct Draft { text: str = "", skill: Option<PickedSkill> = .None, attachments: Vec<StagedChatAttachment> = [] }
+priv struct Draft {
+    text: str = ""
+    skill: Option<PickedSkill> = .None
+    attachments: Vec<StagedChatAttachment> = []
+    /// The highest number that an image got in it.
+    last_image: u64 = 0
+}
 
 /// A message that the daemon took, until its turn is seen to have ended.
 priv struct Taken {
@@ -186,7 +192,7 @@ fn Waiting.uses_of(w: Waiting, ai: zonda.chats.AgentProfileKind) -> u64 { w.uses
 
 /// Keeps `text` until it can be sent. A project is made for it when none is open.
 fn State.hold(mut s: State, text: str, skill: Option<PickedSkill>, attachments: Vec<StagedChatAttachment>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if s.waiting.requests.len() >= MOST_WAITING { s.take_back(text, skill); s.pane.restore_pending_attachments(attachments.clone()); return }
+    if s.waiting.requests.len() >= MOST_WAITING { s.take_back_message(text, skill, attachments); return }
     let is_making = false
     for r in s.waiting.requests { if r.project_dir is .None { is_making = true } }
     s.waiting.last_id += 1
@@ -203,7 +209,7 @@ fn State.hold_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     s.set_draft("")
     let skill = std.mem.replace(mut s.picked_skill, .None)
     s.close_list(mut out)
-    let attachments = std.mem.replace(mut s.pane.staged_attachments_val, [])
+    let attachments = s.pane.take_staged_attachments()
     s.invalidate_pending_pastes()
     s.retire_all_attach_thumbs()
     s.hold(text, skill, attachments, desk, mut out)
@@ -252,17 +258,20 @@ priv fn State.project_made(mut s: State, dir: str) {
 
 priv fn joined(a: str, b: str) -> str { if zonda.doc.is_blank(a) { b.clone() } else if zonda.doc.is_blank(b) { a.clone() } else { "$a $b" } }
 
-/// Adds this to the draft of a chat, or of a project.
-fn Waiting.lay_down(mut w: Waiting, dir: str, text: str, skill: Option<PickedSkill>, attachments: Vec<StagedChatAttachment>, thread_id: Option<str> = .None) {
+/// Adds this to the draft of a chat, or of a project. `last_image` is the highest number that an image got in it.
+fn Waiting.lay_down(mut w: Waiting, dir: str, text: str, skill: Option<PickedSkill>, attachments: Vec<StagedChatAttachment>, thread_id: Option<str> = .None, last_image: u64 = 0) {
     if zonda.doc.is_blank(text) && skill is .None && attachments.is_empty() { return }
     let place = DraftPlace { project_dir: dir.clone(), thread_id: thread_id.clone() }
     let draft = w.drafts.remove(place) ?? Draft {}
-    if skill is .Some(_) && draft.skill is .Some(_) && draft.skill != skill { draft.text = joined(draft.text, asked_words(skill, text)) }
+    let own: Vec<StagedChatAttachment> = [a.clone() for a in attachments]
+    let words = merge_image_refs(text, mut own, draft.attachments.view_of(), mut draft.last_image)
+    draft.last_image = std.num.max(draft.last_image, last_image)
+    if skill is .Some(_) && draft.skill is .Some(_) && draft.skill != skill { draft.text = joined(draft.text, asked_words(skill, words)) }
     else {
         if skill is .Some(_) { draft.skill = skill.clone() }
-        draft.text = joined(draft.text, text)
+        draft.text = joined(draft.text, words)
     }
-    for a in attachments { let _ = stage_into(mut draft.attachments, a) }
+    for a in own { let _ = stage_into(mut draft.attachments, a) }
     w.drafts.insert(move place, move draft)
 }
 
@@ -279,8 +288,7 @@ fn State.box_place(s: State) -> DraftPlace { DraftPlace { project_dir: s.waiting
 priv fn State.take_up(mut s: State, dir: str, thread_id: Option<str> = .None) {
     let place = DraftPlace { project_dir: dir.clone(), thread_id: thread_id.clone() }
     if s.waiting.drafts.remove(place) is .Some(draft) {
-        s.take_back(draft.text, draft.skill)
-        s.pane.restore_pending_attachments(draft.attachments.clone())
+        s.take_back_message(draft.text, draft.skill, draft.attachments, draft.last_image)
     }
     if s.waiting.picking == .Some(place.clone()) { s.waiting.picking = .Some(s.box_place()) }
     if dir != "" { let _ = s.waiting.mine.insert(move place) }
@@ -315,7 +323,7 @@ fn State.turn_page(mut s: State) {
     let was = s.waiting.chat.clone()
     if s.shown_chat() is .Some(id) && was != .Some(id.clone()) {
         if std.mem.replace(mut s.waiting.chat, .Some(id.clone())) is .Some(left) {
-            s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val, .Some(left))
+            s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val, .Some(left), s.pane.pasted_image_seq)
             s.clear_box()
         } else if s.waiting.picking == .Some(DraftPlace { project_dir: dir.clone() }) {
             s.waiting.picking = .Some(s.box_place())
@@ -345,7 +353,7 @@ priv fn State.gather_given_up(mut s: State, dir: str) {
     if s.waiting.unmade.is_empty() { return }
     for place in s.waiting.drafts.keys() {
         if place.project_dir == dir && place.thread_id is .Some(id) && s.is_given_up(id) && s.waiting.drafts.remove(place) is .Some(draft) {
-            s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments)
+            s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments, .None, draft.last_image)
         }
     }
     if s.waiting.picking is .Some(place) && place.project_dir == dir && place.thread_id is .Some(id) && place.thread_id != s.waiting.chat && s.is_given_up(id) {
@@ -360,7 +368,7 @@ priv fn State.clear_box(mut s: State) {
     s.box.set_text("")
     s.box.composing = ""
     s.picked_skill = .None
-    s.pane.staged_attachments_val = []
+    let _ = s.pane.take_staged_attachments()
     s.invalidate_pending_pastes()
     s.retire_all_attach_thumbs()
 }
@@ -370,8 +378,7 @@ priv fn State.clear_box(mut s: State) {
 fn State.keep_failed_words(mut s: State) {
     let .Some(failed) = std.mem.replace(mut s.failed_send, .None) else { return }
     if failed.restored_to_composer || !s.is_here(failed.project_dir) || failed.thread_id != s.shown_chat() { return }
-    s.take_back(failed.prompt, failed.skill)
-    s.pane.restore_pending_attachments(failed.attachments.clone())
+    s.take_back_message(failed.prompt, failed.skill, failed.attachments)
 }
 
 /// The daemon no longer has to make this new chat: it did, or it can't.
@@ -403,7 +410,7 @@ fn State.note_made(mut s: State, asked: Option<str>, id: str) {
         if s.waiting.chat == asked { s.waiting.chat = made.thread_id.clone() }
         if s.waiting.picking == .Some(was.clone()) { s.waiting.picking = .Some(made.clone()) }
         for r in mut s.waiting.requests { if r.project_dir == .Some(dir.clone()) && r.thread_id == asked { r.thread_id = made.thread_id.clone() } }
-        if s.waiting.drafts.remove(was) is .Some(draft) { s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments, made.thread_id) }
+        if s.waiting.drafts.remove(was) is .Some(draft) { s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments, made.thread_id, draft.last_image) }
     }
     let _ = s.waiting.mine.insert(move made)
 }
@@ -430,7 +437,7 @@ fn State.add_picked_files(mut s: State, paths: Vec<str>) -> bool {
     if to == s.box_place() { return s.pane.stage_local_files_checked(paths.view_of()).1 }
     let draft = s.waiting.drafts.remove(to) ?? Draft {}
     let (_, overflowed) = stage_files(mut draft.attachments, paths.view_of())
-    s.waiting.lay_down(to.project_dir, draft.text, draft.skill, draft.attachments, to.thread_id)
+    s.waiting.lay_down(to.project_dir, draft.text, draft.skill, draft.attachments, to.thread_id, draft.last_image)
     overflowed
 }
 
@@ -443,11 +450,11 @@ fn State.leave_draft(mut s: State) {
     // Whether its new chats get made isn't heard any more, so what is for them is the project's.
     let chat = s.waiting.place_of(dir, s.waiting.chat).thread_id
     if s.waiting.picking is .Some(place) { s.waiting.picking = .Some(s.waiting.place_of(place.project_dir, place.thread_id)) }
-    s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val, chat)
+    s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val, chat, s.pane.pasted_image_seq)
     s.clear_box()
     for place in s.waiting.drafts.keys() {
         if place.project_dir == dir && place.thread_id is .Some(id) && s.waiting.unmade.contains(id) && s.waiting.drafts.remove(place) is .Some(draft) {
-            s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments)
+            s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments, .None, draft.last_image)
         }
     }
     // What was paused for a chat that couldn't be made waits in the project, for whichever chat it is sent in.

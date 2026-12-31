@@ -1,0 +1,262 @@
+/// Images pasted into a message: the numbers they get, how the words refer to them, and what the daemon is told (#548).
+namespace zonda_ui.panels.chat
+
+priv const HERE: str = "/projects/ImageRefs"
+
+priv fn redraw(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) { s.scene.invalidate(); s.pass(0.05) }
+
+/// The worker has staged the image that was pasted last, as the file `name`.png.
+priv fn paste(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, name: str) -> bool {
+    let done = s.app.panels.chat.apply_chat_io_answer(
+        .StagedImage {
+            seq: s.app.panels.chat.paste_min_seq
+            project_dir: s.app.desk.project_dir() ?? ""
+            result: .Ok(StagedPastedImage { path: "$HERE/.zonda/chat-attachments/$name.png", ext: "png", sha256: name.clone(), byte_len: 64, thumb_w: 4, thumb_h: 4, thumb_rgba: make_test_rgba(4, 4, 255) })
+            fallback_text: ""
+        }
+        s.app.desk
+    )
+    redraw(mut s)
+    done
+}
+
+priv fn does(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, msg: Msg) -> zonda_ui.Out {
+    let (out, cmds) = (zonda_ui.Out.new(), ui.Cmds.new<zonda_ui.Msg>())
+    on(mut s.app.panels.chat, msg, s.app.desk, mut out, mut cmds)
+    redraw(mut s)
+    out
+}
+
+priv fn acts(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, move act: zonda_ui.panels.copy_docs.EditorAct) { let _ = does(mut s, .Box { act, seen: 0.0 }) }
+
+priv fn written(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> str { s.app.panels.chat.composer_input.clone() }
+
+/// The names on the chips, left to right.
+priv fn chips(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<str> {
+    [staged_attachment_display_name(a) for a in s.app.panels.chat.pane.staged_attachments_val]
+}
+
+/// What of the words is highlighted.
+priv fn highlighted(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<str> {
+    let text = written(s)
+    ["${text[one.from..one.to]}" for one in image_ref_spans(text, image_labels(s.app.panels.chat.pane.staged_attachments_val.view_of()).view_of())]
+}
+
+test "a number stays with its image, is never given again, and starts over with the next message" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a")
+    assert chips(s) == ["Image 1"] && written(s) == "[Image 1] "
+    assert paste(mut s, "b")
+    assert chips(s) == ["Image 1", "Image 2"] && written(s) == "[Image 1] [Image 2] "
+    assert highlighted(s) == ["[Image 1]", "[Image 2]"]
+
+    let _ = does(mut s, .RemoveAttachment(0))
+    assert chips(s) == ["Image 2"] && written(s) == "[Image 2] "
+    assert paste(mut s, "c")
+    assert chips(s) == ["Image 2", "Image 3"] && written(s) == "[Image 2] [Image 3] "
+    // Neither the last one nor all of them gone makes a number free.
+    let _ = does(mut s, .RemoveAttachment(1))
+    let _ = does(mut s, .RemoveAttachment(0))
+    assert written(s) == ""
+    assert paste(mut s, "a") && chips(s) == ["Image 4"]
+
+    let _ = does(mut s, .SubmitComposer)
+    assert chips(s).is_empty() && written(s) == ""
+    assert paste(mut s, "b") && chips(s) == ["Image 1"]
+}
+
+test "a new chat with nothing written starts over, and one with a message in the box goes on" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a")
+    let _ = does(mut s, .NewThread)
+    assert paste(mut s, "b") && chips(s) == ["Image 1", "Image 2"]
+    let _ = does(mut s, .ClearAttachments)
+    assert chips(s).is_empty() && written(s) == ""
+    let _ = does(mut s, .NewThread)
+    assert paste(mut s, "c") && chips(s) == ["Image 1"]
+}
+
+test "the same image again is referred to again, and one too many leaves words and numbers alone" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "0") && paste(mut s, "0")
+    assert chips(s) == ["Image 1"] && written(s) == "[Image 1] [Image 1] "
+    for i in 1u64..MAX_ATTACHMENTS { assert paste(mut s, "$i") }
+    let before = written(s)
+    assert paste(mut s, "more") && written(s) == before && chips(s).len() == MAX_ATTACHMENTS
+    assert pane_chat_error(s.app.panels.chat.pane) is .Some(_)
+    let _ = does(mut s, .RemoveAttachment(0))
+    assert paste(mut s, "more") && chips(s)[MAX_ATTACHMENTS - 1] == "Image 13"
+}
+
+test "a reference goes where the caret is, with one space to the words around it" {
+    for (text, at, then) in [
+        ("use  here", 4u64, "use [Image 1] here"),
+        ("use here", 3u64, "use [Image 1] here"),
+        ("usehere", 3u64, "use [Image 1] here"),
+        ("like ()", 6u64, "like ([Image 1])"),
+        ("like, this", 4u64, "like [Image 1], this"),
+        ("one\ntwo", 4u64, "one\n[Image 1] two"),
+        ("¡así!", 6u64, "¡así [Image 1]!"),
+    ] {
+        let s = open_paste_stage(.Some(HERE))?
+        s.app.panels.chat.set_draft(text)
+        acts(mut s, .SetSelection { anchor: at, caret: at })
+        assert paste(mut s, "a") && written(s) == then
+        // Typing goes on right behind it, and one undo takes it out again.
+        let box = s.app.panels.chat.box
+        let end = box.selection.caret
+        assert box.selection.anchor == end && ("${then[..end]}".trim_end()).ends_with("[Image 1]")
+        acts(mut s, .Undo)
+        assert written(s) == text && chips(s) == ["Image 1"] && highlighted(s).is_empty()
+    }
+}
+
+test "an image that arrives late neither takes what is selected by then nor splits another reference" {
+    let s = open_paste_stage(.Some(HERE))?
+    s.app.panels.chat.set_draft("keep these words")
+    acts(mut s, .SelectAll)
+    assert paste(mut s, "a") && written(s) == "keep these words [Image 1] "
+    acts(mut s, .SetSelection { anchor: 20, caret: 20 })
+    assert paste(mut s, "b") && written(s) == "keep these words [Image 1] [Image 2] "
+}
+
+test "removing a chip takes its references out of the words, whose caret and undo go on" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a") && paste(mut s, "b")
+    s.app.panels.chat.set_draft("Put [Image 1], like [Image 2] and ([Image 1]) on top")
+    let end = written(s).len()
+    acts(mut s, .SetSelection { anchor: end - 3, caret: end })
+    let _ = does(mut s, .RemoveAttachment(0))
+    assert written(s) == "Put, like [Image 2] and () on top" && highlighted(s) == ["[Image 2]"]
+    assert s.app.panels.chat.box.selected_text() == "top"
+    acts(mut s, .Undo)
+    // The words come back. What isn't attached any more is not highlighted, and is no other image later.
+    assert written(s).contains("[Image 1]") && highlighted(s) == ["[Image 2]"]
+    assert paste(mut s, "c") && chips(s) == ["Image 2", "Image 3"]
+}
+
+test "editing around and inside of a reference changes neither images nor numbers" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a")
+    acts(mut s, .Insert("is warm"))
+    assert written(s) == "[Image 1] is warm"
+    acts(mut s, .SetSelection { anchor: 9, caret: 9 })
+    acts(mut s, .Backspace { word: false })
+    assert written(s) == "[Image 1 is warm" && highlighted(s).is_empty() && chips(s) == ["Image 1"]
+    acts(mut s, .Insert("]"))
+    assert highlighted(s) == ["[Image 1]"]
+    acts(mut s, .SelectAll)
+    acts(mut s, .Backspace { word: false })
+    assert written(s) == "" && chips(s) == ["Image 1"]
+    assert paste(mut s, "b") && chips(s) == ["Image 1", "Image 2"] && written(s) == "[Image 2] "
+}
+
+test "a number that the words name already goes to no other image" {
+    let s = open_paste_stage(.Some(HERE))?
+    s.app.panels.chat.set_draft("left over: [Image 1] ")
+    assert paste(mut s, "a") && chips(s) == ["Image 2"]
+    assert highlighted(s) == ["[Image 2]"]
+}
+
+test "the daemon hears which image is which, and the sent turn shows it before and after the answer" {
+    let s = open_paste_stage(.Some(HERE))?
+    s.app.panels.chat.pane.select_loaded_thread(unit_empty_thread("chat-1"))
+    for name in ["a", "b", "c"] { assert paste(mut s, name) }
+    let _ = does(mut s, .RemoveAttachment(1))
+    let out = does(mut s, .SubmitComposer)
+    let body = for one in out.asks { if one.1 is .Call { route: "/v1/chats/prompt", body: .Some(sent), .. } { break sent.clone() } } else { "" }
+    assert body.contains("/a.png\",\"label\":\"Image 1\"}") && body.contains("/c.png\",\"label\":\"Image 3\"}") && !body.contains("Image 2")
+    let .Some(open) = s.app.panels.chat.pane.active_thread() else { assert false }
+    assert open.turns[0].prompt == "[Image 1] [Image 3]"
+    assert [a.name.clone() for a in open.turns[0].attachments] == ["Image 1", "Image 3"]
+    assert s.get("chat-turn-attachments-0")?.text == .Some("Image 1 · Image 3")
+    assert s.tree().warnings == []
+}
+
+test "a message that comes back keeps its numbers in an empty box, and gets new ones beside other images" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a") && paste(mut s, "b")
+    let old = s.app.panels.chat.pane.staged_attachments_val.clone()
+    let words = "[Image 1] over [Image 2]"
+    let _ = does(mut s, .SubmitComposer)
+    s.app.panels.chat.take_back_message(words, .None, old)
+    redraw(mut s)
+    assert chips(s) == ["Image 1", "Image 2"] && written(s) == words
+    assert paste(mut s, "c") && chips(s)[2] == "Image 3"
+
+    // `b` is attached here as Image 1 already, so it goes by that name in the words that come back.
+    s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "b") && paste(mut s, "d")
+    s.app.panels.chat.take_back_message(words, .None, old)
+    redraw(mut s)
+    assert written(s) == "[Image 1] [Image 2] [Image 3] over [Image 1]"
+    assert highlighted(s).len() == 4
+    let paths = [path.clone() for path in [if a is .LocalFile { path, name, .. } { "${zonda_ui.folder_name(path)} $name" } else { "" } for a in s.app.panels.chat.pane.staged_attachments_val]]
+    assert paths == ["a.png Image 3", "b.png Image 1", "d.png Image 2"]
+}
+
+test "a draft left with its project comes back with its numbers, and goes on after the highest one given" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a") && paste(mut s, "b")
+    let _ = does(mut s, .RemoveAttachment(1))
+    s.app.panels.chat.waiting.here = .Some(HERE)
+    s.app.panels.chat.leave_draft()
+    s.app.panels.chat.pane.reset_for_project()
+    s.app.panels.chat.set_draft("")
+    s.app.panels.chat.find_draft(s.app.desk)
+    assert chips(s) == ["Image 1"] && written(s) == "[Image 1] "
+    assert paste(mut s, "c") && chips(s) == ["Image 1", "Image 3"]
+}
+
+test "the label is said in the language of the window" {
+    let s = open_paste_stage(.Some(HERE), "es")?
+    assert paste(mut s, "a") && chips(s) == ["Imagen 1"] && written(s) == "[Imagen 1] " && highlighted(s) == ["[Imagen 1]"]
+}
+
+/// Where the pills of the message box are, from its left and top edge.
+priv fn pills(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<ui.Rect> {
+    redraw(mut s)
+    let soft = s.app.desk.theme.accent_soft
+    [p.mark.at for p in s.scene.slab.v.decl.paints if p.mark.fill == soft && p.mark.radius == kit.RADIUS_SMALL]
+}
+
+test "each reference to an attached image has a pill, which goes with its words and with what is being composed" {
+    let s = open_paste_stage(.Some(HERE))?
+    s.app.panels.chat.set_draft("[Image 9] ")
+    assert pills(mut s).is_empty()
+    assert paste(mut s, "a") && paste(mut s, "b")
+    let two = pills(mut s)
+    assert two.len() == 2 && two[0].right() < two[1].x && two[0].y == two[1].y && two[0].w > 20.0
+
+    // Composed in front of them, words move them on without being in the text yet.
+    acts(mut s, .SetSelection { anchor: 0, caret: 0 })
+    acts(mut s, .Compose { text: "か", caret: 3 })
+    let moved = pills(mut s)
+    assert moved.len() == 2 && moved[0].x > two[0].x + 5.0 && moved[1].x - moved[0].x == two[1].x - two[0].x
+    assert written(s) == "[Image 9] [Image 1] [Image 2] "
+    acts(mut s, .Insert("か"))
+    assert pills(mut s) == moved
+
+    // On a line of their own they are one row further down.
+    acts(mut s, .SetSelection { anchor: 13, caret: 13 })
+    acts(mut s, .Insert("\n"))
+    let below = pills(mut s)
+    assert below.len() == 2 && below[0].y == two[0].y + kit.TEXT_ROW_H && below[0].x < two[0].x
+    let _ = does(mut s, .RemoveAttachment(0))
+    assert pills(mut s).len() == 1 && s.tree().warnings == []
+}
+
+test "long words around references wrap, scroll and draw without a warning in both languages and looks" {
+    for locale in ["en", "es"] {
+        for look in [kit.Look.Dark, kit.Look.Light] {
+            let s = open_paste_stage(.Some(HERE), locale, 860.0, 560.0)?
+            s.app.desk.theme = kit.theme_of(look)
+            s.app.panels.chat.pane.select_loaded_thread(unit_empty_thread("chat-1"))
+            for i in 0u64..6 { acts(mut s, .Insert("the layout of this picture, ")); assert paste(mut s, "$i") }
+            // One that is broken over two lines has a pill on both.
+            assert pills(mut s).len() >= 6 && s.tree().warnings == []
+            let _ = does(mut s, .SubmitComposer)
+            assert s.tree().warnings == [] && s.get("chat-turn-prompt-text-0")?.label is .Some(words) && words.contains("6]")
+        }
+    }
+}

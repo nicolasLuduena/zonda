@@ -473,6 +473,7 @@ pub enum ResolvedChatAttachment {
         asset_id: Option<str> = .None
         doc_id: Option<str> = .None
         display_path: Option<str> = .None
+        label: Option<str> = .None
     }
     Text {
         name: str
@@ -509,10 +510,6 @@ fn ChatAttachmentError.message(e: ChatAttachmentError) -> str {
         .Doc(doc_err) => doc_err.message(),
         .Acp(acp_err) => acp_err.message(),
     }
-}
-
-priv fn sat_add_u64(a: u64, b: u64) -> u64 {
-    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
 
 priv fn validate_copy_doc_content_bytes(content: str) fails { zonda.doc.DocError } {
@@ -582,10 +579,11 @@ fn resolve_chat_attachments(
         })
     }
 
+    check_attachment_labels(inputs.view_of())?
     let resolved: Vec<ResolvedChatAttachment> = Vec.with_capacity(inputs.len())
     for input in inputs {
         match input {
-            .LocalFile { path } => {
+            .LocalFile { path, label } => {
                 if (try zonda.acp.validate_no_traversal(path)) is .Err(err) {
                     fail ChatAttachmentError.Acp(err)
                 }
@@ -609,9 +607,7 @@ fn resolve_chat_attachments(
                 resolved.push(ResolvedChatAttachment.File {
                     path: path.clone(),
                     source_kind: .LocalFile,
-                    asset_id: .None,
-                    doc_id: .None,
-                    display_path: .None,
+                    label: label.clone(),
                 })
             },
             .ProjectSmartMedia { asset_id } => {
@@ -693,11 +689,11 @@ fn build_prompt_blocks_with_caps(
 ) -> (Vec<zonda.acp.PromptContentBlock>, Vec<zonda.acp.ChatAttachmentRecord>) needs { std.sys.Fs } fails { zonda.acp.AcpError } {
     let estimated_bytes: u64 = 256
     if !prompt.trim().is_empty() {
-        estimated_bytes = sat_add_u64(sat_add_u64(estimated_bytes, prompt.len()), 32)
+        estimated_bytes = estimated_bytes.saturating_add(prompt.len()).saturating_add(32)
     }
     for attachment in resolved_attachments {
         let estimated_attachment: u64 = match attachment {
-            .File { path, .. } => {
+            .File { path, label, .. } => {
                 let meta = try {
                     std.sys.Fs.stat(path)?
                 } catch {
@@ -708,7 +704,7 @@ fn build_prompt_blocks_with_caps(
                     },
                 }
                 if meta.kind is .File {
-                    zonda.acp.estimate_file_attachment_wire_bytes(path, meta.len, caps)?
+                    zonda.acp.estimate_file_attachment_wire_bytes(path, meta.len, caps)?.saturating_add(attachment_label_bytes(label))
                 } else {
                     0u64
                 }
@@ -717,7 +713,7 @@ fn build_prompt_blocks_with_caps(
                 zonda.acp.estimate_text_attachment_wire_bytes(name, uri, mime_type, text.len(), caps)?
             },
         }
-        estimated_bytes = sat_add_u64(estimated_bytes, estimated_attachment)
+        estimated_bytes = estimated_bytes.saturating_add(estimated_attachment)
         if estimated_bytes > max_outbound_prompt_bytes {
             fail zonda.acp.AcpError.MessageTooLarge {
                 actual: estimated_bytes,
@@ -732,21 +728,23 @@ fn build_prompt_blocks_with_caps(
         }
     }
 
-    let blocks: Vec<zonda.acp.PromptContentBlock> = Vec.with_capacity(sat_add_u64(resolved_attachments.len(), 1))
+    let blocks: Vec<zonda.acp.PromptContentBlock> = Vec.with_capacity(resolved_attachments.len() + 1)
     if !prompt.trim().is_empty() {
         blocks.push(zonda.acp.PromptContentBlock.Text { text: prompt.clone() })
     }
     let records: Vec<zonda.acp.ChatAttachmentRecord> = Vec.with_capacity(resolved_attachments.len())
     for attachment in resolved_attachments {
         match attachment {
-            .File { path, source_kind, asset_id, doc_id, display_path } => {
+            .File { path, source_kind, asset_id, doc_id, display_path, label } => {
                 let (block, record) = zonda.acp.encode_attachment_from_path(
                     path,
                     source_kind,
                     caps,
                     asset_id,
                     display_path,
+                    label,
                 )?
+                if label is .Some(name) { blocks.push(attachment_label_block(name)) }
                 record.doc_id = doc_id.clone()
                 blocks.push(block)
                 records.push(record)
