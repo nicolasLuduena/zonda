@@ -133,3 +133,362 @@ test "rail badges render missing-media count and chat waiting dot, and chat head
     s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
     assert !s.app.panels.chat.shows_list()
 }
+
+/// Builds a project with `layer_count` static layers on `comp-still/page-1` and `media_count` image assets.
+priv fn long_project(layer_count: u64, media_count: u64) -> Mirror fails { zonda.doc.DocError } {
+    let p = zonda.doc.Project.from_json_str(TWO)?
+    if p.compositions.lookup("comp-still") is .Some(comp) && comp.body is .Static { pages } {
+        let updated = pages.clone()
+        let layers: Vec<zonda.doc.Layer> = []
+        for i in 0u64..layer_count {
+            layers.push(zonda.doc.Layer {
+                id: "layer-$i"
+                name: "Layer $i"
+                visible: true
+                opacity: 1.0f32
+                transform: zonda.doc.Transform2D { x: 100.0, y: 100.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0 }
+                content: .Shape(zonda.doc.ShapeLayer {
+                    geometry: .Rect { width: 80.0, height: 60.0, corner_radius: 0.0 }
+                    fill: .Solid(zonda.doc.ColorRgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+                })
+            })
+        }
+        updated[0u64].layers = move layers
+        p.compositions.insert("comp-still", zonda.doc.Composition { body: .Static { pages: move updated }, ..comp.clone() })
+    }
+    for i in 0u64..media_count {
+        p.media.insert("m-$i", zonda.doc.SmartMedia {
+            id: "m-$i"
+            kind: .Image
+            storage: .CopiedAsset
+            asset_path: "assets/m-$i.png"
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            size_bytes: 1024u64
+            width: 320u32
+            height: 240u32
+        })
+    }
+    let json = p.to_json_pretty()?
+    Mirror { project_dir: DIR, revision: 9u64, can_undo: true, project: move p, project_json: move json }
+}
+
+priv fn window_with_long_project(layer_count: u64, media_count: u64) -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = window()?
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(long_project(layer_count, media_count)?)) })
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+test "Project on the right rail with more than 120 layers updates visible rows when scrolled" {
+    let s = window_with_long_project(150u64, 0u64)?
+    s.app.on(Msg.RailMoveSide { view: .Project, target: .Right }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    assert s.app.desk.layout.side_of(.Project) == .Right && s.app.desk.is_view_shown(.Project)
+    // Initially near top of 150 layers (ranks 0..~46 -> layer-149 down to ~layer-104); bottom layer-5 is virtualized out.
+    assert s.tree().find("layer-item-page-1-layer-149") is .Some(_)
+    assert s.tree().find("layer-item-page-1-layer-5") is .None
+
+    // Scroll down inside the right pane hosting Project via real Wheel input, then run Shell.follow.
+    let pane = s.get("pane-slot-chat")?.rect
+    let (wx, wy) = ((pane[0] + pane[2] * 0.5).to_f32(), (pane[1] + pane[3] * 0.5).to_f32())
+    s.scene.input(mut s.app, ui.Input.Move { x: wx, y: wy })
+    for _ in 0u64..16 {
+        s.scene.input(mut s.app, ui.Input.Wheel { x: wx, y: wy, dx: 0.0, dy: 400.0 })
+        s.pass(0.05)
+        if s.app.follow(probe.Under.of(s.scene, watched())) {
+            s.scene.invalidate()
+            s.pass(0.05)
+        }
+    }
+    assert s.tree().find("layer-item-page-1-layer-5") is .Some(_)
+    assert s.tree().find("layer-item-page-1-layer-149") is .None
+}
+
+test "Project and Media open on opposite rails each keep their own long-list scroll range" {
+    let s = window_with_long_project(150u64, 80u64)?
+    s.app.on(Msg.RailMoveSide { view: .Media, target: .Right }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    assert s.app.desk.is_view_shown(.Project) && s.app.desk.is_view_shown(.Media)
+    assert s.app.desk.layout.side_of(.Project) == .Left && s.app.desk.layout.side_of(.Media) == .Right
+
+    // Scroll Project (Left rail) to the bottom while Media (Right rail) stays at the top.
+    let left_pane = s.get("pane-slot-resources")?.rect
+    let (lx, ly) = ((left_pane[0] + left_pane[2] * 0.5).to_f32(), (left_pane[1] + left_pane[3] * 0.5).to_f32())
+    s.scene.input(mut s.app, ui.Input.Move { x: lx, y: ly })
+    for _ in 0u64..16 {
+        s.scene.input(mut s.app, ui.Input.Wheel { x: lx, y: ly, dx: 0.0, dy: 400.0 })
+        s.pass(0.05)
+        if s.app.follow(probe.Under.of(s.scene, watched())) {
+            s.scene.invalidate()
+            s.pass(0.05)
+        }
+    }
+    assert s.tree().find("layer-item-page-1-layer-5") is .Some(_)
+    assert s.tree().find("media-item-m-0") is .Some(_)
+
+    // Now scroll Media (Right rail) far down; Project's scrolled position on the Left must remain intact.
+    let right_pane = s.get("pane-slot-chat")?.rect
+    let (rx, ry) = ((right_pane[0] + right_pane[2] * 0.5).to_f32(), (right_pane[1] + right_pane[3] * 0.5).to_f32())
+    s.scene.input(mut s.app, ui.Input.Move { x: rx, y: ry })
+    for _ in 0u64..20 {
+        s.scene.input(mut s.app, ui.Input.Wheel { x: rx, y: ry, dx: 0.0, dy: 400.0 })
+        s.pass(0.05)
+        if s.app.follow(probe.Under.of(s.scene, watched())) {
+            s.scene.invalidate()
+            s.pass(0.05)
+        }
+    }
+    assert s.tree().find("layer-item-page-1-layer-5") is .Some(_)
+    assert s.tree().find("media-item-m-79") is .Some(_)
+    assert s.tree().find("media-item-m-0") is .None
+}
+
+test "Inspector and Chat on the left rail keep text selections when the right pane is closed" {
+    let s = window_with_long_project(2u64, 0u64)?
+    s.app.do_ask(.Layers, .SelectLayer(.Some("layer-0")))
+    s.app.on(Msg.RailMoveSide { view: .Inspector, target: .Left }, mut ui.Cmds.new<Msg>())
+    s.app.on(Msg.RailMoveSide { view: .Chat, target: .Left }, mut ui.Cmds.new<Msg>())
+    s.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+
+    // Switch Left to Inspector with Right closed: Inspector selection must survive mind_selection.
+    s.app.on(Msg.RailClick { view: .Inspector, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    assert s.app.desk.is_view_shown(.Inspector) && !s.app.desk.layout.is_right_open()
+    let insp_owner = "${zonda_ui.panels.inspector.text_owner(s.app.desk)}layer-name"
+    s.app.desk.text.selection = .Some(kit.TextSelection { owner: insp_owner.clone(), anchor: kit.TextSpan { from: 0u64, to: 0u64 }, reach: kit.TextSpan { from: 0u64, to: 4u64 }, unit: .Letter, press: (0.0f32, 0.0f32), is_held: false })
+    s.app.on(from_inspector(.Nothing), mut ui.Cmds.new<Msg>())
+    assert s.app.desk.text.selection is .Some(sel) && sel.owner == insp_owner
+
+    // Switch Left to Chat with Right closed: Chat selection must survive mind_selection on the next event.
+    s.app.on(Msg.RailClick { view: .Chat, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    assert s.app.desk.is_view_shown(.Chat) && !s.app.desk.layout.is_right_open()
+    let chat_owner = "${zonda_ui.panels.chat.TEXT_OWNER}turn-1/body"
+    s.app.desk.text.selection = .Some(kit.TextSelection { owner: chat_owner.clone(), anchor: kit.TextSpan { from: 0u64, to: 0u64 }, reach: kit.TextSpan { from: 0u64, to: 3u64 }, unit: .Letter, press: (0.0f32, 0.0f32), is_held: false })
+    s.app.on(from_inspector(.Nothing), mut ui.Cmds.new<Msg>())
+    assert s.app.desk.text.selection is .Some(sel) && sel.owner == chat_owner
+}
+
+test "Rename, composer, and Ctrl+F find focus land on rendered nodes after views move rails" {
+    let s = window_with_project()?
+
+    // 1. Project moved to Right: starting Rename on a-poster focuses a node that exists in the scene.
+    s.app.on(Msg.RailMoveSide { view: .Project, target: .Right }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    let _ = open_name_field(mut s, "a-poster")?
+    assert !s.scene.focused().is_none() && s.scene.rect_of(s.scene.focused()) is .Some(_)
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+
+    // 2. Chat moved to Left: clicking New focuses the composer input node that exists in the scene.
+    s.app.on(Msg.RailMoveSide { view: .Chat, target: .Left }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    s.play("[{\"key\": \"chat-new-thread-btn\"}]")?
+    assert !s.scene.focused().is_none() && s.scene.rect_of(s.scene.focused()) is .Some(_)
+
+    // 3. Transcript moved to Left on timed reel with a transcript doc: Ctrl+F focuses the rendered find input.
+    if std.mem.replace(mut s.app.desk.mirror, .None) is .Some(held) {
+        let m = held
+        let tdoc = zonda.doc.TranscriptDocument {
+            schema_version: 1u32, id: "m-reel", source_media_id: .Some("m-reel"), language: "en"
+            words: [zonda.doc.TranscriptWord { index: 0u32, text: "Hello", start: zonda.time.ZERO, end: zonda.time.Ticks.new(352800000i64) }]
+        }
+        let tdoc_json = tdoc.to_json_pretty()?
+        let tdoc_bytes = std.bytes.of_str(tdoc_json)
+        m.project.media.insert("m-reel", zonda.doc.SmartMedia {
+            id: "m-reel", kind: .Video, storage: .CopiedAsset, asset_path: "assets/reel.mp4"
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            size_bytes: 2048u64, width: 1080u32, height: 1920u32, duration: .Some(zonda.time.Ticks.new(705600000i64))
+        })
+        m.project.transcripts.insert("m-reel", zonda.doc.TranscriptAsset {
+            id: "m-reel", language: "en", asset_path: "assets/transcripts/m-reel.json"
+            sha256: zonda.doc.sha256_bytes(tdoc_bytes.view_of())
+            size_bytes: tdoc_bytes.len(), word_count: 1u32, duration: zonda.time.Ticks.new(352800000i64)
+        })
+        if m.project.compositions.lookup("comp-timed") is .Some(comp) && comp.body is .Timed { timeline } {
+            let tl = timeline.clone()
+            tl.tracks.push(zonda.doc.Track {
+                id: "track-v1", name: "Video", kind: .Video, visible: true
+                clips: [zonda.doc.Clip {
+                    id: "clip-1", name: "Clip 1", media_id: "m-reel"
+                    timeline_in: zonda.time.ZERO, duration: zonda.time.Ticks.new(705600000i64), source_in: zonda.time.ZERO
+                    playback_rate: zonda.time.Rational { num: 1i64, den: 1i64 }, opacity: 1.0f32
+                    transform: zonda.doc.Transform2D.identity()
+                }]
+            })
+            m.project.compositions.insert("comp-timed", zonda.doc.Composition { body: .Timed { timeline: move tl }, ..comp.clone() })
+        }
+        let tdocs: Map<str, str> = Map.new()
+        tdocs.insert("m-reel", tdoc_json)
+        m.transcript_docs = .Some(move tdocs)
+        s.app.desk.mirror = .Some(move m)
+    }
+    s.app.do_ask(.Projects, .SelectDeliverable(.Some("b-reel")))
+    s.app.tell(.None, .SelectionChanged)
+    s.app.on(Msg.RailMoveSide { view: .Transcript, target: .Left }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    s.play("[{\"type\": \"key\", \"name\": \"f\", \"ctrl\": true}]")?
+    assert s.app.panels.transcript.find_open
+    assert s.tree().find("transcript-find-query") is .Some(_)
+    let .Some(qnode) = find_node_by_key(s.scene.slab.v.decl, "transcript-find-query") else { assert false; return }
+    assert s.scene.focused() == s.scene.slab.v.decl.id[qnode]
+    assert !s.scene.focused().is_none() && s.scene.rect_of(s.scene.focused()) is .Some(_)
+    assert s.get("transcript-find-query")?.focused
+}
+
+test "Thumbnails are requested for Project and Media on the right rail with the left pane closed" {
+    provide { ui.WindowHost, kit.FontFiles } {
+        let s = window_with_long_project(2u64, 4u64)?
+        s.app.desk.headless = false
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "thumbs", .Dark, .Headless { scale: .Scale1x })
+        defer { sh.close() }
+        s.app.on(Msg.RailMoveSide { view: .Project, target: .Right }, mut ui.Cmds.new<Msg>())
+        s.app.on(Msg.RailMoveSide { view: .Media, target: .Right }, mut ui.Cmds.new<Msg>())
+        s.app.on(Msg.LeftPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+
+        let jobs = std.sync.Channel.new<PictureJob>(32)
+        defer { std.sync.Channel.release(move jobs) }
+        let answers = std.sync.Channel.new<PictureAnswer>(32)
+        defer { std.sync.Channel.release(move answers) }
+
+        // Project active on Right with Left closed -> Outputs thumbnail job requested.
+        s.app.on(Msg.RailClick { view: .Project, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+        redraw(mut s)
+        assert !s.app.desk.layout.is_left_open() && s.app.desk.is_view_shown(.Project)
+        let _ = s.app.pump_pictures(jobs, answers, mut sh)
+        let got_outputs = false
+        while jobs.try_recv() is .Ok(job) { if job is .Outputs { .. } { got_outputs = true } }
+        assert got_outputs
+
+        // Media active on Right with Left closed -> Media File thumbnail jobs requested.
+        s.app.on(Msg.RailClick { view: .Media, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+        redraw(mut s)
+        assert !s.app.desk.layout.is_left_open() && s.app.desk.is_view_shown(.Media)
+        let _ = s.app.pump_pictures(jobs, answers, mut sh)
+        let got_files: u64 = 0
+        while jobs.try_recv() is .Ok(job) { if job is .File { .. } { got_files += 1 } }
+        assert got_files == 4u64
+    }
+}
+
+test "Pointing at a choice with Inspector on the left previews it and closing that pane ends the preview" {
+    provide { ui.WindowHost, kit.FontFiles } {
+        let s = window_with_long_project(2u64, 0u64)?
+        let sh = ui.Window.open(WINDOW_W, WINDOW_H, "preview-left", .Dark, .Headless { scale: .Scale1x })
+        defer { sh.close() }
+        s.app.desk.headless = false
+        s.app.do_ask(.Layers, .SelectLayer(.Some("layer-0")))
+        s.app.on(Msg.RailMoveSide { view: .Inspector, target: .Left }, mut ui.Cmds.new<Msg>())
+        s.app.on(Msg.RightPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+        redraw(mut s)
+        assert s.app.desk.is_view_shown(.Inspector) && !s.app.desk.layout.is_right_open()
+
+        // GPU preview worker warm-up triggers even with Inspector on Left and Right closed.
+        let jobs = std.sync.Channel.new<PreviewJob>(16)
+        defer { std.sync.Channel.release(move jobs) }
+        let answers = std.sync.Channel.new<PreviewAnswer>(16)
+        defer { std.sync.Channel.release(move answers) }
+        let _ = s.app.pump_previews(jobs, answers, mut sh)
+        assert s.app.previews.is_warm
+
+        // Point at Inspector's visibility toggle while Inspector is docked on the Left rail.
+        s.play("[{\"type\": \"move\", \"key\": \"inspector-layer-vis-btn\"}]")?
+        let _ = s.app.note_scene(on_screen(s.scene, s.scene.hovered()), on_screen(s.scene, s.scene.focused()))
+        assert s.app.previews.wished is .Some(_)
+
+        // Closing the Left pane hosting Inspector must immediately tear down the preview.
+        s.app.on(Msg.LeftPane { open: false, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+        s.app.settle()
+        redraw(mut s)
+        let _ = s.app.note_scene(on_screen(s.scene, s.scene.hovered()), on_screen(s.scene, s.scene.focused()))
+        assert s.app.previews.wished is .None
+    }
+}
+
+priv fn find_node_by_key(d: ui.engine.Decl, key: str) -> Option<u64> {
+    for i in 0u64..d.len() {
+        let up = d.parent[i]
+        if up != ui.NO_NODE && d.id[i] == d.id[up.to_u64()].child(key) { return .Some(i) }
+    }
+    .None
+}
+
+test "Chat composer draws a 1pt border_subtle hairline unfocused, 2pt accent focused, with zero layout shift" {
+    let s = window_with_project()?
+    let t = s.app.desk.theme
+
+    // Unfocused: 1pt border_subtle hairline.
+    assert !s.app.panels.chat.box_focused
+    let bar_unfocused = s.get("chat-composer-bar")?.rect
+    let input_unfocused = s.get("chat-composer-input")?.rect
+    let .Some(bar_node) = find_node_by_key(s.scene.slab.v.decl, "chat-composer-bar") else { assert false; return }
+    let st_unfocused = s.scene.slab.shown.style[bar_node]
+    assert st_unfocused.border_w == kit.HAIRLINE_W && st_unfocused.border == .Some(t.border_subtle)
+
+    // Focused: 2pt accent border, zero layout shift on bar or input.
+    s.app.panels.chat.box_focused = true
+    redraw(mut s)
+    let bar_focused = s.get("chat-composer-bar")?.rect
+    let input_focused = s.get("chat-composer-input")?.rect
+    let .Some(bar_node2) = find_node_by_key(s.scene.slab.v.decl, "chat-composer-bar") else { assert false; return }
+    let st_focused = s.scene.slab.shown.style[bar_node2]
+    assert st_focused.border_w == kit.OUTLINE_W && st_focused.border == .Some(t.accent)
+    for i in 0u64..4 {
+        assert std.f64.abs(bar_focused[i] - bar_unfocused[i]) < 0.01
+        assert std.f64.abs(input_focused[i] - input_unfocused[i]) < 0.01
+    }
+}
+
+priv fn text_x_in_pane(tree: probe.Tree, pane: [f64; 4], wanted: str) -> Option<f64> {
+    for el in tree.elements {
+        if el.text == .Some(wanted.clone()) && el.rect[0] >= pane[0] && el.rect[0] < pane[0] + pane[2] {
+            return .Some(el.rect[0])
+        }
+    }
+    .None
+}
+
+test "Pane header titles align horizontally with content below across all seven views" {
+    let s = window_with_long_project(2u64, 0u64)?
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+    redraw(mut s)
+
+    // Left rail: Project (already active), Media, Brand
+    let left_pane = s.get("pane-slot-resources")?.rect
+    let expected_left_x = left_pane[0] + (PANE_PAD + WORDS_IN).to_f64()
+
+    if !s.app.desk.is_view_shown(.Project) { s.app.on(Msg.RailClick { view: .Project, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>()) }
+    redraw(mut s)
+    let t_proj = s.tree()
+    let .Some(proj_title_x) = text_x_in_pane(t_proj, left_pane, s.app.desk.say("left-tab-project")) else { assert false; return }
+    let .Some(outputs_x) = text_x_in_pane(t_proj, left_pane, s.app.desk.say("left-heading-outputs")) else { assert false; return }
+    let .Some(layers_x) = text_x_in_pane(t_proj, left_pane, s.app.desk.say("resource-section-layers")) else { assert false; return }
+    assert std.f64.abs(proj_title_x - expected_left_x) < 0.5 && std.f64.abs(proj_title_x - outputs_x) < 0.5 && std.f64.abs(proj_title_x - layers_x) < 0.5
+
+    s.app.on(Msg.RailClick { view: .Media, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    let t_media = s.tree()
+    let .Some(media_title_x) = text_x_in_pane(t_media, left_pane, s.app.desk.say("left-tab-media")) else { assert false; return }
+    let .Some(files_x) = text_x_in_pane(t_media, left_pane, s.app.desk.say("media-heading")) else { assert false; return }
+    assert std.f64.abs(media_title_x - expected_left_x) < 0.5 && std.f64.abs(media_title_x - files_x) < 0.5
+
+    s.app.on(Msg.RailClick { view: .Brand, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>())
+    redraw(mut s)
+    let t_brand = s.tree()
+    let .Some(brand_title_x) = text_x_in_pane(t_brand, left_pane, s.app.desk.say("left-tab-brand")) else { assert false; return }
+    let .Some(kits_x) = text_x_in_pane(t_brand, left_pane, s.app.desk.say("brand-presets-brand-kits-heading")) else { assert false; return }
+    assert std.f64.abs(brand_title_x - expected_left_x) < 0.5 && std.f64.abs(brand_title_x - kits_x) < 0.5
+
+    // Right rail: Chat (already active), Inspector, CopyDoc, Transcript
+    let right_pane = s.get("pane-slot-chat")?.rect
+    let expected_right_x = right_pane[0] + (PANE_PAD + WORDS_IN).to_f64()
+
+    for view in [zonda.layout.ToolView.Chat, .Inspector, .CopyDoc, .Transcript] {
+        if !s.app.desk.is_view_shown(view) { s.app.on(Msg.RailClick { view, window_w: WINDOW_W }, mut ui.Cmds.new<Msg>()) }
+        redraw(mut s)
+        let tr = s.tree()
+        let .Some(title_x) = text_x_in_pane(tr, right_pane, s.app.desk.say(view.label_key())) else { assert false; return }
+        assert std.f64.abs(title_x - expected_right_x) < 0.5
+    }
+}
