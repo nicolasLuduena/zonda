@@ -1,0 +1,100 @@
+/// When a chat is due to be compacted by itself, and why it isn't twice in a row.
+namespace zonda.chats
+
+priv fn ac_turn(index: u64, status: zonda.acp.TurnStatus = .Completed, error: Option<str> = .None) -> ChatTurn {
+    ChatTurn { turn_id: "turn-${index}", turn_index: index, prompt: "Ask", assistant_text: "Done", status, error: error.clone(), started_at: "t" }
+}
+
+priv fn ac_usage(used: u64) -> Option<zonda.acp.ContextUsage> { .Some(zonda.acp.ContextUsage { used_tokens: used, size_tokens: 200000 }) }
+
+priv fn ac_chat(used: Option<zonda.acp.ContextUsage>, move turns: Vec<ChatTurn>) -> ChatThread fails { zonda.acp.AcpError } {
+    let chat = ChatThread.new("chat", "/p", .Mock, .None, "2026-12-24T10:00:00Z")?
+    chat.turns = move turns
+    chat.take_usage(used)
+    chat
+}
+
+/// The chat after it was compacted at `used`, with one more turn that ends at `next`.
+priv fn ac_goes_on(mut chat: ChatThread, used: u64, next: u64) {
+    let last = chat.turns[chat.turns.len() - 1].turn_id.clone()
+    chat.compact(CompactionMarker { compacted_at: "c${chat.compactions.len()}", after_turn_id: .Some(last), auto_at_tokens: .Some(used) })
+    chat.turns.push(ac_turn(chat.turns.len() + 1))
+    chat.take_usage(ac_usage(next))
+}
+
+test "a chat is due from the threshold on, once its turn is over" {
+    for (used, due) in [(119999u64, Option<u64>.None), (120000, .Some(120000)), (150000, .Some(150000))] {
+        assert ac_chat(ac_usage(used), [ac_turn(1)])?.due_to_compact(120000) == due
+    }
+    // The agent told nothing, or there is nothing to compact.
+    assert ac_chat(.None, [ac_turn(1)])?.due_to_compact(120000) is .None
+    assert ac_chat(ac_usage(150000), [])?.due_to_compact(120000) is .None
+    // Never while a turn runs.
+    assert ac_chat(ac_usage(150000), [ac_turn(1), ac_turn(2, .Running)])?.due_to_compact(120000) is .None
+    assert ac_chat(ac_usage(150000), [ac_turn(1, .Cancelled)])?.due_to_compact(120000) == .Some(150000)
+    assert ac_chat(ac_usage(150000), [ac_turn(1, .Failed, .Some(CONTEXT_OVERFLOW_TURN_ERROR))])?.due_to_compact(120000) == .Some(150000)
+    // A turn that broke off can be gone on with in the session it has.
+    for why in [INTERRUPTED_TURN_ERROR, AGENT_GONE_TURN_ERROR, SIGNED_OUT_TURN_ERROR, "no network"] {
+        assert ac_chat(ac_usage(150000), [ac_turn(1), ac_turn(2, .Failed, .Some(why.clone()))])?.due_to_compact(120000) is .None
+    }
+}
+
+test "a chat that is still over the threshold after it was compacted waits until it has grown" {
+    // What every session begins with is more than the person allows.
+    let chat = ac_chat(ac_usage(30000), [ac_turn(1)])?
+    assert chat.due_to_compact(20000) == .Some(30000)
+    ac_goes_on(mut chat, 30000, 28000)
+    assert chat.context_floor == .Some(28000) && chat.due_to_compact(20000) is .None
+    // The first that was told after compacting counts, not the last.
+    for (used, due) in [(30000u64, Option<u64>.None), (37999, .None), (38000, .Some(38000))] {
+        chat.take_usage(ac_usage(used))
+        assert chat.context_floor == .Some(28000) && chat.due_to_compact(20000) == due
+    }
+    // A larger threshold wants more room: a quarter of it.
+    let large = ac_chat(ac_usage(130000), [ac_turn(1)])?
+    ac_goes_on(mut large, 130000, 125000)
+    large.take_usage(ac_usage(154999))
+    assert large.due_to_compact(120000) is .None
+    large.take_usage(ac_usage(155000))
+    assert large.due_to_compact(120000) == .Some(155000)
+}
+
+test "a chat that got small by compacting is due again at the threshold itself" {
+    let chat = ac_chat(ac_usage(130000), [ac_turn(1)])?
+    ac_goes_on(mut chat, 130000, 20000)
+    assert chat.due_to_compact(120000) is .None
+    chat.take_usage(ac_usage(120000))
+    assert chat.due_to_compact(120000) == .Some(120000)
+}
+
+test "compacting and another session forget how full the last one was" {
+    let chat = ac_chat(ac_usage(130000), [ac_turn(1)])?
+    ac_goes_on(mut chat, 130000, 125000)
+    chat.agent_session = .Some(AgentSession { session_id: "s", profile: .Mock, cwd: "/p" })
+    chat.take_usage(.None)
+    assert chat.context_usage is .None && chat.context_floor is .None
+    chat.take_usage(ac_usage(40000))
+    assert chat.context_floor == .Some(40000)
+    chat.compact(CompactionMarker { compacted_at: "c9", after_turn_id: .Some("turn-2") })
+    assert chat.context_usage is .None && chat.context_floor is .None && chat.agent_session is .None && chat.ended_with_compaction()
+    assert chat.due_to_compact(1) is .None
+}
+
+test "what a chat was compacted at, and how full it was after, are there after a restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("zchats-auto")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = ChatStore.new(dir.path())?
+        let chat = ChatThread.new("chat-auto", dir.path(), .Mock, .None, "2026-12-24T10:00:00Z")?
+        chat.turns = [ac_turn(1)]
+        ac_goes_on(mut chat, 125432, 28000)
+        let _ = store.save_thread(chat)?
+        let loaded = store.load_thread("chat-auto")?
+        assert loaded.compactions == chat.compactions && loaded.compactions[0].auto_at_tokens == .Some(125432)
+        assert loaded.context_floor == .Some(28000) && loaded.without_turns().context_floor == .Some(28000)
+    }
+    // A person's compaction says nothing of it, and neither does a file from before.
+    let by_hand = CompactionMarker { compacted_at: "t", after_turn_id: .Some("turn-1") }
+    assert std.json.encode(by_hand) == "{\"compacted_at\":\"t\",\"after_turn_id\":\"turn-1\"}"
+    assert std.json.decode<CompactionMarker>("{\"compacted_at\":\"t\",\"after_turn_id\":\"turn-1\"}")? == by_hand
+}

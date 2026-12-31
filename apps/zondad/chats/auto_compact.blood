@@ -1,0 +1,71 @@
+/// Compacts a chat by itself when a turn leaves its context window as full as the user's preferences
+/// allow. The keeper does that between two turns: from before such a turn ends until it is done nobody is
+/// let into the room, so a message that waited for the turn goes to the new session.
+namespace zondad
+
+/// The live turn is about to end, and the chat is to be compacted before the next one.
+fn Chats.must_settle(mut c: Chats, id: u64) { if c.at(id) is .Some(i) { c.rooms[i].is_unsettled = true } }
+
+/// Whether the keeper can compact the chat now. Somebody who is in the room already may be about to
+/// give an order that says which session to go on with, so that one goes first.
+fn Chats.may_settle(c: Chats, id: u64) -> bool {
+    let .Some(i) = c.at(id) else { return false }
+    c.rooms[i].is_unsettled && !c.rooms[i].entered && c.rooms[i].live is .None
+}
+
+/// Lets others in again.
+fn Chats.settled(mut c: Chats, id: u64) { if c.at(id) is .Some(i) { c.rooms[i].is_unsettled = false } }
+
+/// From how many tokens on chats are compacted, unless that is turned off. Read each time, so that a
+/// change holds from the next turn on.
+priv fn ChatDesk.compacts_from(d: ChatDesk) -> Option<u64> needs { std.sys.Fs } {
+    let wanted = preferences_or_default(d.config_dir)
+    if wanted.auto_compact_chats { .Some(wanted.auto_compact_threshold_tokens.to_u64()) } else { .None }
+}
+
+/// Whether the chat is to be compacted, for whoever holds its file and has just saved the end of a turn.
+fn ChatDesk.is_due(d: ChatDesk, key: RoomKey) -> bool needs { std.sys.Fs } {
+    let .Some(threshold) = d.compacts_from() else { return false }
+    let read = try { zonda.chats.ChatStore.new(key.project)?.load_thread(key.thread)? }
+    read is .Ok(chat) && chat.due_to_compact(threshold) is .Some(_)
+}
+
+/// Compacts the chat if the turn that has ended left it due. When that can't be saved the chat goes on
+/// as it was.
+fn ChatDesk.settle(d: ChatDesk, key: RoomKey, mut slot: SessionSlot) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !d.chats.with({ c => c.may_settle(key.id) }) { return }
+    defer { d.chats.with { mut c => c.settled(key.id) } }
+    let .Some(threshold) = d.compacts_from() else { return }
+
+    d.hold_file(key.project, key.thread)
+    let rolled = d.roll_over_when_due(key, threshold)
+    d.let_go(key.project, key.thread)
+    match move rolled {
+        .None => (),
+        .Some(.Ok(marker)) => {
+            d.end_session(key, std.mem.replace(mut slot, SessionSlot.empty()))
+            d.show_compacted(key.project, key.thread, marker)
+        }
+        .Some(.Err(e)) => {
+            let reason = scrub_acp_error_secrets(e, d.secrets()).message()
+            std.sys.Stdio.eprintln("zondad error: failed to compact thread `${key.thread}` by itself: ${reason}")
+            d.show_compacting(key.project, key.thread, .Some(reason))
+        }
+    }
+}
+
+/// [[ChatDesk.settle]] for whoever holds the file. `None` when the chat is not due, or is closed.
+priv fn ChatDesk.roll_over_when_due(d: ChatDesk, key: RoomKey, threshold: u64) -> Option<Result<zonda.chats.CompactionMarker, zonda.acp.AcpError>> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !d.chats.with({ c => c.may_save(key.id) }) { return .None }
+    let read = try {
+        let store = zonda.chats.ChatStore.new(key.project)?
+        let (chat, _) = d.read_held_chat(store, key.project, key.thread)?
+        (store, chat)
+    }
+    // Whoever saved the turn has said what is wrong with the file.
+    let .Ok((store, chat)) = move read else { return .None }
+    let .Some(used) = chat.due_to_compact(threshold) else { return .None }
+    d.show_compacting(key.project, key.thread, .None)
+    let rolled = try { let (_, marker) = d.roll_over(key, store, mut chat, .Some(used))?; marker }
+    .Some(move rolled)
+}

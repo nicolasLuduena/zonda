@@ -1,0 +1,43 @@
+/// When a chat is due to be compacted without anybody asking, by what its agent says of its context.
+namespace zonda.chats
+
+/// How much a chat that is over the threshold right after it was compacted grows, at least, before
+/// it is compacted again.
+const LEAST_REGROWTH_TOKENS: u64 = 10_000
+
+/// Takes in what the agent says of its context window, or with `.None` that another session begins.
+/// The first that is told after the chat was compacted is what compacting it leaves.
+pub fn ChatThread.take_usage(mut t: ChatThread, usage: Option<zonda.acp.ContextUsage>) {
+    t.context_usage = usage.clone()
+    match usage {
+        .None => t.context_floor = .None,
+        .Some(u) => if t.context_floor is .None && !t.compactions.is_empty() { t.context_floor = .Some(u.used_tokens) },
+    }
+}
+
+/// Lets the chat go on in another session, and notes that.
+pub fn ChatThread.compact(mut t: ChatThread, marker: CompactionMarker) {
+    t.agent_session = .None
+    t.take_usage(.None)
+    t.add_compaction(marker)
+}
+
+/// How many tokens are in use when that is reason enough to compact the chat now that its turn is
+/// over. When compacting can't get it below `threshold`, it has to grow by a quarter of that first,
+/// so that it isn't compacted after every turn.
+pub fn ChatThread.due_to_compact(t: ChatThread, threshold: u64) -> Option<u64> {
+    let .Some(usage) = t.context_usage else { return .None }
+    if t.turns.is_empty() || !t.has_compactable_turns() || t.ended_with_compaction() { return .None }
+    let last = t.turns[t.turns.len() - 1]
+    match last.status {
+        .Running => return .None,
+        // The session of a turn that broke off may still be gone on with.
+        .Failed => if last.error != .Some(CONTEXT_OVERFLOW_TURN_ERROR) { return .None },
+        .Completed | .Cancelled => (),
+    }
+    let from = threshold
+    if t.context_floor is .Some(floor) && floor >= threshold {
+        from = std.u64.saturating_add(floor, std.num.max<u64>(LEAST_REGROWTH_TOKENS, threshold / 4))
+    }
+    if usage.used_tokens >= from { .Some(usage.used_tokens) } else { .None }
+}

@@ -12,6 +12,8 @@ enum ContextScene {
     OverflowAndCompactRetry
     CompactRejectsTraversalAndInvalidProject
     PutBackPreservesNewerContextUsage
+    /// One of `chat_auto_compact_tests.blood`.
+    Auto(AutoScene)
 }
 
 fn ContextScene.play(s: ContextScene, mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
@@ -24,10 +26,16 @@ fn ContextScene.play(s: ContextScene, mut t: Talk) needs { std.sys.Fs } fails { 
         .OverflowAndCompactRetry => play_overflow_and_compact_retry(mut t)?,
         .CompactRejectsTraversalAndInvalidProject => play_compact_rejects_traversal(mut t)?,
         .PutBackPreservesNewerContextUsage => play_put_back_preserves_newer_context(mut t)?,
+        .Auto(one) => one.play(mut t)?,
     }
 }
 
-priv fn with_context_chats(scene: ContextScene) needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError, zonda.doc.DocError } {
+/// Whether chats are compacted by themselves in the daemon of `t` from now on, and from how many tokens.
+fn Talk.compacts_from(t: Talk, tokens: Option<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_preferences(t.config, Preferences { auto_compact_chats: tokens is .Some(_), auto_compact_threshold_tokens: tokens ?? DEFAULT_COMPACT_TOKENS })?
+}
+
+fn with_context_chats(scene: ContextScene) needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError, zonda.doc.DocError } {
     let folder = zondad_test_temp_dir("zonda-chat-ctx-")?
     defer std.test.TempDir.close_quiet(move folder)
     let project = "${std.sys.Fs.resolve(folder.path())?}/project"
@@ -44,7 +52,8 @@ priv fn with_context_chats(scene: ContextScene) needs { Parent, std.sys.Clock, s
     let outcome = scope {
         let host = fork { host_chats(chats, done, waker, 1, "", jobs) }
         let talk = Talk { chats, jobs, done, project: project.clone(), config: "${folder.path()}/config" }
-        let said: Option<str> = try { scene.play(mut talk)?; .None } catch {
+        // Compacting by itself has scenes of its own, which turn it on.
+        let said: Option<str> = try { talk.compacts_from(.None)?; scene.play(mut talk)?; .None } catch {
             Failure { message } => .Some(message),
             std.Malformed { .. } => .Some("text is not UTF-8"),
             std.sys.IoError { kind, .. } => .Some(kind.message()),
