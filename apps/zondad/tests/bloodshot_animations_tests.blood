@@ -1,0 +1,332 @@
+// Films that a project keeps in `animations/`: building them in Zonda's own workspace, and putting a new render in
+// the place of the last one. A stand-in takes the place of a Bloodshot checkout.
+namespace zondad
+
+/// What the stand-in's `scripts/bloodshot` does. It notes its arguments and the films it could see, in `calls` of its
+/// checkout. A film that says `v2` gets another picture, and one that says `broken` can't be built.
+const FAKE_WRAPPER: str = r#"#!/usr/bin/python3
+import json, os, shutil, sys
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+args = sys.argv[1:]
+films = os.path.join(root, 'src/examples/flagship')
+slot = os.path.join(films, args[1] + '.blood')
+text = open(slot).read()
+assert not os.path.islink(slot) and open(os.path.join(root, 'pkg/engine.blood')).read()
+params = [open(a.split('=', 1)[1]).read() for a in args if a.startswith('--params-json=')]
+said = [('OUT' if a.endswith('.mp4') else 'PARAMS' if a.startswith('--params-json=') else 'STILLS' if a.startswith('--stills=') else a) for a in args]
+with open(os.path.join(root, 'assets/calls'), 'a') as f: f.write(json.dumps([said, params, sorted(os.listdir(films))], separators=(',', ':')) + '\n')
+if 'broken' in text: sys.exit('[load] rejected unbound_name: nope is not bound at src/examples/flagship/%s.blood:3:1' % args[1])
+if args[0] == 'verify': print('{"clean":%s}' % ('false' if 'faulty' in text else 'true')); sys.exit('faulty' in text)
+if args[0] == 'params': print('{"params":[]}'); sys.exit(0)
+stills = [a.split('=', 1)[1] for a in args if a.startswith('--stills=')]
+if stills:
+    os.makedirs(stills[0])
+    for at in args[args.index('--at') + 1].split(','): open(os.path.join(stills[0], at + '.png'), 'w').write('x')
+else: shutil.copyfile(os.path.join(root, 'assets', 'v2.mp4' if 'v2' in text else 'v1.mp4'), args[2])
+"#
+
+const LOGO: str = "animations/logo.blood"
+
+/// Makes a checkout in which `bloodshot demo` names one film, and where the user works on another one that is broken.
+fn fake_checkout(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/checkout"
+    for name in ["scripts", "assets", "pkg", "tools", "src/cli", "src/examples/flagship"] { std.sys.Fs.make_dir_all("$dir/$name")? }
+    write_exec_script("$dir/scripts/bloodshot", FAKE_WRAPPER)?
+    put_text("$dir/workspace.blood", "Workspace {}\n")?
+    put_text("$dir/pkg/engine.blood", "namespace engine\n")?
+    put_text("$dir/tools/t.blood", "namespace t\n")?
+    put_text("$dir/src/cli/bloodshot.blood", "namespace bloodshot\nfn demo() { bloodshot.celadon.main() }\n")?
+    put_text("$dir/src/examples/flagship/celadon.blood", "/// A cup.\nnamespace bloodshot.celadon\n")?
+    put_text("$dir/src/examples/flagship/mine.blood", "namespace bloodshot.mine\nbroken\n")?
+    std.sys.Fs.write("$dir/assets/v1.mp4", std.sys.Fs.read("tests/fixtures/media_quads.mp4")?)?
+    std.sys.Fs.write("$dir/assets/v2.mp4", std.sys.Fs.read("tests/fixtures/media_quads_1fps.mp4")?)?
+    std.sys.Fs.resolve(dir)?
+}
+
+/// Folders for a test: a checkout, settings with a manifest that names it, and a project with the film `logo`.
+struct FilmPlace { checkout: str, config: str, project: str }
+
+fn film_place(root: str) -> FilmPlace needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError } {
+    let checkout = fake_checkout(root)?
+    let (project, config) = film_folders(root)?
+    let _ = zonda.doc.save_project_dir(project, stage_project()?)?
+    let own = zonda.data.builtin("bloodshot") ?? ""
+    put_text("$config/plugins/bloodshot.json", own.replace("\"binary\":\"bloodshot\"", "\"binary\":\"$checkout/scripts/bloodshot\""))?
+    zonda.doc.write_animation_source(project, LOGO, "namespace films.logo\nv1\n")?
+    FilmPlace { checkout, config, project: std.sys.Fs.resolve(project)? }
+}
+
+fn FilmPlace.calls(p: FilmPlace) -> Vec<str> needs { std.sys.Fs } {
+    [line.clone() for line in (std.sys.Fs.read_text("${p.checkout}/assets/calls") ?? "").split("\n") if line != ""]
+}
+
+fn FilmPlace.workspace(p: FilmPlace) -> str { "${p.config}/tools/bloodshot-films/workspace" }
+
+/// Starts a job with `params` and `extra` members of the request, and runs it. One that is to change the project gets
+/// `answer` from a stand-in for our front door.
+fn FilmPlace.run(p: FilmPlace, params: str, extra: str = "", answer: str = "") -> Tried needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, std.Malformed } {
+    match plan_start(p.project, BLOODSHOT, ",\"config_dir\":\"${p.config}\",\"params\":${params}$extra", PluginFolders {}) {
+        .Start(spec) => try_spec(spec, answer, "{\"revision\":2}", || false)?,
+        .Refuse(reply) => Tried { outcome: .Failed { reason: reply.body }, asked: "", project: p.project.clone(), assets: 0, left: 0 },
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+/// Renders, and carries out in the project what the job asked our front door for. Answers the asset's id.
+fn FilmPlace.render(p: FilmPlace, params: str, extra: str = "") -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, std.Malformed, std.json.Bad, zonda.proto.ProtoError, zonda.engine.EngineError } {
+    let made = p.run(params, extra, "200 OK")?
+    let .Succeeded { asset_id, .. } = made.outcome else { fail std.Malformed { at: 1 } }
+    let asked = made.asked[std.bytes.find(std.bytes.of_str(made.asked), 0, made.asked.len(), b"\r\n\r\n") + 4..]
+    let tx = zonda.proto.Transaction.from_json_bytes(std.json.Cursor.new(std.bytes.of_str(asked)).field("transaction")?.raw()?)?
+    let store = zonda.engine.ProjectStore.open(p.project)?
+    let _ = store.commit(tx, "2026-01-01T00:00:00Z")?
+    asset_id
+}
+
+fn FilmPlace.media(p: FilmPlace, id: str) -> zonda.doc.SmartMedia needs { std.sys.Fs } fails { zonda.doc.DocError, std.Malformed } {
+    zonda.doc.load_project_dir(p.project)?.media.lookup(id) ?? fail std.Malformed { at: 2 }
+}
+
+test "a film of the project is rendered in Zonda's own workspace, and the clip says where it came from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_animation_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let id = p.render("{\"film\":\"animations/logo.blood\",\"set\":\"lift=3\",\"params_json\":{\"title\":\"Hi\"}}")?
+        let clip = p.media(id)?
+        assert clip.source_path == .Some(LOGO.clone()) && clip.asset_path == "assets/$id.mp4"
+        let entry = there(provenance_of(zonda.doc.load_project_dir(p.project)?)?.entries.lookup(id))?
+        assert there(entry.sanitized_params.lookup("film"))?.as_str() == .Some(LOGO.clone())
+
+        // The compiler saw this film and the one that Bloodshot needs itself, and not what the user works on.
+        let call = std.json.Value.parse(p.calls()[0])?
+        let slot = there(call.at(0)?.at(1)?.as_str())?
+        assert slot.starts_with("logo_") && slot.len() == 13
+        assert call.at(0)?.encode() == "[\"render\",\"$slot\",\"OUT\",\"--set\",\"lift=3\",\"PARAMS\"]" && call.at(1)?.encode() == "[\"{\\\"title\\\":\\\"Hi\\\"}\"]"
+        assert call.at(2)?.encode() == "[\"celadon.blood\",\"$slot.blood\"]"
+        // The user's checkout is as it was.
+        assert count_files("${p.checkout}/src/examples/flagship") == 2 && !std.sys.Fs.exists("${p.checkout}/target")?
+    }
+}
+
+test "rendering a changed film again replaces its clip in place, and what plays it stays as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_animation_again_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let id = p.render("{\"film\":\"animations/logo.blood\"}")?
+        let first = p.media(id)?
+        let project = zonda.doc.load_project_dir(p.project)?
+        zonda.doc.write_animation_source(p.project, LOGO, "namespace films.logo\nv2\n")?
+        assert p.render("{\"film\":\"animations/logo.blood\"}")? == id
+
+        let second = p.media(id)?
+        assert second.asset_path == first.asset_path && second.source_path == first.source_path && second.sha256 != first.sha256
+        assert second.sha256 == zonda.doc.sha256_bytes(std.sys.Fs.read("${p.project}/${second.asset_path}")?)
+        let after = zonda.doc.load_project_dir(p.project)?
+        assert after.media.len() == project.media.len() && after.compositions.len() == project.compositions.len()
+        // No copy is left behind, neither among the assets nor in the cache.
+        assert count_files("${p.project}/assets") == 1 && count_files("${p.project}/.zonda/cache/media_jobs") == 0
+
+        // Another part of the film is another clip, and the caller may name the one to replace.
+        let part = p.render("{\"film\":\"animations/logo.blood\",\"from\":\"f0\",\"to\":\"f10\"}")?
+        assert part != id && count_files("${p.project}/assets") == 2
+        assert p.render("{\"film\":\"animations/logo.blood\",\"from\":\"f5\",\"to\":\"f10\"}", ",\"media_id\":\"$part\"")? == part
+        assert p.render("{\"film\":\"animations/logo.blood\"}")? == id
+        assert count_files("${p.project}/assets") == 2
+    }
+}
+
+test "the clip alone says enough to render its film again as before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_animation_as_before_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let id = p.render("{\"film\":\"animations/logo.blood\",\"from\":\"f0\",\"to\":\"f10\",\"set\":\"lift=3\",\"params_json\":{\"title\":\"Hi\"}}")?
+        zonda.doc.write_animation_source(p.project, LOGO, "namespace films.logo\nv2\n")?
+        let named = ",\"media_id\":\"$id\""
+        assert p.render("{\"film\":\"animations/logo.blood\"}", named)? == id
+        assert p.calls()[1] == p.calls()[0]
+        // Any parameter replaces all of those.
+        assert p.render("{\"film\":\"animations/logo.blood\",\"to\":\"f5\"}", named)? == id
+        assert std.json.Value.parse(p.calls()[2])?.at(0)?.encode().ends_with("\"OUT\",\"--to\",\"f5\"]")
+
+        // What the project didn't keep has to be said again.
+        assert p.render("{\"film\":\"animations/logo.blood\",\"params_json\":{\"face\":\"/home/me/a.ttf\"}}", named)? == id
+        let again = p.run("{\"film\":\"animations/logo.blood\"}", named)?
+        assert again.outcome is .Failed { reason } && reason.contains("params_json")
+    }
+}
+
+test "a render that the project refuses leaves the clip and its file as they were" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_animation_refused_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let id = p.render("{\"film\":\"animations/logo.blood\"}")?
+        let before = p.media(id)?
+        zonda.doc.write_animation_source(p.project, LOGO, "namespace films.logo\nv2\n")?
+        let .Start(spec) = plan_start(p.project, BLOODSHOT, ",\"config_dir\":\"${p.config}\",\"params\":{\"film\":\"animations/logo.blood\"}", PluginFolders {}) else { assert false; return }
+        let refused = try_spec(spec, "400 Bad Request", "{\"error\":\"no\"}", || false)?
+        assert refused.outcome is .Failed { .. } && refused.left == 0 && refused.assets == 1
+        assert zonda.doc.sha256_bytes(std.sys.Fs.read("${p.project}/${before.asset_path}")?) == before.sha256
+    }
+}
+
+test "two projects with a film of the same name don't get in each other's way" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_animation_two_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let other = FilmPlace { checkout: p.checkout.clone(), config: p.config.clone(), project: std.sys.Fs.resolve(job_project(td.path(), "other")?)? }
+        let _ = zonda.doc.save_project_dir(other.project, stage_project()?)?
+        // It has the same namespace as well, and this one is broken.
+        zonda.doc.write_animation_source(other.project, LOGO, "namespace films.logo\nbroken\n")?
+        let failed = other.run("{\"film\":\"animations/logo.blood\"}")?
+        assert failed.outcome is .Failed { reason } && reason.contains("animations/logo.blood:3:1") && !reason.contains("flagship")
+        let id = p.render("{\"film\":\"animations/logo.blood\"}")?
+        assert p.media(id)?.source_path == .Some(LOGO.clone())
+        let calls = p.calls()
+        assert calls.len() == 2
+        let slots = [there(std.json.Value.parse(call)?.at(0)?.at(1)?.as_str())? for call in calls]
+        assert slots[0] != slots[1] && !calls[1].contains(slots[0])
+
+        // A film that takes the name of one of Bloodshot's own would break the build of both.
+        zonda.doc.write_animation_source(p.project, LOGO, "namespace bloodshot.celadon\n")?
+        assert p.run("{\"film\":\"animations/logo.blood\"}")?.outcome is .Failed { reason } && reason.contains("give it another one")
+        assert p.calls().len() == 2
+    }
+}
+
+test "the workspace follows the checkout, and copies only what changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_animation_copy_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let check = "{\"film\":\"animations/logo.blood\",\"check\":\"verify\"}"
+        assert p.run(check)?.outcome is .Succeeded { .. }
+        let copied = "${p.workspace()}/pkg/engine.blood"
+        let kept = std.sys.Fs.stat("${p.workspace()}/tools/t.blood")?
+        put_text("${p.checkout}/pkg/engine.blood", "namespace engine\n// newer\n")?
+        std.sys.Fs.remove("${p.checkout}/src/cli/bloodshot.blood")?
+        assert p.run(check)?.outcome is .Succeeded { .. }
+        assert std.sys.Fs.read_text(copied)?.contains("newer") && std.sys.Fs.stat("${p.workspace()}/tools/t.blood")? == kept
+        assert !std.sys.Fs.exists("${p.workspace()}/src/cli/bloodshot.blood")? && !std.sys.Fs.exists("${p.workspace()}/src/examples/flagship/celadon.blood")?
+        // One that was left half done is made again.
+        std.sys.Fs.remove("${p.config}/tools/bloodshot-films/copied")?
+        put_text("${p.workspace()}/src/stray.blood", "broken")?
+        assert p.run(check)?.outcome is .Succeeded { .. }
+        assert !std.sys.Fs.exists("${p.workspace()}/src/stray.blood")?
+        // Taking it away takes the links, not what they lead to.
+        assert std.sys.Fs.exists("${p.checkout}/assets/v1.mp4")? && std.sys.Fs.exists("${p.checkout}/scripts/bloodshot")?
+        // The film that is built already is not written again.
+        let slot = there(std.json.Value.parse(p.calls()[0])?.at(0)?.at(1)?.as_str())?
+        let staged = std.sys.Fs.stat("${p.workspace()}/src/examples/flagship/$slot.blood")?
+        assert p.run(check)?.outcome is .Succeeded { .. }
+        assert std.sys.Fs.stat("${p.workspace()}/src/examples/flagship/$slot.blood")? == staged
+    }
+}
+
+test "looking at a film says what Bloodshot found, and changes nothing in the project" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_animation_check_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let before = std.sys.Fs.read_text("${p.project}/zonda.json")?
+        zonda.doc.write_animation_source(p.project, LOGO, "namespace films.logo\nfaulty\n")?
+        let seen: Vec<str> = []
+        for params in [
+            "{\"film\":\"animations/logo.blood\",\"check\":\"verify\"}", "{\"film\":\"animations/logo.blood\",\"check\":\"params\"}",
+            "{\"film\":\"animations/logo.blood\",\"check\":\"stills\",\"at\":\"f0,f30\"}", "{\"film\":\"animations/logo.blood\",\"check\":\"stills\",\"at\":\"1.5s\"}",
+        ] {
+            let done = p.run(params)?
+            let .Succeeded { asset_id: "", made: .Film_check(found), .. } = done.outcome else { assert false; return }
+            assert done.asked == "" && done.assets == 0 && done.left == 0
+            seen.push(found.clone())
+        }
+        assert seen == [
+            "{\"film\":\"animations/logo.blood\",\"check\":\"verify\",\"report\":{\"clean\":false}}"
+            "{\"film\":\"animations/logo.blood\",\"check\":\"params\",\"report\":{\"params\":[]}}"
+            "{\"film\":\"animations/logo.blood\",\"check\":\"stills\",\"stills\":[\".zonda/cache/film_stills/logo/f0.png\",\".zonda/cache/film_stills/logo/f30.png\"]}"
+            "{\"film\":\"animations/logo.blood\",\"check\":\"stills\",\"stills\":[\".zonda/cache/film_stills/logo/1.5s.png\"]}"
+        ]
+        assert count_files("${p.project}/.zonda/cache/film_stills/logo") == 1
+        assert std.sys.Fs.read_text("${p.project}/zonda.json")? == before
+    }
+}
+
+test "only a film that is in the project's animations folder is taken, with what fits it" {
+    provide { std.sys.Host } {
+        let td = zondad_test_temp_dir("zondad_animation_plan_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        assert plan_film(p.project, p.config, "{\"film\":\"animations/logo.blood\"}") is .Start(_)
+        put_text("${p.checkout}/secret.blood", "namespace secret\n")?
+        std.sys.Fs.symlink("${p.checkout}/secret.blood", "${p.project}/animations/linked.blood")?
+        for film in [
+            "animations/missing.blood", "animations/linked.blood", "animations/../animations/logo.blood", "animations//logo.blood", "animations/logo", "animations/sub/logo.blood",
+            "/animations/logo.blood", "./animations/logo.blood", "${p.project}/animations/logo.blood", "animations/logo.blood\\u0000",
+        ] { assert plan_film(p.project, p.config, "{\"film\":\"$film\"}") is .Refuse(_) }
+        for rest in [
+            "\"check\":\"delete\"", "\"check\":1", "\"check\":\"stills\"", "\"check\":\"stills\",\"at\":\"\"", "\"check\":\"stills\",\"at\":\"f0,--out\"", "\"check\":\"verify\",\"at\":\"f0\"", "\"at\":\"f0\""
+            "\"check\":\"verify\",\"from\":\"f0\"", "\"check\":\"stills\",\"at\":\"0,1,2,3,4,5,6,7,8,9,10,11,12\"",
+        ] { assert plan_film(p.project, p.config, "{\"film\":\"animations/logo.blood\",$rest}") is .Refuse(Reply { status: 400, .. }) }
+        // A film that Bloodshot knows by name has no source here to look at.
+        assert plan_film(p.project, p.config, "{\"film\":\"celadon\",\"check\":\"verify\"}") is .Refuse(Reply { status: 400, .. })
+        assert plan_start(p.project, BLOODSHOT, ",\"config_dir\":\"${p.config}\",\"media_id\":\"nope\",\"params\":{\"film\":\"animations/logo.blood\"}", PluginFolders {}) is .Refuse(Reply { status: 400, .. })
+    }
+}
+
+test "going back to a snapshot brings the film back that its clips were rendered from" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_animation_back_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "back")?
+        zonda.doc.write_animation_source(folder, LOGO, "first")?
+        let d = desk_for(folder)?
+        let (made, _) = d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(folder)},\"label\":\"one\"}")?
+        assert made.status == 200
+        let one = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
+        zonda.doc.write_animation_source(folder, LOGO, "second")?
+        zonda.doc.write_animation_source(folder, "animations/new.blood", "new")?
+
+        assert goes_to(mut d, folder, one)?
+        assert zonda.doc.read_animation_source(folder, LOGO)? == "first"
+        // What is newer than the snapshot stays, and what the snapshot took the place of can be had again.
+        assert zonda.doc.read_animation_source(folder, "animations/new.blood")? == "new"
+        let kept = zonda.snapshots.list_snapshots(folder)?[0].clone()
+        assert kept.label == "Before going back to one"
+        assert goes_to(mut d, folder, kept.snapshot_id)?
+        assert zonda.doc.read_animation_source(folder, LOGO)? == "second"
+    }
+}
+
+test "an agent finds the project's films, what was rendered from them, and which are gone" {
+    provide { std.sys.Host } {
+        let td = zondad_test_temp_dir("zondad_animation_list_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = job_project(td.path(), "p")?
+        let project = stage_project()?
+        let clip = zonda.doc.SmartMedia {
+            id: "clip", kind: .Video, storage: .CopiedAsset, asset_path: "assets/clip.mp4", sha256: std.text.repeat("a", 64), size_bytes: 1, width: 2, height: 2
+            duration: .Some(zonda.time.Ticks.new(705_600_000)), source_path: .Some(LOGO.clone())
+        }
+        project.media.insert("clip", clip.clone())
+        clip.id = "lost"
+        clip.source_path = .Some("animations/gone.blood")
+        project.media.insert("lost", clip)
+        zonda.doc.write_animation_source(folder, LOGO, "x")?
+        zonda.doc.write_animation_source(folder, "animations/draft.blood", "x")?
+        assert animations_listed(folder, project) == [
+            "{\"source_path\":\"animations/draft.blood\",\"exists\":true,\"media_ids\":[]}"
+            "{\"source_path\":\"animations/gone.blood\",\"exists\":false,\"media_ids\":[\"lost\"]}"
+            "{\"source_path\":\"animations/logo.blood\",\"exists\":true,\"media_ids\":[\"clip\"]}"
+        ]
+        assert media_listed(folder, project).any(|one| one.contains("\"id\":\"clip\"") && one.ends_with(",\"source_path\":\"animations/logo.blood\"}"))
+    }
+}

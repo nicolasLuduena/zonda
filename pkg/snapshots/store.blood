@@ -492,6 +492,7 @@ priv fn try_open_or_init_once(db_path: str) -> bsqlite.Database needs { std.sys.
     }
 
     db_exec(mut db, AUTHORS_SQL)?
+    db_exec(mut db, ANIMATIONS_SQL)?
     db_exec(mut db, "COMMIT")?
     move db
 }
@@ -820,6 +821,7 @@ priv fn insert_snapshot_tx(
     encoded_transcripts: Vec<EncodedEntry>,
     max_snapshots: u64,
     by: SnapshotBy,
+    animations: Vec<EncodedEntry>,
 ) -> str needs { std.sys.Fs } fails { SnapshotError } {
     errdefer rollback_if_open(mut db)
 
@@ -874,6 +876,8 @@ priv fn insert_snapshot_tx(
 
     let author: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(snapshot_id), bsqlite.OwnedVal.text(by.as_str())]
     let _ = db_exec_params(mut db, "INSERT INTO snapshot_authors (snapshot_id, made_by) VALUES (?1, ?2)", author.view_of())?
+
+    insert_animations(mut db, snapshot_id, animations)?
 
     for d in encoded_docs {
         let p: Vec<bsqlite.OwnedVal> = [
@@ -968,7 +972,7 @@ pub fn create_snapshot(
 }
 
 /// Captures and persists a compressed snapshot with configurable `SnapshotOptions`
-/// (limits, retention cap, busy timeout).
+/// (limits, retention cap, busy timeout). `animations` are the texts of the project's animation sources by path.
 pub fn create_snapshot_with_options(
     canonical_project_dir: str,
     project_json: str,
@@ -979,6 +983,7 @@ pub fn create_snapshot_with_options(
     kind: SnapshotKind,
     created_at: str,
     options: SnapshotOptions,
+    animations: Map<str, str> = Map.new(),
 ) -> SnapshotMetadata needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
     validate_snapshot_label(label)?
     validate_snapshot_timestamp(created_at)?
@@ -1054,6 +1059,8 @@ pub fn create_snapshot_with_options(
         })
     }
 
+    let encoded_animations = encode_animations(animations)?
+
     // Store canonical `project.to_json_pretty()` bytes matching Rust `snapshots.rs:220`.
     let raw_bytes: [u8] = vp.canonical_json
     if raw_bytes.len > options.limits.max_bytes {
@@ -1109,6 +1116,7 @@ pub fn create_snapshot_with_options(
             encoded_transcripts,
             options.max_snapshots,
             by,
+            encoded_animations,
         )
         bsqlite.Database.close(move db)
         match tx_res {
@@ -1261,6 +1269,7 @@ priv struct DocRowHeader {
 priv enum DocBlobKind {
     CopyDoc,
     Transcript { limits: ParseLimits },
+    Animation,
 }
 
 priv fn load_snapshot_doc_blobs(
@@ -1284,6 +1293,14 @@ priv fn load_snapshot_doc_blobs(
             MAX_SNAPSHOT_TRANSCRIPTS_PER_PROJECT,
             limits.max_bytes,
             false,
+        ),
+        .Animation => (
+            "snapshot_animations",
+            "source_path",
+            "animation source",
+            zonda.doc.MAX_ANIMATION_SOURCES,
+            zonda.doc.MAX_ANIMATION_SOURCE_BYTES,
+            true,
         ),
     }
     if !table_exists(mut db, table_name)? {
@@ -1333,6 +1350,7 @@ priv fn load_snapshot_doc_blobs(
                 }
             },
             .Transcript { .. } => validate_identifier(key, "snapshot.transcript_id")?,
+            .Animation => try { zonda.doc.validate_animation_source_path(key)? } catch { e => fail SnapshotError.Doc(e) },
         }
         if uncomp_i64 < 0 {
             fail SnapshotError.CorruptSnapshot {
@@ -1410,6 +1428,7 @@ priv fn load_snapshot_doc_blobs(
             }
         }
         let decoded = match kind {
+            .Animation => decode_utf8_bytes(decompressed.view_of())?,
             .CopyDoc => {
                 let text = decode_utf8_bytes(decompressed.view_of())?
                 validate_copy_doc_content(text)?
@@ -1773,6 +1792,7 @@ priv fn load_snapshot_once(
         project_json,
         copy_docs,
         transcript_docs,
+        animations: load_snapshot_doc_blobs(mut db, snapshot_id, .Animation)?,
     }
 }
 

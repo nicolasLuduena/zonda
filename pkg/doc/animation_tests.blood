@@ -1,0 +1,115 @@
+// Tests for animation sources: the Bloodshot `.blood` films kept inside a Project, and the link a rendered clip keeps
+// to the one it came from.
+namespace zonda.doc
+
+priv const LINKED_CLIP: str = r#"{"id":"clip-1","kind":"video","storage":"copied_asset","asset_path":"assets/logo_reveal.mp4","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":128,"width":1920,"height":1080,"duration":705600000,"source_path":"animations/logo_reveal.blood"}"#
+
+priv const UNLINKED_CLIP: str = r#"{"id":"clip-1","kind":"video","storage":"copied_asset","asset_path":"assets/logo_reveal.mp4","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":128,"width":1920,"height":1080,"duration":705600000}"#
+
+priv fn read_clip(json: str) -> SmartMedia fails { DocError } {
+    let r = JsonReader.new(json)
+    let media = decode_smart_media(mut r)?
+    media.validate()?
+    media
+}
+
+priv fn clip_json(media: SmartMedia) -> str {
+    let w = std.json.Writer.new()
+    write_smart_media(media, mut w)
+    w.finish()
+}
+
+priv fn refuses(json: str) -> bool { (try read_clip(json)).is_err() }
+
+test "a_clip_keeps_the_animation_source_it_was_rendered_from" {
+    let clip = read_clip(LINKED_CLIP)?
+    assert clip.source_path == .Some("animations/logo_reveal.blood")
+    assert clip_json(clip) == LINKED_CLIP
+}
+
+test "a_clip_from_an_older_project_has_no_source_and_is_written_back_unchanged" {
+    let clip = read_clip(UNLINKED_CLIP)?
+    assert clip.source_path is .None
+    assert clip_json(clip) == UNLINKED_CLIP
+}
+
+test "a_source_link_can_only_name_a_film_of_this_project" {
+    let accepted: Vec<str> = []
+    for bad in [
+        "/etc/passwd", "/animations/logo.blood", "../animations/logo.blood", "animations/../zonda.json",
+        "animations/../../logo.blood", "./animations/logo.blood", "animations/./logo.blood", "animations//logo.blood",
+        "animations\\\\logo.blood", "C:\\\\animations\\\\logo.blood", "assets/logo.blood", "animations/logo.mp4",
+        "animations/.blood", "animations/.hidden.blood", "animations/sub/logo.blood", "animations/a b.blood",
+        "animations/lo\\u0000go.blood", "animations/-logo.blood", "animations/logo.blood/", "animations", "", "logo",
+        "animations/señal.blood", "animations/logo.BLOOD",
+    ] {
+        if !refuses(LINKED_CLIP.replace("animations/logo_reveal.blood", bad)) { accepted.push(bad.clone()) }
+    }
+    assert accepted == Vec.new<str>()
+    let long = std.text.join(Vec.filled<str>(65, "a"), "")
+    assert refuses(LINKED_CLIP.replace("logo_reveal.blood", "$long.blood"))
+}
+
+test "only_a_video_has_an_animation_source" {
+    let picture = UNLINKED_CLIP.replace("\"video\"", "\"image\"").replace(",\"duration\":705600000", "")
+    assert !refuses(picture)
+    assert refuses(picture.replace("\"height\":1080", "\"height\":1080,\"source_path\":\"animations/logo.blood\""))
+}
+
+test "a_source_link_given_twice_is_refused" {
+    assert refuses(LINKED_CLIP.replace("\"id\":\"clip-1\"", "\"source_path\":\"animations/other.blood\",\"id\":\"clip-1\""))
+}
+
+test "the_films_of_a_project_are_listed_by_name" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("animations")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = make_project_dir(tmp.path(), "project")?
+        assert list_animation_sources(dir)? == Vec.new<str>()
+        write_animation_source(dir, "animations/outro.blood", "namespace outro\n")?
+        write_animation_source(dir, "animations/logo.blood", "namespace logo\n")?
+        std.sys.write_text("$dir/animations/notes.txt", "not a film")?
+        std.sys.write_text("$dir/animations/bad name.blood", "not a usable name")?
+        std.sys.Fs.create_dir_mode("$dir/animations/folder.blood", 0o755u32)?
+        assert list_animation_sources(dir)? == ["animations/logo.blood", "animations/outro.blood"]
+        assert read_animation_source(dir, "animations/logo.blood")? == "namespace logo\n"
+        write_animation_source(dir, "animations/logo.blood", "namespace logo\n// again\n")?
+        assert read_animation_source(dir, "animations/logo.blood")? == "namespace logo\n// again\n"
+    }
+}
+
+test "a_film_outside_the_project_is_never_read_or_written" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return () }
+        let tmp = std.test.TempDir.with_prefix("animations")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = make_project_dir(tmp.path(), "project")?
+        let outside = make_project_dir(tmp.path(), "outside")?
+        std.sys.write_text("$outside/secret.blood", "secret")?
+        write_animation_source(dir, "animations/logo.blood", "namespace logo\n")?
+        if !try_symlink("$outside/secret.blood", "$dir/animations/secret.blood")? { return () }
+        assert list_animation_sources(dir)? == ["animations/logo.blood"]
+        assert (try read_animation_source(dir, "animations/secret.blood")).is_err()
+        assert (try read_animation_source(dir, "animations/missing.blood")).is_err()
+
+        let linked = make_project_dir(tmp.path(), "linked")?
+        if !try_symlink(outside, "$linked/animations")? { return () }
+        assert list_animation_sources(linked)? == Vec.new<str>()
+        assert (try read_animation_source(linked, "animations/secret.blood")).is_err()
+        assert (try write_animation_source(linked, "animations/secret.blood", "changed")).is_err()
+        assert std.sys.Fs.read_text("$outside/secret.blood")? == "secret"
+    }
+}
+
+test "a_film_too_big_to_be_source_code_is_refused" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("animations")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = make_project_dir(tmp.path(), "project")?
+        write_animation_source(dir, "animations/logo.blood", "namespace logo\n")?
+        std.sys.Fs.write("$dir/animations/logo.blood", Vec.filled<u8>(MAX_ANIMATION_SOURCE_BYTES + 1, 'a'))?
+        assert (try read_animation_source(dir, "animations/logo.blood")).is_err()
+        std.sys.Fs.write("$dir/animations/logo.blood", [0xffu8, 0xfeu8])?
+        assert (try read_animation_source(dir, "animations/logo.blood")).is_err()
+    }
+}

@@ -88,6 +88,13 @@ fn plan_media_start(request: MediaJobStartRequest, settings: PlanSettings) -> Me
         return .Start(sound_job(JobSite { project_dir, config_dir, project, tools }, tool, read_sound_params(request.params)?, settings))
     }
 
+    if project_film(tool, request.params, request.media_id, project_dir, project)? is .Some(film) {
+        let params = film_params_as_before(film, request.params, project)?
+        return .Start(MediaJobSpec {
+            project_dir, config_dir, is_own: is_own_tool(tools, tool.id), tool, params, recorded: .Some(recorded_film_params(params)?)
+            film: .Some(film), policy: settings.policy
+        })
+    }
     let media_path: Option<str> = match request.media_id {
         .Some(id) => .Some(input_media_path(project_dir, project, id)?),
         .None => .None,
@@ -201,10 +208,11 @@ priv fn run_media_job_guarded(spec: MediaJobSpec, own: OwnDoor, commit_lock: std
                         .Some(.Ok { json: done.response_json }),
                     )
                 }
+                .None if files.film_check != "" => (JobOutcome.Succeeded { asset_id: "", relative_path: "", made: .Film_check(files.film_check.clone()) }, .None),
                 .None => {
                     let max = job_artifact_limit(spec.tool)
                     // After this point the job finishes even when it is cancelled, like any edit under way.
-                    let done = try { commit_artifact(spec, files.artifact, max, secrets, own, commit_lock)? } catch {
+                    let done = try { if spec.film is .Some(film) { commit_film(spec, film, files.artifact, max, secrets, own, commit_lock)? } else { commit_artifact(spec, files.artifact, max, secrets, own, commit_lock)? } } catch {
                         je => fail map_job_error_for_voice(je, false),
                     }
                     (JobOutcome.Succeeded { asset_id: done.asset_id, relative_path: done.relative_path, made: done.made }, .None)
@@ -287,7 +295,8 @@ fn parse_voice_u64_after(message: str, marker: str, suffix: str) -> Option<u64> 
 }
 
 /// The temporary files of a job, `""` for those it does not need.
-struct JobFiles { artifact: str = "", text: str = "", input: str = "", mask: str = "" }
+/// `film_check` is no file, but what a look at a film found instead of making one.
+struct JobFiles { artifact: str = "", text: str = "", input: str = "", mask: str = "", film_check: str = "" }
 
 fn JobFiles.discard(f: JobFiles) needs { std.sys.Fs } { discard_job_file(f.artifact); discard_job_file(f.text); discard_job_file(f.input); discard_job_file(f.mask) }
 
@@ -301,6 +310,7 @@ fn job_artifact_limit(tool: zonda.tools.MediaToolManifest) -> u64 {
 /// Runs the job's program and leaves its artifact at `files.artifact`. Answers `false` when the
 /// job was cancelled. The secrets the program gets are added to `secrets`.
 fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfig, store: zonda.secrets.UserSecretStore, raw_secrets: Vec<str>, mut secrets: Vec<str>, mut files: JobFiles, stopped: || -> bool, report: |f32| -> (), on_spawn: |u32| -> ()) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {
+    if spec.film is .Some(film) { return run_film_job(spec, film, cfg, store, raw_secrets, mut secrets, mut files, stopped, report, on_spawn)? }
     let extension = cfg.output_extension ?? match spec.tool.kind { .AudioSynth => "wav", .MatteSegment => "png", _ => "bin" }
     files.artifact = allocate_job_file(spec.project_dir, extension)?
     let writes_file = template_names(cfg.args_template, "{output_path}") || template_names(cfg.args_template, "{output_prefix}")
@@ -324,14 +334,7 @@ fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfi
     let args = render_job_argv(cfg.args_template, spec.params, paths)?
 
     let program_secrets = raw_secrets.clone()
-    let own: Map<str, str> = Map.new()
-    for name in zonda.doc.sorted_keys(cfg.env) {
-        let .Some(template) = cfg.env.lookup(name) else { continue }
-        let (value, used) = try { store.resolve_template_tracking(template, |key: str| -> Option<str> { std.sys.Env.var(key) })? } catch { e => fail JobError { status: 400, message: e.message() } }
-        for raw in used { if !program_secrets.contains(raw) { program_secrets.push(raw.clone()) } }
-        for secret in secret_forms(used) { if !secrets.contains(secret) { secrets.push(secret.clone()) } }
-        own.insert(name.clone(), value)
-    }
+    let own = tool_environment(cfg, store, mut program_secrets, mut secrets)?
 
     let path = std.sys.Env.var("PATH") ?? ""
     let binary = try { if is_service_tool(spec.tool.id) && !spec.is_own { zonda.run_tool.locate_plain_tool_binary(cfg.binary, path)? } else { zonda.run_tool.locate_tool_binary(cfg.binary, path)? } } catch {
@@ -363,6 +366,19 @@ fn execute_local_job(spec: MediaJobSpec, cfg: zonda.tools.SubprocessBackendConfi
         write_new_job_file(files.artifact, printed.view_of())?
     }
     true
+}
+
+/// The variables that the tool sets for its program. Secrets among them are added to both lists.
+fn tool_environment(cfg: zonda.tools.SubprocessBackendConfig, store: zonda.secrets.UserSecretStore, mut raw_secrets: Vec<str>, mut secrets: Vec<str>) -> Map<str, str> needs { std.sys.Env } fails { JobError } {
+    let own: Map<str, str> = Map.new()
+    for name in zonda.doc.sorted_keys(cfg.env) {
+        let .Some(template) = cfg.env.lookup(name) else { continue }
+        let (value, used) = try { store.resolve_template_tracking(template, |key: str| -> Option<str> { std.sys.Env.var(key) })? } catch { e => fail JobError { status: 400, message: e.message() } }
+        for raw in used { if !raw_secrets.contains(raw) { raw_secrets.push(raw.clone()) } }
+        for secret in secret_forms(used) { if !secrets.contains(secret) { secrets.push(secret.clone()) } }
+        own.insert(name.clone(), value)
+    }
+    own
 }
 
 /// What a job's program reads at `{text_file_path}`, and the extension of that file: the `text` of the job, or

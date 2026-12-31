@@ -171,7 +171,10 @@ fn send_commit(job: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<Pro
                 use_media(spec, project, media, video, secrets)?
             }
         }
-        let body = commit_body(spec, media, read, placing, secrets, now)?
+        let entry: zonda.proto.Command = if project.media.contains(media.id) {
+            .UpdateSmartMedia { media: zonda.engine.media_that_fits(project, media) ?? fail JobError { status: 409, message: "the project can't take the new render in the place of `${media.id}`" } }
+        } else { .AddSmartMedia { media: media.clone() } }
+        let body = commit_body(spec, media, read, placing, secrets, now, entry)?
         // The same change on the same project would only be refused again.
         if refused is .Some((before, e)) && (body == before || tries == MAX_COMMIT_TRIES) { fail e }
         let posted = post_change(body, spec.agent, own)
@@ -188,7 +191,7 @@ fn send_commit(job: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<Pro
             .Lost { reason } => {
                 // It may have changed the project all the same. The project itself knows.
                 let after = load_job_project(spec.project_dir) ?? return .Unknown { reason }
-                return if after.media.contains(media.id) { .Yes { made: placing.made } } else { .Unknown { reason } }
+                return if after.media.lookup(media.id) is .Some(there) && (spec.film is .None || there.sha256 == media.sha256) { .Yes { made: placing.made } } else { .Unknown { reason } }
             }
         }
     }
@@ -301,9 +304,9 @@ fn record_command(record: zonda.tools.MediaProvenanceExt) -> zonda.proto.Command
     .SetProjectExt { r#namespace: zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE, value: .Some(record.to_json_str()) }
 }
 
-/// The transaction that adds `media` to the project and to `record`, which says how it was made,
-/// and then puts it to use.
-fn commit_body(spec: MediaJobSpec, media: zonda.doc.SmartMedia, record: zonda.tools.MediaProvenanceExt, placing: Placing, secrets: Vec<str>, now: str) -> str fails { JobError } {
+/// The transaction that brings `media` into the project with `entry` and adds it to `record`, which says how it was
+/// made, and then puts it to use.
+fn commit_body(spec: MediaJobSpec, media: zonda.doc.SmartMedia, record: zonda.tools.MediaProvenanceExt, placing: Placing, secrets: Vec<str>, now: str, entry: zonda.proto.Command) -> str fails { JobError } {
     let params = sanitize_job_params(spec.recorded ?? spec.params, secrets)
     if spec.media_id is .Some(id) { params.insert(zonda.tools.MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY.clone(), std.json.Value.Str { value: id.clone() }) }
     let added = record.clone()
@@ -311,7 +314,7 @@ fn commit_body(spec: MediaJobSpec, media: zonda.doc.SmartMedia, record: zonda.to
         asset_id: media.id.clone(), relative_path: media.asset_path.clone(), tool_id: spec.tool.id.clone(), tool_kind: spec.tool.kind,
         backend_kind: spec.tool.backend_kind(), created_at: now.clone(), sanitized_params: params, asset_sha256: media.sha256.clone(),
     })
-    let commands: Vec<zonda.proto.Command> = [.AddSmartMedia { media: media.clone() }, record_command(added)?]
+    let commands: Vec<zonda.proto.Command> = [entry.clone(), record_command(added)?]
     for command in placing.commands { commands.push(command.clone()) }
     // What is only added changes nothing that others could have changed.
     let says: Vec<(str, str)> = []

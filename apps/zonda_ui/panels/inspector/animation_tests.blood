@@ -1,0 +1,114 @@
+/// A clip that was rendered from a film of the project: the Inspector names the file, renders it again and shows
+/// where it is.
+namespace zonda_ui.panels.inspector
+
+priv const LOGO_FILM: str = "animations/logo.blood"
+
+/// The stage with the clip `clip-intro` picked. Its video comes from [[LOGO_FILM]] when `film` says so.
+priv fn animation_stage(lang: str, film: bool, w: f32, h: f32) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { probe.Refused, zonda.i18n.Error, zonda.doc.DocError } {
+    let s = make_shape_stage(lang, .ChatFirst, w, h)?
+    let .Some(m) = std.mem.take(mut s.app.desk.mirror) else { fail probe.Refused { why: "no project" } }
+    let id = clip_media(m.project)
+    if film {
+        let .Some(media) = m.project.media.lookup(id) else { fail probe.Refused { why: "no video" } }
+        media.source_path = .Some(LOGO_FILM.clone())
+        m.project.media.insert(id, move media)
+    }
+    m.project.validate()?
+    s.app.desk.mirror = .Some(move m)
+    s.app.desk.layout.selection.selected_layer_id = .None
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+    s.scene.invalidate()
+    s.pass(0.1)
+    pick_clip(mut s, "track-vid", "clip-intro", false)
+    s.app.errands.clear()
+    s
+}
+
+priv fn clip_media(project: zonda.doc.Project) -> str {
+    let .Some(comp) = project.compositions.get_view("comp-reel") else { return "" }
+    let .Timed { timeline } = comp.body else { return "" }
+    for track in timeline.tracks { for clip in track.clips { if clip.id == "clip-intro" { return clip.media_id.clone() } } }
+    ""
+}
+
+priv fn job_text(state: str) -> str {
+    "{\"job_id\":\"j1\",\"project_dir\":\"/tmp/inspector-studio\",\"tool_id\":\"zonda.tool.bloodshot\",\"tool_kind\":\"video_gen\",\"backend_kind\":\"subprocess\",\"state\":$state,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}"
+}
+
+/// The project's folder as the stage has it.
+priv fn job_of(s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, state: str) -> str {
+    job_text(state).replace("\"/tmp/inspector-studio\"", zonda_ui.json_text(s.app.desk.project_dir() ?? ""))
+}
+
+priv fn press_key(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, key: str) fails { probe.Refused } { s.play("[{\"key\": \"$key\"}]")?; s.pass(0.1) }
+
+priv fn hears(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, event: zonda_ui.Event) {
+    let desk = s.app.desk.clone()
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.inspector, event, desk, mut out)
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+test "a clip that was rendered from a film names its file, in both languages and in a narrow window" {
+    for (w, h) in SIZES {
+        for lang in ["en", "es"] {
+            let s = animation_stage(lang, true, w, h)?
+            let words = text_inside(s.tree(), "inspector-animation")
+            assert words.contains(LOGO_FILM) && words.contains(s.app.desk.say("inspector-animation-hint")) && s.tree().warnings == []
+            for key in ["btn-animation-render", "btn-animation-show"] { assert s.tree().find(key) is .Some(_) }
+            copies_each(mut s, [LOGO_FILM])?
+            let plain = animation_stage(lang, false, w, h)?
+            assert plain.tree().find("inspector-animation") is .None
+        }
+    }
+}
+
+test "rendering again asks for the same clip and film once, and says when it fails" {
+    let s = animation_stage("en", true, 1440.0, 900.0)?
+    let .Some(m) = s.app.desk.mirror else { assert false; return }
+    let id = clip_media(m.project)
+    press_key(mut s, "btn-animation-render")?
+    press_key(mut s, "btn-animation-render")?
+    let asked = [e.ask.clone() for e in s.app.errands if e.ask is .Call { .. }]
+    assert asked.len() == 1
+    let .Call { route: "/v1/media-jobs/start", body: .Some(body), edits: true, .. } = asked[0] else { assert false; return }
+    let sent = std.json.Value.parse(body)?
+    assert sent.get("tool_id")?.as_str() == .Some("zonda.tool.bloodshot") && sent.get("media_id")?.as_str() == .Some(id)
+    assert sent.get("params")?.encode() == "{\"film\":\"$LOGO_FILM\"}"
+    assert text_inside(s.tree(), "inspector-animation").contains("Rendering…")
+
+    let dir = s.app.desk.project_dir() ?? ""
+    hears(mut s, .Answer { tag: TAG_RENDER_FILM, result: .Ok("{\"project_dir\":${zonda_ui.json_text(dir)},\"job\":${job_of(s, "{\"state\":\"queued\"}")}}") })
+    assert text_inside(s.tree(), "inspector-animation").contains("Rendering…")
+    hears(mut s, .Live { event: .MediaJobEvent { project_dir: dir.clone(), sequence: 1, job_json: job_of(s, "{\"state\":\"failed\",\"reason\":\"${LOGO_FILM}:3:1 no such name\"}") } })
+    let words = text_inside(s.tree(), "inspector-animation")
+    assert words.contains("${LOGO_FILM}:3:1 no such name") && words.contains("Render again") && s.tree().warnings == []
+
+    // It can be tried again.
+    s.app.errands.clear()
+    press_key(mut s, "btn-animation-render")?
+    assert s.app.errands.any(|e| e.ask is .Call { route: "/v1/media-jobs/start", .. })
+}
+
+test "showing the file asks for its folder and never for the file itself" {
+    let s = animation_stage("en", true, 1440.0, 900.0)?
+    press_key(mut s, "btn-animation-show")?
+    assert s.app.errands.any(|e| e.ask is .RevealExportPath { raw_path, lies: .Animation, .. } && raw_path == LOGO_FILM)
+}
+
+test "only a film inside of the project is shown" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zonda_ui_film_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = std.sys.Fs.resolve(td.path())?
+        std.sys.Fs.make_dir_all("$project/animations")?
+        std.sys.Fs.write("$project/animations/logo.blood", std.bytes.of_str("namespace films.logo\n"))?
+        std.sys.Fs.write("$project/secret.blood", std.bytes.of_str("x"))?
+        assert zonda_ui.panels.export.reveal_export_output_headless(project, LOGO_FILM, .Animation) == .Ok(LOGO_FILM.clone())
+        for bad in ["animations/none.blood", "animations/../secret.blood", "$project/animations/logo.blood", "secret.blood", "animations"] {
+            assert zonda_ui.panels.export.reveal_export_output_headless(project, bad, .Animation).is_err()
+        }
+    }
+}

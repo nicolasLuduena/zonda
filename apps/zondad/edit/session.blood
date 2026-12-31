@@ -95,18 +95,21 @@ fn Session.snapshot_transcripts(s: Session) -> Map<str, str> needs { std.sys.Fs 
     texts
 }
 
-/// Keeps the project as it is now in `.zonda/history.db`.
+/// Keeps the project as it is now in `.zonda/history.db`. `animations`: its animation sources from the time that the
+/// session is of, when that isn't now.
 pub fn Session.snapshot(
     s: Session,
     label: str,
     kind: zonda.snapshots.SnapshotKind,
     by: zonda.snapshots.SnapshotBy,
     now: str,
+    animations: Option<Map<str, str>> = .None,
 ) -> zonda.snapshots.SnapshotMetadata needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let (project, transcripts) = try { (s.store.project().to_json_pretty()?, s.snapshot_transcripts()?) } catch { e => fail EditError.Doc(e) }
     try {
         zonda.snapshots.create_snapshot_with_options(
             s.store.project_dir(), project, s.store.copy_docs(), transcripts, s.store.revision(), label, kind, now, zonda.snapshots.SnapshotOptions { by: .Some(by) },
+            animations ?? zonda.doc.read_animation_sources(s.store.project_dir()),
         )?
     } catch { e => fail EditError.Snapshot(e) }
 }
@@ -120,6 +123,7 @@ priv const TIME_SLACK: u64 = 32
 priv fn Session.is_kept(s: Session) -> bool needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let (text, transcripts) = try { (s.store.project().to_json_pretty()?, s.snapshot_transcripts()?) } catch { e => fail EditError.Doc(e) }
     let docs = s.store.copy_docs()
+    let animations = zonda.doc.read_animation_sources(s.store.project_dir())
     let looked: u64 = 0
     for one in try { zonda.snapshots.list_snapshots(s.store.project_dir())? } catch { e => fail EditError.Snapshot(e) } {
         if one.uncompressed_bytes + TIME_SLACK < text.len() || text.len() + TIME_SLACK < one.uncompressed_bytes { continue }
@@ -128,7 +132,7 @@ priv fn Session.is_kept(s: Session) -> bool needs { std.sys.Clock, std.sys.Fs } 
         // One that can't be read keeps nothing.
         let there = try zonda.snapshots.load_snapshot(s.store.project_dir(), one.snapshot_id, zonda.snapshots.ParseLimits.default())
         let .Ok(old) = move there else { continue }
-        if old.copy_docs != docs || old.transcript_docs != transcripts { continue }
+        if old.copy_docs != docs || old.transcript_docs != transcripts || old.animations != animations { continue }
         let same = try {
             let was = zonda.doc.Project.from_json_str(old.project_json)?
             was.updated_at = s.store.project().updated_at.clone()
@@ -146,9 +150,30 @@ priv fn Session.keep_before_restore(s: Session, label: str) needs { std.sys.Cloc
     let _ = s.snapshot(zonda.snapshots.before_restore_label(label), .Auto, .Zonda, zonda.secrets.now_rfc3339())?
 }
 
-/// The edit that goes back to snapshot `id`, the time the project gets from it, and what the snapshot is
-/// called. Changes nothing.
-fn Session.restoring(s: Session, id: str) -> (zonda.proto.Transaction, str, str) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+/// Writes the animation sources that differ from `wanted`. One that isn't in there stays: it is newer than the snapshot,
+/// and nothing is lost by keeping it.
+priv fn Session.put_animations(s: Session, wanted: Map<str, str>) needs { std.sys.Fs } fails { EditError } {
+    let dir = s.store.project_dir()
+    let now = zonda.doc.read_animation_sources(dir)
+    for source_path in zonda.doc.sorted_keys(wanted) {
+        let .Some(text) = wanted.lookup(source_path) else { continue }
+        if now.lookup(source_path) == .Some(text.clone()) { continue }
+        let written = try { zonda.doc.write_animation_source(dir, source_path, text)? }
+        // All of them or none.
+        if written is .Err(e) { s.put_back(now); fail EditError.Doc(e) }
+    }
+}
+
+priv fn Session.put_back(s: Session, was: Map<str, str>) needs { std.sys.Fs } {
+    for source_path in was.keys_view() { if was.lookup(source_path) is .Some(text) { zonda.doc.write_animation_source(s.store.project_dir(), source_path, text) ?? () } }
+}
+
+/// The way back to snapshot `id`: the edit, the time the project gets from it, and what the snapshot is called and
+/// holds of animation sources, which are no part of the edit.
+struct WayBack { tx: zonda.proto.Transaction, at: str, label: str, animations: Map<str, str> }
+
+/// Works out the way back. Changes nothing.
+fn Session.restoring(s: Session, id: str) -> WayBack needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let limits = zonda.snapshots.ParseLimits.default()
     let texts = try { s.transcript_texts()? } catch { e => fail EditError.Doc(e) }
     let plan = try {
@@ -175,13 +200,13 @@ fn Session.restoring(s: Session, id: str) -> (zonda.proto.Transaction, str, str)
         zonda.proto.Transaction { label: plan.tx_label, commands }
     } catch { e => fail EditError.Doc(e) }
     try { tx.validate()? } catch { e => fail EditError.Proto(e) }
-    (tx, plan.restored_updated_at, plan.loaded.metadata.label)
+    WayBack { tx, at: plan.restored_updated_at, label: plan.loaded.metadata.label, animations: plan.loaded.animations }
 }
 
 /// Works a change out, makes sure that it takes nothing back that its agent has not seen, and only then writes it.
 /// Before the project goes back to a snapshot, what was there is kept, and when that can't be done it stays as it is.
 fn Session.changed(mut s: Session, work: ChangeWork, mut watch: Option<Watch>) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
-    let back: Option<str> = .None
+    let back: Option<WayBack> = .None
     let staged = match work {
         .Commit { tx } => {
             let done = try s.store.stage_commit(tx, zonda.secrets.now_rfc3339())
@@ -200,9 +225,9 @@ fn Session.changed(mut s: Session, work: ChangeWork, mut watch: Option<Watch>) -
         .Undo => try { s.store.stage_undo()? } catch { e => fail EditError.Engine(move e) },
         .Redo => try { s.store.stage_redo()? } catch { e => fail EditError.Engine(move e) },
         .Restore { id } => {
-            let (tx, at, label) = s.restoring(id)?
-            back = .Some(label)
-            try { s.store.stage_commit(tx, at)? } catch { e => fail EditError.Engine(move e) }
+            let way = s.restoring(id)?
+            back = .Some(way.clone())
+            try { s.store.stage_commit(way.tx, way.at)? } catch { e => fail EditError.Engine(move e) }
         }
     }
     if std.mem.replace(mut watch, .None) is .Some(w) {
@@ -210,8 +235,13 @@ fn Session.changed(mut s: Session, work: ChangeWork, mut watch: Option<Watch>) -
         watch = .Some(move w)
         checked?
     }
-    if back is .Some(label) { s.keep_before_restore(label)? }
-    try { s.store.accept(move staged)? } catch { e => fail EditError.Engine(move e) }
+    let was: Map<str, str> = Map.new()
+    if back is .Some(way) {
+        s.keep_before_restore(way.label)?
+        was = zonda.doc.read_animation_sources(s.store.project_dir())
+        s.put_animations(way.animations)?
+    }
+    try { s.store.accept(move staged)? } catch { e => { s.put_back(was); fail EditError.Engine(move e) } }
 }
 
 /// An agent's turn in a chat, the snapshot taken before it, and how many revisions the turn made itself.

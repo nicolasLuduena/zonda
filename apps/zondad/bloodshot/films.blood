@@ -1,0 +1,199 @@
+/// Building the films that a Project keeps in `animations/` ([[zonda.doc.list_animation_sources]]).
+///
+/// Only a source checkout of Bloodshot can build a film, and it builds what lies among its own examples, all of
+/// them together: one that is broken, or uses a name twice, breaks the others. So the films of projects never go into
+/// the user's checkout. Zonda keeps a workspace of its own in `<config>/tools/bloodshot-films/`: a copy of what the
+/// compiler reads, links to the rest, and at any time the film of one project. Whoever holds the lock of that
+/// folder may use it.
+namespace zondad
+
+const FILM_TOOL_FOLDER: str = "bloodshot-films"
+const FILM_WORKSPACE: str = "workspace"
+const FILM_LOCK_FILE: str = ".lock"
+/// What the workspace was copied from. While it is missing, the workspace is not whole.
+const FILM_COPIED_FILE: str = "copied"
+/// Names the checkout to build with when it isn't at the usual place or named by the tool's manifest.
+const BLOODSHOT_SRC_VARIABLE: str = "ZONDA_BLOODSHOT_SRC"
+const STOCK_FILMS: str = "src/examples/flagship/"
+
+/// What is copied, since the compiler takes no links in a workspace, and what is linked.
+const COPIED: [str; 4] = ["workspace.blood", "src", "pkg", "tools"]
+const LINKED: [str; 3] = ["scripts", "assets", ".toolchain"]
+
+const MAX_CHECKOUT_FILES: u64 = 20_000
+const MAX_CHECKOUT_BYTES: u64 = 512 * 1024 * 1024
+const FILM_LOCK_LOOK_MS: i64 = 100
+
+/// The checkout of Bloodshot that `tool_program` belongs to, or else the one that the environment names, or else the
+/// one at the usual place.
+fn find_bloodshot_checkout(tool_program: str) -> str needs { std.sys.Env, std.sys.Fs } fails { JobError } {
+    let places: Vec<str> = []
+    let program = std.sys.Fs.resolve(tool_program) ?? ""
+    if program.ends_with("/scripts/bloodshot") { places.push("${program[..program.len() - "/scripts/bloodshot".len()]}") }
+    if std.sys.Env.var(BLOODSHOT_SRC_VARIABLE) is .Some(named) && named != "" { places.push(named) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if data == "" && home != "" { data = "$home/.local/share" }
+    if data.starts_with("/") { places.push("$data/bloodshot-src") }
+    if !(std.os.target() is .Windows) {
+        for place in places {
+            let root = std.sys.Fs.resolve(place) ?? continue
+            if is_file_at("$root/workspace.blood") && is_file_at("$root/scripts/bloodshot") && Root.at("$root/$STOCK_FILMS") is .Some(_) { return root }
+        }
+    }
+    let why = if std.os.target() is .Windows { "which Zonda can't do on Windows yet" } else { "and there is none in ~/.local/share/bloodshot-src" }
+    fail JobError {
+        status: 404
+        message: "rendering a film from the project's animations/ folder needs a source checkout of Bloodshot, $why; ask the user to put one there, to name another one in $BLOODSHOT_SRC_VARIABLE, or to add a tool manifest for `${zonda.tools.BUILTIN_BLOODSHOT_TOOL_ID}` whose `backend.binary` is the absolute path of its scripts/bloodshot"
+    }
+}
+
+fn is_file_at(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.lstat(path) ?? return false).kind is .File }
+
+/// The folder with the workspace, and the lock that makes it ours until it is closed. `.None` when `stopped` said so
+/// before another job was done with it.
+fn take_film_folder(config_dir: str, stopped: || -> bool) -> Option<(str, std.os.Fd)> needs { std.sys.Clock, std.sys.Fs } fails { JobError } {
+    let dir = try {
+        ensure_real_child_0700_dir(ensure_real_child_0700_dir(ensure_real_0700_dir(config_dir)?, BLOODSHOT_TOOLS_DIR_NAME)?, FILM_TOOL_FOLDER)?
+    } catch { e => fail JobError { status: 500, message: e.message() } }
+    let path = "$dir/$FILM_LOCK_FILE"
+    let lock = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600u32)? } catch { e => fail job_io_error(path, e) }
+    loop {
+        if stopped() { std.sys.Fs.close_quiet(move lock); return .None }
+        match (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) {
+            .Ok(_) => return .Some((dir, move lock)),
+            .Err(e) => if !(e.kind is .WouldBlock) { std.sys.Fs.close_quiet(move lock); fail job_io_error(path, e) },
+        }
+        std.sys.Clock.sleep(std.time.millis(FILM_LOCK_LOOK_MS))
+    }
+}
+
+/// One file of the checkout that the workspace needs: its path in there, and what tells whether it changed.
+struct CheckoutFile { path: str, size: u64, state: str }
+
+/// Brings the workspace in `dir` up to `checkout`, and answers the names that the films of Bloodshot itself use.
+/// Files that didn't change stay as they are, so that nothing is built again for them.
+fn copy_checkout(checkout: str, dir: str) needs { std.sys.Fs } fails { JobError } {
+    let workspace = "$dir/$FILM_WORKSPACE"
+    let copied_path = "$dir/$FILM_COPIED_FILE"
+    let files = checkout_files(checkout)?
+    let whole = "$checkout\n"
+    for f in files { whole.push("${f.path}\t${f.state}\n") }
+    let sum = zonda.doc.sha256_bytes(std.bytes.of_str(whole))
+    let before = (std.sys.Fs.read_text(copied_path) ?? "").split("\n")
+    if before.len() > 1 && before[0] == checkout && before[1] == sum { return }
+
+    // Without the note, a workspace that is left half done is thrown away the next time.
+    let has: Map<str, str> = Map.new()
+    discard_job_file(copied_path)
+    if before[0] == checkout {
+        for line in before.slice(2, before.len()) {
+            let tab = line.find("\t") ?? continue
+            has.insert("${line[..tab]}", "${line[tab + 1..]}")
+        }
+    } else { discard_job_file(workspace) }
+
+    let used = stock_films_in_use(checkout, files)
+    let note = "$checkout\n$sum"
+    for f in files {
+        if f.path.starts_with(STOCK_FILMS) && !used.contains(f.path) { continue }
+        note.push("\n${f.path}\t${f.state}")
+        let to = "$workspace/${f.path}"
+        if has.remove(f.path) is .Some(state) && state == f.state && is_file_at(to) { continue }
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(to) ?? workspace)?
+            let _ = std.sys.Fs.copy_file_with("$checkout/${f.path}", to, std.sys.CopyOptions {})?
+        } catch { e => fail job_io_error(to, e) }
+    }
+    for gone in has.keys_view() { discard_job_file("$workspace/$gone") }
+    for name in LINKED {
+        let link = "$workspace/$name"
+        discard_job_file(link)
+        if !(std.sys.Fs.exists("$checkout/$name") ?? false) { continue }
+        try { std.sys.Fs.symlink("$checkout/$name", link)? } catch { e => fail job_io_error(link, e) }
+    }
+    write_new_job_file(copied_path, std.bytes.of_str(note))?
+}
+
+/// The files that the compiler reads, in order of their paths. Links and hidden files are none of them.
+fn checkout_files(checkout: str) -> Vec<CheckoutFile> needs { std.sys.Fs } fails { JobError } {
+    let out: Vec<CheckoutFile> = []
+    let left: Vec<str> = []
+    for name in COPIED { left.push(name.clone()) }
+    let bytes: u64 = 0
+    while !left.is_empty() {
+        let path = left.pop() ?? ""
+        let full = "$checkout/$path"
+        let there = try { std.sys.Fs.lstat(full)? } catch { e => fail job_io_error(full, e) }
+        if there.kind is .Dir {
+            for entry in (try { std.sys.Fs.list(full)? } catch { e => fail job_io_error(full, e) }) {
+                if !entry.name.starts_with(".") && entry.name != "__pycache__" { left.push("$path/${entry.name}") }
+            }
+        } else if there.kind is .File {
+            bytes = bytes.saturating_add(there.len)
+            out.push(CheckoutFile { path, size: there.len, state: "${there.len} ${there.modified.ns}" })
+        }
+        if out.len() + left.len() > MAX_CHECKOUT_FILES || bytes > MAX_CHECKOUT_BYTES { fail JobError { status: 413, message: "the Bloodshot checkout at $checkout is too big to build films with" } }
+    }
+    out.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    out
+}
+
+/// The films that Bloodshot's own programs name (`bloodshot demo`), without which it can't be built. The others, the
+/// user's own among them, stay out.
+fn stock_films_in_use(checkout: str, files: Vec<CheckoutFile>) -> Vec<str> needs { std.sys.Fs } {
+    let films: Vec<(str, str)> = []
+    for f in files {
+        if !f.path.starts_with(STOCK_FILMS) || !f.path.ends_with(".blood") { continue }
+        if film_namespace(std.sys.Fs.read_text("$checkout/${f.path}") ?? "") is .Some(name) { films.push((f.path.clone(), name)) }
+    }
+    let used: Vec<str> = []
+    for f in files {
+        if films.len() == used.len() { break }
+        if !f.path.starts_with("src/") || f.path.starts_with(STOCK_FILMS) || !f.path.ends_with(".blood") { continue }
+        let text = std.sys.Fs.read_text("$checkout/${f.path}") ?? continue
+        for (path, name) in films { if !used.contains(path) && text.contains("$name.") { used.push(path.clone()) } }
+    }
+    used
+}
+
+/// What a film's `namespace` line says.
+fn film_namespace(text: str) -> Option<str> {
+    for line in text.lines() {
+        if !line.starts_with("namespace ") { continue }
+        let name = "${line["namespace ".len()..].trim()}"
+        if name.ends_with(";") { name = "${name[..name.len() - 1].trim()}" }
+        return if name == "" { .None } else { .Some(name) }
+    }
+    .None
+}
+
+/// Puts the film `source_path` of a project into the workspace in `dir`, in the place of any other project's, and
+/// answers the name that Bloodshot knows it by. The same text again leaves it untouched, so that it isn't built again.
+fn stage_film(dir: str, project_dir: str, source_path: str, text: str) -> str needs { std.sys.Fs } fails { JobError } {
+    let name = try { zonda.doc.animation_name(source_path)? } catch { e => fail job_doc_error(e) }
+    let workspace = "$dir/$FILM_WORKSPACE"
+    let films = "$workspace/$STOCK_FILMS"
+    let .Some(space) = film_namespace(text) else { fail invalid_job("$source_path has no `namespace` line, so Bloodshot can't build it") }
+    let sum = zonda.doc.sha256_bytes(std.bytes.of_str(project_dir))
+    let slot = "${name}_${sum[..8]}"
+    let stock: Vec<str> = [line.clone() for line in (std.sys.Fs.read_text("$dir/$FILM_COPIED_FILE") ?? "").split("\n") if line.starts_with(STOCK_FILMS)]
+    for entry in std.sys.Fs.list(films) ?? [] {
+        if entry.name == "$slot.blood" { continue }
+        if !stock.any(|line| line.starts_with("$STOCK_FILMS${entry.name}\t")) {
+            discard_job_file("$films${entry.name}")
+            if entry.name.ends_with(".blood") { discard_job_file("$workspace/target/${entry.name[..entry.name.len() - 6]}") }
+        } else if film_namespace(std.sys.Fs.read_text("$films${entry.name}") ?? "") == .Some(space.clone()) {
+            fail invalid_job("$source_path uses the namespace `$space`, which is one of Bloodshot's own films; give it another one")
+        }
+    }
+    try { std.sys.Fs.make_dir_all(films)? } catch { e => fail job_io_error(films, e) }
+    let path = "$films$slot.blood"
+    if is_file_at(path) && (std.sys.Fs.read_text(path) ?? "") == text { return slot }
+    discard_job_file(path)
+    write_new_job_file(path, std.bytes.of_str(text))?
+    slot
+}
+
+/// `said` by the compiler about the film in `slot`, in the words of the project.
+fn in_project_words(said: str, slot: str, source_path: str) -> str { said.replace("$STOCK_FILMS$slot.blood", source_path) }

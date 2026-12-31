@@ -1,0 +1,125 @@
+// Animation sources: the Bloodshot films (`.blood`) a Project keeps in `<project>/animations/`, next to the clips that
+// were rendered from them. A film is one file directly in that folder.
+namespace zonda.doc
+
+/// The folder of a Project that holds its animation sources.
+pub const ANIMATIONS_DIR_NAME: str = "animations"
+
+/// Largest animation source that is read (1 MiB).
+pub const MAX_ANIMATION_SOURCE_BYTES: u64 = 1024 * 1024
+
+/// Most animation sources of one Project that are listed.
+pub const MAX_ANIMATION_SOURCES: u64 = 256
+
+priv const ANIMATION_PREFIX: str = "animations/"
+priv const ANIMATION_SUFFIX: str = ".blood"
+priv const MAX_ANIMATION_NAME: u64 = 64
+
+/// The film's name in `animations/<name>.blood`. Any other path is refused: absolute ones, other folders, folders
+/// inside `animations/`, and names with anything but ASCII letters, digits, `_` and `-`.
+pub fn animation_name(source_path: str) -> str fails { DocError } {
+    let bad = DocError.PathTraversal { path: source_path.clone() }
+    if !source_path.starts_with(ANIMATION_PREFIX) || !source_path.ends_with(ANIMATION_SUFFIX) { fail bad }
+    if source_path.len() <= ANIMATION_PREFIX.len() + ANIMATION_SUFFIX.len() { fail bad }
+    let name = "${source_path[ANIMATION_PREFIX.len()..source_path.len() - ANIMATION_SUFFIX.len()]}"
+    if name.len() > MAX_ANIMATION_NAME { fail bad }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !(word || (i > 0 && (b == '_' || b == '-'))) { fail bad }
+    }
+    name
+}
+
+pub fn validate_animation_source_path(source_path: str) fails { DocError } {
+    let _ = animation_name(source_path)?
+}
+
+/// `<project>/animations`, when it is a folder of the Project and not a link to another place.
+priv fn animations_dir(canonical_project: str) -> Option<str> needs { std.sys.Fs } fails { DocError } {
+    let .Some(meta) = animation_entry(join_path(canonical_project, ANIMATIONS_DIR_NAME))? else { return .None }
+    if !(meta.kind is .Dir) { fail .PathTraversal { path: join_path(canonical_project, ANIMATIONS_DIR_NAME) } }
+    verify_existing_child_within_root(canonical_project, ANIMATIONS_DIR_NAME)?
+}
+
+priv fn animation_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { DocError } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(meta) => .Some(meta),
+        .Err(err) => if err.kind is .NotFound { .None } else { fail io_error(path, err) },
+    }
+}
+
+/// Where `source_path` is on disk: a regular file inside the Project, reached without following a link.
+pub fn resolve_animation_source(project_dir: str, source_path: str) -> str needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    let name = animation_name(source_path)?
+    let canonical_project = canonicalize_existing(project_dir)?
+    let missing = DocError.Io {
+        path: join_path(join_path(canonical_project, ANIMATIONS_DIR_NAME), "$name$ANIMATION_SUFFIX")
+        kind: "NotFound"
+        detail: "animation source not found"
+    }
+    let .Some(dir) = animations_dir(canonical_project)? else { fail missing }
+    let path = join_path(dir, "$name$ANIMATION_SUFFIX")
+    let .Some(meta) = animation_entry(path)? else { fail missing }
+    if !(meta.kind is .File) { fail .PathTraversal { path: move path } }
+    path
+}
+
+/// The text of an animation source. A file that is too big or isn't UTF-8 is refused.
+pub fn read_animation_source(project_dir: str, source_path: str) -> str needs { std.sys.Fs } fails { DocError } {
+    let path = resolve_animation_source(project_dir, source_path)?
+    let bytes = read_bounded_file(path, ParseLimits { max_bytes: MAX_ANIMATION_SOURCE_BYTES, max_depth: DEFAULT_MAX_JSON_DEPTH })?
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { valid_up_to: utf8_valid_up_to(bytes, at), detail: "the animation source is not UTF-8 text" }
+    }
+}
+
+/// The Project's animation sources (`animations/<name>.blood`) in order of name. Anything else in the folder is left out,
+/// and a folder that is missing or is a link has none.
+pub fn list_animation_sources(project_dir: str) -> Vec<str> needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    let canonical_project = canonicalize_existing(project_dir)?
+    let found: Vec<str> = []
+    let .Ok(.Some(dir)) = try animations_dir(canonical_project) else { return found }
+    let entries = try { std.sys.Fs.list(dir)? } catch { err => fail io_error(dir, err) }
+    for entry in entries {
+        let source_path = "$ANIMATION_PREFIX${entry.name}"
+        if (try animation_name(source_path)).is_err() { continue }
+        let .Ok(.Some(meta)) = try animation_entry(join_path(dir, entry.name)) else { continue }
+        if meta.kind is .File { found.push(move source_path) }
+    }
+    found.sort()
+    while found.len() > MAX_ANIMATION_SOURCES { let _ = found.pop() ?? "" }
+    found
+}
+
+/// The texts of the Project's animation sources by their paths. One that can't be read is left out.
+pub fn read_animation_sources(project_dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for source_path in list_animation_sources(project_dir) ?? [] {
+        if (try read_animation_source(project_dir, source_path)) is .Ok(text) { out.insert(source_path.clone(), text) }
+    }
+    out
+}
+
+/// Writes an animation source whole or not at all, making `animations/` when needed. Never writes through a link.
+pub fn write_animation_source(project_dir: str, source_path: str, text: str) needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    let name = animation_name(source_path)?
+    if text.len() > MAX_ANIMATION_SOURCE_BYTES { fail .FileTooLarge { actual: text.len(), max: MAX_ANIMATION_SOURCE_BYTES } }
+    let canonical_project = canonicalize_existing(project_dir)?
+    let dir = match animations_dir(canonical_project)? {
+        .Some(dir) => dir,
+        .None => {
+            let made = join_path(canonical_project, ANIMATIONS_DIR_NAME)
+            try { std.sys.Fs.create_dir(made)? } catch { err => fail io_error(made, err) }
+            made
+        }
+    }
+    let path = join_path(dir, "$name$ANIMATION_SUFFIX")
+    if animation_entry(path)? is .Some(meta) {
+        if !(meta.kind is .File) { fail .PathTraversal { path: move path } }
+    }
+    let _ = write_atomic(dir, "$name$ANIMATION_SUFFIX", text)?
+}
