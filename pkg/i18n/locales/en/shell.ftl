@@ -1274,19 +1274,7 @@ media-import-many-notice = { $count ->
 
 # Chat (redesign R1)
 chat-list-tooltip = Past conversations
-chat-list-search = Search conversations
-chat-list-none = No conversation has these words in its name.
 chat-list-empty = No conversations yet.
-chat-list-more = { $count ->
-    [one] 1 more. Search to find it.
-   *[other] { $count } more. Search to find them.
-}
-chat-list-requests = { $count ->
-    [one] 1 request
-   *[other] { $count } requests
-}
-chat-list-nothing-sent = Nothing sent yet
-chat-list-waits = Waiting for your answer
 chat-rename = Rename
 chat-rename-tooltip = Rename this conversation (F2)
 chat-rename-hint = Automatic name
