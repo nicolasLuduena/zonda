@@ -1,0 +1,70 @@
+/// In AI Assistant: whether chats are compacted by themselves, and from how many tokens on.
+namespace zonda_ui.panels.settings
+
+const COMPACT_SAID: str = "{\"auto_compact_chats\":true,\"auto_compact_threshold_tokens\":150000}"
+const COMPACT_KEYS: [str; 2] = ["settings-auto-compact-switch", "settings-auto-compact-at-60000"]
+
+test "the assistant's settings show when chats are compacted, once the daemon has said it" {
+    let b = at_storage(false, "en", 1440.0, 900.0, .Assistant)?
+    assert b.asked() == [("GET", "/v1/settings/preferences", "")]
+    for key in COMPACT_KEYS { assert b.has(key) && b.is_off(key) }
+    b.answer(TAG_PREFERENCES, .Ok(COMPACT_SAID))
+    for key in COMPACT_KEYS { assert !b.is_off(key) }
+    // A threshold that isn't among the usual ones is one of the choices.
+    assert b.s.get("settings-auto-compact-switch")?.checked && b.s.get("settings-auto-compact-at-150000")?.selected && b.label("settings-auto-compact-at-150000") == "150k"
+    // Without that there is nothing to choose, but what was chosen still shows.
+    b.answer(TAG_PREFERENCES, .Ok(COMPACT_SAID))
+    b.press("settings-auto-compact-switch")?
+    assert b.asked() == [("PATCH", "/v1/settings/preferences", "{\"auto_compact_chats\":false}")]
+    b.answer(TAG_CHANGE, .Ok(COMPACT_SAID.replace("true", "false")))
+    assert !b.s.get("settings-auto-compact-switch")?.checked && !b.is_off("settings-auto-compact-switch") && b.is_off("settings-auto-compact-at-60000") && b.s.get("settings-auto-compact-at-150000")?.selected
+    b.s.app.take_in(.Disconnected { reason: "gone" })
+    b.rest()
+    for key in COMPACT_KEYS { assert b.is_off(key) }
+}
+
+test "another threshold is asked for, and what couldn't be read or kept is said beside its setting" {
+    let b = at_storage(false, "en", 1440.0, 900.0, .Assistant)?
+    b.answer(TAG_PREFERENCES, .Err("no"))
+    assert b.has("settings-assistant-auto-compact-said") && b.s.get("settings-auto-compact-switch")?.checked && b.s.get("settings-auto-compact-at-120000")?.selected
+    let _ = b.asked()
+    b.press("settings-auto-compact-at-400000")?
+    assert b.asked() == [("PATCH", "/v1/settings/preferences", "{\"auto_compact_threshold_tokens\":400000}")] && !b.has("settings-assistant-auto-compact-said")
+    b.answer(TAG_CHANGE, .Err("disk full"))
+    assert b.has("settings-assistant-auto-compact-at-said") && !b.s.tree().json().contains("disk full") && b.s.get("settings-auto-compact-at-120000")?.selected
+    // Its words can be selected here and only here.
+    let owner = "settings-assistant-auto-compact-at-said"
+    assert is_text_of(owner, .Assistant) && !is_text_of(owner, .Advanced) && !is_text_of(owner, .Storage) && b.s.app.panels.settings.shows_line(owner)
+}
+
+test "both settings are found by their words in both languages, and fit in both sizes of the window" {
+    for (tag, words) in [("en", "tokens"), ("es", "compactacion")] {
+        let b = at_storage(true, tag, 1440.0, 900.0, .Look)?
+        b.key("f", CTRL)?
+        b.write(words)?
+        assert b.found().contains("auto-compact")
+        b.press("settings-result-auto-compact")?
+        assert b.at() == .Some(.Assistant) && b.has("settings-auto-compact")
+        for (w, h) in [(1440.0f32, 900.0f32), (860.0f32, 560.0f32)] {
+            let b = at_storage(true, tag, w, h, .Assistant)?
+            for state in assistant_states() {
+                b.s.app.panels.settings = state.clone()
+                b.rest()
+                let tree = b.s.tree()
+                assert tree.warnings == []
+                let place = b.s.get("settings-content")?.rect
+                for e in tree.elements { if (e.name ?? "").starts_with("settings-auto-compact") { assert e.rect[0] >= place[0] - 0.5 && e.rect[0] + e.rect[2] <= place[0] + place[2] + 0.5 } }
+            }
+        }
+    }
+}
+
+/// What the two settings can show, for whoever looks at how they are drawn.
+pub fn assistant_states() -> Vec<State> {
+    let known = Storage { preferences: Preferences { auto_compact_threshold_tokens: 150_000 }, is_known: true }
+    let off = known.clone()
+    off.preferences.auto_compact_chats = false
+    let all = [State {}, State { storage: known.clone() }, State { storage: off }]
+    for at in [AT_AUTO_COMPACT, AT_COMPACT_FROM] { all.push(State { storage: known.clone(), said: .Some(Said { at: at.clone(), is_bad: true, text: "It went like this." }) }) }
+    all
+}

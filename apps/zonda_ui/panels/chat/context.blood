@@ -75,6 +75,9 @@ pub fn format_token_count(n: u64) -> str {
     out.into_str_lossy()
 }
 
+/// The same in short, by whole thousands: `125432` -> `"125k"`.
+pub fn short_token_count(n: u64) -> str { if n < 1000 { "${n}" } else { "${format_token_count(n / 1000)}k" } }
+
 /// Localized label (including non-color escalation cue), tooltip (with used/total tokens and
 /// optional session totals), and chip tone for the context usage indicator.
 pub fn context_usage_display(
@@ -184,8 +187,7 @@ fn ChatPaneState.apply_compaction(
     let .Some(active) = s.active_thread_val else { return false }
     if active.id != thread_id { return false }
     let updated = active.clone()
-    updated.context_usage = .None
-    updated.add_compaction(marker)
+    updated.compact(marker)
     s.continues_with = .None
     s.active_thread_val = .Some(move updated)
     s.bump_revision()
@@ -195,19 +197,23 @@ fn ChatPaneState.apply_compaction(
 /// Whether manual "Compact chat" is currently enabled for the shown thread.
 pub fn State.can_compact(s: State, desk: zonda_ui.Desk) -> bool {
     if !desk.is_connected() || desk.mirror is .None { return false }
-    if s.compacting || s.is_turn_running() || s.is_sending() { return false }
+    if s.is_compacting_here() || s.is_turn_running() || s.is_sending() { return false }
     let .Some(thread) = s.pane.active_thread_val else { return false }
     thread.has_compactable_turns() && !thread.ended_with_compaction()
 }
 
 /// Whether this chat of the open project is being compacted, so that nothing can be sent to it now.
 fn State.is_compacting_chat(s: State, chat: Option<str>) -> bool {
-    s.compacting && s.compacting_thread is .Some((dir, id)) && s.is_here(dir) && chat == .Some(id.clone())
+    let .Some(id) = chat else { return false }
+    s.compacting && s.compacting_thread is .Some((dir, by_hand)) && s.is_here(dir) && by_hand == id || s.auto_compacting.contains(id)
 }
+
+/// Whether the shown chat can't be compacted because one is already: this one, or another one by hand.
+fn State.is_compacting_here(s: State) -> bool { s.compacting || s.is_compacting_chat(s.shown_chat()) }
 
 /// Localized tooltip for the Compact chat button reflecting why it is enabled or disabled.
 pub fn compact_button_tooltip(s: State, desk: zonda_ui.Desk) -> str {
-    if s.compacting { return desk.say("chat-compacting") }
+    if s.is_compacting_here() { return desk.say("chat-compacting") }
     if s.is_turn_running() || s.is_sending() { return desk.say("chat-compact-disabled-running") }
     if !s.can_compact(desk) { return desk.say("chat-compact-disabled-empty") }
     desk.say("chat-compact-tooltip")
@@ -310,7 +316,7 @@ pub fn rebuild_attachments_from_records(
     (move rebuilt, move missing)
 }
 
-/// Applies `ChatUsageUpdated` and `ChatCompacted` WebSocket events scoped strictly to the open project.
+/// Applies `ChatUsageUpdated`, `ChatCompacting` and `ChatCompacted` WebSocket events scoped strictly to the open project.
 fn handle_context_ws_event(mut s: State, ws: zonda.client.WsEvent, desk: zonda_ui.Desk) -> bool {
     match ws {
         .ChatUsageUpdated { project_dir, thread_id, context_usage_json } => {
@@ -325,8 +331,18 @@ fn handle_context_ws_event(mut s: State, ws: zonda.client.WsEvent, desk: zonda_u
             let _ = s.pane.apply_context_usage(thread_id, usage)
             true
         }
+        .ChatCompacting { project_dir, thread_id, failed } => {
+            if !desk.is_open(project_dir) { return true }
+            s.auto_compacting.retain(|id| id != thread_id)
+            if failed is .None { s.auto_compacting.push(thread_id.clone()) }
+            else if failed is .Some(reason) && s.shown_chat() == .Some(thread_id.clone()) {
+                s.pane.set_chat_error(.Some(desk.say_about("chat-auto-compact-failed", "reason", reason)))
+            }
+            true
+        }
         .ChatCompacted { project_dir, thread_id, marker_json } => {
             if !desk.is_open(project_dir) { return true }
+            s.auto_compacting.retain(|id| id != thread_id)
             if (try std.json.decode<zonda.chats.CompactionMarker>(marker_json)) is .Ok(marker) {
                 let _ = s.pane.apply_compaction(thread_id, marker)
             }
@@ -423,7 +439,7 @@ fn request_compact_chat(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out
 /// rebuilds persisted attachments after an app restart without silently dropping missing files.
 fn request_compact_and_retry(mut s: State, turn_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     if !desk.is_connected() || desk.mirror is .None { return }
-    if s.compacting || s.is_turn_running() || s.is_sending() { return }
+    if s.is_compacting_here() || s.is_turn_running() || s.is_sending() { return }
     let .Some(dir) = desk.project_dir() else { return }
     let .Some(thread) = s.pane.active_thread_val else { return }
     let found_turn: Option<zonda.chats.ChatTurn> = for t in thread.turns {
