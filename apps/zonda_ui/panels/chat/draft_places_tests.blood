@@ -1,0 +1,278 @@
+/// Whose a draft is stays right when the daemon's answers cross, when a dialog is open meanwhile, and when the file is odd.
+namespace zonda_ui.panels.chat
+
+priv fn press(mut b: zonda_ui.panels.connect.Bench, move msg: Msg) {
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    b.s.app.on(zonda_ui.from_chat(move msg), mut cmds)
+    b.rest()
+}
+
+/// The new chat that was asked for under `asked` is there, as `id`.
+priv fn starts(mut b: zonda_ui.panels.connect.Bench, asked: str, id: str) { tell_chat(mut b, start_tag_for(asked), .Ok(chat_body(HOME, unit_empty_thread(id), .None))) }
+
+priv fn picks(mut b: zonda_ui.panels.connect.Bench, paths: Vec<str>) {
+    b.s.app.tell(.Some(.Chat), .Picked { tag: TAG_ATTACH_PICK, paths: paths.clone() })
+    b.rest()
+}
+
+priv fn lists_all(mut b: zonda_ui.panels.connect.Bench, ids: Vec<str>) {
+    let threads = std.text.join(["{\"id\":\"$id\",\"profile\":\"claude-code\",\"turn_count\":1,\"created_at\":\"2026-12-24T10:00:00Z\",\"updated_at\":\"2026-12-24T10:00:00Z\"}" for id in ids], ",")
+    tell_chat(mut b, TAG_LIST, .Ok("{\"project_dir\":\"$HOME\",\"threads\":[$threads]}"))
+}
+
+// ---- Opening a chat from the list
+
+test "Retry stays while its chat is on screen: when that is pressed again, and when another can't be opened" {
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    type_in(mut b, "and then")?
+    tell_chat(mut b, tag, .Err("agent offline"))
+    assert box_of(b) == "and then" && b.has("chat-retry-send-btn")
+
+    press(mut b, .SelectThread("one"))
+    assert box_of(b) == "and then" && b.has("chat-retry-send-btn")
+    shows_chat(mut b, HOME, "one")
+    assert box_of(b) == "and then" && b.has("chat-retry-send-btn")
+
+    press(mut b, .SelectThread("two"))
+    tell_chat(mut b, TAG_GET, .Err("no such chat"))
+    assert box_of(b) == "and then" && b.s.app.panels.chat.failed_send is .Some(_)
+
+    // Only now it is left.
+    press(mut b, .SelectThread("two"))
+    shows_chat(mut b, HOME, "two")
+    assert box_of(b) == "" && b.s.app.panels.chat.failed_send is .None && !b.has("chat-error-banner")
+    press(mut b, .SelectThread("one"))
+    shows_chat(mut b, HOME, "one")
+    assert box_of(b) == "and then Make a poster"
+}
+
+// ---- New chats that the daemon is still making
+
+test "two new chats that are being made at once each keep their own draft, whichever is there first" {
+    for first_is_made in [true, false] {
+        let b = with_two_ais()?
+        let first = press_new(mut b)
+        type_in(mut b, "for the first new one")?
+        shows_chat(mut b, HOME, "one")
+        let second = press_new(mut b)
+        assert second != first && box_of(b) == ""
+        type_in(mut b, "for the second")?
+        if first_is_made {
+            starts(mut b, first, first)
+            assert box_of(b) == "for the first new one"
+        } else {
+            // That it can't be made says nothing about the other.
+            tell_chat(mut b, start_tag_for(first), .Err("disk full"))
+        }
+        shows_chat(mut b, HOME, "one")
+        assert box_of(b) == ""
+        starts(mut b, second, second)
+        assert box_of(b) == "for the second"
+        // What couldn't be made waits for the next one, and doesn't get into a message that is being written.
+        shows_chat(mut b, HOME, "one")
+        let _ = press_new(mut b)
+        assert box_of(b) == if first_is_made { "" } else { "for the first new one" }
+    }
+}
+
+test "a new chat that the daemon gives another id keeps its draft, also in the file" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = settings_folder("other-id")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let b = with_folder(true, dir)?
+        shows_chat(mut b, HOME, "one")
+        let asked = press_new(mut b)
+        type_in(mut b, "half a")?
+        starts(mut b, asked, "given")
+        assert box_of(b) == "half a"
+        b.s.app.panels.chat.close_waiting(b.s.app.desk)
+        assert read_kept(dir) == [KeptDraft { project_dir: HOME, thread_id: .Some("given"), text: "half a" }]
+    }
+}
+
+test "what is written while a message has its new chat made is in the file under the id that the chat got" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = settings_folder("sent-other-id")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let b = with_folder(true, dir)?
+        lists(mut b, HOME, "one")
+        let _ = press_new(mut b)
+        type_and_send(mut b, "Make a poster")?
+        let (tag, _) = take_out(mut b, "/v1/chats/start")
+        assert tag.starts_with(TAG_PROMPT_START)
+        type_in(mut b, "half a")?
+        tell_chat(mut b, tag, .Ok(chat_body(HOME, unit_empty_thread("given"), .None)))
+        assert box_of(b) == "half a" && b.s.app.panels.chat.shown_chat() == .Some("given")
+        b.s.app.panels.chat.close_waiting(b.s.app.desk)
+        assert read_kept(dir) == [KeptDraft { project_dir: HOME, thread_id: .Some("given"), text: "Make a poster half a" }]
+    }
+}
+
+test "a draft that was left before its new chat got another id goes along" {
+    let b = with_two_ais()?
+    let asked = press_new(mut b)
+    type_in(mut b, "half a")?
+    shows_chat(mut b, HOME, "one")
+    b.s.app.panels.chat.note_made(.Some(asked), "given")
+    shows_chat(mut b, HOME, "given")
+    assert box_of(b) == "half a"
+}
+
+test "a new chat that is given up is not remembered once it is left" {
+    let b = with_two_ais()?
+    let id = press_new(mut b)
+    type_in(mut b, "half a")?
+    tell_chat(mut b, start_tag_for(id), .Err("disk full"))
+    // On screen it is still to be made.
+    assert b.s.app.panels.chat.waiting.unmade == [id.clone()]
+    shows_chat(mut b, HOME, "one")
+    assert b.s.app.panels.chat.waiting.unmade.is_empty()
+    let _ = press_new(mut b)
+    assert box_of(b) == "half a"
+}
+
+test "a chat of another project with the id of a new one here keeps its draft" {
+    let b = with_two_ais()?
+    let id = press_new(mut b)
+    b.s.app.panels.chat.waiting.lay_down(OTHER, "elsewhere", .None, [], .Some(id.clone()))
+    assert b.s.app.panels.chat.not_sent() == [KeptDraft { project_dir: OTHER, thread_id: .Some(id), text: "elsewhere" }]
+}
+
+test "the draft of a chat that this window made is forgotten when a later list doesn't have it any more" {
+    let b = with_two_ais()?
+    let id = press_new(mut b)
+    starts(mut b, id, id)
+    type_in(mut b, "half a")?
+    shows_chat(mut b, HOME, "one")
+    // This list may be older than the chat.
+    lists_all(mut b, ["one"])
+    assert b.s.app.panels.chat.not_sent().len() == 1
+    lists_all(mut b, ["one", id])
+    assert b.s.app.panels.chat.not_sent().len() == 1
+    lists_all(mut b, ["one"])
+    assert b.s.app.panels.chat.not_sent().is_empty()
+}
+
+// ---- Files that are being chosen
+
+test "while the dialog for files is open a second press asks for no other, and the files go where the first was pressed" {
+    let b = with_two_ais()?
+    press(mut b, .BrowseAttachFiles)
+    shows_chat(mut b, HOME, "two")
+    b.s.app.errands.clear()
+    press(mut b, .BrowseAttachFiles)
+    assert !b.s.app.errands.any(|e| e.ask is .PickFiles { .. })
+    picks(mut b, ["/tmp/ref.png"])
+    assert files(b) == 0
+    shows_chat(mut b, HOME, "one")
+    assert files(b) == 1
+}
+
+test "after a dialog that chose nothing, or didn't open, the next one is for the chat that it is opened in" {
+    let ends: Vec<zonda_ui.Event> = [
+        .Unpicked { tag: TAG_ATTACH_PICK },
+        .Picked { tag: TAG_ATTACH_PICK, paths: [] },
+        .Answer { tag: TAG_ATTACH_PICK, result: .Err("no portal") },
+    ]
+    for end in ends {
+        let b = with_two_ais()?
+        press(mut b, .BrowseAttachFiles)
+        b.s.app.tell(.Some(.Chat), end)
+        b.rest()
+        assert b.s.app.panels.chat.waiting.picking is .None
+        shows_chat(mut b, HOME, "two")
+        press(mut b, .BrowseAttachFiles)
+        picks(mut b, ["/tmp/ref.png"])
+        assert files(b) == 1
+    }
+}
+
+test "files that were being chosen before any chat was open go with the words, not to the chat on screen" {
+    let b = zonda_ui.panels.connect.Bench.open(true)?
+    b.found("ready", "ready", "not_installed", "not_installed")
+    type_in(mut b, "quick")?
+    press(mut b, .BrowseAttachFiles)
+    lists(mut b, HOME, "one")
+    shows_chat(mut b, HOME, "two")
+    picks(mut b, ["/tmp/ref.png"])
+    assert files(b) == 0 && box_of(b) == ""
+    shows_chat(mut b, HOME, "one")
+    assert files(b) == 1 && box_of(b) == "quick"
+}
+
+test "files for a new chat that is never made stay with its words, also after another project was open" {
+    let b = with_two_ais()?
+    let _ = press_new(mut b)
+    type_in(mut b, "for the new one")?
+    press(mut b, .BrowseAttachFiles)
+    opens(mut b, OTHER, "one")?
+    opens(mut b, HOME, "one")?
+    assert box_of(b) == "for the new one"
+    shows_chat(mut b, HOME, "two")
+    picks(mut b, ["/tmp/ref.png"])
+    assert files(b) == 0 && box_of(b) == ""
+    shows_chat(mut b, HOME, "one")
+    assert files(b) == 1 && box_of(b) == "for the new one"
+
+    // In the same project they wait with the words for the next new chat.
+    let c = with_two_ais()?
+    let id = press_new(mut c)
+    type_in(mut c, "for the new one")?
+    press(mut c, .BrowseAttachFiles)
+    shows_chat(mut c, HOME, "one")
+    tell_chat(mut c, start_tag_for(id), .Err("disk full"))
+    picks(mut c, ["/tmp/ref.png"])
+    assert files(c) == 0 && box_of(c) == ""
+    let _ = press_new(mut c)
+    assert files(c) == 1 && box_of(c) == "for the new one"
+}
+
+test "files for a chat that isn't on screen are taken like any others: each once, with a name, and no more than fit" {
+    let b = with_two_ais()?
+    b.s.app.panels.chat.pane.stage_local_files(["/tmp/0.png"])
+    press(mut b, .BrowseAttachFiles)
+    shows_chat(mut b, HOME, "two")
+    let paths: Vec<str> = ["", "  ", "/tmp/0.png", "/tmp/0.png"]
+    for i in 1..MAX_ATTACHMENTS { paths.push("/tmp/$i.png") }
+    picks(mut b, paths)
+    assert files(b) == 0 && !b.has("chat-error-banner")
+    press(mut b, .BrowseAttachFiles)
+    shows_chat(mut b, HOME, "one")
+    assert files(b) == MAX_ATTACHMENTS
+    for one in b.s.app.panels.chat.pane.staged_attachments_val { assert staged_attachment_display_name(one) != "" }
+
+    shows_chat(mut b, HOME, "two")
+    picks(mut b, paths)
+    shows_chat(mut b, HOME, "one")
+    press(mut b, .BrowseAttachFiles)
+    shows_chat(mut b, HOME, "two")
+    picks(mut b, ["/tmp/one-more.png"])
+    let too_many = b.s.app.desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")
+    assert pane_chat_error(b.s.app.panels.chat.pane) == .Some(too_many)
+}
+
+// ---- The file
+
+test "a draft in the file for a chat without an id, or without a project, is its project's, and takes no other's place" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let dir = settings_folder("odd-drafts")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let odd = "{\"project_dir\":\"\",\"text\":\"for the next project\"},{\"project_dir\":\"\",\"thread_id\":\"ghost\",\"text\":\"odd\"},{\"project_dir\":\"$OTHER\",\"thread_id\":\"\",\"text\":\"elsewhere\"}"
+        std.sys.write_text("$dir/chat_drafts.json", "{\"version\":2,\"drafts\":[$odd]}")?
+        assert read_kept(dir) == [
+            KeptDraft { project_dir: "", text: "for the next project" },
+            KeptDraft { project_dir: "", text: "odd" },
+            KeptDraft { project_dir: OTHER, text: "elsewhere" },
+        ]
+        let b = with_folder(true, dir)?
+        assert box_of(b) == "for the next project odd"
+        shows_chat(mut b, HOME, "one")
+        b.s.app.panels.chat.close_waiting(b.s.app.desk)
+        assert read_kept(dir) == [
+            KeptDraft { project_dir: OTHER, text: "elsewhere" },
+            KeptDraft { project_dir: HOME, thread_id: .Some("one"), text: "for the next project odd" },
+        ]
+    }
+}

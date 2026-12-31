@@ -85,8 +85,8 @@ pub struct State {
     pub msg_hover: MessageHover = MessageHover {}
     /// A Before or an After heard that it is pointed at. Only so that the turns are drawn anew when that is over.
     heard_turn: bool = false
-    /// The new conversation that the daemon is asked for.
-    starting: Option<str> = .None
+    /// The new conversations that the daemon is asked for.
+    starting: Vec<str> = []
     /// The conversation has to be scrolled to its end: something was sent, or another one opened.
     pub to_end: bool = false
     /// The end of the conversation, as the last frame showed it.
@@ -1067,13 +1067,6 @@ fn what_failed(desk: zonda_ui.Desk, reason: str) -> str {
     desk.say_about("chat-action-failed", "reason", reason)
 }
 
-priv fn request_start_thread(s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let .Some(dir) = desk.project_dir() else { return }
-    // A message that is sent before the answer goes to the same chat.
-    let body = chat_start_request_body(dir, s.pane.selected_profile(), s.pane.preferred_thread_id(), .None)
-    out.call_project_edit(desk, TAG_START, "/v1/chats/start", .Some(move body))
-}
-
 /// What the open thread knows of the project before and after this turn.
 priv fn turn_snapshot_link(s: State, thread_id: str, turn_id: str) -> Option<zonda.chats.TurnSnapshotLink> {
     if s.pane.active_thread() is .Some(th) && th.id == thread_id {
@@ -1165,7 +1158,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             request_chat_agent_check(mut s, desk, mut out, false)
         }
         .SelectThread(thread_id) => {
-            s.keep_failed_words(); s.msg_hover.clear()
+            s.msg_hover.clear()
             s.turn_scroll_y = 0.0
             s.scrolled_by_hand = false
             s.close_list(mut out)
@@ -1184,7 +1177,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             // An empty conversation is a new one already, unless something is being written there.
             if !s.is_sending() {
                 // So is one that the daemon is making.
-                let is_new = if s.pane.active_thread_val is .Some(open) { open.turns.is_empty() && !s.has_message() } else { s.starting is .Some(_) && s.starting == s.pane.preferred_thread_id() }
+                let is_new = if s.pane.active_thread_val is .Some(open) { open.turns.is_empty() && !s.has_message() } else { s.pane.preferred_thread_id() is .Some(id) && s.starting.contains(id) }
                 if is_new { return }
             }
             s.pane.clear_active_thread()
@@ -1195,7 +1188,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             let (entropy, pid_mix) = thread_id_entropy(s, desk)
             let id = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
             if desk.is_connected() && desk.project_dir().is_some() {
-                s.starting = .Some(id)
+                s.starting.push(id)
                 request_start_thread(s, desk, mut out)
             }
         }
@@ -1332,6 +1325,8 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .AttachSearchTyping(yes) => { s.composer_ui.attach_search_typing = yes; out.ask(.Typing(yes)) }
         .BrowseAttachFiles => {
             if s.composer_ui.close_attach_notifying(mut out) { cmds.focus(ui.Id.none()) }
+            // One dialog at a time: the files of the open one are for the chat that it was opened in.
+            if s.waiting.picking is .Some(_) { return }
             s.waiting.picking = .Some(s.box_place())
             out.ask(.PickFiles {
                 tag: TAG_ATTACH_PICK,
@@ -1405,7 +1400,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.naming = .None
             s.pointed_name = .None; s.msg_hover.clear()
             s.went_back = .None
-            s.starting = .None
+            s.starting.clear()
             s.bootstrapped_for = .None
             if !was_applied {
                 s.apply_launch(desk)
@@ -1431,7 +1426,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.undo_in_flight = false
             s.reset_compact_state(false)
             s.lose_sight_of_compacting()
-            s.starting = .None
+            s.starting.clear()
             s.bootstrapped_for = .None
             for lost in mut s.sending { lost.is_lost = true }
             // Agents end with their daemon.
@@ -1467,11 +1462,8 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
         .Clipboard { tag, text } => if tag == TAG_PASTE_BOX { edit_box(mut s, .Insert(normalize_multiline_paste(text)), s.box.scroll, mut out) }
         .ClipboardRich { tag, data } => if tag == TAG_PASTE_BOX { handle_clipboard_rich(mut s, data, desk, mut out) }
         .Picked { tag, paths } => {
-            if tag == TAG_ATTACH_PICK && !paths.is_empty() && !s.picked_for_other(std.mem.replace(mut s.waiting.picking, .None), paths) {
-                let (_, overflowed) = s.pane.stage_local_files_checked(paths.view_of())
-                if overflowed {
-                    s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
-                }
+            if tag == TAG_ATTACH_PICK && s.add_picked_files(paths) {
+                s.pane.set_chat_error(.Some(desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")))
             }
         }
         .Answer { tag, result } => {
@@ -1482,8 +1474,8 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
                 if s.refresh_pending == .Some(refreshed_id) {
                     s.refresh_pending = .None
                 }
-            } else if tag == TAG_START {
-                s.starting = .None
+            } else if start_tag_thread_id(tag) is .Some(asked) {
+                s.start_ended(asked)
             } else if tag.starts_with(TAG_CANCEL) {
                 s.pane.set_cancel_requested(false)
                 let _ = s.pane.give_back_permissions(tag)
@@ -1883,9 +1875,10 @@ priv fn handle_answer(
         // On error, keep the existing list on screen (never wipe on transient refresh failure).
         return
     }
-    if tag == TAG_GET || tag == TAG_START {
+    let started = start_tag_thread_id(tag)
+    if tag == TAG_GET || started is .Some(_) {
         s.waiting.is_listing = false
-        if tag == TAG_START { s.starting = .None }
+        if started is .Some(asked) { s.start_ended(asked) }
         match result {
             .Ok(body) => {
                 let decoded = try decode_chat_thread_response(body)
@@ -1896,8 +1889,11 @@ priv fn handle_answer(
                             .None => .None,
                         }
                         let switched = prev_tid != .Some(snap.thread.id.clone())
-                        if tag == TAG_START { s.own_chats.push(snap.thread.id.clone()) }
-                        s.show_chat(move snap, switched)
+                        if started is .Some(_) {
+                            s.own_chats.push(snap.thread.id.clone())
+                            s.note_made(started, snap.thread.id)
+                        }
+                        s.show_chat(move snap)
                         if switched {
                             s.msg_hover.clear()
                             s.going_back = .None
@@ -1905,7 +1901,7 @@ priv fn handle_answer(
                             s.show_end()
                             let i: u64 = 0
                             while i < s.unsent.len() {
-                                let had_no_chat = tag == TAG_START && s.unsent[i].0.tag.starts_with(TAG_PROMPT_START)
+                                let had_no_chat = started is .Some(_) && s.unsent[i].0.tag.starts_with(TAG_PROMPT_START)
                                 if !s.is_here(s.unsent[i].0.project_dir) || !had_no_chat && s.unsent[i].0.thread_id != s.shown_chat() { i += 1; continue }
                                 let (failed, reason) = s.unsent.try_remove(i) ?? break
                                 failed.thread_id = s.shown_chat()

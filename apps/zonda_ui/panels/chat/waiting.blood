@@ -54,7 +54,7 @@ pub struct Waiting {
     priv chat: Option<str> = .None
     /// The new chats of the open project that the daemon hasn't made, as far as is known.
     priv unmade: Vec<str> = []
-    /// Whose message box the files are for that somebody is choosing.
+    /// Whose message box the files are for that somebody is choosing, while the system's dialog is open.
     picking: Option<DraftPlace> = .None
     taken: Vec<Taken> = []
     /// How often each AI was taken into use.
@@ -65,6 +65,8 @@ pub struct Waiting {
     is_listing: bool = false
     /// The drafts that this window knows better than the file.
     priv mine: Set<DraftPlace> = Set.new()
+    /// The chats that this window made and has seen in a list since.
+    priv listed: Set<DraftPlace> = Set.new()
     /// What the file has of this window for "". Other windows have drafts of their own there.
     priv free: Vec<str> = []
     priv is_loaded: bool = false
@@ -88,6 +90,9 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             if s.pane.selected_profile() != ai { s.pane.set_selected_profile(ai) }
             request_chat_agent_check_for(mut s, ai, desk, mut out, true)
         }
+        // Nothing was chosen, or there is no dialog to choose in.
+        .Unpicked { tag } if tag == TAG_ATTACH_PICK => s.waiting.picking = .None
+        .Answer { tag, .. } if tag == TAG_ATTACH_PICK => s.waiting.picking = .None
         .Ai(.CloseMenu) => if s.ai_menu_open() { let _ = s.composer_ui.close_all_notifying(mut out) }
         _ => hear_event(mut s, event, desk, mut out)
     }
@@ -189,25 +194,27 @@ fn Waiting.lay_down(mut w: Waiting, dir: str, text: str, skill: Option<PickedSki
         if skill is .Some(_) { draft.skill = skill.clone() }
         draft.text = joined(draft.text, text)
     }
-    for a in attachments { draft.attachments.push(a.clone()) }
+    for a in attachments { let _ = stage_into(mut draft.attachments, a) }
     w.drafts.insert(move place, move draft)
 }
 
-/// The draft of a chat that the daemon never made is its project's.
+/// The draft of a chat that the daemon never made is its project's. Only the open project has such chats: in another one the
+/// same id is a chat like any other.
 priv fn Waiting.place_of(w: Waiting, dir: str, thread_id: Option<str>) -> DraftPlace {
-    DraftPlace { project_dir: dir.clone(), thread_id: if thread_id is .Some(id) && !w.unmade.contains(id) { .Some(id.clone()) } else { .None } }
+    DraftPlace { project_dir: dir.clone(), thread_id: if thread_id is .Some(id) && !(w.here == .Some(dir.clone()) && w.unmade.contains(id)) { .Some(id.clone()) } else { .None } }
 }
 
 /// Whose draft is in the message box.
 fn State.box_place(s: State) -> DraftPlace { DraftPlace { project_dir: s.waiting.here.clone() ?? "", thread_id: s.waiting.chat.clone() } }
 
-/// Adds a stored draft to what is in the message box.
+/// Adds a stored draft to what is in the message box. The files that somebody is choosing for it follow.
 priv fn State.take_up(mut s: State, dir: str, thread_id: Option<str> = .None) {
     let place = DraftPlace { project_dir: dir.clone(), thread_id: thread_id.clone() }
     if s.waiting.drafts.remove(place) is .Some(draft) {
         s.take_back(draft.text, draft.skill)
         s.pane.restore_pending_attachments(draft.attachments.clone())
     }
+    if s.waiting.picking == .Some(place.clone()) { s.waiting.picking = .Some(s.box_place()) }
     if dir != "" { let _ = s.waiting.mine.insert(move place) }
 }
 
@@ -221,7 +228,7 @@ priv fn State.note_unmade(mut s: State) {
 
 /// Nobody makes this new chat any more: the daemon couldn't, or went away, or was told to forget it.
 priv fn State.is_given_up(s: State, id: str) -> bool {
-    s.waiting.unmade.contains(id) && s.starting != .Some(id.clone())
+    s.waiting.unmade.contains(id) && !s.starting.contains(id)
         && !(s.pending_config is .Some(config) && config.thread_id == id)
         && !s.sending.any(|p| !p.is_lost && s.is_here(p.project_dir) && p.thread_id == .Some(id.clone()))
         && !s.waiting.requests.any(|r| r.project_dir is .Some(dir) && s.is_here(dir) && r.thread_id == .Some(id.clone()))
@@ -233,26 +240,35 @@ priv fn State.is_given_up(s: State, id: str) -> bool {
 fn State.turn_page(mut s: State) {
     let .Some(dir) = s.waiting.here.clone() else { return }
     s.note_unmade()
-    if s.shown_chat() is .Some(id) && s.waiting.chat != .Some(id.clone()) {
+    let was = s.waiting.chat.clone()
+    if s.shown_chat() is .Some(id) && was != .Some(id.clone()) {
         if std.mem.replace(mut s.waiting.chat, .Some(id.clone())) is .Some(left) {
             s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val, .Some(left))
             s.clear_box()
+        } else if s.waiting.picking == .Some(DraftPlace { project_dir: dir.clone() }) {
+            s.waiting.picking = .Some(s.box_place())
         }
         s.take_up(dir, .Some(id))
     }
     s.gather_given_up(dir)
-    if s.waiting.chat is .Some(id) && s.waiting.unmade.contains(id) { s.take_up(dir) }
+    // Only as it comes on screen: nothing gets into a message that is being written.
+    if s.waiting.chat is .Some(id) && was != s.waiting.chat && s.waiting.unmade.contains(id) { s.take_up(dir) }
 }
 
 /// Shows this chat as the daemon has it, with its own message box, so that what couldn't be sent there can come back into it.
-fn State.show_chat(mut s: State, move snap: ChatThreadSnapshot, is_other: bool) {
-    if is_other { s.keep_failed_words() }
+fn State.show_chat(mut s: State, move snap: ChatThreadSnapshot) {
+    let failure: Option<str> = .None
+    if s.shown_chat() != .Some(snap.thread.id.clone()) { s.keep_failed_words() }
+    // The same chat, read again, still offers to send what failed there.
+    else if s.failed_send is .Some(failed) && s.pane.chat_error_val == .Some(failed.error.clone()) { failure = .Some(failed.error.clone()) }
     s.pane.list_thread(snap.thread)
     s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with)
+    if failure is .Some(_) { s.pane.set_chat_error(failure) }
     s.turn_page()
 }
 
-/// What was written for new chats that are given up is the project's.
+/// What was written for new chats that are given up is the project's, with the files that are being chosen for it. Then nothing
+/// is left to remember of those chats, but for the one on screen.
 priv fn State.gather_given_up(mut s: State, dir: str) {
     if s.waiting.unmade.is_empty() { return }
     for place in s.waiting.drafts.keys() {
@@ -260,6 +276,10 @@ priv fn State.gather_given_up(mut s: State, dir: str) {
             s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments)
         }
     }
+    if s.waiting.picking is .Some(place) && place.project_dir == dir && place.thread_id is .Some(id) && place.thread_id != s.waiting.chat && s.is_given_up(id) {
+        s.waiting.picking = .Some(DraftPlace { project_dir: dir.clone() })
+    }
+    s.waiting.unmade = [id.clone() for id in s.waiting.unmade if s.waiting.chat == .Some(id.clone()) || !s.is_given_up(id)]
 }
 
 /// Nothing of what stood in the message box is left there, nor in its undo, nor on its way into it.
@@ -282,31 +302,63 @@ fn State.keep_failed_words(mut s: State) {
     s.pane.restore_pending_attachments(failed.attachments.clone())
 }
 
-/// The daemon has made a new chat, under this id.
-fn State.note_made(mut s: State, asked: Option<str>, id: str) { if asked is .Some(_) && s.waiting.chat == asked { s.waiting.chat = .Some(id.clone()) } }
+/// The daemon no longer has to make this new chat: it did, or it can't.
+fn State.start_ended(mut s: State, asked: str) { s.starting = [id.clone() for id in s.starting if id != asked] }
+
+/// Asks for the new chat on screen.
+fn request_start_thread(s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let .Some(id) = s.pane.preferred_thread_id() else { return }
+    // A message that is sent before the answer goes to the same chat.
+    let body = chat_start_request_body(dir, s.pane.selected_profile(), .Some(id.clone()), .None)
+    out.call_project_edit(desk, start_tag_for(id), "/v1/chats/start", .Some(move body))
+}
+
+fn start_tag_for(id: str) -> str { "$TAG_START:$id" }
+
+/// The new chat that a request was to make.
+fn start_tag_thread_id(tag: str) -> Option<str> {
+    let prefix = "$TAG_START:"
+    if tag.starts_with(prefix) { .Some("${tag[prefix.len()..]}") } else { .None }
+}
+
+/// The daemon has made the new chat `asked`, under this id. What was written for it goes along when that is another one.
+fn State.note_made(mut s: State, asked: Option<str>, id: str) {
+    let .Some(dir) = s.waiting.here.clone() else { return }
+    let made = DraftPlace { project_dir: dir.clone(), thread_id: .Some(id.clone()) }
+    if asked is .Some(_) && asked != made.thread_id {
+        let was = DraftPlace { project_dir: dir.clone(), thread_id: asked.clone() }
+        if s.waiting.chat == asked { s.waiting.chat = made.thread_id.clone() }
+        if s.waiting.picking == .Some(was.clone()) { s.waiting.picking = .Some(made.clone()) }
+        if s.waiting.drafts.remove(was) is .Some(draft) { s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments, made.thread_id) }
+    }
+    let _ = s.waiting.mine.insert(move made)
+}
 
 /// A chat that is gone needs no draft. One that couldn't be read is still there, and one that this window made may be newer
-/// than the list.
+/// than the first list that has it.
 fn State.forget_gone_chats(mut s: State, listing: ChatListing) {
-    if !s.is_here(listing.project_dir) || !listing.unreadable.is_empty() || listing.more_unreadable != 0 { return }
+    if !s.is_here(listing.project_dir) { return }
+    for t in listing.threads { if s.own_chats.contains(t.id) { let _ = s.waiting.listed.insert(DraftPlace { project_dir: listing.project_dir.clone(), thread_id: .Some(t.id.clone()) }) } }
+    if !listing.unreadable.is_empty() || listing.more_unreadable != 0 { return }
     for place in s.waiting.drafts.keys() {
         if place.project_dir != listing.project_dir { continue }
         let .Some(id) = place.thread_id else { continue }
-        if listing.threads.any(|t| t.id == id) || s.own_chats.contains(id) || s.waiting.unmade.contains(id) { continue }
+        if listing.threads.any(|t| t.id == id) || s.own_chats.contains(id) && !s.waiting.listed.contains(place) || s.waiting.unmade.contains(id) { continue }
         let _ = s.waiting.drafts.remove(place)
         let _ = s.waiting.mine.insert(place.clone())
     }
 }
 
-/// Somebody chose files for the message box of `place`, but another one is on screen by now. Says whether that is so.
-fn State.picked_for_other(mut s: State, place: Option<DraftPlace>, paths: Vec<str>) -> bool {
-    let .Some(to) = place else { return false }
-    let now = s.box_place()
-    // What was for no chat yet went along to the first one.
-    if to == now || to.thread_id is .None && (to.project_dir == "" || to.project_dir == now.project_dir) { return false }
-    let files: Vec<StagedChatAttachment> = [StagedChatAttachment.LocalFile { path: path.clone(), name: file_name_of_path(path) } for path in paths]
-    s.waiting.lay_down(to.project_dir, "", .None, files, to.thread_id)
-    true
+/// Somebody chose these files. They go to the message that the dialog was opened for, which may not be on screen any more. Says
+/// whether some had no room.
+fn State.add_picked_files(mut s: State, paths: Vec<str>) -> bool {
+    let to = std.mem.replace(mut s.waiting.picking, .None) ?? s.box_place()
+    if to == s.box_place() { return s.pane.stage_local_files_checked(paths.view_of()).1 }
+    let draft = s.waiting.drafts.remove(to) ?? Draft {}
+    let (_, overflowed) = stage_files(mut draft.attachments, paths.view_of())
+    s.waiting.lay_down(to.project_dir, draft.text, draft.skill, draft.attachments, to.thread_id)
+    overflowed
 }
 
 /// The project that was open is left: what stands in the message box waits for it, with what was to go to
@@ -314,17 +366,19 @@ fn State.picked_for_other(mut s: State, place: Option<DraftPlace>, paths: Vec<st
 fn State.leave_draft(mut s: State) {
     s.turn_page()
     s.keep_failed_words()
-    let dir = std.mem.replace(mut s.waiting.here, .None) ?? ""
-    let chat = s.waiting.place_of(dir, std.mem.replace(mut s.waiting.chat, .None)).thread_id
+    let dir = s.waiting.here.clone() ?? ""
+    // Whether its new chats get made isn't heard any more, so what is for them is the project's.
+    let chat = s.waiting.place_of(dir, s.waiting.chat).thread_id
+    if s.waiting.picking is .Some(place) { s.waiting.picking = .Some(s.waiting.place_of(place.project_dir, place.thread_id)) }
     s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val, chat)
     s.clear_box()
-    // Whether its new chats get made isn't heard any more.
     for place in s.waiting.drafts.keys() {
         if place.project_dir == dir && place.thread_id is .Some(id) && s.waiting.unmade.contains(id) && s.waiting.drafts.remove(place) is .Some(draft) {
             s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments)
         }
     }
-    if s.waiting.picking is .Some(place) { s.waiting.picking = .Some(s.waiting.place_of(place.project_dir, place.thread_id)) }
+    s.waiting.here = .None
+    s.waiting.chat = .None
     s.waiting.unmade.clear()
     let i: u64 = 0
     while i < s.unsent.len() {
@@ -504,7 +558,8 @@ priv fn read_kept(config_dir: str) -> Vec<KeptDraft> needs { std.sys.Fs } {
     let read = try std.json.decode<KeptDrafts>(text)
     let .Ok(it) = move read else { return [] }
     if it.version == 0 || it.version > KEEP_VERSION || it.drafts.len() > MOST_KEPT { return [] }
-    it.drafts
+    // A chat without an id, or without a project, is none. The words are kept all the same.
+    [if one.project_dir == "" || one.thread_id == .Some("") { KeptDraft { thread_id: .None, ..one.clone() } } else { one.clone() } for one in it.drafts]
 }
 
 /// Reads the drafts once, and writes them a moment after they changed. Says whether the message box

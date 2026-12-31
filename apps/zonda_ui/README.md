@@ -143,10 +143,10 @@ A program that runs without a window looks for agents only with `--check-agents`
 
 #### Each chat has a message box of its own
 
-What is written, picked and attached stays with the chat on screen. `State.turn_page` in `waiting.blood` is the one place that sees another chat come on screen, whoever opened it: it puts the draft away under its project and chat (`DraftPlace`) and brings back the one of the chat that opened. Pastes and chosen files on their way go to the chat that they were for, or nowhere.
+What is written, picked and attached stays with the chat on screen. `State.turn_page` in `waiting.blood` is the one place that sees another chat come on screen, whoever opened it: it puts the draft away under its project and chat (`DraftPlace`) and brings back the one of the chat that opened. A paste on its way goes into its own chat or nowhere. Files from the system's dialog go where the words of their message are by then (`Waiting.picking`), and one dialog is open at a time.
 
 - What was written while no chat was open yet goes along to the first one.
-- A new chat has an id before the daemon has made it. If it is never made, its draft waits for the next new chat.
+- A new chat has an id before the daemon has made it. If it is never made, its draft waits for the next new chat. Several can be on their way at once (`State.starting`), each answered under a tag of its own. When another project is opened meanwhile, the draft is the project's and goes to the first chat that opens there.
 - A message that failed beside a newer draft offers Retry while its chat is open; when that is left, its words join the draft.
 - `chat_drafts.json` keeps the words of every draft by project and chat, but not the attachments. Version 1 had no chats: those drafts go to the first chat that opens in their project.
 - The draft of a chat that the daemon no longer lists is forgotten.
