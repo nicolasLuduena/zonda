@@ -89,7 +89,32 @@ test "context usage indicator is hidden when unknown and escalates neutral, warn
     assert w_node.label == .Some("75% · High")
     assert (w_node.help ?? "").contains("150,000 / 200,000")
 
-    // Near-limit (>= 90%) and used > size clamped to 100% on display with non-color cue ("Full").
+    // Near-limit (90%..99%): 184,000 / 200,000 = 92% -> non-color cue ("Nearly full", NOT "Full").
+    s.app.take_in(.Live(.ChatUsageUpdated {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-u",
+        context_usage_json: .Some("{\"used_tokens\":184000,\"size_tokens\":200000,\"input_tokens\":310000,\"output_tokens\":45000}"),
+    }))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().warnings == []
+    let nl_node = s.get("chat-context-usage")?
+    assert nl_node.label == .Some("92% · Nearly full")
+    let nl_help = nl_node.help ?? ""
+    assert nl_help.contains("184,000 / 200,000")
+    assert nl_help.contains("Session total: 310,000 in, 45,000 out")
+    assert nl_help.contains("Click to compact chat")
+
+    // Breakdown tooltip when compact is disabled omits the click-to-compact hint while keeping session totals.
+    let (_, bd_disabled_tip, _) = context_usage_display(
+        zonda.acp.ContextUsage { used_tokens: 184000, size_tokens: 200000, input_tokens: .Some(310000), output_tokens: .Some(45000) },
+        false,
+        s.app.desk,
+    )
+    assert bd_disabled_tip.contains("Session total: 310,000 in, 45,000 out")
+    assert !bd_disabled_tip.contains("Click to compact")
+
+    // Full (100% / used >= size clamped to 100%) -> non-color cue ("Full").
     s.app.take_in(.Live(.ChatUsageUpdated {
         project_dir: COMPOSER_DIR,
         thread_id: "chat-u",
@@ -171,6 +196,22 @@ test "manual compact is reachable from header, usage indicator, and command pale
     assert s.tree().find("chat-context-usage") is .None
     assert s.tree().find("chat-compaction-marker-0") is .Some(_)
     assert s.get("chat-compact-btn")?.disabled
+    // Deliberate compact must NOT show the "can't reopen this chat" warning banner!
+    assert s.tree().find("chat-recap-notice") is .None
+
+    // Real reopen failure (continues_with == None without compaction after last turn) STILL shows the notice.
+    let reopen_fail = ctx_thread("chat-reopen", [ctx_turn(1, "Earlier ask", "Earlier reply")])
+    s.app.panels.chat.pane.apply_thread_snapshot(move reopen_fail, .None, .None)
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().find("chat-recap-notice") is .Some(_)
+
+    // Empty overflow turn alone has no recappable past, so `pane_will_recap` stays false.
+    let empty_ov = ctx_thread("chat-empty-ov", [ctx_turn(1, "Huge prompt", "", .Failed, .Some(.Error), .Some(CONTEXT_OVERFLOW_TURN_ERROR))])
+    s.app.panels.chat.pane.apply_thread_snapshot(move empty_ov, .None, .None)
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().find("chat-recap-notice") is .None
 
     // Running turn also disables compact.
     let running = ctx_thread("chat-c", [ctx_turn(1, "Design cover", "Cover ready"), ctx_turn(2, "Next", "", .Running, .None, .None)])
@@ -325,4 +366,61 @@ test "after restart Compact & retry rebuilds project attachments and never silen
         if a is .Call { route: "/v1/chats/prompt", body, .. } { break body.clone() }
     } else { .None }
     assert resent_b is .Some(b) && b.contains("Update poster with brief") && b.contains("media-hero") && b.contains("copy-brief")
+
+    // Case C: Missing local attachment when a newer draft already sits in the composer -> keeps
+    // the newer draft and uses the kept-draft wording pointing to the message in the chat above.
+    let failed_c = ctx_turn(1, "Earlier request", "", .Failed, .Some(.Error), .Some(CONTEXT_OVERFLOW_TURN_ERROR))
+    failed_c.attachments = [
+        zonda.chats.ChatAttachmentRecord {
+            name: "camera-roll.png",
+            mime_type: "image/png",
+            size_bytes: 512,
+            source_kind: .LocalFile,
+            block_kind: .Image,
+        },
+    ]
+    let s3 = ctx_stage_with(ctx_thread("chat-restart-draft", [failed_c]))?
+    s3.app.panels.chat.set_draft("Fresh draft in progress")
+    let _ = ctx_send_msg(mut s3, .CompactAndRetry { turn_id: "turn-1" })
+    let c_resp3 = std.json.encode(zonda.chats.ChatCompactResponse {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-restart-draft",
+        compacted: true,
+        marker: .Some(zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:09:00Z", after_turn_id: .Some("turn-1") }),
+    })
+    let after_c = ctx_answer(mut s3, TAG_COMPACT, .Ok(c_resp3))
+    assert !after_c.any(|a| a is .Call { route: "/v1/chats/prompt", .. })
+    assert s3.app.panels.chat.composer_input == "Fresh draft in progress"
+    assert pane_chat_error(s3.app.panels.chat.pane) is .Some(err_c)
+        && err_c.contains("camera-roll.png")
+        && err_c.contains("chat above")
+        && !err_c.contains("before sending")
+}
+
+test "overflow banner uses past wording after compaction and virtualized long thread renders unmatched compaction markers" {
+    // 1. Overflow turn already followed by a compaction marker uses past-tense banner copy.
+    let compacted_ov = ctx_thread("chat-past-ov", [
+        ctx_turn(1, "Too large", "", .Failed, .Some(.Error), .Some(CONTEXT_OVERFLOW_TURN_ERROR)),
+        ctx_turn(2, "Too large", "Recovered"),
+    ])
+    compacted_ov.compactions = [zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:10:00Z", after_turn_id: .Some("turn-1") }]
+    let s_past = ctx_stage_with(move compacted_ov)?
+    let _ = s_past.get("chat-overflow-banner-0")?
+    let past_text = collect_texts(s_past.tree())
+    assert past_text.contains("was full")
+    assert !past_text.contains("Compact this chat to continue")
+
+    // 2. Virtualized long thread (> 64 turns) renders unmatched compaction markers just like short threads.
+    let many_turns: Vec<zonda.chats.ChatTurn> = []
+    for idx in 1u64..=66u64 {
+        many_turns.push(ctx_turn(idx, "Prompt ${idx}", "Reply ${idx}"))
+    }
+    let long_th = ctx_thread("chat-long-unmatched", move many_turns)
+    long_th.compactions = [zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:11:00Z", after_turn_id: .Some("deleted-turn-id") }]
+    let s_long = ctx_stage_with(move long_th)?
+    // Scroll to the bottom so the final virtualized turn is in the visible window.
+    s_long.app.panels.chat.turn_scroll_y = max_virtual_turn_scroll(s_long.app.panels.chat.pane, 600.0)
+    s_long.scene.invalidate()
+    s_long.pass(0.1)
+    assert s_long.tree().find("chat-compaction-marker-0") is .Some(_)
 }

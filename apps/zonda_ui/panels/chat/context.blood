@@ -1,6 +1,9 @@
-/// Context window usage display helpers, compaction eligibility, and overflow recovery
-/// payload reconstruction for the ACP Chat Pane.
+/// Context window usage display helpers, compaction eligibility, pane state transitions,
+/// WebSocket/answer handling, and overflow recovery payload reconstruction for the ACP Chat Pane.
 namespace zonda_ui.panels.chat
+
+/// Daemon request tag for `POST /v1/chats/compact`.
+pub const TAG_COMPACT: str = "chat-compact"
 
 /// Stable turn error persisted by `zondad` when the agent's context window is full.
 pub const CONTEXT_OVERFLOW_TURN_ERROR: str = zonda.chats.CONTEXT_OVERFLOW_TURN_ERROR
@@ -74,8 +77,8 @@ pub fn format_token_count(n: u64) -> str {
     out.into_str_lossy()
 }
 
-/// Localized label (including non-color escalation cue), tooltip (with used/total tokens), and
-/// chip tone for the context usage indicator.
+/// Localized label (including non-color escalation cue), tooltip (with used/total tokens and
+/// optional session totals), and chip tone for the context usage indicator.
 pub fn context_usage_display(
     usage: zonda.acp.ContextUsage,
     can_compact: bool,
@@ -88,7 +91,7 @@ pub fn context_usage_display(
     let (label_key, tone): (str, kit.ChipTone) = match level {
         .Neutral => ("chat-context-usage-label", .Neutral)
         .Warning => ("chat-context-usage-warn", .Warn)
-        .NearLimit => ("chat-context-usage-near-limit", .Error)
+        .NearLimit => (if pct >= 100u64 { "chat-context-usage-full" } else { "chat-context-usage-near-limit" }, .Error)
     }
     let label = desk.say_with(label_key, pct_args)
 
@@ -99,13 +102,47 @@ pub fn context_usage_display(
     let tooltip = if usage.input_tokens is .Some(inp) && usage.output_tokens is .Some(outp) {
         tip_args.text("input", format_token_count(inp))
         tip_args.text("output", format_token_count(outp))
-        desk.say_with("chat-context-usage-tooltip-breakdown", tip_args)
+        let key = if can_compact { "chat-context-usage-tooltip-breakdown" } else { "chat-context-usage-tooltip-breakdown-disabled" }
+        desk.say_with(key, tip_args)
     } else if can_compact {
         desk.say_with("chat-context-usage-tooltip", tip_args)
     } else {
         desk.say_with("chat-context-usage-tooltip-disabled", tip_args)
     }
     (label, tooltip, tone)
+}
+
+/// Whether `turn` carries real conversation history that a fresh session needs to recap.
+/// Mirrors the daemon's `is_recappable_turn`: omits `SIGNED_OUT` turns and empty overflow turns.
+pub fn is_recappable_turn(turn: zonda.chats.ChatTurn) -> bool {
+    if turn.status == .Failed && turn.error == .Some(SIGNED_OUT_TURN_ERROR) { return false }
+    if turn.status == .Failed
+        && turn.error == .Some(CONTEXT_OVERFLOW_TURN_ERROR)
+        && turn.steps.is_empty()
+        && zonda.doc.is_blank(turn.assistant_text)
+    {
+        return false
+    }
+    true
+}
+
+/// Whether `thread`'s latest turn is already followed by a deliberate compaction marker.
+pub fn thread_ended_with_compaction(thread: zonda.chats.ChatThread) -> bool {
+    if thread.turns.is_empty() || thread.compactions.is_empty() { return false }
+    let last_id = thread.turns[thread.turns.len() - 1u64].turn_id
+    thread.compactions[thread.compactions.len() - 1u64].after_turn_id == .Some(last_id.clone())
+}
+
+/// Whether `thread` has a compaction marker placed after `turn_idx` (or any later turn).
+pub fn turn_followed_by_compaction(thread: zonda.chats.ChatThread, turn_idx: u64) -> bool {
+    if thread.compactions.is_empty() || turn_idx >= thread.turns.len() { return false }
+    for j in turn_idx..thread.turns.len() {
+        let tid = thread.turns[j].turn_id
+        if thread.compactions.any(|m| m.after_turn_id == .Some(tid.clone())) {
+            return true
+        }
+    }
+    false
 }
 
 /// Whether `turn` should surface the context-overflow recovery banner with "Compact & retry".
@@ -123,6 +160,43 @@ pub fn is_turn_overflow(turn: zonda.chats.ChatTurn, latest_usage: Option<zonda.a
     false
 }
 
+/// Updates or clears the active thread's latest context window usage (ignored for other threads).
+fn ChatPaneState.apply_context_usage(
+    mut s: ChatPaneState,
+    thread_id: str,
+    usage: Option<zonda.acp.ContextUsage>,
+) -> bool {
+    let .Some(active) = s.active_thread_val else { return false }
+    if active.id != thread_id { return false }
+    if active.context_usage == usage { return false }
+    let updated = active.clone()
+    updated.context_usage = usage.clone()
+    s.active_thread_val = .Some(move updated)
+    s.bump_revision()
+    true
+}
+
+/// Applies a chat compaction marker to the active thread, clearing context usage and marking the
+/// session rolled over (ignored for other threads; deduplicates repeated markers).
+fn ChatPaneState.apply_compaction(
+    mut s: ChatPaneState,
+    thread_id: str,
+    marker: zonda.chats.CompactionMarker,
+) -> bool {
+    let .Some(active) = s.active_thread_val else { return false }
+    if active.id != thread_id { return false }
+    let updated = active.clone()
+    updated.context_usage = .None
+    let dup = updated.compactions.any(|m| m.compacted_at == marker.compacted_at && m.after_turn_id == marker.after_turn_id)
+    if !dup {
+        updated.compactions.push(marker.clone())
+    }
+    s.continues_with = .None
+    s.active_thread_val = .Some(move updated)
+    s.bump_revision()
+    true
+}
+
 /// Whether manual "Compact chat" is currently enabled for the shown thread.
 pub fn State.can_compact(s: State, desk: zonda_ui.Desk) -> bool {
     if !desk.is_connected() || desk.mirror is .None { return false }
@@ -130,10 +204,7 @@ pub fn State.can_compact(s: State, desk: zonda_ui.Desk) -> bool {
     let .Some(thread) = s.pane.active_thread_val else { return false }
     let has_any = thread.turns.any(|t| t.status != .Failed || t.error != .Some(SIGNED_OUT_TURN_ERROR))
     if !has_any { return false }
-    let last_id = thread.turns[thread.turns.len() - 1u64].turn_id
-    let already_compacted = !thread.compactions.is_empty()
-        && thread.compactions[thread.compactions.len() - 1u64].after_turn_id == .Some(last_id.clone())
-    !already_compacted
+    !thread_ended_with_compaction(thread)
 }
 
 /// Localized tooltip for the Compact chat button reflecting why it is enabled or disabled.
@@ -142,6 +213,14 @@ pub fn compact_button_tooltip(s: State, desk: zonda_ui.Desk) -> str {
     if s.is_turn_running() || s.is_sending() { return desk.say("chat-compact-disabled-running") }
     if !s.can_compact(desk) { return desk.say("chat-compact-disabled-empty") }
     desk.say("chat-compact-tooltip")
+}
+
+/// Resets in-flight compaction tracking (optionally clearing remembered sent turn payloads).
+fn State.reset_compact_state(mut s: State, clear_payloads: bool) {
+    s.compacting = false
+    s.compacting_thread = .None
+    s.pending_compact_retry = .None
+    if clear_payloads { s.sent_turn_payloads = Map.new() }
 }
 
 /// Key into `State.sent_turn_payloads`.
@@ -156,6 +235,19 @@ fn State.remember_sent_payload(mut s: State, move payload: SentTurnPayload) {
     }
     let key = sent_payload_key(payload.thread_id, payload.turn_id)
     s.sent_turn_payloads.insert(move key, move payload)
+}
+
+/// Records the exact payload of an accepted `POST /v1/chats/prompt` turn.
+fn State.remember_sent_prompt_ack(mut s: State, ack: ChatPromptAck, pending: PendingChatPrompt) {
+    s.remember_sent_payload(SentTurnPayload {
+        project_dir: ack.project_dir.clone(),
+        thread_id: ack.thread_id.clone(),
+        turn_id: ack.turn_id.clone(),
+        prompt: pending.prompt.clone(),
+        written: pending.written.clone(),
+        skill: pending.skill.clone(),
+        staged: pending.staged.clone(),
+    })
 }
 
 priv fn smart_media_kind_label(kind: zonda.doc.MediaKind) -> str {
@@ -219,6 +311,95 @@ pub fn rebuild_attachments_from_records(
         }
     }
     (move rebuilt, move missing)
+}
+
+/// Applies `ChatUsageUpdated` and `ChatCompacted` WebSocket events scoped strictly to the open project.
+fn handle_context_ws_event(mut s: State, ws: zonda.client.WsEvent, desk: zonda_ui.Desk) -> bool {
+    match ws {
+        .ChatUsageUpdated { project_dir, thread_id, context_usage_json } => {
+            if !desk.is_open(project_dir) { return true }
+            let usage: Option<zonda.acp.ContextUsage> = match context_usage_json {
+                .None => .None,
+                .Some(raw) => match (try std.json.decode<zonda.acp.ContextUsage>(raw)) {
+                    .Ok(u) if u.size_tokens > 0u64 => .Some(u),
+                    _ => return true,
+                },
+            }
+            let _ = s.pane.apply_context_usage(thread_id, usage)
+            true
+        }
+        .ChatCompacted { project_dir, thread_id, marker_json } => {
+            if !desk.is_open(project_dir) { return true }
+            if (try std.json.decode<zonda.chats.CompactionMarker>(marker_json)) is .Ok(marker) {
+                let _ = s.pane.apply_compaction(thread_id, marker)
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Handles `TAG_COMPACT` daemon responses, triggering deferred Compact & retry sends or restoring
+/// missing-attachment notices without overwriting a newer composer draft.
+fn handle_compact_answer(
+    mut s: State,
+    tag: str,
+    result: Result<str, str>,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) -> bool {
+    if tag != TAG_COMPACT { return false }
+    s.compacting = false
+    let target = std.mem.replace(mut s.compacting_thread, .None)
+    let retry = std.mem.replace(mut s.pending_compact_retry, .None)
+    match result {
+        .Ok(body) => {
+            let decoded = try std.json.decode<zonda.chats.ChatCompactResponse>(body)
+            match move decoded {
+                .Ok(resp) => {
+                    if !desk.is_open(resp.project_dir) { return true }
+                    if resp.marker is .Some(marker) {
+                        let _ = s.pane.apply_compaction(resp.thread_id, marker)
+                    } else {
+                        let _ = s.pane.apply_context_usage(resp.thread_id, .None)
+                    }
+                    if move retry is .Some(r) && r.project_dir == resp.project_dir && s.shown_chat() == .Some(r.thread_id.clone()) {
+                        if !r.missing_attachments.is_empty() {
+                            let kept_draft = s.has_message()
+                            if !kept_draft {
+                                s.set_draft(r.written)
+                                s.picked_skill = r.skill.clone()
+                                s.pane.restore_pending_attachments(r.staged)
+                            }
+                            let names = std.text.join(r.missing_attachments, ", ")
+                            let key = if kept_draft {
+                                "chat-compact-retry-missing-attachments-kept-draft"
+                            } else {
+                                "chat-compact-retry-missing-attachments"
+                            }
+                            s.pane.set_chat_error(.Some(desk.say_about(key, "names", names)))
+                        } else {
+                            send_message(mut s, desk, mut out, .Some(r.thread_id), r.written, r.skill, move r.staged)
+                        }
+                    }
+                }
+                .Err(bad) => {
+                    let reason = "invalid chat compact JSON (expected ${bad.expected})"
+                    s.pane.set_chat_error(.Some(desk.say_about("chat-compact-failed", "reason", reason)))
+                }
+            }
+        }
+        .Err(reason) => {
+            let still_here = match target {
+                .Some((dir, tid)) => desk.is_open(dir) && s.shown_chat() == .Some(tid),
+                .None => true,
+            }
+            if still_here {
+                s.pane.set_chat_error(.Some(desk.say_about("chat-compact-failed", "reason", reason)))
+            }
+        }
+    }
+    true
 }
 
 /// Sends `POST /v1/chats/compact` for the active thread. No-ops when compact is disabled or
