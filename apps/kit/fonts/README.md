@@ -1,7 +1,6 @@
-# The window's typeface
+# The window's typefaces
 
-Instrument Sans 1.000 (`github.com/Instrument/instrument-sans`), SIL Open Font License 1.1, see `OFL.txt`.
+- **Hanken Grotesk** (`Regular`, `Medium`, `SemiBold`, `Bold`, `github.com/marcologous/hanken-grotesk`), SIL Open Font License 1.1, see `OFL.txt`.
+- **Piazzolla Medium** (`github.com/huertatipografica/piazzolla`), SIL Open Font License 1.1, see `OFL.txt`.
 
-Changed from the original: figures are the typeface's own tabular ones by default, because `ui` can't
-switch OpenType features on under Linux and numbers that change must not wobble. The stylistic sets
-and the hinting are left out. `tools/kit-fonts SOURCE_DIR` makes these files from the originals.
+Changed from the originals: subset to Latin + Latin-Ext + punctuation/symbols, hinting and extra stylistic sets stripped, and Hanken Grotesk figures are mapped to tabular (`tnum`) by default so changing numbers do not wobble. `tools/kit-fonts SOURCE_DIR` builds these files from the upstream static TTFs.
