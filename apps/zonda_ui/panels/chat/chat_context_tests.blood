@@ -1,0 +1,328 @@
+/// Unit and headless stage tests for chat context window usage visibility, manual compaction
+/// (composer indicator, chat header button, and Command Palette), inline compaction markers,
+/// and graceful overflow recovery (Compact & retry).
+namespace zonda_ui.panels.chat
+
+priv fn ctx_thread(id: str, move turns: Vec<zonda.chats.ChatTurn>) -> zonda.chats.ChatThread {
+    zonda.chats.ChatThread {
+        schema_version: zonda.chats.CHAT_SCHEMA_VERSION,
+        id: id.clone(),
+        project_dir: COMPOSER_DIR,
+        profile: .Mock,
+        title: .Some("Context test chat"),
+        title_source: .Some(.User),
+        created_at: "2026-12-24T10:00:00Z",
+        updated_at: "2026-12-24T10:00:00Z",
+        turns,
+    }
+}
+
+priv fn ctx_turn(idx: u64, prompt: str, reply: str, status: zonda.acp.TurnStatus = .Completed, stop: Option<zonda.acp.StopReason> = .Some(.EndTurn), error: Option<str> = .None) -> zonda.chats.ChatTurn {
+    zonda.chats.ChatTurn {
+        turn_id: "turn-${idx}",
+        turn_index: idx,
+        prompt: prompt.clone(),
+        assistant_text: reply.clone(),
+        status,
+        stop_reason: stop,
+        error: error.clone(),
+        started_at: "2026-12-24T10:00:00Z",
+        completed_at: if status == .Running { .None } else { .Some("2026-12-24T10:00:05Z") },
+    }
+}
+
+priv fn ctx_stage_with(move thread: zonda.chats.ChatThread) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = composer_stage(zonda_ui.LaunchConfig { chat_profile: .Some("mock") })?
+    s.app.panels.chat.pane.apply_thread_snapshot(move thread, .None, .Some(.Mock))
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn ctx_send_msg(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, msg: Msg) -> Vec<zonda_ui.Ask> {
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s.app.panels.chat, msg, s.app.desk, mut out, mut cmds)
+    [ask.clone() for (_, ask) in out.take()]
+}
+
+priv fn ctx_answer(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, tag: str, move result: Result<str, str>) -> Vec<zonda_ui.Ask> {
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Answer { tag: tag.clone(), result }, s.app.desk, mut out)
+    [ask.clone() for (_, ask) in out.take()]
+}
+
+test "context usage indicator is hidden when unknown and escalates neutral, warning, and near-limit with non-color cues" {
+    let s = ctx_stage_with(ctx_thread("chat-u", [ctx_turn(1, "Hi", "Hello")]))?
+
+    // Unknown usage: indicator must be hidden (never "0%").
+    assert s.tree().warnings == []
+    assert s.tree().find("chat-context-usage") is .None
+    // Manual compact button is still reachable even when agent reports no usage.
+    assert s.tree().find("chat-compact-btn") is .Some(cb) && !cb.disabled
+
+    // Neutral (< 75%): 84,000 / 200,000 = 42%.
+    s.app.take_in(.Live(.ChatUsageUpdated {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-u",
+        context_usage_json: .Some("{\"used_tokens\":84000,\"size_tokens\":200000}"),
+    }))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().warnings == []
+    let n_node = s.get("chat-context-usage")?
+    assert n_node.label == .Some("42%")
+    assert (n_node.help ?? "").contains("84,000 / 200,000")
+
+    // Warning (75%..89%): 150,000 / 200,000 = 75% -> non-color text cue ("High").
+    s.app.take_in(.Live(.ChatUsageUpdated {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-u",
+        context_usage_json: .Some("{\"used_tokens\":150000,\"size_tokens\":200000}"),
+    }))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().warnings == []
+    let w_node = s.get("chat-context-usage")?
+    assert w_node.label == .Some("75% · High")
+    assert (w_node.help ?? "").contains("150,000 / 200,000")
+
+    // Near-limit (>= 90%) and used > size clamped to 100% on display with non-color cue ("Full").
+    s.app.take_in(.Live(.ChatUsageUpdated {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-u",
+        context_usage_json: .Some("{\"used_tokens\":220000,\"size_tokens\":200000}"),
+    }))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().warnings == []
+    let f_node = s.get("chat-context-usage")?
+    assert f_node.label == .Some("100% · Full")
+    assert (f_node.help ?? "").contains("220,000 / 200,000")
+
+    // Events for another project or another thread must NOT change the shown chat.
+    s.app.take_in(.Live(.ChatUsageUpdated {
+        project_dir: "/projects/OtherProject",
+        thread_id: "chat-u",
+        context_usage_json: .None,
+    }))
+    s.app.take_in(.Live(.ChatUsageUpdated {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-other",
+        context_usage_json: .None,
+    }))
+    s.app.take_in(.Live(.ChatCompacted {
+        project_dir: "/projects/OtherProject",
+        thread_id: "chat-u",
+        marker_json: "{\"compacted_at\":\"2026-12-24T10:05:00Z\",\"after_turn_id\":\"turn-1\"}",
+    }))
+    s.app.take_in(.Live(.ChatCompacted {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-other",
+        marker_json: "{\"compacted_at\":\"2026-12-24T10:05:00Z\",\"after_turn_id\":\"turn-1\"}",
+    }))
+    assert s.app.panels.chat.pane.active_thread() is .Some(cur)
+        && cur.context_usage is .Some(u) && u.used_tokens == 220000
+        && cur.compactions.is_empty()
+}
+
+test "manual compact is reachable from header, usage indicator, and command palette, respects disabled states, and inserts inline marker" {
+    // Empty chat: nothing to compact -> disabled.
+    let s = ctx_stage_with(ctx_thread("chat-c", []))?
+    assert s.get("chat-compact-btn")?.disabled
+    let palette_empty = zonda_ui.panels.palette.chat_items(s.app.panels.chat, s.app.panels.skills, s.app.desk)
+    assert palette_empty.any(|it| it.id == zonda_ui.panels.palette.PALETTE_CMD_COMPACT_CHAT_ID && !it.enabled)
+
+    // With a completed turn and usage: enabled in header, indicator, and palette.
+    let thread = ctx_thread("chat-c", [ctx_turn(1, "Design cover", "Cover ready")])
+    thread.context_usage = .Some(zonda.acp.ContextUsage { used_tokens: 160000, size_tokens: 200000 })
+    s.app.panels.chat.pane.apply_thread_snapshot(move thread, .None, .Some(.Mock))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert !s.get("chat-compact-btn")?.disabled
+    assert !s.get("chat-context-usage")?.disabled
+    let palette_ready = zonda_ui.panels.palette.chat_items(s.app.panels.chat, s.app.panels.skills, s.app.desk)
+    assert palette_ready.any(|it| it.id == zonda_ui.panels.palette.PALETTE_CMD_COMPACT_CHAT_ID && it.enabled)
+
+    // Click compact: sends POST /v1/chats/compact and disables while compacting.
+    s.app.errands.clear()
+    s.play("[{\"key\": \"chat-compact-btn\"}]")?
+    assert s.app.panels.chat.compacting
+    assert s.get("chat-compact-btn")?.disabled
+    let compact_tag = for e in s.app.errands {
+        if e.ask is .Call { tag, route, edits: true, .. } && route == zonda.chats.CHAT_COMPACT_PATH { break tag.clone() }
+    } else { "" }
+    assert compact_tag == TAG_COMPACT
+
+    // Answer compact OK: clears usage, inserts inline marker after turn-1, disables compact until next turn.
+    let resp = std.json.encode(zonda.chats.ChatCompactResponse {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-c",
+        compacted: true,
+        marker: .Some(zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:05:00Z", after_turn_id: .Some("turn-1") }),
+    })
+    let _ = ctx_answer(mut s, compact_tag, .Ok(resp))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert !s.app.panels.chat.compacting
+    assert s.tree().warnings == []
+    assert s.tree().find("chat-context-usage") is .None
+    assert s.tree().find("chat-compaction-marker-0") is .Some(_)
+    assert s.get("chat-compact-btn")?.disabled
+
+    // Running turn also disables compact.
+    let running = ctx_thread("chat-c", [ctx_turn(1, "Design cover", "Cover ready"), ctx_turn(2, "Next", "", .Running, .None, .None)])
+    s.app.panels.chat.pane.apply_thread_snapshot(move running, .Some(1u64), .Some(.Mock))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get("chat-compact-btn")?.disabled
+}
+
+test "overflow banner appears on CONTEXT_OVERFLOW_TURN_ERROR and near-limit MaxTokens only, and Compact & retry preserves attachments and draft without double send" {
+    // 1. MaxTokens with low usage stays "Cut short" (NO overflow banner).
+    let low_mt = ctx_thread("chat-mt", [ctx_turn(1, "Write long", "Partial", .Completed, .Some(.MaxTokens), .None)])
+    low_mt.context_usage = .Some(zonda.acp.ContextUsage { used_tokens: 60000, size_tokens: 200000 })
+    let s_mt = ctx_stage_with(move low_mt)?
+    assert s_mt.tree().find("chat-overflow-banner-0") is .None
+    assert s_mt.get("chat-turn-status-completed-0")?.label == .Some("Cut short")
+
+    // 2. MaxTokens with near-limit usage (>= 90%) offers overflow recovery banner + Compact & retry.
+    s_mt.app.take_in(.Live(.ChatUsageUpdated {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-mt",
+        context_usage_json: .Some("{\"used_tokens\":190000,\"size_tokens\":200000}"),
+    }))
+    s_mt.scene.invalidate()
+    s_mt.pass(0.1)
+    assert s_mt.tree().find("chat-overflow-banner-0") is .Some(_)
+    assert s_mt.tree().find("chat-compact-retry-btn-0") is .Some(btn) && !btn.disabled
+
+    // 3. Full Compact & retry flow with same-session attachment, newer composer draft, failed compact recovery, and double-click guard.
+    let s = ctx_stage_with(ctx_thread("chat-ov", [ctx_turn(1, "Warm up", "Ready")]))?
+    s.app.panels.chat.set_draft("Apply brand colors")
+    s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
+    let submit_asks = ctx_send_msg(mut s, .SubmitComposer)
+    let prompt_tag = for a in submit_asks {
+        if a is .Call { tag, route: "/v1/chats/prompt", .. } { break tag.clone() }
+    } else { "" }
+    assert !prompt_tag.is_empty()
+    let _ = ctx_answer(mut s, prompt_tag, .Ok("{\"project_dir\":${zonda_ui.json_text(COMPOSER_DIR)},\"thread_id\":\"chat-ov\",\"turn_id\":\"turn-2\",\"turn_index\":2}"))
+    s.app.take_in(.Live(.AgentEvent {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-ov",
+        turn_id: "turn-2",
+        sequence: 1u64,
+        event_json: zonda.acp.AgentEvent.TurnFailed { error: CONTEXT_OVERFLOW_TURN_ERROR }.encode_json(),
+    }))
+    // User types a newer draft in composer before clicking Compact & retry.
+    s.app.panels.chat.set_draft("My newer draft")
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().warnings == []
+    assert s.tree().find("chat-overflow-banner-1") is .Some(_)
+    assert s.tree().find("chat-compact-retry-btn-1") is .Some(_)
+
+    // First attempt: compact fails -> error shown, newer draft preserved, payload still recoverable for next retry!
+    let a1 = ctx_send_msg(mut s, .CompactAndRetry { turn_id: "turn-2" })
+    assert a1.any(|a| a is .Call { route, .. } && route == zonda.chats.CHAT_COMPACT_PATH)
+    // Double-click while compacting must not emit a second request.
+    let a_dup = ctx_send_msg(mut s, .CompactAndRetry { turn_id: "turn-2" })
+    assert a_dup.is_empty()
+    let _ = ctx_answer(mut s, TAG_COMPACT, .Err("disk full"))
+    assert !s.app.panels.chat.compacting
+    assert s.app.panels.chat.composer_input == "My newer draft"
+    assert pane_chat_error(s.app.panels.chat.pane) is .Some(err) && err.contains("disk full")
+
+    // Second attempt: compact succeeds -> resends exact message + attachment without overwriting newer draft.
+    let a2 = ctx_send_msg(mut s, .CompactAndRetry { turn_id: "turn-2" })
+    assert a2.len() == 1u64
+    let c_resp = std.json.encode(zonda.chats.ChatCompactResponse {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-ov",
+        compacted: true,
+        marker: .Some(zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:06:00Z", after_turn_id: .Some("turn-2") }),
+    })
+    let after_compact = ctx_answer(mut s, TAG_COMPACT, .Ok(c_resp))
+    assert s.app.panels.chat.composer_input == "My newer draft"
+    let resent_body: Option<str> = for a in after_compact {
+        if a is .Call { route: "/v1/chats/prompt", body, .. } { break body.clone() }
+    } else { .None }
+    assert resent_body is .Some(b) && b.contains("Apply brand colors") && b.contains("/tmp/ref.png")
+    // Failed turn-2 stays in history alongside the new optimistic turn-3.
+    assert s.app.panels.chat.pane.active_thread() is .Some(th) && th.turns.len() == 3u64 && th.turns[1].turn_id == "turn-2"
+}
+
+test "after restart Compact & retry rebuilds project attachments and never silently drops missing local attachments" {
+    // Case A: 1 project smart media + 1 local file (unrecoverable after restart) -> must NOT auto-send.
+    let failed_turn = ctx_turn(1, "Use this hero and local photo", "", .Failed, .Some(.Error), .Some(CONTEXT_OVERFLOW_TURN_ERROR))
+    failed_turn.attachments = [
+        zonda.chats.ChatAttachmentRecord {
+            name: "hero_badge.png",
+            mime_type: "image/png",
+            size_bytes: 128,
+            source_kind: .ProjectSmartMedia,
+            block_kind: .Image,
+            asset_id: .Some("media-hero"),
+            display_path: .Some("assets/hero_badge.png"),
+        },
+        zonda.chats.ChatAttachmentRecord {
+            name: "local-shot.png",
+            mime_type: "image/png",
+            size_bytes: 512,
+            source_kind: .LocalFile,
+            block_kind: .Image,
+        },
+    ]
+    let s = ctx_stage_with(ctx_thread("chat-restart", [failed_turn]))?
+    let _ = ctx_send_msg(mut s, .CompactAndRetry { turn_id: "turn-1" })
+    let c_resp = std.json.encode(zonda.chats.ChatCompactResponse {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-restart",
+        compacted: true,
+        marker: .Some(zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:07:00Z", after_turn_id: .Some("turn-1") }),
+    })
+    let after_a = ctx_answer(mut s, TAG_COMPACT, .Ok(c_resp))
+
+    assert !after_a.any(|a| a is .Call { route: "/v1/chats/prompt", .. })
+    assert s.app.panels.chat.composer_input == "Use this hero and local photo"
+    assert s.app.panels.chat.pane.staged_attachments_val.len() == 1u64
+    assert pane_chat_error(s.app.panels.chat.pane) is .Some(err) && err.contains("local-shot.png")
+
+    // Case B: project-only attachments (SmartMedia + CopyDoc) still present -> rebuilt and auto-resent cleanly!
+    let proj_turn = ctx_turn(1, "Update poster with brief", "", .Failed, .Some(.Error), .Some(CONTEXT_OVERFLOW_TURN_ERROR))
+    proj_turn.attachments = [
+        zonda.chats.ChatAttachmentRecord {
+            name: "hero_badge.png",
+            mime_type: "image/png",
+            size_bytes: 128,
+            source_kind: .ProjectSmartMedia,
+            block_kind: .Image,
+            asset_id: .Some("media-hero"),
+            display_path: .Some("assets/hero_badge.png"),
+        },
+        zonda.chats.ChatAttachmentRecord {
+            name: "Campaign Brief",
+            mime_type: "text/markdown",
+            size_bytes: 64,
+            source_kind: .ProjectCopyDoc,
+            block_kind: .Resource,
+            doc_id: .Some("copy-brief"),
+            display_path: .Some("docs/brief.md"),
+        },
+    ]
+    let s2 = ctx_stage_with(ctx_thread("chat-restart-ok", [proj_turn]))?
+    let _ = ctx_send_msg(mut s2, .CompactAndRetry { turn_id: "turn-1" })
+    let c_resp2 = std.json.encode(zonda.chats.ChatCompactResponse {
+        project_dir: COMPOSER_DIR,
+        thread_id: "chat-restart-ok",
+        compacted: true,
+        marker: .Some(zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:08:00Z", after_turn_id: .Some("turn-1") }),
+    })
+    let after_b = ctx_answer(mut s2, TAG_COMPACT, .Ok(c_resp2))
+    let resent_b: Option<str> = for a in after_b {
+        if a is .Call { route: "/v1/chats/prompt", body, .. } { break body.clone() }
+    } else { .None }
+    assert resent_b is .Some(b) && b.contains("Update poster with brief") && b.contains("media-hero") && b.contains("copy-brief")
+}

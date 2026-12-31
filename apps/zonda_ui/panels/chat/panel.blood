@@ -19,6 +19,7 @@ pub const TAG_ATTACH_PICK: str = "chat-attach-pick"
 pub const TAG_UNDO_TURN: str = "chat-undo-turn"
 pub const TAG_AFTER_TURN: str = "chat-after-turn"
 pub const TAG_RENAME: str = "chat-rename"
+pub const TAG_COMPACT: str = "chat-compact"
 pub const TAG_COPY_BOX: str = "chat-copy-box"
 pub const TAG_PASTE_BOX: str = "chat-paste-box"
 pub const TAG_RECONNECT: str = "chat-reconnect"
@@ -139,6 +140,14 @@ pub struct State {
     pub unsent: Vec<(PendingChatPrompt, str)> = []
     /// Most recent failed send on the active thread, enabling inline Retry.
     pub failed_send: Option<FailedSend> = .None
+    /// Whether `POST /v1/chats/compact` is currently in flight (guards against double-click).
+    pub compacting: bool = false
+    /// `(project_dir, thread_id)` currently being compacted.
+    pub compacting_thread: Option<(str, str)> = .None
+    /// Deferred resend payload waiting for `TAG_COMPACT` to finish during Compact & retry.
+    pub pending_compact_retry: Option<PendingCompactRetry> = .None
+    /// Exact payloads of turns sent during this app session, keyed by `<thread_id>/<turn_id>`.
+    pub sent_turn_payloads: Map<str, SentTurnPayload> = Map.new()
     pub messages_so_far: u64 = 0
     /// The chats that this window made or was told to open. Another window's can have the id of a new one.
     pub own_chats: Vec<str> = []
@@ -260,6 +269,8 @@ pub enum Msg {
     SubmitComposer
     RetryFailedSend
     DismissError
+    CompactChat
+    CompactAndRetry { turn_id: str }
     ToggleModelPicker
     ToggleModelPickerAt(ui.Rect)
     ToggleEffortPicker
@@ -321,6 +332,8 @@ priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: 
     }
     let cmp_active: u64 = if desk.over_canvas == .Some(.Compare) { 1u64 } else { 0u64 }
     h = (h ^ cmp_active) * 0x1000_0000_01B3u64
+    let compacting_tag: u64 = if s.compacting { 1u64 } else { 0u64 }
+    h = (h ^ compacting_tag) * 0x1000_0000_01B3u64
     // What a turn that was refused says to do depends on the AI in use.
     if !s.refused_by.is_empty() { h = mix_str_hash(h, "${profile_as_str(desk.ai.who)} ${desk.ai.is_ready}") }
     let look_tag: u64 = match desk.theme.look { .Dark => 1u64, .Light => 2u64 }
@@ -1397,6 +1410,14 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             // matching Rust `ShellState::chat_choose_fallback_policy` (`shell.rs:7505-7507`).
             send_chat_config_update(mut s, desk, mut out, .None, .None, .Some(policy))
         }
+        .CompactChat => {
+            let _ = s.composer_ui.close_all_notifying(mut out)
+            request_compact_chat(mut s, desk, mut out)
+        }
+        .CompactAndRetry { turn_id } => {
+            let _ = s.composer_ui.close_all_notifying(mut out)
+            request_compact_and_retry(mut s, turn_id, desk, mut out)
+        }
     }
 }
 
@@ -1413,6 +1434,10 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.retire_all_attach_thumbs()
             s.refresh_pending = .None
             s.failed_send = .None
+            s.compacting = false
+            s.compacting_thread = .None
+            s.pending_compact_retry = .None
+            s.sent_turn_payloads = Map.new()
             let _ = s.composer_ui.close_all_notifying(mut out)
             for one in mut s.sending { one.has_left = true }
             s.pending_config = .None
@@ -1454,6 +1479,9 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.pending_config = .None
             s.mock_config_check_pending = false
             s.undo_in_flight = false
+            s.compacting = false
+            s.compacting_thread = .None
+            s.pending_compact_retry = .None
             s.starting = .None
             s.bootstrapped_for = .None
             for lost in mut s.sending { lost.is_lost = true }
@@ -1526,6 +1554,10 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             } else if tag == TAG_UNDO_TURN || tag == TAG_AFTER_TURN {
                 s.undo_in_flight = false
                 s.went_back = .None
+            } else if tag == TAG_COMPACT {
+                s.compacting = false
+                s.compacting_thread = .None
+                s.pending_compact_retry = .None
             }
         }
         _ => {}
@@ -1635,6 +1667,23 @@ priv fn handle_ws_event(
                 s.sidebar.sync_search_summary(summary)
             }
         }
+        .ChatUsageUpdated { project_dir, thread_id, context_usage_json } => {
+            if !desk.is_open(project_dir) { return }
+            let usage: Option<zonda.acp.ContextUsage> = match context_usage_json {
+                .None => .None,
+                .Some(raw) => match (try std.json.decode<zonda.acp.ContextUsage>(raw)) {
+                    .Ok(u) if u.size_tokens > 0u64 => .Some(u),
+                    _ => return,
+                },
+            }
+            let _ = s.pane.apply_context_usage(thread_id, usage)
+        }
+        .ChatCompacted { project_dir, thread_id, marker_json } => {
+            if !desk.is_open(project_dir) { return }
+            if (try std.json.decode<zonda.chats.CompactionMarker>(marker_json)) is .Ok(marker) {
+                let _ = s.pane.apply_compaction(thread_id, marker)
+            }
+        }
         _ => {}
     }
 }
@@ -1651,6 +1700,53 @@ priv fn handle_answer(
     mut out: zonda_ui.Out,
 ) {
     if handle_sidebar_answer(mut s, tag, result, desk, mut out) { return }
+    if tag == TAG_COMPACT {
+        s.compacting = false
+        let target = std.mem.replace(mut s.compacting_thread, .None)
+        let retry = std.mem.replace(mut s.pending_compact_retry, .None)
+        match result {
+            .Ok(body) => {
+                let decoded = try std.json.decode<zonda.chats.ChatCompactResponse>(body)
+                match move decoded {
+                    .Ok(resp) => {
+                        if !desk.is_open(resp.project_dir) { return }
+                        if resp.marker is .Some(marker) {
+                            let _ = s.pane.apply_compaction(resp.thread_id, marker)
+                        } else {
+                            let _ = s.pane.apply_context_usage(resp.thread_id, .None)
+                        }
+                        if move retry is .Some(r) && r.project_dir == resp.project_dir && s.shown_chat() == .Some(r.thread_id.clone()) {
+                            if !r.missing_attachments.is_empty() {
+                                if !s.has_message() {
+                                    s.set_draft(r.written)
+                                    s.picked_skill = r.skill.clone()
+                                    s.pane.restore_pending_attachments(r.staged)
+                                }
+                                let names = std.text.join(r.missing_attachments, ", ")
+                                s.pane.set_chat_error(.Some(desk.say_about("chat-compact-retry-missing-attachments", "names", names)))
+                            } else {
+                                send_message(mut s, desk, mut out, .Some(r.thread_id), r.written, r.skill, move r.staged)
+                            }
+                        }
+                    }
+                    .Err(bad) => {
+                        let reason = "invalid chat compact JSON (expected ${bad.expected})"
+                        s.pane.set_chat_error(.Some(desk.say_about("chat-compact-failed", "reason", reason)))
+                    }
+                }
+            }
+            .Err(reason) => {
+                let still_here = match target {
+                    .Some((dir, tid)) => desk.is_open(dir) && s.shown_chat() == .Some(tid),
+                    .None => true,
+                }
+                if still_here {
+                    s.pane.set_chat_error(.Some(desk.say_about("chat-compact-failed", "reason", reason)))
+                }
+            }
+        }
+        return
+    }
     if tag == TAG_RENAME {
         match result {
             .Ok(body) => {
@@ -1817,6 +1913,16 @@ priv fn handle_answer(
                 match decoded {
                     .Ok(ack) => {
                         pending.thread_id = .Some(ack.thread_id.clone())
+                        // Remember exact sent payload in memory so same-session Compact & retry preserves attachments.
+                        s.remember_sent_payload(SentTurnPayload {
+                            project_dir: ack.project_dir.clone(),
+                            thread_id: ack.thread_id.clone(),
+                            turn_id: ack.turn_id.clone(),
+                            prompt: pending.prompt.clone(),
+                            written: pending.written.clone(),
+                            skill: pending.skill.clone(),
+                            staged: pending.staged.clone(),
+                        })
                         // Whichever project is open by now.
                         if pending.wants_cancel { out.call(s.new_message_tag(TAG_CANCEL), "/v1/chats/cancel", .Some(cancel_body(ack.project_dir, ack.thread_id))) }
                         s.waiting.is_taken(pending, ack.turn_id)

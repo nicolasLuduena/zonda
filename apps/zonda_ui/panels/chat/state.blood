@@ -884,6 +884,8 @@ fn ChatPaneState.refresh_active_thread(
         updated.turns = thread.turns.clone()
         updated.title = thread.title.clone()
         updated.title_source = thread.title_source
+        updated.context_usage = thread.context_usage.clone()
+        updated.compactions = thread.compactions.clone()
         updated.updated_at = thread.updated_at.clone()
         s.active_thread_val = .Some(move updated)
     }
@@ -1083,6 +1085,43 @@ fn ChatPaneState.restore_pending_attachments(
     s.bump_revision()
 }
 
+/// Updates or clears the active thread's latest context window usage (ignored for other threads).
+fn ChatPaneState.apply_context_usage(
+    mut s: ChatPaneState,
+    thread_id: str,
+    usage: Option<zonda.acp.ContextUsage>,
+) -> bool {
+    let .Some(active) = s.active_thread_val else { return false }
+    if active.id != thread_id { return false }
+    if active.context_usage == usage { return false }
+    let updated = active.clone()
+    updated.context_usage = usage.clone()
+    s.active_thread_val = .Some(move updated)
+    s.bump_revision()
+    true
+}
+
+/// Applies a chat compaction marker to the active thread, clearing context usage and marking the
+/// session rolled over (ignored for other threads; deduplicates repeated markers).
+fn ChatPaneState.apply_compaction(
+    mut s: ChatPaneState,
+    thread_id: str,
+    marker: zonda.chats.CompactionMarker,
+) -> bool {
+    let .Some(active) = s.active_thread_val else { return false }
+    if active.id != thread_id { return false }
+    let updated = active.clone()
+    updated.context_usage = .None
+    let dup = updated.compactions.any(|m| m.compacted_at == marker.compacted_at && m.after_turn_id == marker.after_turn_id)
+    if !dup {
+        updated.compactions.push(marker.clone())
+    }
+    s.continues_with = .None
+    s.active_thread_val = .Some(move updated)
+    s.bump_revision()
+    true
+}
+
 /// Attaches a persisted `TurnSnapshotLink` and `TurnDiffSummary` to an existing turn in
 /// the active thread (for live Turn Receipt rendering right as a mutating turn finishes).
 fn ChatPaneState.apply_turn_receipt(
@@ -1155,6 +1194,13 @@ fn ChatPaneState.apply_agent_event(
 
     if event is .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } {
         return false
+    }
+    if event is .UsageUpdated { usage } {
+        let updated = active.clone()
+        updated.context_usage = .Some(usage.clone())
+        s.active_thread_val = .Some(move updated)
+        s.bump_revision()
+        return true
     }
 
     let updated = active.clone()
@@ -1291,10 +1337,12 @@ fn ChatPaneState.apply_agent_event(
             updated.turns[turn_idx].error = .Some(error.clone())
             s.cancel_requested_val = false
             s.needs_refresh = true
-            // The connect block says that nobody is signed in, and what to do about it.
-            if error != SIGNED_OUT_TURN_ERROR { s.chat_error_val = .Some(error.clone()) }
+            // The connect block says that nobody is signed in, and the turn itself shows overflow recovery.
+            if error != SIGNED_OUT_TURN_ERROR && !zonda.chats.is_context_overflow_error(error) {
+                s.chat_error_val = .Some(error.clone())
+            }
         }
-        .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } => {}
+        .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } | .UsageUpdated { .. } => {}
     }
 
     let new_turn_count = updated.turns.len()
