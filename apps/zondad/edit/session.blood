@@ -150,21 +150,27 @@ priv fn Session.keep_before_restore(s: Session, label: str) needs { std.sys.Cloc
     let _ = s.snapshot(zonda.snapshots.before_restore_label(label), .Auto, .Zonda, zonda.secrets.now_rfc3339())?
 }
 
-/// Writes the animation sources that differ from `wanted`. One that isn't in there stays: it is newer than the snapshot,
-/// and nothing is lost by keeping it.
-priv fn Session.put_animations(s: Session, wanted: Map<str, str>) needs { std.sys.Fs } fails { EditError } {
+/// Writes the animation sources that differ from `wanted`, and answers the paths of those that weren't there before.
+/// One that isn't in `wanted` stays: it is newer than the snapshot, and nothing is lost by keeping it.
+priv fn Session.put_animations(s: Session, wanted: Map<str, str>) -> Vec<str> needs { std.sys.Fs } fails { EditError } {
     let dir = s.store.project_dir()
     let now = zonda.doc.read_animation_sources(dir)
+    let added: Vec<str> = []
     for source_path in zonda.doc.sorted_keys(wanted) {
         let .Some(text) = wanted.lookup(source_path) else { continue }
         if now.lookup(source_path) == .Some(text.clone()) { continue }
+        let is_new = (try zonda.doc.resolve_animation_source(dir, source_path)).is_err()
         let written = try { zonda.doc.write_animation_source(dir, source_path, text)? }
         // All of them or none.
-        if written is .Err(e) { s.put_back(now); fail EditError.Doc(e) }
+        if written is .Err(e) { s.put_back(now, added); fail EditError.Doc(e) }
+        if is_new { added.push(source_path.clone()) }
     }
+    added
 }
 
-priv fn Session.put_back(s: Session, was: Map<str, str>) needs { std.sys.Fs } {
+/// Undoes [[Session.put_animations]]: `was` is what there was before, and `added` what it answered.
+priv fn Session.put_back(s: Session, was: Map<str, str>, added: Vec<str>) needs { std.sys.Fs } {
+    for source_path in added { zonda.doc.remove_animation_source(s.store.project_dir(), source_path) ?? () }
     for source_path in was.keys_view() { if was.lookup(source_path) is .Some(text) { zonda.doc.write_animation_source(s.store.project_dir(), source_path, text) ?? () } }
 }
 
@@ -236,12 +242,13 @@ fn Session.changed(mut s: Session, work: ChangeWork, mut watch: Option<Watch>) -
         checked?
     }
     let was: Map<str, str> = Map.new()
+    let added: Vec<str> = []
     if back is .Some(way) {
         s.keep_before_restore(way.label)?
         was = zonda.doc.read_animation_sources(s.store.project_dir())
-        s.put_animations(way.animations)?
+        added = s.put_animations(way.animations)?
     }
-    try { s.store.accept(move staged)? } catch { e => { s.put_back(was); fail EditError.Engine(move e) } }
+    try { s.store.accept(move staged)? } catch { e => { s.put_back(was, added); fail EditError.Engine(move e) } }
 }
 
 /// An agent's turn in a chat, the snapshot taken before it, and how many revisions the turn made itself.

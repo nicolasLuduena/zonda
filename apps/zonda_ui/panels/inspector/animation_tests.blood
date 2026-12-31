@@ -92,6 +92,59 @@ test "rendering again asks for the same clip and film once, and says when it fai
     assert s.app.errands.any(|e| e.ask is .Call { route: "/v1/media-jobs/start", .. })
 }
 
+/// Puts a clip `clip-outro` of another film behind `clip-intro`.
+priv fn add_other_film(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) fails { probe.Refused, zonda.doc.DocError } {
+    let .Some(m) = std.mem.take(mut s.app.desk.mirror) else { fail probe.Refused { why: "no project" } }
+    let .Some(media) = m.project.media.lookup(clip_media(m.project)) else { fail probe.Refused { why: "no video" } }
+    media.id = "vid-outro"
+    media.asset_path = "assets/outro.mp4"
+    media.source_path = .Some("animations/outro.blood")
+    m.project.media.insert("vid-outro", move media)
+    let .Some(comp) = m.project.compositions.lookup("comp-reel") else { fail probe.Refused { why: "no reel" } }
+    let .Timed { timeline } = comp.body.clone() else { fail probe.Refused { why: "no film" } }
+    let tracks = timeline.tracks.clone()
+    for i in 0..tracks.len() {
+        if tracks[i].id != "track-vid" { continue }
+        let clip = tracks[i].clips[0].clone()
+        clip.id = "clip-outro"
+        clip.media_id = "vid-outro"
+        clip.timeline_in = zonda.time.Ticks.new(clip.timeline_in.as_i64() + clip.duration.as_i64())
+        tracks[i].clips.push(clip)
+    }
+    comp.body = .Timed { timeline: zonda.doc.Timeline { tracks, ..timeline } }
+    m.project.compositions.insert("comp-reel", comp)
+    m.project.validate()?
+    s.app.desk.mirror = .Some(move m)
+    s.scene.invalidate()
+    s.pass(0.1)
+}
+
+test "while one film is rendered no other can be, and the button says so" {
+    let s = animation_stage("en", true, 1440.0, 900.0)?
+    add_other_film(mut s)?
+    press_key(mut s, "btn-animation-render")?
+    s.app.errands.clear()
+    pick_clip(mut s, "track-vid", "clip-outro", false)
+    s.app.errands.clear()
+    assert text_inside(s.tree(), "inspector-animation").contains("animations/outro.blood") && text_inside(s.tree(), "inspector-animation").contains("Render again")
+    assert s.get("btn-animation-render")?.disabled && !s.get("btn-animation-show")?.disabled
+
+    // The other one failed, so this one can be rendered now.
+    hears(mut s, .Refused { tag: TAG_RENDER_FILM, project_dir: s.app.desk.project_dir() ?? "" })
+    assert !s.get("btn-animation-render")?.disabled
+    press_key(mut s, "btn-animation-render")?
+    assert s.app.errands.any(|e| e.ask is .Call { route: "/v1/media-jobs/start", body: .Some(body), .. } && body.contains("animations/outro.blood"))
+}
+
+test "a refusal that was meant for another project ends no render of this one" {
+    let s = animation_stage("en", true, 1440.0, 900.0)?
+    press_key(mut s, "btn-animation-render")?
+    hears(mut s, .Refused { tag: TAG_RENDER_FILM, project_dir: "/somewhere/else" })
+    assert text_inside(s.tree(), "inspector-animation").contains("Rendering…")
+    hears(mut s, .Refused { tag: TAG_RENDER_FILM, project_dir: s.app.desk.project_dir() ?? "" })
+    assert text_inside(s.tree(), "inspector-animation").contains("Render again")
+}
+
 test "showing the file asks for its folder and never for the file itself" {
     let s = animation_stage("en", true, 1440.0, 900.0)?
     press_key(mut s, "btn-animation-show")?

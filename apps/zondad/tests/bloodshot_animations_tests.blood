@@ -3,7 +3,8 @@
 namespace zondad
 
 /// What the stand-in's `scripts/bloodshot` does. It notes its arguments and the films it could see, in `calls` of its
-/// checkout. A film that says `v2` gets another picture, and one that says `broken` can't be built.
+/// checkout. A film that says `v2` or `v3` gets another picture, and one that says `broken` can't be built. What follows
+/// `says ` is printed, `links`, `elsewhere` and `many` are ways to leave more than the stills that were asked for.
 const FAKE_WRAPPER: str = r#"#!/usr/bin/python3
 import json, os, shutil, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,13 +17,17 @@ params = [open(a.split('=', 1)[1]).read() for a in args if a.startswith('--param
 said = [('OUT' if a.endswith('.mp4') else 'PARAMS' if a.startswith('--params-json=') else 'STILLS' if a.startswith('--stills=') else a) for a in args]
 with open(os.path.join(root, 'assets/calls'), 'a') as f: f.write(json.dumps([said, params, sorted(os.listdir(films))], separators=(',', ':')) + '\n')
 if 'broken' in text: sys.exit('[load] rejected unbound_name: nope is not bound at src/examples/flagship/%s.blood:3:1' % args[1])
+if 'says ' in text: print(text.split('says ', 1)[1].strip()); sys.exit('[load] rejected at src/examples/flagship/%s.blood:4:2' % args[1] if 'fails' in text else 0)
 if args[0] == 'verify': print('{"clean":%s}' % ('false' if 'faulty' in text else 'true')); sys.exit('faulty' in text)
 if args[0] == 'params': print('{"params":[]}'); sys.exit(0)
 stills = [a.split('=', 1)[1] for a in args if a.startswith('--stills=')]
-if stills:
+if stills and 'elsewhere' in text: os.symlink(os.path.join(root, 'assets'), stills[0])
+elif stills:
     os.makedirs(stills[0])
+    if 'links' in text: os.symlink(os.path.join(root, 'workspace.blood'), os.path.join(stills[0], 'a.png')); os.makedirs(os.path.join(stills[0], 'b.png'))
+    if 'many' in text: [open(os.path.join(stills[0], 'x%02d.png' % i), 'w') for i in range(40)]
     for at in args[args.index('--at') + 1].split(','): open(os.path.join(stills[0], at + '.png'), 'w').write('x')
-else: shutil.copyfile(os.path.join(root, 'assets', 'v2.mp4' if 'v2' in text else 'v1.mp4'), args[2])
+else: shutil.copyfile(os.path.join(root, 'assets', 'v2.mp4' if 'v2' in text else 'v3.mp4' if 'v3' in text else 'v1.mp4'), args[2])
 "#
 
 const LOGO: str = "animations/logo.blood"
@@ -40,6 +45,7 @@ fn fake_checkout(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError 
     put_text("$dir/src/examples/flagship/mine.blood", "namespace bloodshot.mine\nbroken\n")?
     std.sys.Fs.write("$dir/assets/v1.mp4", std.sys.Fs.read("tests/fixtures/media_quads.mp4")?)?
     std.sys.Fs.write("$dir/assets/v2.mp4", std.sys.Fs.read("tests/fixtures/media_quads_1fps.mp4")?)?
+    std.sys.Fs.write("$dir/assets/v3.mp4", std.sys.Fs.read("tests/fixtures/v1_yuv444p_clip.mp4")?)?
     std.sys.Fs.resolve(dir)?
 }
 
@@ -121,6 +127,7 @@ test "rendering a changed film again replaces its clip in place, and what plays 
         assert p.render("{\"film\":\"animations/logo.blood\"}")? == id
 
         let second = p.media(id)?
+        assert second.duration == .Some(zonda.time.Ticks.new(8 * 705_600_000)) && first.duration == .Some(zonda.time.Ticks.new(705_600_000)) && second.size_bytes != first.size_bytes
         assert second.asset_path == first.asset_path && second.source_path == first.source_path && second.sha256 != first.sha256
         assert second.sha256 == zonda.doc.sha256_bytes(std.sys.Fs.read("${p.project}/${second.asset_path}")?)
         let after = zonda.doc.load_project_dir(p.project)?
@@ -134,6 +141,32 @@ test "rendering a changed film again replaces its clip in place, and what plays 
         assert p.render("{\"film\":\"animations/logo.blood\",\"from\":\"f5\",\"to\":\"f10\"}", ",\"media_id\":\"$part\"")? == part
         assert p.render("{\"film\":\"animations/logo.blood\"}")? == id
         assert count_files("${p.project}/assets") == 2
+    }
+}
+
+test "a clip on the timeline keeps its cut while its film gets another size and length" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_animation_cut_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let id = p.render("{\"film\":\"animations/logo.blood\"}")?
+        let clip = "{\"id\":\"cut\",\"name\":\"Logo\",\"media_id\":\"$id\",\"timeline_in\":0,\"duration\":352800000,\"source_in\":176400000,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}"
+        let reel = "{\"id\":\"reel\",\"name\":\"Reel\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":48,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":352800000,\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"kind\":\"video\",\"visible\":true,\"clips\":[$clip]}]}}}"
+        let store = zonda.engine.ProjectStore.open(p.project)?
+        let _ = store.commit(zonda.proto.Transaction.from_json_bytes(std.bytes.of_str("{\"label\":\"Place\",\"commands\":[{\"type\":\"create_composition\",\"composition\":$reel}]}"))?, "2026-01-01T00:00:00Z")?
+        let placed = zonda.doc.load_project_dir(p.project)?
+        assert placed.compositions.contains("reel")
+
+        // Longer than before, and then shorter than what the clip plays: the length that the cut was made against stays.
+        for (text, w, h, ticks) in [("v2", 64u32, 48u32, 8i64 * 705_600_000), ("v3", 64, 64, 8 * 705_600_000)] {
+            zonda.doc.write_animation_source(p.project, LOGO, "namespace films.logo\n$text\n")?
+            assert p.render("{\"film\":\"animations/logo.blood\"}")? == id
+            let media = p.media(id)?
+            let bytes = std.sys.Fs.read("${p.project}/${media.asset_path}")?
+            assert media.width == w && media.height == h && media.duration == .Some(zonda.time.Ticks.new(ticks))
+            assert media.size_bytes == bytes.len() && media.sha256 == zonda.doc.sha256_bytes(bytes)
+            assert zonda.doc.load_project_dir(p.project)?.compositions == placed.compositions
+        }
     }
 }
 
@@ -303,6 +336,40 @@ test "going back to a snapshot brings the film back that its clips were rendered
         assert kept.label == "Before going back to one"
         assert goes_to(mut d, folder, kept.snapshot_id)?
         assert zonda.doc.read_animation_source(folder, LOGO)? == "second"
+    }
+}
+
+test "an agent that looks at a project is shown its films, and told where to write them" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_animation_seen_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "seen")?
+        let d = desk_for(folder)?
+        assert !d.called("inspect_project", "{}")?.0.contains("\"animations\"")
+        let link = "{\"type\":\"update_smart_media\",\"media\":{\"id\":\"m\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/m.mp4\",\"sha256\":\"${std.text.repeat("a", 64)}\",\"size_bytes\":4096,\"width\":128,\"height\":96,\"duration\":1411200000,\"source_path\":\"animations/logo.blood\"}}"
+        let _ = d.called("dispatch_transaction", "{\"transaction\":{\"label\":\"Link\",\"commands\":[$link]}}")?
+        zonda.doc.write_animation_source(folder, LOGO, "x")?
+        zonda.doc.write_animation_source(folder, "animations/draft.blood", "x")?
+        for args in ["{}", "{\"sections\":[\"summary\"]}", "{\"full\":true}"] {
+            let seen = std.json.Value.parse(d.called("inspect_project", args)?.0)?
+            assert seen.get("animations")?.encode() == "[{\"exists\":true,\"media_ids\":[],\"source_path\":\"animations/draft.blood\"},{\"exists\":true,\"media_ids\":[\"m\"],\"source_path\":\"animations/logo.blood\"}]"
+        }
+        let (whole, _) = d.called("inspect_project", "{\"full\":true}")?
+        assert whole.contains("\"source_path\":\"animations/logo.blood\"")
+
+        // What the tools say of themselves names the folder, what replaces what, and how to look first.
+        let tool = zonda.data.builtin("bloodshot") ?? ""
+        for words in ["`animations/<name>.blood` for one that the Project keeps", "`verify`, `params` or `stills`", "it replaces its asset and keeps its clips"] { assert tool.contains(words) }
+        for words in [
+            "`animations` lists them: the `source_path` of each (`animations/<name>.blood`), whether it `exists`, and the `media_ids` rendered from it"
+            "renders a film that you wrote into the Project's `animations/` folder; rendered again after an edit, it replaces its asset and keeps the clips"
+            "looks at the film without changing the Project"
+        ] { assert zonda.data.TOOL_DESCRIPTORS_JSON.contains(words) }
     }
 }
 
