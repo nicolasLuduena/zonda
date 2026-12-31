@@ -1,26 +1,75 @@
 /// Ending the turn that runs: for Stop, and to steer the AI with a message.
 namespace zonda_ui.panels.chat
 
-/// Asks the daemon to cancel the running turn on the active thread (mutating non-`/tx` POST).
-fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let .Some(active) = s.pane.active_thread() else { s.call_off(); return }
-    let .Some(dir) = desk.project_dir() else { return }
+/// A cancel on its way that names no turn. It ends whichever runs when it arrives, so nothing is sent to its chat before
+/// it is answered.
+struct BlindCancel { tag: str, project_dir: str, thread_id: str }
+
+/// The person stops the AI in the chat on screen. What is queued there waits until they send it.
+fn State.stop(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    // A message whose chat is still being made is only called off. No agent has it.
+    if s.pane.active_thread_val is .None { s.call_off(); return }
+    if desk.project_dir() is .Some(dir) && s.shown_chat() is .Some(chat) { s.waiting.pause(dir, chat) }
+    let _ = request_cancel(mut s, desk, mut out)
+}
+
+/// Has the daemon end the turn in the chat on screen, so that the message in front can go out. This is all the chat
+/// does to steer an agent. An agent that can take a message in the middle of its turn needs no other way in than this.
+/// Answers the tag of the cancel, or "" while that waits for the turn to have a name.
+fn State.interrupt(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> str {
+    // A message on its way is not called off: the agent gets it first, for what comes now may be about it.
+    if !s.is_sending() { return request_cancel(mut s, desk, mut out) }
+    s.cancel_once_taken(s.shown_chat())
+    s.pane.set_cancel_requested(true)
+    ""
+}
+
+/// Asks the daemon to cancel the running turn on the active thread (mutating non-`/tx` POST), and answers the tag of that.
+priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) -> str {
+    let .Some(active) = s.pane.active_thread() else { return "" }
+    let .Some(dir) = desk.project_dir() else { return "" }
     let thread_id = active.id.clone()
-    // While its message is on its way the turn has no certain name yet.
+    // While its message is on its way the turn has no certain name yet. That can take as long as its agent takes to
+    // start, so the cancel doesn't wait for it.
     let turn_id: Option<str> = if s.is_sending() { .None } else { running_turn(active) }
     s.pane.set_cancel_requested(true)
     // Its own tag, for another chat's cancel may be on its way too.
     let tag = s.new_message_tag(TAG_CANCEL)
+    if turn_id is .None { s.waiting.blind_cancels.push(BlindCancel { tag: tag.clone(), project_dir: dir.clone(), thread_id: thread_id.clone() }) }
     let _ = s.pane.hold_permissions(thread_id, .None, tag)
     // It may overtake its message, which goes another way to the daemon. Then the daemon finds nothing to
     // cancel, and is told again once it has the message.
-    for one in mut s.sending { if !one.is_lost && s.waiting.here == .Some(one.project_dir.clone()) && one.thread_id == .Some(thread_id.clone()) { one.wants_cancel = true } }
+    s.cancel_once_taken(.Some(thread_id.clone()))
     out.call_project_edit(desk, tag, "/v1/chats/cancel", .Some(cancel_body(dir, thread_id, turn_id)))
+    tag
+}
+
+/// Has the messages that are on their way to this chat cancelled once the daemon has them.
+priv fn State.cancel_once_taken(mut s: State, chat: Option<str>) {
+    for i in 0..s.sending.len() {
+        if !s.sending[i].is_lost && !s.sending[i].is_cancelled && s.is_here(s.sending[i].project_dir) && s.sending[i].thread_id == chat { s.sending[i].wants_cancel = true }
+    }
+}
+
+/// The daemon has the message whose turn was to be cancelled, so now that has a name.
+fn State.cancel_taken(mut s: State, project_dir: str, thread_id: str, turn_id: str, mut out: zonda_ui.Out) {
+    let tag = s.new_message_tag(TAG_CANCEL)
+    s.waiting.is_cancelled_by(project_dir, thread_id, tag)
+    out.call(tag, "/v1/chats/cancel", .Some(cancel_body(project_dir, thread_id, .Some(turn_id.clone()))))
+}
+
+/// Whether a cancel is on its way to this chat of the open project that would end any turn there.
+fn State.is_stopping(s: State, chat: Option<str>) -> bool { s.waiting.blind_cancels.any(|c| s.is_here(c.project_dir) && chat == .Some(c.thread_id.clone())) }
+
+/// This cancel ended no turn, or it isn't known whether it did.
+fn Waiting.cancel_failed(mut w: Waiting, tag: str) {
+    w.stop_steering_by(tag)
+    w.blind_cancels.retain(|c| c.tag != tag)
 }
 
 /// The turn that is named is the only one that this ends. Without a name it could be the next one, when this one ends by
 /// itself meanwhile and a message that waited goes out.
-fn cancel_body(dir: str, thread_id: str, turn_id: Option<str>) -> str {
+priv fn cancel_body(dir: str, thread_id: str, turn_id: Option<str>) -> str {
     let named = if turn_id is .Some(id) { ",\"turn_id\":${zonda_ui.json_text(id)}" } else { "" }
     "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)}$named}"
 }
@@ -30,12 +79,34 @@ priv fn running_turn(thread: zonda.chats.ChatThread) -> Option<str> {
     .None
 }
 
-/// Has the daemon end the turn in the chat on screen, so that the message in front can go out. This is all the chat
-/// does to steer an agent. An agent that can take a message in the middle of its turn needs no other way in than this.
-fn State.interrupt(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    // A message on its way is not called off: the agent gets it first, for what comes now may be about it.
-    if !s.is_sending() { request_cancel(mut s, desk, mut out); return }
-    let shown = s.shown_chat()
-    for one in mut s.sending { if !one.is_lost && !one.is_cancelled && s.waiting.here == .Some(one.project_dir.clone()) && one.thread_id == shown { one.wants_cancel = true } }
-    s.pane.set_cancel_requested(true)
+/// What the daemon says to a cancel.
+fn State.cancel_answered(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.waiting.blind_cancels.retain(|c| c.tag != tag)
+    let trouble = match result {
+        .Ok(body) => match (try decode_chat_cancel_response(body)) {
+            .Ok(resp) => {
+                let was_early = false
+                for one in mut s.sending {
+                    if one.is_lost || !one.wants_cancel || one.project_dir != resp.project_dir || one.thread_id != .Some(resp.thread_id.clone()) { continue }
+                    if resp.cancelled { one.wants_cancel = false } else { was_early = true }
+                }
+                if resp.cancelled { s.pane.let_go_of_permissions(tag); return }
+                let _ = s.pane.give_back_permissions(tag)
+                if was_early { return }
+                s.waiting.stop_steering_by(tag)
+                if desk.is_open(resp.project_dir) && s.pane.active_thread() is .Some(active) && active.id == resp.thread_id {
+                    // Nothing was running, whatever the pane shows.
+                    s.pane.set_cancel_requested(false)
+                    request_refresh(mut s, desk, mut out)
+                }
+                return
+            }
+            .Err(bad) => "invalid chat cancel JSON (expected ${bad.expected})",
+        }
+        .Err(reason) => reason.clone(),
+    }
+    s.waiting.stop_steering_by(tag)
+    s.pane.set_cancel_requested(false)
+    let _ = s.pane.give_back_permissions(tag)
+    s.pane.set_chat_error(.Some(what_failed(desk, trouble)))
 }

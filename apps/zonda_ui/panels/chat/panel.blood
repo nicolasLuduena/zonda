@@ -306,6 +306,8 @@ pub enum Msg {
     DropWaiting(u64)
     /// Interrupts the AI for this request, ahead of the others that wait in its chat.
     SteerWaiting(u64)
+    /// Sends this request, which was paused when the AI was stopped.
+    SendWaiting(u64)
     /// Puts this request back into the message box.
     EditWaiting(u64)
 }
@@ -1196,7 +1198,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 s.followed_turn = .None
             }
         }
-        .CancelTurn => request_cancel(mut s, desk, mut out)
+        .CancelTurn => s.stop(desk, mut out)
         .CheckAgent { profile, force } => {
             if desk.is_connected() && desk.project_dir().is_some() {
                 request_chat_agent_check_for(mut s, profile, desk, mut out, force)
@@ -1311,6 +1313,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ToggleAiAt(rect) => toggle_overlay_at(mut s, .Ai, .Some(rect), mut out, mut cmds)
         .DropWaiting(id) => { let _ = s.waiting.take(id) }
         .SteerWaiting(id) => s.steer(id, desk, mut out)
+        .SendWaiting(id) => s.waiting.resume(id)
         .EditWaiting(id) => if s.waiting.take(id) is .Some(one) {
             s.take_back(one.text, one.skill)
             s.pane.restore_pending_attachments(one.attachments.clone())
@@ -1430,6 +1433,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             // Agents end with their daemon.
             s.waiting.taken.clear()
             s.waiting.stop_steering()
+            s.waiting.blind_cancels.clear()
         }
         .LocaleChanged | .PluginsChanged => {
             request_active_skills(desk, mut out)
@@ -1478,7 +1482,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             } else if start_tag_thread_id(tag) is .Some(asked) {
                 s.start_ended(asked)
             } else if tag.starts_with(TAG_CANCEL) {
-                s.waiting.stop_steering()
+                s.waiting.cancel_failed(tag)
                 s.pane.set_cancel_requested(false)
                 let _ = s.pane.give_back_permissions(tag)
             } else if tag.starts_with(TAG_PERMISSION) {
@@ -1795,7 +1799,7 @@ priv fn handle_answer(
                         pending.thread_id = .Some(ack.thread_id.clone())
                         s.remember_sent_prompt_ack(ack, pending)
                         // Whichever project is open by now.
-                        if pending.wants_cancel { out.call(s.new_message_tag(TAG_CANCEL), "/v1/chats/cancel", .Some(cancel_body(ack.project_dir, ack.thread_id, .Some(ack.turn_id.clone())))) }
+                        if pending.wants_cancel { s.cancel_taken(ack.project_dir, ack.thread_id, ack.turn_id, mut out) }
                         s.waiting.is_taken(pending, ack.turn_id)
                         if desk.is_open(ack.project_dir) {
                             if s.shown_chat() == .Some(ack.thread_id.clone()) {
@@ -1967,42 +1971,5 @@ priv fn handle_answer(
         }
         return
     }
-    if tag.starts_with(TAG_CANCEL) {
-        match result {
-            .Ok(body) => {
-                let decoded = try decode_chat_cancel_response(body)
-                match decoded {
-                    .Ok(resp) => {
-                        let was_early = false
-                        for one in mut s.sending {
-                            if one.is_lost || !one.wants_cancel || one.project_dir != resp.project_dir || one.thread_id != .Some(resp.thread_id.clone()) { continue }
-                            if resp.cancelled { one.wants_cancel = false } else { was_early = true }
-                        }
-                        if resp.cancelled { s.pane.let_go_of_permissions(tag) } else { let _ = s.pane.give_back_permissions(tag) }
-                        if was_early { return }
-                        if !resp.cancelled { s.waiting.stop_steering() }
-                        if !resp.cancelled && desk.is_open(resp.project_dir) && s.pane.active_thread() is .Some(active) && active.id == resp.thread_id {
-                            // Nothing was running, whatever the pane shows.
-                            s.pane.set_cancel_requested(false)
-                            request_refresh(mut s, desk, mut out)
-                        }
-                    }
-                    .Err(bad) => {
-                        s.waiting.stop_steering()
-                        s.pane.set_cancel_requested(false)
-                        let _ = s.pane.give_back_permissions(tag)
-                        let reason = "invalid chat cancel JSON (expected ${bad.expected})"
-                        s.pane.set_chat_error(.Some(what_failed(desk, reason)))
-                    }
-                }
-            }
-            .Err(reason) => {
-                s.waiting.stop_steering()
-                s.pane.set_cancel_requested(false)
-                let _ = s.pane.give_back_permissions(tag)
-                s.pane.set_chat_error(.Some(what_failed(desk, reason)))
-            }
-        }
-        return
-    }
+    if tag.starts_with(TAG_CANCEL) { s.cancel_answered(tag, result, desk, mut out); return }
 }

@@ -1,0 +1,160 @@
+/// Stop and Steer with several chats, projects and cancels at once. The helpers are those of `waiting_tests.blood` and
+/// `fate_tests.blood`.
+namespace zonda_ui.panels.chat
+
+priv const STOPPING: str = "Stopping the AI to send this next."
+priv const PAUSED: str = "Paused, because you stopped the AI."
+
+/// The daemon's answer to one cancel.
+priv fn cancel_got(mut b: zonda_ui.panels.connect.Bench, tag: str, dir: str, chat: str, was_cancelled: bool) {
+    tell_chat(mut b, tag, .Ok("{\"project_dir\":\"$dir\",\"thread_id\":\"$chat\",\"cancelled\":$was_cancelled}"))
+}
+
+/// The AI works in the chat on screen, on a message that was sent just now.
+priv fn sets_to_work(mut b: zonda_ui.panels.connect.Bench, dir: str, chat: str, turn: u64) fails { probe.Refused } {
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    takes(mut b, tag, dir, chat, turn)
+}
+
+test "a cancel that comes to nothing in one chat leaves the steering of another alone" {
+    for how in ["not running", "fails", "bad answer"] {
+        let b = at_work()?
+        steers_with_keys(mut b, "For one")?
+        let (first, _) = take_out(mut b, CANCEL)
+        shows_chat(mut b, HOME, "two")
+        sets_to_work(mut b, HOME, "two", 2)?
+        steers_with_keys(mut b, "For two")?
+        let (second, _) = take_out(mut b, CANCEL)
+        assert "$how ${b.words().contains(STOPPING)}" == "$how true"
+        if how == "not running" { cancel_got(mut b, first, HOME, "one", false) } else { tell_chat(mut b, first, if how == "fails" { .Err("the disk is full") } else { .Ok("{") }) }
+        assert "$how ${b.words().contains(STOPPING)} ${b.has("chat-waiting-2-steer")}" == "$how true false"
+        // So another message doesn't get ahead of it.
+        steers_with_keys(mut b, "And for two")?
+        cancel_got(mut b, second, HOME, "two", true)
+        turn_is_over(mut b, "two", 2, .Cancelled)
+        assert take_out(mut b, PROMPT).1.contains("For two")
+    }
+}
+
+test "a late answer about the turn before leaves the steering of the next one alone" {
+    let b = at_work()?
+    steers_with_keys(mut b, "In blue")?
+    let (first, _) = take_out(mut b, CANCEL)
+    turn_is_over(mut b, "one", 2, .EndTurn)
+    let (tag, _) = take_out(mut b, PROMPT)
+    takes(mut b, tag, HOME, "one", 3)
+    steers_with_keys(mut b, "In red")?
+    cancel_got(mut b, first, HOME, "one", false)
+    assert b.words().contains(STOPPING) && !b.has("chat-waiting-2-steer")
+}
+
+test "what is queued and steered in one project neither shows, goes out nor is stopped in another" {
+    let b = at_work()?
+    type_and_send(mut b, "Later at home")?
+    steers_with_keys(mut b, "In blue at home")?
+    let (home, _) = take_out(mut b, CANCEL)
+    // The other project has a chat of the same name.
+    opens(mut b, OTHER, "one")?
+    assert !b.has("chat-waiting-1") && !b.has("chat-waiting-2") && sent(b, PROMPT).is_empty()
+    sets_to_work(mut b, OTHER, "one", 2)?
+    steers_with_keys(mut b, "In blue elsewhere")?
+    let (_, body) = take_out(mut b, CANCEL)
+    assert body.contains(OTHER) && !body.contains(HOME)
+    cancel_got(mut b, home, HOME, "one", false)
+    assert b.words().contains(STOPPING) && !b.has("chat-waiting-3-steer")
+    // A turn that ends at home sends nothing here.
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    assert sent(b, PROMPT).is_empty()
+    // Back at home its own go out, the steering one first.
+    opens(mut b, HOME, "one")?
+    let (_, first) = take_out(mut b, PROMPT)
+    assert first.contains(HOME) && first.contains("In blue at home") && b.has("chat-waiting-1") && !b.has("chat-waiting-3")
+}
+
+test "a turn that is over isn't being stopped any more, also when nothing can be sent" {
+    let b = at_work()?
+    steers_with_keys(mut b, "In blue")?
+    assert b.words().contains(STOPPING)
+    signed_out(mut b, "one", 2)
+    assert !b.words().contains(STOPPING) && sent(b, PROMPT).is_empty()
+    assert !b.s.app.panels.chat.waiting.requests.any(|r| r.steers)
+}
+
+test "Stop pauses what is queued until it is sent by hand, and what steers goes out just the same" {
+    let b = at_work()?
+    type_and_send(mut b, "Later")?
+    b.press("chat-cancel-btn")?
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    assert sent(b, PROMPT).is_empty() && b.words().contains(PAUSED) && b.has("chat-waiting-1") && b.s.tree().warnings == []
+    // Something else can be written meanwhile. It doesn't wait behind that, nor does it let it go.
+    sets_to_work(mut b, HOME, "one", 3)?
+    type_and_send(mut b, "After the poster")?
+    turn_is_over(mut b, "one", 3, .EndTurn)
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("After the poster") && b.words().contains(PAUSED)
+    takes(mut b, tag, HOME, "one", 4)
+    turn_is_over(mut b, "one", 4, .EndTurn)
+    assert sent(b, PROMPT).is_empty()
+    b.press("chat-waiting-1-send")?
+    assert take_out(mut b, PROMPT).1.contains("Later") && !b.has("chat-waiting-1")
+
+    let b = at_work()?
+    type_and_send(mut b, "Later")?
+    steers_with_keys(mut b, "In blue")?
+    b.press("chat-cancel-btn")?
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("In blue")
+    takes(mut b, tag, HOME, "one", 3)
+    // While the AI works it can steer like any other.
+    assert b.words().contains(PAUSED) && !b.has("chat-waiting-1-send")
+    b.press("chat-waiting-1-steer")?
+    turn_is_over(mut b, "one", 3, .Cancelled)
+    assert take_out(mut b, PROMPT).1.contains("Later")
+}
+
+test "Stop in one chat pauses nothing in another" {
+    let b = at_work()?
+    type_and_send(mut b, "For one")?
+    shows_chat(mut b, HOME, "two")
+    sets_to_work(mut b, HOME, "two", 2)?
+    type_and_send(mut b, "For two")?
+    b.press("chat-cancel-btn")?
+    turn_is_over(mut b, "two", 2, .Cancelled)
+    assert sent(b, PROMPT).is_empty()
+    turn_is_over(mut b, "one", 2, .EndTurn)
+    assert take_out(mut b, PROMPT).1.contains("For one")
+}
+
+test "nothing goes out while a cancel without a turn's name could still end it" {
+    for is_steering in [true, false] {
+        let b = with_two_ais()?
+        type_and_send(mut b, "Make a poster")?
+        let (tag, _) = take_out(mut b, PROMPT)
+        if is_steering { steers_with_keys(mut b, "In blue")? }
+        // Its message is still on its way, perhaps while an agent starts. Stop doesn't wait for that.
+        b.press("chat-cancel-btn")?
+        let (stop, body) = take_out(mut b, CANCEL)
+        assert !body.contains("turn_id")
+        takes(mut b, tag, HOME, "one", 2)
+        assert take_out(mut b, CANCEL).1.contains("\"turn-2\"")
+        turn_is_over(mut b, "one", 2, .EndTurn)
+        if !is_steering { type_and_send(mut b, "In blue")? }
+        assert "$is_steering ${sent(b, PROMPT).len()}" == "$is_steering 0"
+        cancel_got(mut b, stop, HOME, "one", false)
+        assert take_out(mut b, PROMPT).1.contains("In blue")
+    }
+}
+
+test "Cmd+Enter steers like Ctrl+Enter" {
+    let b = at_work()?
+    type_and_press(mut b, "In blue", ", \"cmd\": true")?
+    assert take_out(mut b, CANCEL).1.contains("\"turn-2\"") && b.has("chat-waiting-1") && box_of(b) == ""
+}
+
+test "the keys are called what they are called on the system" {
+    let said = "Enter to queue · Mod+Enter to steer"
+    assert with_key_of(said, true) == "Enter to queue · Cmd+Enter to steer"
+    assert with_key_of(said, false) == "Enter to queue · Ctrl+Enter to steer"
+}
