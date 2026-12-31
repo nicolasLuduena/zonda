@@ -2365,7 +2365,6 @@ chat-compacted-marker = Chat compactado · Nueva sesión iniciada
 chat-overflow-banner = La ventana de contexto está llena. Compacta este chat para continuar en una nueva sesión con resumen.
 chat-overflow-banner-compacted = La ventana de contexto se llenó en este turno. El chat se compactó en una nueva sesión abajo.
 chat-overflow-max-tokens-banner = La respuesta alcanzó el límite de contexto. Compacta este chat y vuelve a intentarlo en una nueva sesión.
-chat-overflow-max-tokens-banner-compacted = La respuesta alcanzó el límite de contexto en este turno. El chat se compactó en una nueva sesión abajo.
 chat-compact-and-retry = Compactar y reintentar
 chat-compact-and-retry-tooltip = Compactar este chat en una nueva sesión y reenviar tu mensaje
 chat-compact-retry-missing-attachments = Chat compactado. Vuelve a adjuntar estos archivos antes de enviar: { $names }

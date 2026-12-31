@@ -2362,7 +2362,6 @@ chat-compacted-marker = Chat compacted · Fresh session started
 chat-overflow-banner = Context window is full. Compact this chat to continue in a fresh session with a summary.
 chat-overflow-banner-compacted = Context window was full on this turn. The chat was compacted into a fresh session below.
 chat-overflow-max-tokens-banner = Reply hit the context limit. Compact this chat and retry in a fresh session.
-chat-overflow-max-tokens-banner-compacted = Reply hit the context limit on this turn. The chat was compacted into a fresh session below.
 chat-compact-and-retry = Compact & retry
 chat-compact-and-retry-tooltip = Compact this chat into a fresh session and resend your message
 chat-compact-retry-missing-attachments = Chat compacted. Re-attach these files before sending: { $names }
