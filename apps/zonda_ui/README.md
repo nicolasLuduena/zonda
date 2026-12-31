@@ -6,6 +6,8 @@ The frame (top bar with the command bar, three panes, shortcuts, language, the c
 |---|---|
 | `shell.blood` | The window's state and what each message does |
 | `frame.blood` | What is drawn, and where each panel's view goes |
+| `rails.blood` | Draggable outer activity rails, drop-gap indicators, empty-rail drop zones, badges, and tooltips |
+| `panes.blood` | Side-pane collapse/expand, view switching, and rail-aware cleanup |
 | `slots.blood` | All panels wired in |
 | `desk.blood` | What panels share: `Desk`, `Ask`, `Event`, `Out` |
 | `choice.blood` | A choice that shows on pointing and is kept on pressing; the slider |
@@ -20,18 +22,20 @@ The frame (top bar with the command bar, three panes, shortcuts, language, the c
 ## The window
 
 ```
-name ▾  Undo  Redo   [ command bar                ]   Versions  Export     60 high
-┌ Project Media Brand ┐                          ┌ Chat Edit Caption … ┐
-│ outputs, layers     │   canvas, on the stage   │ the chosen tab      │
-│                     │ ┌ pages, or player and ┐ │                     │
-└─────────────────────┘ └ timeline ────────────┘ └─────────────────────┘
+≋  name ▾  Undo  Redo   [ Search, or ask for a change  Ctrl+K ]   Versions  ⚙  Export   52 high
+┌┐ ┌ Project       New ┐                              ┌ Chat  Thread ▾     New ┐ ┌┐
+││ │ Outputs           │      canvas, on the stage    │ conversation or        │ ││
+││ │ Layers (26 pt)    │   ┌ pages, or player and ┐   │ inline thread list     │ ││
+└┘ └───────────────────┘   └ timeline ────────────┘   └────────────────────────┘ └┘
+42                                                                               42
 ```
 
-`pkg/layout` holds the widths, the tabs and whether the side panes are open; `frame.blood` only draws them.
+`pkg/layout` holds the rail view order (`left_views`, `right_views`), active view per side, widths, and whether the side panes are open; `frame.blood` and `rails.blood` only draw them.
 
-- **Widths.** Ask `pane_widths(v, desk)` for the room there is. Never assume a width: the sides start at 236 and 316 and can be dragged. A closed side pane is 0 wide.
+- **Outer activity rails.** Left defaults to `[Project, Media, Brand]` and right defaults to `[Chat, Edit, Caption, Transcript]` (`Transcript` for timed outputs only). Clicking an inactive icon opens/switches that side's pane; clicking the active icon collapses that side's pane. Dragging any icon (`> 5 px`) reorders within a rail or docks it onto the opposite rail (`Alt+Up/Down/Left/Right` for keyboard parity; `"Reset rail layout"` in the Command Palette restores defaults). An empty rail collapses to 0 pt and shows a faint edge drop zone while dragging so views can always be re-docked.
+- **Widths.** Ask `pane_widths(v, desk)` or `pane_width_of(v, desk, view)` for the room there is. Never assume a width or a side: a rail holding any wide view (`Chat`, `Edit`, `Caption`, `Transcript`) defaults to 316 (min 280), while a rail holding only narrow views (`Project`, `Media`, `Brand`) defaults to 236 (min 220). A closed side pane is 0 wide.
 - **Left pane.** `Ctrl+B` closes and opens it. It starts closed in a window narrower than 980, until somebody opens it.
-- **Right pane.** `Ctrl+Shift+B` closes and opens it. Picking a layer or a clip shows Edit (without reopening a collapsed pane). Letting it go returns to the tab from before, unless a tab was chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the tab follows.
+- **Right pane.** `Ctrl+Shift+B` closes and opens it. Picking a layer or a clip opens `Edit` on whichever rail owns `Edit` (without reopening a collapsed pane), and letting it go returns to that rail's prior view unless chosen by hand meanwhile (`Shell.follow_pick`). A panel only changes the selection; the rail follows.
 - **Locked and hidden layers.** Layers picks them too, so that Edit can unlock and show them, and they stay picked when they get locked or hidden. The canvas takes no hold of them: no handles, no pull, no press.
 - **Bringing a panel up.** Ask `.ShowSection(..)` or `.ShowTab(..)`, and let the shell find the place and open the side pane it lives in.
 - **Canvas height.** `stage_place` says where the canvas starts and how high it is. It moves down while the command bar's menu is open, so the menu never covers the picture. Whatever is placed over the canvas from outside (the film) takes its place from there too.
@@ -100,7 +104,7 @@ Good to know:
 
 ### What the window remembers
 
-Light or dark, the panes' widths and the volume are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter or the volume is held; a window always starts with its sound on; `--look` wins and isn't written. A missing or broken file gives the default. The drafts of copy docs have their own journal.
+Light or dark, the panes' widths, the rail view assignments (`left_views`, `right_views`), and the volume are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter or the volume is held; a window always starts with its sound on; `--look` wins and isn't written. A missing, older, or malformed file falls back to validated defaults (deduplicating views, dropping unknown names, restoring missing views to their default rail). The drafts of copy docs have their own journal.
 
 What holds for all projects and not for the window (where new ones go, when media is copied, whether files are followed, how long photos stay, how things rotate, where exports go, which versions are kept) is the daemon's: `preferences.json`, read and changed over `/v1/settings/preferences` (`panels/settings/storage.blood`, and `studio.blood` for the later ones). Panels read it in `desk.preferences`: it is asked for on connecting, and the settings say with `out.ask(.GoBy(now))` what the daemon answered since.
 
@@ -145,7 +149,7 @@ A program that runs without a window looks for agents only with `--check-agents`
 | `brand` | left, Brand (`slot-brand`): the project's colors, fonts, logo and voice, which are its variables |
 | `presets` | right, Edit, while nothing is picked |
 | `inspector` | right, Edit |
-| `chat` | right, Chat: `view_header` (name, list of conversations, New), `view`, `view_composer` at the foot, `view_banner` below the tabs; `waits_for_answer` marks the tab. Text gets into the message box only through `set_draft`, or `write_draft`, which adds it as one step of undo. A question of the AI takes no press in its first half second (`mind_question`), and every answer shows all its words |
+| `chat` | right (by default), Chat: `view_header` (`Chat` title, inline `<Conversation Title> ▾` switcher, `New`), `view` (conversation or full date-grouped searchable thread list), `view_composer` at the foot, `view_banner` below the header; `waits_for_answer` adds an amber waiting dot on the Chat rail icon. Text gets into the message box only through `set_draft`, or `write_draft`, which adds it as one step of undo. A question of the AI takes no press in its first half second (`mind_question`), and every answer shows all its words |
 | `connect` | `view_block`, between the conversation and the message box; `view_menu`, behind the AI's button (`btn-composer-ai`); `view_start`, the whole window while no project is open |
 | `skills` | over the message box (`skills-popover`), from the button `btn-composer-skills` |
 | `copy_docs` | right, Caption; `view_drafts` when no project is open |
