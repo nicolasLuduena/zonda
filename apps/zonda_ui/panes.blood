@@ -1,31 +1,81 @@
-/// Left and right workspace pane visibility, section routing, and responsive viewport width fit.
+/// Left and right workspace pane visibility, rail-aware view routing, and responsive viewport width fit.
 namespace zonda_ui
 
-/// Shared cleanup whenever the left pane collapses (explicit toggle or narrow-viewport auto-collapse).
-priv fn Shell.clean_closed_left_pane(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
-    if s.dragging is .Some((.LeftCenter, _)) { s.dragging = .None }
-    s.forget_typing(LEFT_FIELDS)
-    s.panels.media.clear_typing()
-    if s.panels.projects.menu is .Some(_) { s.say_to(.Projects(.CloseMenu), mut cmds) }
-    if s.panels.media.menu is .Some(_) { s.say_to(.Media(.CloseMenu), mut cmds) }
-    if s.panels.media.library.about is .Some(_) { s.say_to(.Media(.CloseAbout), mut cmds) }
-    if s.panels.media.is_hover_active() { s.say_to(.Media(.CloseHover), mut cmds) }
-    if s.panels.media.drag is .Some(_) { s.say_to(.Media(.CancelDrag), mut cmds) }
-    if s.panels.layers.drag is .Some(_) { s.say_to(.Layers(.CancelDrag), mut cmds) }
-    if s.panels.brand.is_pulling() { s.say_to(.Brand(.Drop), mut cmds) }
-    if s.panels.chat.sidebar.search_typing { s.forget_typing([.Chat]) }
-    if s.panels.chat.naming is .Some(n) && n.in_list && !s.panels.chat.list_open { s.say_to(.Chat(.CancelRename), mut cmds) }
-    s.panels.chat.sidebar.clear_on_collapse()
+priv fn view_panel_fields(view: zonda.layout.ToolView) -> Vec<PanelId> {
+    match view {
+        .Project => [.Projects, .Layers]
+        .Media => [.Media]
+        .Brand => [.Brand]
+        .Chat => [.Chat]
+        .Inspector => [.Inspector]
+        .CopyDoc => [.CopyDocs]
+        .Transcript => [.Transcript]
+    }
+}
+
+/// Shared cleanup whenever one side pane collapses or loses its views.
+fn Shell.clean_closed_side(mut s: Shell, side: zonda.layout.RailSide, mut cmds: ui.Cmds<Msg>) {
+    match side {
+        .Left => if s.dragging is .Some((.LeftCenter, _)) { s.dragging = .None }
+        .Right => if s.dragging is .Some((.CenterRight, _)) { s.dragging = .None }
+    }
+    for view in s.desk.layout.views_on(side) {
+        s.clean_leaving_view(view, mut cmds)
+    }
+}
+
+/// Cleanup when a specific view is hidden (pane closed or switched to another view on its rail).
+fn Shell.clean_leaving_view(mut s: Shell, view: zonda.layout.ToolView, mut cmds: ui.Cmds<Msg>) {
+    let fields = view_panel_fields(view)
+    s.forget_typing(fields.view_of())
+    match view {
+        .Project => {
+            if s.panels.projects.menu is .Some(_) { s.say_to(.Projects(.CloseMenu), mut cmds) }
+            if s.panels.layers.drag is .Some(_) { s.say_to(.Layers(.CancelDrag), mut cmds) }
+        }
+        .Media => {
+            s.panels.media.clear_typing()
+            if s.panels.media.menu is .Some(_) { s.say_to(.Media(.CloseMenu), mut cmds) }
+            if s.panels.media.library.about is .Some(_) { s.say_to(.Media(.CloseAbout), mut cmds) }
+            if s.panels.media.is_hover_active() { s.say_to(.Media(.CloseHover), mut cmds) }
+            if s.panels.media.drag is .Some(_) { s.say_to(.Media(.CancelDrag), mut cmds) }
+        }
+        .Brand => {
+            if s.panels.brand.is_pulling() { s.say_to(.Brand(.Drop), mut cmds) }
+        }
+        .Chat => {
+            if zonda_ui.panels.chat.has_open_popover(s.panels.chat) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds) }
+            if s.panels.chat.is_naming() { s.say_to(.Chat(.CancelRename), mut cmds) }
+            s.panels.chat.sidebar.clear_on_collapse()
+        }
+        .Inspector => {
+            if s.panels.inspector.is_pulling() { s.say_to(.Inspector(.DropPull), mut cmds) }
+            s.panels.inspector.picker = .None
+        }
+        .CopyDoc => {}
+        .Transcript => {
+            s.tell(.Some(.Transcript), .SelectionChanged)
+        }
+    }
+}
+
+fn Shell.set_side_pane(mut s: Shell, side: zonda.layout.RailSide, open: bool, window_w: f32, mut cmds: ui.Cmds<Msg>) {
+    match side {
+        .Left => s.set_left_pane(open, window_w, mut cmds)
+        .Right => s.set_right_pane(open, window_w, mut cmds)
+    }
 }
 
 fn Shell.set_left_pane(mut s: Shell, open: bool, window_w: f32, mut cmds: ui.Cmds<Msg>) {
     if s.desk.mirror is .None { return }
+    let changed = s.desk.layout.is_left_open() != open
     s.desk.layout.set_viewport_width(window_w)
     s.desk.layout.set_left_open(open)
-    if !open { s.clean_closed_left_pane(mut cmds) }
-    if open && s.panels.chat.shows_list() { s.say_to(.Chat(.CloseList), mut cmds) }
+    if changed { s.desk.text.selection = .None }
+    if !open { s.clean_closed_side(.Left, mut cmds) }
     s.leave_project_tab()
     s.mind_media_library()
+    s.tell(.Some(.Chat), .SelectionChanged)
 }
 
 fn Shell.set_right_pane(mut s: Shell, open: bool, window_w: f32, mut cmds: ui.Cmds<Msg>) {
@@ -34,56 +84,92 @@ fn Shell.set_right_pane(mut s: Shell, open: bool, window_w: f32, mut cmds: ui.Cm
     s.desk.layout.set_viewport_width(window_w)
     s.desk.layout.set_right_open(open)
     if changed { s.desk.text.selection = .None }
-    if !open {
-        if s.dragging is .Some((.CenterRight, _)) { s.dragging = .None }
-        if !(s.typing_in == .Some(.Chat) && s.panels.chat.is_sidebar_typing()) { s.forget_typing(RIGHT_FIELDS) }
-        if zonda_ui.panels.chat.has_open_popover(s.panels.chat) { s.say_to(.Chat(.CloseComposerOverlays), mut cmds) }
-        if s.panels.chat.is_right_pane_naming() { s.say_to(.Chat(.CancelRename), mut cmds) }
-        if s.panels.inspector.is_pulling() { s.say_to(.Inspector(.DropPull), mut cmds) }
-        s.panels.inspector.picker = .None
-    }
+    if !open { s.clean_closed_side(.Right, mut cmds) }
+    s.leave_project_tab()
+    s.mind_media_library()
     s.tell(.Some(.Chat), .SelectionChanged)
 }
 
-/// Where each panel is that a command can bring up.
+/// Switches `side`'s active view to `view` without reopening `side` if collapsed.
+fn Shell.switch_view_on_side(mut s: Shell, side: zonda.layout.RailSide, view: zonda.layout.ToolView) {
+    let was = s.desk.layout.active_view(side)
+    if was == .Some(view) { return }
+    s.desk.layout.set_active_view(side, view)
+    s.desk.text.selection = .None
+    if was is .Some(prev) {
+        let cmds = ui.Cmds.new<Msg>()
+        s.clean_leaving_view(prev, mut cmds)
+    }
+    s.leave_project_tab()
+    s.mind_media_library()
+    s.tell(.Some(.Chat), .SelectionChanged)
+}
+
+/// Opens `side` (if collapsed) and switches it to `view`.
+fn Shell.show_view_on_side(mut s: Shell, side: zonda.layout.RailSide, view: zonda.layout.ToolView, window_w: f32, mut cmds: ui.Cmds<Msg>) {
+    if s.desk.mirror is .None { return }
+    let was = s.desk.layout.active_view(side)
+    s.desk.layout.set_viewport_width(window_w)
+    match side {
+        .Left => s.desk.layout.set_left_open(true)
+        .Right => s.desk.layout.set_right_open(true)
+    }
+    s.desk.layout.set_active_view(side, view)
+    if was != .Some(view) {
+        s.desk.text.selection = .None
+        if was is .Some(prev) { s.clean_leaving_view(prev, mut cmds) }
+    }
+    s.leave_project_tab()
+    s.mind_media_library()
+    s.tell(.Some(.Chat), .SelectionChanged)
+}
+
+/// Activates `view` on whichever rail currently owns it, opening that rail's pane.
+fn Shell.activate_tool_view(mut s: Shell, view: zonda.layout.ToolView) {
+    if s.desk.mirror is .None { return }
+    let side = s.desk.layout.side_of(view)
+    let was = s.desk.layout.active_view(side)
+    let _ = s.desk.layout.activate_view(view)
+    if was != .Some(view) {
+        s.desk.text.selection = .None
+        if was is .Some(prev) {
+            let cmds = ui.Cmds.new<Msg>()
+            s.clean_leaving_view(prev, mut cmds)
+        }
+    }
+    s.leave_project_tab()
+    s.mind_media_library()
+    s.tell(.Some(.Chat), .SelectionChanged)
+}
+
+/// Where each panel is that a command can bring up, regardless of which rail hosts it.
 fn Shell.show_section(mut s: Shell, section: zonda.layout.ResourceSection) {
     match section {
-        .Deliverables | .Layers => s.show_left(.Project)
-        .Media => s.show_left(.Media)
-        .Brand => s.show_left(.Brand)
+        .Deliverables | .Layers => { s.tab_chosen = true; s.activate_tool_view(.Project) }
+        .Media => { s.tab_chosen = true; s.activate_tool_view(.Media) }
+        .Brand => { s.tab_chosen = true; s.activate_tool_view(.Brand) }
         .BrandPresets => {
             s.let_go()
-            s.choose_tab(.Inspector)
+            s.tab_chosen = true
+            s.activate_tool_view(.Inspector)
         }
         .Skills => {
-            if s.desk.mirror is .Some(_) { s.choose_tab(.Chat) }
+            if s.desk.mirror is .Some(_) { s.tab_chosen = true; s.activate_tool_view(.Chat) }
             if s.panels.chat.open_skills() { s.desk.typing = false }
         }
     }
 }
 
-priv fn Shell.show_left(mut s: Shell, tab: zonda.layout.LeftTab) {
-    if s.desk.mirror is .None { return }
-    s.desk.layout.set_left_open(true)
-    s.desk.layout.selection.left_tab = tab
-    if s.panels.chat.shows_list() {
-        s.out.speak_for(.Chat)
-        s.panels.chat.close_list(mut s.out)
-    }
-    s.leave_project_tab()
-    s.mind_media_library()
-}
-
-/// Fetches the Library index and visible thumbnails when the Media tab is opened.
+/// Fetches the Library index and visible thumbnails whenever Media is shown on either rail.
 fn Shell.mind_media_library(mut s: Shell) {
-    if !s.desk.layout.is_left_open() || s.desk.layout.selection.left_tab != .Media { return }
+    if !s.desk.is_view_shown(.Media) { return }
     s.out.speak_for(.Media)
     s.panels.media.on_media_opened(s.desk, mut s.out)
 }
 
-/// Without the Project tab, a new name that was being typed there is given up, as with Escape.
+/// Without the Project view open, a new name that was being typed there is given up, as with Escape.
 fn Shell.leave_project_tab(mut s: Shell) {
-    if s.desk.layout.is_left_open() && s.desk.layout.selection.left_tab == .Project { return }
+    if s.desk.is_view_shown(.Project) { return }
     s.out.speak_for(.Projects)
     s.panels.projects.leave(mut s.out)
 }
@@ -94,7 +180,7 @@ fn Shell.fit_width(mut s: Shell, w: f32) {
     s.desk.layout.set_viewport_width(w)
     if !was_open || s.desk.layout.is_left_open() { return }
     let cmds = ui.Cmds.new<Msg>()
-    s.clean_closed_left_pane(mut cmds)
+    s.clean_closed_side(.Left, mut cmds)
     s.leave_project_tab()
     s.settle()
 }

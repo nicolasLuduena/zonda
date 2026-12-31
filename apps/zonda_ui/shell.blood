@@ -38,6 +38,16 @@ pub enum Msg {
     /// Shows or collapses the right pane of a window this wide.
     RightPane { open: bool, window_w: f32 }
     Tab(zonda.layout.ChatPaneTab)
+    /// Click or shortcut activation on an outer activity rail view icon.
+    RailClick { view: zonda.layout.ToolView, window_w: f32 }
+    /// Pointer drag on an outer activity rail view icon (>5 px threshold to reorder / cross-rail dock).
+    RailDrag { view: zonda.layout.ToolView, ev: ui.DragEvent, window_w: f32 }
+    /// Keyboard Alt+Up / Alt+Down reorder of a focused rail view icon.
+    RailReorder { view: zonda.layout.ToolView, delta: i64 }
+    /// Keyboard Alt+Left / Alt+Right cross-rail move of a focused rail view icon.
+    RailMoveSide { view: zonda.layout.ToolView, target: zonda.layout.RailSide }
+    /// Restores default Left/Right outer activity rail assignment.
+    ResetRails
     /// `window_w` is the width that the panes had to share in the frame that sent this.
     Splitter { handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32 }
     ResetSplitters
@@ -75,6 +85,8 @@ pub struct Shell {
     panels: Panels = Panels {}
     /// The splitter that is being dragged, and how wide its pane was at the start.
     dragging: Option<(zonda.layout.SplitterHandle, f32)> = .None
+    /// Active outer activity rail icon drag state (cross-rail or same-rail reorder).
+    rail_drag: Option<RailDrag> = .None
     /// What has the keyboard and what the pointer is on, as of the last look. See `follow`.
     priv focused: ui.Id = ui.Id.none()
     priv over: ui.Id = ui.Id.none()
@@ -85,8 +97,8 @@ pub struct Shell {
     noted_ns: u64 = 0
     key_presses: Option<Vec<u64>> = .None
     tip: Tip = Tip {}
-    /// The tab to go back to when what was picked on the canvas is let go.
-    priv tab_back: Option<zonda.layout.ChatPaneTab> = .None
+    /// The `(side, view)` to go back to when what was picked on the canvas is let go.
+    priv tab_back: Option<(zonda.layout.RailSide, zonda.layout.ToolView)> = .None
     /// The panel whose text field last got the keyboard.
     priv typing_in: Option<PanelId> = .None
     /// The text field that has the keyboard: see `Shell.note_scene`.
@@ -167,10 +179,15 @@ impl ui.App<Msg> for Shell {
             }
             .Escape => s.escape(mut cmds)
             .Bar(scope) => s.open_bar(scope)
-            .LeftTab(tab) => { s.desk.layout.selection.left_tab = tab; s.forget_typing(LEFT_FIELDS); s.panels.media.clear_typing(); s.leave_project_tab(); s.mind_media_library() }
+            .LeftTab(tab) => { s.tab_chosen = true; s.activate_tool_view(zonda.layout.ToolView.from_left_tab(tab)) }
             .LeftPane { open, window_w } => s.set_left_pane(open, window_w, mut cmds)
             .RightPane { open, window_w } => s.set_right_pane(open, window_w, mut cmds)
             .Tab(tab) => s.choose_tab(tab)
+            .RailClick { view, window_w } => s.on_rail_click(view, window_w, mut cmds)
+            .RailDrag { view, ev, window_w } => s.on_rail_drag(view, ev, window_w, mut cmds)
+            .RailReorder { view, delta } => s.on_rail_reorder(view, delta)
+            .RailMoveSide { view, target } => s.on_rail_move_side(view, target, mut cmds)
+            .ResetRails => s.on_reset_rails()
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
             .Undo => s.edit_history("edit.undo", .Undo)
@@ -231,46 +248,35 @@ fn Shell.picked(s: Shell) -> Option<str> {
     s.desk.layout.selection.selected_layer_id.clone()
 }
 
-/// Picking a layer or a clip shows Edit, and letting it go shows the tab from before, unless a tab was
-/// chosen by hand meanwhile.
+/// Picking a layer or a clip shows Edit on whichever rail owns Inspector (without disturbing the
+/// opposite side or reopening a collapsed pane), and letting it go returns to that rail's prior view.
 fn Shell.follow_pick(mut s: Shell, before: Option<str>) {
     if s.tab_chosen { s.tab_back = .None; return }
     let now = s.picked()
     if now is .None { s.follow_loss(before); return }
     if now == before { return }
-    let tab = s.desk.layout.selection.active_chat_tab
-    if tab != .Inspector { s.tab_back = .Some(tab); s.show_tab(.Inspector) }
+    let side = s.desk.layout.side_of(.Inspector)
+    let cur = s.desk.layout.active_view(side)
+    if cur != .Some(.Inspector) {
+        if cur is .Some(prev) { s.tab_back = .Some((side, prev)) }
+        s.switch_view_on_side(side, .Inspector)
+    }
     s.settle()
 }
 
-/// What was picked is gone, let go or taken away by a change of the project: back to the tab from before.
+/// What was picked is gone, let go or taken away by a change of the project: back to that rail's prior view.
 priv fn Shell.follow_loss(mut s: Shell, before: Option<str>) {
     if before is .None || s.picked() is .Some(_) { return }
-    let .Some(back) = std.mem.replace(mut s.tab_back, .None) else { return }
-    if s.desk.layout.selection.active_chat_tab == .Inspector { s.show_tab(back) }
-    s.settle()
-}
-
-priv fn Shell.show_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
-    let was = s.desk.layout.selection.active_chat_tab
-    if was == tab { return }
-    s.desk.layout.selection.active_chat_tab = tab
-    s.desk.text.selection = .None
-    if !(s.typing_in == .Some(.Chat) && s.panels.chat.is_sidebar_typing()) {
-        s.forget_typing(RIGHT_FIELDS)
+    let .Some((back_side, back_view)) = std.mem.replace(mut s.tab_back, .None) else { return }
+    if s.desk.layout.side_of(back_view) == back_side && s.desk.layout.active_view(back_side) == .Some(.Inspector) {
+        s.switch_view_on_side(back_side, back_view)
     }
-    // Its buttons go with it, and what they show on the canvas.
-    if was == .Transcript { s.tell(.Some(.Transcript), .SelectionChanged) }
-    s.tell(.Some(.Chat), .SelectionChanged)
+    s.settle()
 }
 
 fn Shell.choose_tab(mut s: Shell, tab: zonda.layout.ChatPaneTab) {
     s.tab_chosen = true
-    if !s.desk.layout.is_right_open() {
-        s.desk.layout.set_right_open(true)
-        s.desk.text.selection = .None
-    }
-    s.show_tab(tab)
+    s.activate_tool_view(zonda.layout.ToolView.from_chat_tab(tab))
 }
 
 priv fn transport_id() -> ui.Id { ui.key("window").child("page").child("workspace-body").child(zonda.layout.PaneSlot.Canvas.element_key()).child("slot-video-transport") }
@@ -303,7 +309,7 @@ fn watched() -> Vec<ui.Id> {
 /// every move over it draws the window.
 fn Shell.follow(mut s: Shell, under: probe.Under) -> bool {
     let media_list: Option<ui.Rect> = if under.places[2] is .Some(r) { .Some(r) } else if under.places.len() > 11 { under.places[11] } else { .None }
-    let changed = s.follow_list(under.places[0], if s.desk.layout.selection.left_tab == .Media { media_list } else { under.places[1] })
+    let changed = s.follow_list(under.places[0], if s.desk.is_view_shown(.Media) { media_list } else { under.places[1] })
     if (under.over, under.focused) != (s.over, s.focused) {
         s.over = under.over
         s.focused = under.focused
@@ -329,12 +335,12 @@ priv fn Shell.follow_list(mut s: Shell, pane: Option<ui.Rect>, list: Option<ui.R
     let now = (from.y - at.y, from.h)
     let moved = sight_step(s.desk.seen) != sight_step(.Some(now))
     s.desk.seen = .Some(now)
-    if moved && s.desk.layout.selection.left_tab == .Media && s.panels.media.library.configured {
+    if moved && s.desk.is_view_shown(.Media) && s.panels.media.library.configured {
         s.out.speak_for(.Media)
         s.panels.media.request_visible_library_thumbs(s.desk, mut s.out)
     }
     // Of a short list all rows are there already.
-    moved && (if s.desk.layout.selection.left_tab == .Media { s.panels.media.is_long() } else { s.panels.layers.is_long(s.desk) })
+    moved && (if s.desk.is_view_shown(.Media) { s.panels.media.is_long() } else { s.panels.layers.is_long(s.desk) })
 }
 
 /// Nothing is picked any more.
@@ -347,8 +353,13 @@ fn Shell.let_go(mut s: Shell) {
 
 /// What doesn't run in time has no transcript.
 priv fn Shell.leave_transcript(mut s: Shell) {
-    if s.desk.layout.selection.active_chat_tab != .Transcript { return }
-    if s.desk.active_composition_id() is .Some(id) && !s.desk.is_timed(id) { s.show_tab(.Chat) }
+    let side = s.desk.layout.side_of(.Transcript)
+    if s.desk.layout.active_view(side) != .Some(.Transcript) { return }
+    if s.desk.active_composition_id() is .Some(id) && !s.desk.is_timed(id) {
+        if s.desk.layout.active_view_for(side, false) is .Some(fallback) {
+            s.switch_view_on_side(side, fallback)
+        }
+    }
 }
 
 /// With a tag that nobody can read the language stays as it is.
@@ -487,16 +498,19 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(ui.Id.none())
         return
     }
-    if s.panels.chat.shows_list() && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.CloseList), mut cmds); return }
-    if s.panels.chat.sidebar.search_typing && s.desk.layout.is_left_open() {
-        if !zonda.doc.is_blank(s.panels.chat.sidebar.search) { s.say_to(.Chat(.SidebarSearch("")), mut cmds) }
-        s.panels.chat.sidebar.search_typing = false
-        s.desk.typing = false
-        cmds.focus(ui.Id.none())
+    if s.panels.chat.shows_list() && s.desk.mirror is .Some(_) && s.desk.is_view_shown(.Chat) {
+        if s.panels.chat.sidebar.search_typing {
+            if !zonda.doc.is_blank(s.panels.chat.sidebar.search) { s.say_to(.Chat(.SidebarSearch("")), mut cmds) }
+            s.panels.chat.sidebar.search_typing = false
+            s.desk.typing = false
+            cmds.focus(ui.Id.none())
+            return
+        }
+        s.say_to(.Chat(.CloseList), mut cmds)
         return
     }
-    if s.panels.chat.asks_to_go_back() && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Chat { s.say_to(.Chat(.KeepLaterWork), mut cmds); return }
-    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript { s.say_to(.Transcript(.CloseFind), mut cmds); return }
+    if s.panels.chat.asks_to_go_back() && s.desk.mirror is .Some(_) && s.desk.is_view_shown(.Chat) { s.say_to(.Chat(.KeepLaterWork), mut cmds); return }
+    if s.panels.transcript.find_open && s.desk.mirror is .Some(_) && s.desk.is_view_shown(.Transcript) { s.say_to(.Transcript(.CloseFind), mut cmds); return }
     if !s.desk.typing && s.desk.is_previewing() { s.end_preview(); return }
     if s.desk.over_canvas is .Some(_) { s.close_top(); return }
     // As long as its field is there, a new name is given up, whatever has the keyboard.
@@ -506,7 +520,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         if had_it { s.desk.typing = false; cmds.focus(ui.Id.none()) }
         return
     }
-    let path_shown = s.panels.media.path_for is .Some(_) && s.desk.layout.is_left_open() && s.desk.layout.selection.left_tab == .Media
+    let path_shown = s.panels.media.path_for is .Some(_) && s.desk.is_view_shown(.Media)
     if s.desk.typing {
         // Words that are not kept yet are given up.
         if s.panels.inspector.is_writing() { s.say_to(.Inspector(.DropWords), mut cmds) }
@@ -525,7 +539,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
         s.desk.text.selection = .None
         if was_seen { return }
     }
-    if s.desk.layout.is_right_open() && s.desk.layout.selection.active_chat_tab == .Transcript && s.panels.transcript.panel.selection is .Some(_) && !s.panels.transcript.panel.cut_pending {
+    if s.desk.is_view_shown(.Transcript) && s.panels.transcript.panel.selection is .Some(_) && !s.panels.transcript.panel.cut_pending {
         s.say_to(.Transcript(.ClearSelection), mut cmds)
         return
     }
@@ -534,6 +548,7 @@ priv fn Shell.escape(mut s: Shell, mut cmds: ui.Cmds<Msg>) {
 
 /// Ends the drag that is going on, and says whether there was one.
 priv fn Shell.end_drag(mut s: Shell, mut cmds: ui.Cmds<Msg>) -> bool {
+    if s.rail_drag is .Some(d) && d.active { s.rail_drag = .Some(RailDrag { active: false, cancelled: true, target: .None, ..d }); return true }
     if s.dragging is .Some(_) { s.dragging = .None; return true }
     if s.desk.text.selection is .Some(sel) && sel.is_held { s.desk.text.selection = .None; return true }
     if s.panels.timeline.is_dragging() { s.say_to(.Timeline(.CancelDrag), mut cmds); return true }
@@ -1609,6 +1624,11 @@ priv fn shell_msg_name(msg: Msg) -> str {
         .LeftPane { .. } => "LeftPane"
         .RightPane { .. } => "RightPane"
         .Tab(_) => "Tab"
+        .RailClick { .. } => "RailClick"
+        .RailDrag { .. } => "RailDrag"
+        .RailReorder { .. } => "RailReorder"
+        .RailMoveSide { .. } => "RailMoveSide"
+        .ResetRails => "ResetRails"
         .Splitter { .. } => "Splitter"
         .ResetSplitters => "ResetSplitters"
         .Undo => "Undo"
