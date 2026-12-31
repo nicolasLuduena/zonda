@@ -1,0 +1,150 @@
+/// What compact and late usage updates may do to a chat that is closed, or whose project is thrown
+/// away: nothing. And how many compactions a chat keeps.
+namespace zondad
+
+/// How a room stands when its keeper gets the chat's file.
+priv enum RoomFate { Open, Closing, Discarded, ProjectDeleted }
+
+priv fn guard_turn(index: u64) -> zonda.chats.ChatTurn {
+    zonda.chats.ChatTurn {
+        turn_id: "turn-${index}", turn_index: index, prompt: "Ask", assistant_text: "Done", status: .Completed,
+        stop_reason: .Some(.EndTurn), started_at: "2026-12-24T10:00:00Z", completed_at: .Some("2026-12-24T10:00:05Z"),
+    }
+}
+
+/// Saves a chat with usage, a session and `compactions` earlier compactions.
+priv fn save_guard_chat(store: zonda.chats.ChatStore, project: str, id: str, compactions: u64) needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let chat = zonda.chats.ChatThread.new(id, project, .Mock, .None, "2026-12-24T10:00:00Z")?
+    chat.turns.push(guard_turn(1))
+    chat.context_usage = .Some(zonda.acp.ContextUsage { used_tokens: 1000, size_tokens: 200000 })
+    for i in 0u64..compactions { chat.compactions.push(zonda.chats.CompactionMarker { compacted_at: "t${i}", after_turn_id: .Some("gone-${i}") }) }
+    let _ = store.save_thread(chat)?
+}
+
+priv fn meet(chats: std.sync.Mutex<Chats>, fate: RoomFate, key: RoomKey) {
+    chats.with { mut c =>
+        match fate {
+            .Open => (),
+            .Closing => if c.at(key.id) is .Some(i) { c.rooms[i].closing = true },
+            .Discarded => { let _ = c.begin_force_discard_project(key.project) }
+            .ProjectDeleted => c.deleting.push(key.project.clone()),
+        }
+    }
+}
+
+/// The answers and events that were reported so far.
+priv fn reported(done: std.sync.Channel<Done>) -> (Vec<u64>, Vec<str>) {
+    let answers: Vec<u64> = []
+    let events: Vec<str> = []
+    while done.recv_timeout(1_000_000) is .Ok(news) {
+        match move news {
+            .Answered { reply, .. } => answers.push(reply.status.to_u64()),
+            .ChatEvent { event, .. } => events.push(event),
+            _ => (),
+        }
+    }
+    (answers, events)
+}
+
+test "compact leaves the file and the clients of a chat alone that was closed or thrown away while it waited" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-compact-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let store = zonda.chats.ChatStore.new(project)?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        for (fate, id) in [(RoomFate.Open, "open"), (.Closing, "closing"), (.Discarded, "discarded"), (.ProjectDeleted, "deleted")] {
+            save_guard_chat(store, project, id, 0)?
+            let path = store.thread_path(id)?
+            let before = std.sys.Fs.read_text(path)?
+            let chats = std.sync.Mutex.new(Chats.new())
+            defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+            let done = std.sync.Channel.new<Done>(64)
+            defer { std.sync.Channel.release(move done) }
+            let desk = ChatDesk { chats, done, waker, port: 0, guard: "" }
+            let key = desk.enter(project, id, 7)?
+            meet(chats, fate, key)
+            let slot = desk.compact_chat(key, SessionSlot.empty())
+            slot.close()
+            let (answers, events) = reported(done)
+            let after = std.sys.Fs.read_text(path)?
+            if fate is .Open {
+                assert after != before && answers == [200] && events.any(|e| e.contains("chat_compacted"))
+            } else {
+                assert after == before && events.is_empty()
+                // Whoever throws a project away has answered the client itself.
+                assert !answers.contains(200) && answers.len() == (if fate is .Discarded { 0 } else { 1 })
+            }
+            assert !chats.with { c => c.holds_files_of(project) }
+        }
+    }
+}
+
+test "a usage update that comes late leaves the file and the clients of a closed or thrown away chat alone" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-usage-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let store = zonda.chats.ChatStore.new(project)?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"usage_update","used":95000,"size":200000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+read -r _
+"#
+        for (fate, id) in [(RoomFate.Open, "open"), (.Closing, "closing"), (.Discarded, "discarded"), (.ProjectDeleted, "deleted")] {
+            save_guard_chat(store, project, id, 0)?
+            let path = store.thread_path(id)?
+            let before = std.sys.Fs.read_text(path)?
+            let chats = std.sync.Mutex.new(Chats.new())
+            defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+            let done = std.sync.Channel.new<Done>(64)
+            defer { std.sync.Channel.release(move done) }
+            let desk = ChatDesk { chats, done, waker, port: 0, guard: "" }
+            let key = desk.enter(project, id, 7)?
+            let agent = zonda.acp.AcpSession.spawn_reopening(zonda.acp.AgentProfile.custom(.Mock, "sh", ["-c", script.clone()]), project, [], .None, "s-1")?
+            defer agent.close()
+            meet(chats, fate, key)
+            let _ = desk.take_agent_usage(key, mut agent)
+            let (_, events) = reported(done)
+            let after = std.sys.Fs.read_text(path)?
+            if fate is .Open {
+                assert after.contains("95000") && events.any(|e| e.contains("95000"))
+            } else {
+                assert after == before && events.is_empty()
+            }
+            assert !chats.with { c => c.holds_files_of(project) }
+        }
+    }
+}
+
+test "a chat that was compacted very often forgets its oldest compaction for a new one" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-many-compact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let store = zonda.chats.ChatStore.new(project)?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        save_guard_chat(store, project, "often", 256)?
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let done = std.sync.Channel.new<Done>(64)
+        defer { std.sync.Channel.release(move done) }
+        let desk = ChatDesk { chats, done, waker, port: 0, guard: "" }
+        let key = desk.enter(project, "often", 7)?
+        let slot = desk.compact_chat(key, SessionSlot.empty())
+        slot.close()
+        let (answers, _) = reported(done)
+        assert answers == [200]
+        let kept = store.load_thread("often")?.compactions
+        assert kept.len() == 256 && kept[0].after_turn_id == .Some("gone-1") && kept[255].after_turn_id == .Some("turn-1")
+    }
+}

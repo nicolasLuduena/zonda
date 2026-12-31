@@ -25,7 +25,7 @@ fn ChatDesk.compact(d: ChatDesk, who: u64, body: [u8]) -> Option<Reply> needs { 
     let (project, thread) = named_chat(body)?
     let key = try { d.enter(project, thread, who)? } catch { e => fail EditError.Chat(e) }
     let _ = d.chats.with { mut c => c.asked(who) }
-    if !d.hand_in(key, .Compact { who }) {
+    if !d.hand_in(key, .Compact) {
         d.refuse_in(key, who, zonda.chats.CHAT_COMPACT_PATH, .SessionClosed)
     }
     .None
@@ -38,23 +38,19 @@ fn ChatDesk.compact_chat(
     d: ChatDesk,
     key: RoomKey,
     move slot: SessionSlot,
-    who: u64,
 ) -> SessionSlot needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let _ = who
     d.hold_file(key.project, key.thread)
     let outcome = try {
+        if !d.chats.with({ mut c => c.may_save(key.id) }) { fail zonda.acp.AcpError.SessionClosed }
         let store = zonda.chats.ChatStore.new(key.project)?
         let (chat, _) = d.read_held_chat(store, key.project, key.thread)?
-        let has_any = chat.turns.any(|t| t.status != .Failed || t.error != .Some(SIGNED_OUT))
-        if !has_any {
+        if !chat.has_compactable_turns() {
             fail zonda.acp.AcpError.HostRejected {
                 reason: "nothing to compact in chat thread `${key.thread}`",
             }
         }
         let last_turn_id = chat.turns[chat.turns.len() - 1].turn_id.clone()
-        let already = !chat.compactions.is_empty()
-            && chat.compactions[chat.compactions.len() - 1].after_turn_id == .Some(last_turn_id.clone())
-        if already {
+        if chat.ended_with_compaction() {
             let existing = chat.compactions[chat.compactions.len() - 1].clone()
             if chat.agent_session.is_some() || chat.context_usage.is_some() {
                 chat.agent_session = .None
@@ -70,7 +66,7 @@ fn ChatDesk.compact_chat(
             }
             chat.agent_session = .None
             chat.context_usage = .None
-            chat.compactions.push(marker.clone())
+            chat.add_compaction(marker)
             chat.updated_at = now
             let _ = d.save_chat_indexed(store, key.project, chat)?
             (true, marker)
