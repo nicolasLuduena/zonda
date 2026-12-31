@@ -202,10 +202,26 @@ pub fn State.can_compact(s: State, desk: zonda_ui.Desk) -> bool {
     thread.has_compactable_turns() && !thread.ended_with_compaction()
 }
 
+/// What the daemon last said of compacting a chat of the open project by itself: that it goes on, or why
+/// it `failed`, which stays until somebody has read it, or it is tried again.
+pub struct AutoCompaction { thread_id: str, failed: Option<str> = .None }
+
+fn State.forget_auto_compaction(mut s: State, id: str) { s.auto_compactions.retain(|c| c.thread_id != id) }
+
+/// That compacting has ended may never be heard now. A message that is sent too early waits in the daemon.
+fn State.lose_sight_of_compacting(mut s: State) { s.auto_compactions.retain(|c| c.failed is .Some(_)) }
+
+/// Why the shown chat could not be compacted by itself.
+fn State.why_not_compacted(s: State) -> Option<str> {
+    let .Some(id) = s.shown_chat() else { return .None }
+    for c in s.auto_compactions { if c.thread_id == id { return c.failed.clone() } }
+    .None
+}
+
 /// Whether this chat of the open project is being compacted, so that nothing can be sent to it now.
 fn State.is_compacting_chat(s: State, chat: Option<str>) -> bool {
     let .Some(id) = chat else { return false }
-    s.compacting && s.compacting_thread is .Some((dir, by_hand)) && s.is_here(dir) && by_hand == id || s.auto_compacting.contains(id)
+    s.compacting && s.compacting_thread is .Some((dir, by_hand)) && s.is_here(dir) && by_hand == id || s.auto_compactions.any(|c| c.failed is .None && c.thread_id == id)
 }
 
 /// Whether the shown chat can't be compacted because one is already: this one, or another one by hand.
@@ -333,16 +349,13 @@ fn handle_context_ws_event(mut s: State, ws: zonda.client.WsEvent, desk: zonda_u
         }
         .ChatCompacting { project_dir, thread_id, failed } => {
             if !desk.is_open(project_dir) { return true }
-            s.auto_compacting.retain(|id| id != thread_id)
-            if failed is .None { s.auto_compacting.push(thread_id.clone()) }
-            else if failed is .Some(reason) && s.shown_chat() == .Some(thread_id.clone()) {
-                s.pane.set_chat_error(.Some(desk.say_about("chat-auto-compact-failed", "reason", reason)))
-            }
+            s.forget_auto_compaction(thread_id)
+            s.auto_compactions.push(AutoCompaction { thread_id: thread_id.clone(), failed: failed.clone() })
             true
         }
         .ChatCompacted { project_dir, thread_id, marker_json } => {
             if !desk.is_open(project_dir) { return true }
-            s.auto_compacting.retain(|id| id != thread_id)
+            s.forget_auto_compaction(thread_id)
             if (try std.json.decode<zonda.chats.CompactionMarker>(marker_json)) is .Ok(marker) {
                 let _ = s.pane.apply_compaction(thread_id, marker)
             }

@@ -2,8 +2,6 @@
 /// it is done, and that it couldn't be.
 namespace zonda_ui.panels.chat
 
-const FULL_USAGE: str = "{\"used_tokens\":125432,\"size_tokens\":200000}"
-
 /// The chat `id` with one turn and much context in use.
 fn full_chat(id: str) -> zonda.chats.ChatThread {
     let thread = ctx_thread(id, [ctx_turn(1, "Hi", "Hello")])
@@ -21,6 +19,12 @@ fn auto_compacted(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, id: str) {
     s.app.take_in(.Live(.ChatCompacted { project_dir: COMPOSER_DIR, thread_id: id.clone(), marker_json: "{\"compacted_at\":\"2026-12-24T10:06:00Z\",\"after_turn_id\":\"turn-1\",\"auto_at_tokens\":125432}" }))
     s.scene.invalidate()
     s.pass(0.1)
+}
+
+/// What the shown chat says of why it wasn't compacted by itself.
+priv fn why_not_compacted(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Option<str> {
+    let .Some(_) = s.tree().find("chat-auto-compact-notice") else { return .None }
+    .Some(collect_texts(s.tree()))
 }
 
 /// The prompts that the window has asked for since the last time.
@@ -59,7 +63,7 @@ test "a chat that can't be compacted by itself says so and loses no message" {
     compacting(mut s, "chat-fails")
     compacting(mut s, "chat-fails", .Some("disk full"))
     assert s.app.panels.chat.composer_input == "Now a poster" && !s.get("chat-send-btn")?.disabled
-    assert pane_chat_error(s.app.panels.chat.pane) is .Some(said) && said.contains("disk full") && said.contains("automatically")
+    assert why_not_compacted(mut s) is .Some(said) && said.contains("disk full") && said.contains("automatically")
     assert s.tree().find("chat-compacting-status") is .None && s.tree().find("chat-compaction-marker-0") is .None && s.tree().find("chat-context-usage") is .Some(_)
     // What waited goes out all the same.
     compacting(mut s, "chat-fails")
@@ -67,6 +71,57 @@ test "a chat that can't be compacted by itself says so and loses no message" {
     compacting(mut s, "chat-fails", .Some("disk full"))
     let sent = prompted(mut s)
     assert sent.len() == 1 && sent[0].contains("Trim the film") && s.app.panels.chat.composer_input == "Now a poster"
+    // Which doesn't take away why the chat wasn't compacted. Only whoever has read it does, or another try.
+    assert why_not_compacted(mut s) is .Some(still) && still.contains("disk full") && s.tree().warnings == []
+    s.play("[{\"key\": \"chat-auto-compact-dismiss-btn\"}]")?
+    s.pass(0.1)
+    assert why_not_compacted(mut s) is .None
+    compacting(mut s, "chat-fails", .Some("disk full"))
+    assert why_not_compacted(mut s) is .Some(_)
+    compacting(mut s, "chat-fails")
+    assert why_not_compacted(mut s) is .None && s.tree().find("chat-compacting-status") is .Some(_)
+}
+
+test "files stay with the draft and with what waits while a chat is compacted by itself" {
+    for failed in [Option<str>.None, .Some("disk full")] {
+        let s = ctx_stage_with(full_chat("chat-files"))?
+        s.app.panels.chat.waiting.is_listing = false
+        s.app.panels.chat.set_draft("Now a poster")
+        s.app.panels.chat.pane.staged_attachments_val = [.LocalFile { path: "/tmp/draft.png", name: "draft.png" }]
+        compacting(mut s, "chat-files")
+        assert !ctx_send_msg(mut s, .SubmitComposer).any(|a| a is .Call { route: "/v1/chats/prompt", .. })
+        let out = zonda_ui.Out.new()
+        s.app.panels.chat.hold("Trim the film", .None, [.LocalFile { path: "/tmp/waits.png", name: "waits.png" }], s.app.desk, mut out)
+        let _ = out.take()
+        assert prompted(mut s).is_empty()
+        if failed is .None { auto_compacted(mut s, "chat-files") } else { compacting(mut s, "chat-files", failed) }
+        let sent = prompted(mut s)
+        assert sent.len() == 1 && sent[0].contains("Trim the film") && sent[0].contains("/tmp/waits.png") && !sent[0].contains("draft.png")
+        let draft = s.app.panels.chat.pane.staged_attachments_val
+        assert s.app.panels.chat.composer_input == "Now a poster" && draft.len() == 1 && draft[0] is .LocalFile { path: "/tmp/draft.png", .. }
+    }
+}
+
+test "a chat is not held for good when the end of compacting it was missed" {
+    let s = ctx_stage_with(full_chat("chat-missed"))?
+    s.app.panels.chat.waiting.is_listing = false
+    s.app.panels.chat.set_draft("Now a poster")
+    compacting(mut s, "chat-missed")
+    let _ = ctx_send_msg(mut s, .AskFor { text: "Trim the film", project_dir: .None })
+    assert prompted(mut s).is_empty()
+    s.app.take_in(.Missed)
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().find("chat-compacting-status") is .None
+    // The daemon keeps what comes too early until the chat is compacted.
+    let sent = prompted(mut s)
+    assert sent.len() == 1 && sent[0].contains("Trim the film") && s.app.panels.chat.composer_input == "Now a poster"
+    // Why a chat wasn't compacted has been told, and stays.
+    compacting(mut s, "chat-missed", .Some("disk full"))
+    s.app.take_in(.Missed)
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert why_not_compacted(mut s) is .Some(_)
 }
 
 test "compacting one chat by itself concerns no other, and is forgotten without the daemon" {
@@ -75,7 +130,7 @@ test "compacting one chat by itself concerns no other, and is forgotten without 
     compacting(mut s, "chat-other")
     compacting(mut s, "chat-other", .Some("disk full"))
     compacting(mut s, "chat-other")
-    assert s.tree().find("chat-compacting-status") is .None && pane_chat_error(s.app.panels.chat.pane) is .None && !s.get("chat-compact-btn")?.disabled
+    assert s.tree().find("chat-compacting-status") is .None && why_not_compacted(mut s) is .None && !s.get("chat-compact-btn")?.disabled
     s.app.panels.chat.set_draft("Another matter")
     assert ctx_send_msg(mut s, .SubmitComposer).any(|a| a is .Call { route: "/v1/chats/prompt", .. })
     // The other chat still is, when it is opened.
@@ -84,7 +139,21 @@ test "compacting one chat by itself concerns no other, and is forgotten without 
     s.pass(0.1)
     assert s.tree().find("chat-compacting-status") is .Some(_)
     s.app.take_in(.Disconnected { reason: "gone" })
-    assert s.app.panels.chat.auto_compacting.is_empty()
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().find("chat-compacting-status") is .None
+}
+
+test "why a chat wasn't compacted by itself is there when it is opened, and in no other" {
+    let s = ctx_stage_with(full_chat("chat-here"))?
+    compacting(mut s, "chat-other", .Some("disk full"))
+    assert why_not_compacted(mut s) is .None
+    s.app.panels.chat.pane.apply_thread_snapshot(full_chat("chat-other"), .None, .Some(.Mock))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert why_not_compacted(mut s) is .Some(said) && said.contains("disk full")
+    auto_compacted(mut s, "chat-other")
+    assert why_not_compacted(mut s) is .None
 }
 
 test "that a chat is compacted by itself fits beside the usage in both languages and in a small window" {
@@ -97,6 +166,8 @@ test "that a chat is compacted by itself fits beside the usage in both languages
             let status = s.get("chat-compacting-status")?
             let chip = s.get("chat-context-usage")?.rect
             assert status.label == .Some(s.app.desk.say("chat-compacting-context")) && status.rect[0] + status.rect[2] <= chip[0]
+            compacting(mut s, "chat-fit", .Some("disk full"))
+            assert s.tree().warnings == [] && s.get("chat-auto-compact-dismiss-btn")?.label is .Some(_)
             auto_compacted(mut s, "chat-fit")
             // The number is there to read also in the narrowest chat.
             assert s.tree().warnings == [] && s.tree().elements.any(|e| (e.text ?? "").contains("125k")) && s.get("chat-compaction-marker-0")?.label == .Some(marker.clone())
