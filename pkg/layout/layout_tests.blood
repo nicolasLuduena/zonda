@@ -134,14 +134,15 @@ test "adversarial splitter handles NaN infinity and extreme viewport widths" {
     assert std.f32.is_finite(tiny.right) && tiny.right >= 0.0
     assert near(tiny.total(), 120.0, 1e-2)
 
-    // Viewport narrower than two splitters degrades splitters cleanly
+    // Viewport narrower than rails + splitters degrades cleanly with exact total sum.
     layout.set_left_open(true)
     layout.set_viewport_width(8.0)
     let micro = layout.resolved_widths()
-    assert near(micro.splitter, 4.0, 1e-3)
+    assert micro.splitter > 0.0 && micro.splitter < zonda.layout.SPLITTER_WIDTH
     assert near(micro.left, 0.0, 1e-3)
     assert near(micro.center, 0.0, 1e-3)
     assert near(micro.right, 0.0, 1e-3)
+    assert near(micro.total(), 8.0, 1e-3)
 
     // Zero or negative viewport must remain finite and non-negative
     layout.set_viewport_width(-500.0)
@@ -166,23 +167,30 @@ test "shrinking viewport clamps both side panes without violating min center" {
     assert near(layout.resolved_widths().left, zonda.layout.MAX_LEFT_WIDTH, 1e-3)
     assert near(layout.resolved_widths().right, zonda.layout.MAX_RIGHT_WIDTH, 1e-3)
 
-    // Shrink window all the way down to minimum supported width (860pt)
-    layout.set_viewport_width(860.0)
+    // Shrink window down to narrowest width that fits both open panes + both 42pt rails + min center (920pt),
+    // and check 860pt default (left auto-collapsed) keeps center >= MIN_CENTER_WIDTH.
+    layout.set_viewport_width(920.0)
     layout.set_left_open(true)
     let w = layout.resolved_widths()
     assert w.left >= zonda.layout.MIN_LEFT_WIDTH - 1e-3
     assert w.center >= zonda.layout.MIN_CENTER_WIDTH - 1e-3
     assert w.right >= zonda.layout.MIN_RIGHT_WIDTH - 1e-3
-    assert near(w.total(), 860.0, 1e-3)
+    assert near(w.total(), 920.0, 1e-3)
+
+    layout.set_viewport_width(860.0)
+    layout.set_left_open(false)
+    let w860 = layout.resolved_widths()
+    assert w860.left == 0.0 && w860.center >= zonda.layout.MIN_CENTER_WIDTH - 1e-3 && w860.right >= zonda.layout.MIN_RIGHT_WIDTH - 1e-3
+    assert near(w860.total(), 860.0, 1e-3)
 }
 
 test "dynamic bounds reflect remaining center budget" {
     let layout = zonda.layout.WorkspaceLayout.new(zonda.layout.DEFAULT_WINDOW_WIDTH)
-    let _ = layout.set_right_width(520.0)
+    let _ = layout.set_right_width(480.0)
     let (min_l, max_l) = layout.left_width_bounds()
     assert near(min_l, zonda.layout.MIN_LEFT_WIDTH, 1e-3)
-    let avail = zonda.layout.DEFAULT_WINDOW_WIDTH - 2.0 * zonda.layout.SPLITTER_WIDTH - 2.0 * zonda.layout.EDGE_WIDTH
-    let budget = avail - 520.0 - zonda.layout.MIN_CENTER_WIDTH
+    let avail = zonda.layout.DEFAULT_WINDOW_WIDTH - 2.0 * zonda.layout.SPLITTER_WIDTH - 2.0 * (zonda.layout.RAIL_WIDTH + zonda.layout.RAIL_GAP)
+    let budget = avail - 480.0 - zonda.layout.MIN_CENTER_WIDTH
     let expected_max_l = if zonda.layout.MAX_LEFT_WIDTH < budget { zonda.layout.MAX_LEFT_WIDTH } else { budget }
     assert near(max_l, expected_max_l, 1e-3)
 
@@ -253,7 +261,7 @@ test "all four combinations of left_open and right_open sum to window width and 
                 if !left_open { assert w.left == 0.0 }
                 if !right_open { assert w.right == 0.0 }
                 if !left_open && !right_open {
-                    assert near(w.center, window_w - 2.0 * zonda.layout.EDGE_WIDTH, 1e-3)
+                    assert near(w.center, window_w - 2.0 * (zonda.layout.RAIL_WIDTH + zonda.layout.RAIL_GAP), 1e-3)
                 }
             }
         }
@@ -329,4 +337,75 @@ test "wished_left_open and wish_left_open round-trip pane collapse state without
     assert !saved_closed.is_left_open() && !saved_closed.wished_left_open()
     saved_closed.set_viewport_width(1280.0)
     assert !saved_closed.is_left_open() && !saved_closed.wished_left_open()
+}
+
+test "outer activity rails default assignment, visibility, move, adaptive widths, empty-rail collapse, and reset" {
+    let layout = zonda.layout.WorkspaceLayout.new(1440.0)
+    assert layout.views_on(.Left) == [zonda.layout.ToolView.Project, .Media, .Brand]
+    assert layout.views_on(.Right) == [zonda.layout.ToolView.Chat, .Inspector, .CopyDoc, .Transcript]
+    assert layout.visible_views(.Right, false) == [zonda.layout.ToolView.Chat, .Inspector, .CopyDoc]
+    assert layout.visible_views(.Right, true).len() == 4u64
+    assert layout.side_of(.Chat) == .Right && layout.side_of(.Project) == .Left
+    assert layout.active_view(.Left) == .Some(.Project) && layout.active_view(.Right) == .Some(.Chat)
+
+    // Default widths: 42pt rails + 4pt rail gaps, narrow left (236), wide right (316).
+    let w0 = layout.resolved_widths()
+    assert near(w0.left_rail, 42.0, 1e-3) && near(w0.right_rail, 42.0, 1e-3)
+    assert near(w0.left_edge, 4.0, 1e-3) && near(w0.right_edge, 4.0, 1e-3)
+    assert near(w0.left, zonda.layout.DEFAULT_LEFT_WIDTH, 1e-3)
+    assert near(w0.right, zonda.layout.DEFAULT_RIGHT_WIDTH, 1e-3)
+    assert near(w0.total(), 1440.0, 1e-3)
+
+    // Drag Chat to Left rail -> Left adopts wide default (316, min 280), Chat active on Left,
+    // Inspector becomes active on Right so Chat + Edit stay open simultaneously.
+    layout.move_view(.Chat, .Left, 3u64)
+    assert layout.views_on(.Left) == [zonda.layout.ToolView.Project, .Media, .Brand, .Chat]
+    assert layout.views_on(.Right) == [zonda.layout.ToolView.Inspector, .CopyDoc, .Transcript]
+    assert layout.side_of(.Chat) == .Left && layout.side_of(.Inspector) == .Right
+    assert layout.active_view(.Left) == .Some(.Chat) && layout.active_view(.Right) == .Some(.Inspector)
+    let w_wide_left = layout.resolved_widths()
+    assert near(w_wide_left.left, zonda.layout.DEFAULT_RIGHT_WIDTH, 1e-3)
+    assert near(w_wide_left.right, zonda.layout.DEFAULT_RIGHT_WIDTH, 1e-3)
+    assert near(w_wide_left.total(), 1440.0, 1e-3)
+
+    // Same-rail reorder: move Brand before Project (gap 0) and then down via move_view_by.
+    layout.move_view(.Brand, .Left, 0u64)
+    assert layout.views_on(.Left) == [zonda.layout.ToolView.Brand, .Project, .Media, .Chat]
+    assert layout.move_view_by(.Brand, 1, false)
+    assert layout.views_on(.Left) == [zonda.layout.ToolView.Project, .Brand, .Media, .Chat]
+    assert !layout.move_view_by(.Project, -1, false)
+
+    // Move remaining views off Right rail -> Right rail collapses to 0.0 and hands width back to canvas.
+    for v in [zonda.layout.ToolView.Inspector, .CopyDoc, .Transcript] {
+        layout.move_view(v, .Left, 99u64)
+    }
+    assert layout.views_on(.Right).is_empty()
+    assert !layout.is_right_open() && layout.active_view(.Right) is .None
+    let w_empty_right = layout.resolved_widths()
+    assert w_empty_right.right_rail == 0.0 && w_empty_right.right == 0.0 && !w_empty_right.right_open
+    assert near(w_empty_right.right_edge, zonda.layout.EDGE_WIDTH, 1e-3)
+    assert near(w_empty_right.total(), 1440.0, 1e-3)
+
+    // Re-docking Inspector onto the empty Right rail reopens Right with Inspector active.
+    layout.move_view(.Inspector, .Right, 0u64)
+    assert layout.views_on(.Right) == [zonda.layout.ToolView.Inspector]
+    assert layout.is_right_open() && layout.active_view(.Right) == .Some(.Inspector)
+    assert near(layout.resolved_widths().right_rail, 42.0, 1e-3)
+
+    // Reset rails restores canonical default assignment and narrow Left width.
+    layout.reset_rails()
+    assert layout.views_on(.Left) == [zonda.layout.ToolView.Project, .Media, .Brand]
+    assert layout.views_on(.Right) == [zonda.layout.ToolView.Chat, .Inspector, .CopyDoc, .Transcript]
+    assert near(layout.resolved_widths().left, zonda.layout.DEFAULT_LEFT_WIDTH, 1e-3)
+}
+
+test "normalize_rails deduplicates views, restores missing views to defaults, and preserves intentional empty rail" {
+    // Duplicates across rails + missing views
+    let (l1, r1) = zonda.layout.normalize_rails([.Chat, .Project, .Chat], [.Project, .Inspector])
+    assert l1 == [zonda.layout.ToolView.Chat, .Project, .Media, .Brand]
+    assert r1 == [zonda.layout.ToolView.Inspector, .CopyDoc, .Transcript]
+
+    // Intentionally empty left rail when all 7 views live on right rail
+    let (l2, r2) = zonda.layout.normalize_rails([], [.Project, .Media, .Brand, .Chat, .Inspector, .CopyDoc, .Transcript])
+    assert l2.is_empty() && r2.len() == 7u64
 }
