@@ -3,7 +3,7 @@
 namespace zondad
 
 @derive(Copy)
-enum AutoScene { FromTheThreshold, TurnedOff, NotTwiceInARow, NotDuringATurn, QueuedPromptGoesOn, AfterAnOverflow }
+enum AutoScene { FromTheThreshold, TurnedOff, NotTwiceInARow, NotDuringATurn, QueuedPromptGoesOn, AfterAnOverflow, FirstCountIsTheFloor }
 
 fn AutoScene.play(s: AutoScene, mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
     match s {
@@ -13,10 +13,11 @@ fn AutoScene.play(s: AutoScene, mut t: Talk) needs { std.sys.Fs } fails { Failur
         .NotDuringATurn => play_not_during_a_turn(mut t)?,
         .QueuedPromptGoesOn => play_queued_prompt_goes_on(mut t)?,
         .AfterAnOverflow => play_after_an_overflow(mut t)?,
+        .FirstCountIsTheFloor => play_first_count_is_the_floor(mut t)?,
     }
 }
 
-/// An agent that says it uses as many tokens as the file `used` has, can go on with its sessions, and
+/// An agent that says it uses as many tokens as the file `used` has, one count after the other, can go on with its sessions, and
 /// keeps the lines it gets in the file `heard`. A prompt with `[overflow]` is too long for it,
 /// unless a recap stands for the turns before. With a file `gate` it waits for the file `open` before it ends its turn.
 priv fn write_counting_agent(dir: str, used: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -32,7 +33,7 @@ while IFS= read -r line; do
     *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id" ;;
     *'"method":"session/resume"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":%s,"size":200000}}}\n' "$(cat "$dir/used")"
+      for used in $(cat "$dir/used"); do printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":%s,"size":200000}}}\n' "$used"; done
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}\n'
       tries=0
       while [ -f "$dir/gate" ] && [ ! -f "$dir/open" ] && [ "$tries" -lt 400 ]; do tries=$((tries + 1)); sleep 0.05; done
@@ -191,6 +192,24 @@ priv fn play_after_an_overflow(mut t: Talk) needs { std.sys.Fs } fails { Failure
     sure(t.thread("chat")?.turns.len() == 2, "and it goes on")?
 }
 
+priv fn play_first_count_is_the_floor(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let dir = "${t.project}/agent"
+    let agent = write_counting_agent(dir, 30000)?
+    t.compacts_from(.Some(20_000))?
+    t.start("chat", agent)?
+    t.whole_turn("chat", "One")?
+    // The new session begins with 30000 and grows by half in its first turn.
+    std.sys.write_text("${dir}/used", "30000 38000 45000")?
+    t.whole_turn("chat", "Two")?
+    let chat = t.thread("chat")?
+    sure(chat.compactions.len() == 2 && chat.compactions[1].auto_at_tokens == .Some(45000), "it has grown enough since it was compacted")?
+}
+
+test "a chat that grows a lot in its first turn after compacting is measured by where that turn began" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.FirstCountIsTheFloor))? }
+}
+
 test "a chat is compacted by itself once a turn ends at the threshold, and goes on in a new session with a recap" {
     if std.os.target() is .Windows { return () }
     provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.FromTheThreshold))? }
@@ -310,5 +329,57 @@ test "somebody who changes a setting as a turn ends is waited for, and a room th
         chats.with { mut c => c.must_settle(id); if c.at(id) is .Some(i) { c.rooms[i].closing = true } }
         desk.settle(key, mut slot)
         assert store.load_thread("full")?.compactions.is_empty()
+    }
+}
+
+test "a keeper without an agent stays for a chat that is due, until whoever is in the room has left" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-auto-stay")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let store = zonda.chats.ChatStore.new(project)?
+        save_full_chat(store, project)?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let done = std.sync.Channel.new<Done>(64)
+        defer { std.sync.Channel.release(move done) }
+        let desk = ChatDesk { chats, done, waker, port: 0, guard: "" }
+        let id = chats.with { mut c => let i = c.room_for(project, "full"); c.rooms[i].keeper = true; c.rooms[i].id }
+        let key = RoomKey { id, project: project.clone(), thread: "full" }
+        // As after an overflow, which leaves no agent, while somebody reads the settings to change them.
+        assert chats.with({ mut c => c.enter(project, "full", NO_CLIENT) }) is .In { .. }
+        chats.with { mut c => c.must_settle(id) }
+        let bell = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move bell)
+        assert chats.with({ mut c => c.next_order(id, false, bell) }) is .Idle
+        assert !std.sync.Shared.with(bell, |f| f.is_set())
+        let _ = desk.leave(id)
+        assert std.sync.Shared.with(bell, |f| f.is_set())
+        let slot = SessionSlot.empty()
+        defer slot.close()
+        assert desk.await_order(key, mut slot) is .None
+        assert store.load_thread("full")?.compactions.len() == 1
+        // Whoever closes the room doesn't wait for that.
+        chats.with { mut c => c.must_settle(id); if c.at(id) is .Some(i) { c.rooms[i].leaving = false; c.rooms[i].closing = true } }
+        assert desk.await_order(key, mut slot) is .None
+    }
+}
+
+test "a keeper that hangs its bell just after the room was left looks at once" {
+    provide { Machine } {
+        let c = Chats.new()
+        defer c.release()
+        let i = c.room_for("/p", "t")
+        let id = c.rooms[i].id
+        c.rooms[i].keeper = true
+        assert c.enter("/p", "t", NO_CLIENT) is .In { .. }
+        c.must_settle(id)
+        let _ = c.leave(id)
+        let bell = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move bell)
+        assert c.next_order(id, true, bell) is .Idle && std.sync.Shared.with(bell, |f| f.is_set())
     }
 }

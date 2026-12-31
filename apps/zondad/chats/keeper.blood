@@ -186,8 +186,8 @@ fn ChatDesk.save_session(d: ChatDesk, key: RoomKey, session: Option<zonda.chats.
         let _ = d.save_chat_indexed(store, key.project, chat)?
     }
     if clear_usage {
-        if saved is .Ok(_) { d.chats.with { mut c => c.clear_usage_override(key.id) } }
-        else { d.chats.with { mut c => c.set_usage_override(key.id, .None) } }
+        if saved is .Ok(_) { d.chats.with { mut c => c.usage_saved(key.id) } }
+        else { d.chats.with { mut c => c.note_usage(key.id, .None) } }
     }
     d.let_go(key.project, key.thread)
     if cleared_existing { d.show_usage(key.project, key.thread, .None) }
@@ -508,7 +508,7 @@ priv fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zond
                     continue
                 }
                 if event is .UsageUpdated { usage } {
-                    d.chats.with { mut c => c.set_usage_override(key.id, .Some(usage.clone())) }
+                    d.chats.with { mut c => c.note_usage(key.id, .Some(usage.clone())) }
                     let told = d.chats.with { mut c => c.tell(key.id, .UsageUpdated { usage }) }
                     has_unsaved = true
                     d.show_all(key, turn_id, told)
@@ -590,9 +590,9 @@ fn ChatDesk.save_progress(d: ChatDesk, key: RoomKey) -> u64 needs { std.sys.Cloc
     defer { d.let_go(key.project, key.thread) }
     let live = d.chats.with { mut c => c.raw_turn(key.id) }
     let .Some((turn, secrets)) = live else { return 0 }
-    let usage = d.chats.with { mut c => c.usage_override(key.id) }
+    let usage = d.chats.with { mut c => c.unsaved_usage(key.id) }
     let bytes = save_running_turn(d, zonda.chats.ChatStore.new(key.project)?, key.project, key.thread, clean_turn(turn, secrets, true), zonda.secrets.now_rfc3339(), usage)?
-    d.chats.with { mut c => c.clear_usage_override(key.id) }
+    d.chats.with { mut c => c.usage_saved(key.id) }
     bytes
 }
 
@@ -615,21 +615,24 @@ fn ChatDesk.save_held_end(d: ChatDesk, key: RoomKey, end: TurnEnd, receipt: Opti
         turn.diff_summary = .Some(saved_summary(r.summary))
     }
     let clean = clean_turn(turn, secrets, false)
-    let usage = d.chats.with { mut c => c.usage_override(key.id) }
+    let usage = d.chats.with { mut c => c.unsaved_usage(key.id) }
     let last = end.clone()
     let unsaved: Option<UnsavedTurn> = .None
     let failure: Option<str> = .None
+    let is_due = false
     match (try zonda.chats.ChatStore.new(key.project)) {
         .Err(e) => { failure = .Some(e.message()); unsaved = .Some(UnsavedTurn.new(clean, e.message())) }
         .Ok(store) => {
-            failure = save_ended_turn(d, store, key.project, key.thread, clean, zonda.secrets.now_rfc3339(), usage)
-            if failure is .None { d.chats.with { mut c => c.clear_usage_override(key.id) } }
+            let (why, saved) = save_ended_turn(d, store, key.project, key.thread, clean, zonda.secrets.now_rfc3339(), usage)
+            failure = why
+            if failure is .None { d.chats.with { mut c => c.usage_saved(key.id) } }
+            is_due = saved is .Some(chat) && d.is_due(chat)
             if failure is .Some(reason) && !is_saved_as_ended(store, key.thread, turn.turn_id) { unsaved = .Some(UnsavedTurn.new(clean, reason)) }
         }
     }
     if failure is .Some(reason) { last = TurnEnd.failed(reason, end.completed_at) }
     // Before the turn is over for others, so that the next one waits for that.
-    if d.is_due(key) { d.chats.with { mut c => c.must_settle(key.id) } }
+    if is_due { d.chats.with { mut c => c.must_settle(key.id) } }
     let told = d.chats.with { mut c => c.finish(key.id, last, unsaved.clone()) }
     (last, told)
 }
