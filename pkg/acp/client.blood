@@ -910,24 +910,6 @@ pub fn AcpSession.respond_permission(
     }
 }
 
-/// Takes the last title the agent sent for the session since the last call, in a turn or not.
-/// `Some("")` takes back what it sent before.
-pub fn AcpSession.take_sent_title(mut s: AcpSession) -> Option<str> { std.mem.replace(mut s.sent_title, .None) }
-
-/// The latest context window usage reported by the agent for this session, if any.
-pub fn AcpSession.latest_usage(s: AcpSession) -> Option<ContextUsage> { s.latest_usage.clone() }
-
-/// Takes the last context usage the agent sent while idle (for example right after `session/resume`)
-/// since the last call.
-pub fn AcpSession.take_sent_usage(mut s: AcpSession) -> Option<ContextUsage> { std.mem.replace(mut s.sent_usage, .None) }
-
-/// Reads what the agent has sent while no turn runs, without waiting for more. An agent that has
-/// gone leaves the session closed.
-pub fn AcpSession.read_idle(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
-    if s.closed || s.active_turn.is_some() { return () }
-    s.ensure_alive_idle() ?? ()
-}
-
 /// Sends an ACP `session/cancel` notification for the active session and declines any pending
 /// permission requests as [`PermissionDecision.Cancelled`].
 pub fn AcpSession.cancel(
@@ -1048,7 +1030,7 @@ priv fn AcpSession.push_queued_streaming(mut s: AcpSession, move entry: QueuedTu
     s.queued_items.push(move entry)
 }
 
-priv fn AcpSession.push_queued_control(mut s: AcpSession, move entry: QueuedTurnEntry) {
+fn AcpSession.push_queued_control(mut s: AcpSession, move entry: QueuedTurnEntry) {
     if s.queue_head > 0 && s.queued_items.len() >= MAX_QUEUED_ITEMS {
         s.compact_queue()
     }
@@ -1220,7 +1202,7 @@ priv fn AcpSession.await_rpc(
 }
 
 /// Fails when an answer that could not be given has ended the session.
-priv fn AcpSession.fail_if_ended(mut s: AcpSession) fails { AcpError } {
+fn AcpSession.fail_if_ended(mut s: AcpSession) fails { AcpError } {
     if s.reply_failure is .Some(err) {
         let why = err.clone()
         s.fail_active_turn(why.clone())
@@ -1237,7 +1219,7 @@ priv fn AcpSession.fail_active_turn(mut s: AcpSession, move err: AcpError) {
     }
 }
 
-priv fn AcpSession.parse_incoming_frame(
+fn AcpSession.parse_incoming_frame(
     mut s: AcpSession,
     line: Vec<u8>,
 ) -> std.json.Value fails { AcpError } {
@@ -1283,7 +1265,7 @@ priv fn AcpSession.parse_incoming_frame(
 
 /// Dispatches one parsed JSON-RPC object from agent stdout. Returns `.Some(Result)` when the
 /// frame is the JSON-RPC response matching `await_rpc_id`.
-priv fn AcpSession.handle_incoming_json(
+fn AcpSession.handle_incoming_json(
     mut s: AcpSession,
     value: std.json.Value,
     await_rpc_id: Option<u64>,
@@ -1307,12 +1289,7 @@ priv fn AcpSession.handle_incoming_json(
                             .CurrentModeUpdated { mode_id } => {
                                 let _ = s.session_config.apply_current_mode_update(mode_id)
                             },
-                            .UsageUpdated { usage } => {
-                                s.latest_usage = .Some(usage.clone())
-                                if s.active_turn.is_none() {
-                                    s.sent_usage = .Some(usage.clone())
-                                }
-                            },
+                            .UsageUpdated { usage } => s.record_usage_update(usage),
                             _ => (),
                         }
                         if s.active_turn.is_some() {
@@ -1373,12 +1350,7 @@ priv fn AcpSession.handle_incoming_json(
                         if turn.context_fingerprint is .Some(fp) { s.told_context = .Known { fingerprint: fp.clone() } }
                         if turn.workspace_fingerprint is .Some(fp) { s.told_workspace = .Known { fingerprint: fp.clone() } }
                     }
-                    if s.latest_usage is .Some(base) && value.get_view("result") is .Some(res) {
-                        if merge_prompt_usage_breakdown(res, base) is .Some(enriched) {
-                            s.latest_usage = .Some(enriched.clone())
-                            s.push_queued_control(.Item(.Event(.UsageUpdated { usage: move enriched })))
-                        }
-                    }
+                    if value.get_view("result") is .Some(res) { s.enrich_prompt_usage(res) }
                     s.push_queued_control(.Item(.Event(.TurnCompleted { stop_reason })))
                     s.push_queued_control(.EndOfTurn)
                 },
@@ -1479,45 +1451,6 @@ priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sy
 
 /// Checks whether the child exited or closed stdout while idle between turns, and processes
 /// a bounded batch of any unsolicited notifications that arrived while idle.
-priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
-    if s.closed {
-        fail AcpError.SessionClosed
-    }
-    // Looked at first, so that all an agent wrote before it went is there to be read below.
-    let has_exited = s.child_has_exited()
-    // Bounded non-blocking drain of pending stdout lines (or EOF) that arrived while idle:
-    // capped by both line count and wall-clock deadline so a flooding agent cannot hang
-    // `start_prompt`, `cancel`, or `set_config_option`.
-    let deadline = sat_add_u64(std.sys.Clock.now(), IDLE_DRAIN_DEADLINE_NS)
-    let drained: u64 = 0
-    while drained < IDLE_DRAIN_MAX_LINES {
-        if std.sys.Clock.now() >= deadline { break }
-        let read_res = try s.read_bounded_line_until(0u64)
-        match move read_res {
-            .Ok(.TimedOut) => break,
-            .Ok(.Eof) => {
-                s.closed = true
-                fail AcpError.SessionClosed
-            },
-            .Ok(.Line(line)) => {
-                drained += 1
-                if line.is_empty() { continue }
-                let value = s.parse_incoming_frame(line)?
-                let _ = s.handle_incoming_json(value, .None)
-                s.fail_if_ended()?
-            },
-            .Err(err) => {
-                s.closed = true
-                fail err
-            },
-        }
-    }
-    if has_exited {
-        s.closed = true
-        fail AcpError.SessionClosed
-    }
-}
-
 priv fn AcpSession.put_child(mut s: AcpSession, move c: std.sys.IoChild) needs { std.sys.Process } {
     let prev = std.mem.replace(mut s.child, .Some(move c))
     if move prev is .Some(old) {
@@ -1525,7 +1458,7 @@ priv fn AcpSession.put_child(mut s: AcpSession, move c: std.sys.IoChild) needs {
     }
 }
 
-priv fn AcpSession.child_has_exited(mut s: AcpSession) -> bool needs { std.sys.Process } {
+fn AcpSession.child_has_exited(mut s: AcpSession) -> bool needs { std.sys.Process } {
     let child_opt = std.mem.replace(mut s.child, .None)
     match move child_opt {
         .Some(c) => {
@@ -1688,7 +1621,7 @@ priv fn AcpSession.write_raw_line_within(
     }
 }
 
-priv fn AcpSession.read_bounded_line_until(
+fn AcpSession.read_bounded_line_until(
     mut s: AcpSession,
     deadline: u64,
 ) -> LineRead needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
