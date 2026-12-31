@@ -144,32 +144,34 @@ priv fn view_attachment_strip(mut v: ui.View<Msg>, s: State, width: f32, desk: z
     }
 }
 
-/// Send, or Cancel while the AI answers, at the right of `chat-composer-controls`.
+/// Names the key that commands have on this system, in a text with `Mod+`.
+priv fn with_command_key(text: str) -> str { text.replace("Mod+", if std.os.target() is .MacOs { "Cmd+" } else { "Ctrl+" }) }
+
+/// At the right of `chat-composer-controls`: Send, or Stop while the AI works. What is written meanwhile gets a button to
+/// steer the AI with it and one to queue it, before Stop, which stays where it is.
 priv fn view_composer_action_btn(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
-    let is_running = pane_is_turn_running(s.pane) || s.is_sending()
-    let tip = desk.say(if is_running { "chat-cancel-tooltip" } else if is_offline(desk) { "chat-send-offline" } else if s.is_compacting_chat(s.shown_chat()) { "chat-compacting" } else { "chat-send-tooltip" })
-    if is_running {
-        kit.icon_button(
-            mut v,
-            "chat-cancel-btn",
-            .Stop,
-            desk.say("chat-cancel"),
-            kit.IconButtonSpec { kind: .Danger, size: .Md, in_well: true, tooltip: tip.clone() },
-            desk.theme,
-            Msg.CancelTurn,
-        )
-    } else {
-        let disabled = desk.project_dir() is .None || is_offline(desk) || !s.has_message() || s.is_compacting_chat(s.shown_chat())
-        kit.icon_button(
-            mut v,
-            "chat-send-btn",
-            .Send,
-            desk.say("chat-send"),
-            kit.IconButtonSpec { kind: .Primary, size: .Md, disabled, in_well: true, tooltip: tip.clone() },
-            desk.theme,
-            Msg.SubmitComposer,
-        )
+    let is_running = s.is_turn_running()
+    let away = is_offline(desk)
+    // What is written while the AI works can be queued all the same.
+    let is_compacting = !is_running && s.is_compacting_chat(s.shown_chat())
+    if is_running && !s.has_message() { view_stop(mut v, desk); return }
+    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: kit.SPACE_XS }) { mut v =>
+        if s.can_steer(desk) {
+            let tip = with_command_key(desk.say("chat-steer-tooltip"))
+            kit.icon_button(mut v, "chat-steer-btn", .Steer, desk.say("chat-steer"), kit.IconButtonSpec { kind: .Secondary, size: .Md, in_well: true, tooltip: tip.clone() }, desk.theme, Msg.SteerComposer)
+            probe.note(mut v, .Description, tip)
+        }
+        let (label, tip) = if away { ("chat-send", "chat-send-offline") } else if is_running { ("chat-queue", "chat-queue-tooltip") } else if is_compacting { ("chat-send", "chat-compacting") } else { ("chat-send", "chat-send-tooltip") }
+        let disabled = desk.project_dir() is .None || away || !s.has_message() || is_compacting
+        kit.icon_button(mut v, "chat-send-btn", .Send, desk.say(label), kit.IconButtonSpec { kind: .Primary, size: .Md, disabled, in_well: true, tooltip: desk.say(tip) }, desk.theme, Msg.SubmitComposer)
+        probe.note(mut v, .Description, desk.say(tip))
+        if is_running { view_stop(mut v, desk) }
     }
+}
+
+priv fn view_stop(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
+    let tip = desk.say("chat-cancel-tooltip")
+    kit.icon_button(mut v, "chat-cancel-btn", .Stop, desk.say("chat-cancel"), kit.IconButtonSpec { kind: .Danger, size: .Md, in_well: true, tooltip: tip.clone() }, desk.theme, Msg.CancelTurn)
     probe.note(mut v, .Description, tip)
 }
 
@@ -298,9 +300,13 @@ pub fn view_acp_chat_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk
                 if show_hint_text {
                     // While the chat is compacted Enter sends nothing, so that is said instead.
                     let hint = desk.say(if is_compacting { "chat-compacting-context" } else { "chat-composer-hint" })
+                    let is_working = !is_compacting && s.is_turn_running()
+                    if is_working { hint = with_command_key(desk.say("chat-composer-hint-working")) }
                     let name = if is_compacting { "chat-compacting-status" } else { "chat-composer-hint" }
                     let chip_room = if chip is .Some((label, _, _)) { kit.chip_width(mut v, label) + kit.SPACE_SM } else { 0.0 }
                     let hint_room = std.num.max<f32>(40.0, slot_avail - 2.0 * zonda_ui.WORDS_IN - chip_room)
+                    // Where there is no room for all of it, what is new goes first.
+                    if is_working && v.measure_text(hint, kit.font_small()) > hint_room { hint = with_command_key(desk.say("chat-composer-hint-working-short")) }
                     zonda_ui.line(mut v, name, hint, kit.font_small(), if is_compacting { t.text_secondary } else { t.text_muted }, hint_room)
                     probe.name(mut v, name)
                     if is_compacting { probe.note(mut v, .Role, "status"); probe.note(mut v, .Label, hint) }
@@ -344,12 +350,12 @@ priv fn view_text(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.Desk
     kit.editor_doc(mut v, "chat-composer-input", desk.say("chat-composer-placeholder"), text, doc, owner, width, s.box_widths, face, kit.TextAreaSpec { height: LEAST_ROWS * kit.TEXT_ROW_H + 2.0 * kit.EDITOR_PAD, grows_to: .Some(most + 2.0 * kit.EDITOR_PAD), bare: true }, desk.theme, |ev, seen| box_input(ev, seen, s.box))
 }
 
-/// As in any text of several lines, but Enter sends. Shift+Enter begins a new line. While an input method composes, Enter
-/// is its own: it takes what is composed, which is not in the text yet.
+/// As in any text of several lines, but Enter sends, and Ctrl+Enter interrupts the AI for it. Shift+Enter begins a new
+/// line. While an input method composes, Enter is its own: it takes what is composed, which is not in the text yet.
 priv fn box_input(ev: ui.InputEvent, seen: kit.EditorView, box: zonda_ui.panels.copy_docs.MultiLineEdit) -> ui.Reply<Msg> {
     if ev.kind is .Key { key: .Enter, .. } {
         if box.composing != "" { return .Take }
-        if !ev.mods.shift { return .Send(Msg.SubmitComposer) }
+        if !ev.mods.shift { return .Send(if ev.mods.cmd || ev.mods.ctrl { Msg.SteerComposer } else { Msg.SubmitComposer }) }
     }
     match zonda_ui.panels.copy_docs.read_input(ev, seen, box) { .Some(act) => .Send(Msg.Box { act, seen: seen.scroll }), .None => .Pass }
 }
@@ -400,7 +406,9 @@ priv fn view_controls(mut v: ui.View<Msg>, s: State, width: f32, desk: zonda_ui.
     let mode_option: Option<zonda.acp.SessionConfigOption> = if config is .Some(cfg) { cfg.mode_option() } else { .None }
     let policy = pane_active_fallback_policy(s.pane)
     let (mode, _) = mode_picker_display(desk, mode_option, policy)
-    let beside_send = std.num.max<f32>(80.0, width - kit.SPACE_XS - kit.CONTROL_MD)
+    // As many as `view_composer_action_btn` shows.
+    let buttons: f32 = if !s.is_turn_running() || !s.has_message() { 1.0 } else if s.can_steer(desk) { 3.0 } else { 2.0 }
+    let beside_send = std.num.max<f32>(80.0, width - buttons * (kit.SPACE_XS + kit.CONTROL_MD))
     let lines = lines_of_controls(mut v, s, mode_name(mode, desk), width, beside_send, desk)
 
     v.col("chat-composer-controls", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, style: v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_XS, 0.0) }) }) { mut v =>

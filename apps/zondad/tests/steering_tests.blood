@@ -1,0 +1,122 @@
+/// Steering: the client cancels the turn that runs, and sends its message as soon as that is over. The chats are those of
+/// `chats_tests.blood`.
+namespace zondad
+
+/// An agent that works on a prompt until it is cancelled. For a prompt with `[ask]` it asks for a permission first. The
+/// end of a cancelled turn waits while there is a file `slow`. It keeps the lines it gets in the file `heard`.
+fn write_patient_agent(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let script = "#!/bin/sh\ndir='${folder}'\n"
+    script.push(r###"turn=0
+finish() {
+  tries=0
+  while [ -f "$dir/slow" ] && [ "$tries" -lt 1200 ]; do tries=$((tries + 1)); sleep 0.05; done
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$running"
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$dir/heard"
+  id=${line#*\"id\":}
+  id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      running=$id; asks=; turn=$((turn + 1))
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Work %s has begun."}}}}\n' "$turn"
+      case "$line" in *'[ask]'*)
+        asks=1
+        printf '{"jsonrpc":"2.0","id":"ask-%s","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"one","title":"Write notes.txt","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}\n' "$turn" ;;
+      esac ;;
+    *'"method":"session/cancel"'*) if [ ! "$asks" ]; then finish; fi ;;
+    *'"id":"ask-'*) finish ;;
+  esac
+done
+"###)
+    write_exec_script("${folder}/agent.sh", script)?
+    "${folder}/agent.sh"
+}
+
+fn cancels_heard(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${folder}/heard")?.split("\"session/cancel\"").len() - 1
+}
+
+/// What the list of chats says the chat does.
+fn Talk.status_of(mut t: Talk, thread: str) -> str fails { Failure } {
+    let entry = t.ask(LIST_PATH, "")?.body.split("\"id\":${quoted(thread)}")
+    if entry.len() < 2 { return "" }
+    let status = entry[1].split("\"status\":\"")
+    if status.len() < 2 { "" } else { "${status[1].split("\"")[0]}" }
+}
+
+test "a cancel that names its turn ends that one only, and what the agent did stays" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Steered)? }
+}
+
+fn play_steered(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    t.start("chat", write_patient_agent(folder)?)?
+    t.prompt("chat", "Make a poster")?.is(200, "turn-1")?
+    let _ = t.event("Work 1 has begun")?
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"chat\",\"turn_id\":\"turn-1\"")?.is(200, "\"cancelled\":true")?
+    has(t.event("\"turn_completed\"")?, ["cancelled"])?
+    // Who hears that the turn is over can send the next message at once.
+    t.prompt("chat", "In blue")?.is(200, "turn-2")?
+    let _ = t.event("Work 2 has begun")?
+    // A cancel that comes too late for its turn leaves the next one alone.
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"chat\",\"turn_id\":\"turn-1\"")?.is(200, "\"cancelled\":false")?
+    sure(cancels_heard(folder)? == 1, "the agent hears of one cancel")?
+    has(t.read("chat")?, ["Work 1 has begun", "\"cancelled\"", "In blue", "\"running\""])?
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"chat\",\"turn_id\":7")?.is(400, "turn_id")?
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"chat\",\"turn_id\":\"turn-2\"")?.is(200, "\"cancelled\":true")?
+    let _ = t.event("\"turn_completed\"")?
+}
+
+test "a cancelled turn takes its open question with it, and the next turn runs" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Steered_question)? }
+}
+
+fn play_steered_question(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    t.start("chat", write_patient_agent(folder)?)?
+    std.sys.write_text("${folder}/slow", "")?
+    t.prompt("chat", "[ask]")?.is(200, "turn-1")?
+    let id = t.event("\"options\"")?.split("\"request_id\":\"")[1].split("\"")[0].clone()
+    let asks = t.status_of("chat")?
+    sure(asks == "needs_approval", "the chat asks its user, and is not '${asks}'")?
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"chat\",\"turn_id\":\"turn-1\"")?.is(200, "\"cancelled\":true")?
+    // Nobody has to answer from then on, however long the agent takes to end its turn.
+    let now = t.status_of("chat")?
+    sure(now == "working", "nothing is asked any more, and the chat is not '${now}'")?
+    t.ask(PERMISSION_PATH, ",\"thread_id\":\"chat\",\"request_id\":${quoted(id)},\"option_id\":\"allow\"")?.is(200, "\"answered\":false")?
+    std.sys.Fs.remove("${folder}/slow")?
+    let _ = t.event("\"turn_completed\"")?
+    has(std.sys.Fs.read_text("${folder}/heard")?, ["\"id\":\"ask-1\",\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}"])?
+    t.prompt("chat", "Leave that file alone")?.is(200, "turn-2")?
+    let _ = t.event("Work 2 has begun")?
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"cancelled\":true")?
+    let _ = t.event("\"turn_completed\"")?
+}
+
+test "cancelling the turn of one chat leaves that of another alone" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Side_by_side)? }
+}
+
+fn play_side_by_side(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    for chat in ["a", "b"] {
+        t.start(chat, write_patient_agent("${t.project}/agent-${chat}")?)?
+        t.prompt(chat, "Go")?.is(200, "turn-1")?
+        let _ = t.event("Work 1 has begun")?
+    }
+    // Both turns have the same name.
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"b\",\"turn_id\":\"turn-1\"")?.is(200, "\"cancelled\":true")?
+    has(t.event("\"turn_completed\"")?, ["\"thread_id\":\"b\""])?
+    t.prompt("b", "Go on")?.is(200, "turn-2")?
+    has(t.read("a")?, ["Work 1 has begun", "\"running\""])?
+    sure(cancels_heard("${t.project}/agent-a")? == 0, "the other agent hears of nothing")?
+    for chat in ["a", "b"] {
+        t.ask(CANCEL_PATH, ",\"thread_id\":${quoted(chat)}")?.is(200, "\"cancelled\":true")?
+        let _ = t.event("\"turn_completed\"")?
+    }
+}

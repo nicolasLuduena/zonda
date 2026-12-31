@@ -1,0 +1,41 @@
+/// Ending the turn that runs: for Stop, and to steer the AI with a message.
+namespace zonda_ui.panels.chat
+
+/// Asks the daemon to cancel the running turn on the active thread (mutating non-`/tx` POST).
+fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(active) = s.pane.active_thread() else { s.call_off(); return }
+    let .Some(dir) = desk.project_dir() else { return }
+    let thread_id = active.id.clone()
+    // While its message is on its way the turn has no certain name yet.
+    let turn_id: Option<str> = if s.is_sending() { .None } else { running_turn(active) }
+    s.pane.set_cancel_requested(true)
+    // Its own tag, for another chat's cancel may be on its way too.
+    let tag = s.new_message_tag(TAG_CANCEL)
+    let _ = s.pane.hold_permissions(thread_id, .None, tag)
+    // It may overtake its message, which goes another way to the daemon. Then the daemon finds nothing to
+    // cancel, and is told again once it has the message.
+    for one in mut s.sending { if !one.is_lost && s.waiting.here == .Some(one.project_dir.clone()) && one.thread_id == .Some(thread_id.clone()) { one.wants_cancel = true } }
+    out.call_project_edit(desk, tag, "/v1/chats/cancel", .Some(cancel_body(dir, thread_id, turn_id)))
+}
+
+/// The turn that is named is the only one that this ends. Without a name it could be the next one, when this one ends by
+/// itself meanwhile and a message that waited goes out.
+fn cancel_body(dir: str, thread_id: str, turn_id: Option<str>) -> str {
+    let named = if turn_id is .Some(id) { ",\"turn_id\":${zonda_ui.json_text(id)}" } else { "" }
+    "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)}$named}"
+}
+
+priv fn running_turn(thread: zonda.chats.ChatThread) -> Option<str> {
+    for turn in thread.turns { if turn.status == .Running { return .Some(turn.turn_id.clone()) } }
+    .None
+}
+
+/// Has the daemon end the turn in the chat on screen, so that the message in front can go out. This is all the chat
+/// does to steer an agent. An agent that can take a message in the middle of its turn needs no other way in than this.
+fn State.interrupt(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    // A message on its way is not called off: the agent gets it first, for what comes now may be about it.
+    if !s.is_sending() { request_cancel(mut s, desk, mut out); return }
+    let shown = s.shown_chat()
+    for one in mut s.sending { if !one.is_lost && !one.is_cancelled && s.waiting.here == .Some(one.project_dir.clone()) && one.thread_id == shown { one.wants_cancel = true } }
+    s.pane.set_cancel_requested(true)
+}

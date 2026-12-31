@@ -181,3 +181,221 @@ priv fn type_in(mut b: zonda_ui.panels.connect.Bench, text: str) fails { probe.R
     b.s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"$text\", \"every\": 0.01}]")?
     b.rest()
 }
+
+// ---- While the AI works
+
+/// Types this and presses Enter, with the keys in `mods` held down.
+priv fn type_and_press(mut b: zonda_ui.panels.connect.Bench, text: str, mods: str) fails { probe.Refused } {
+    type_in(mut b, text)?
+    b.s.play("[{\"t\": 0.1, \"type\": \"key\", \"name\": \"Enter\"$mods}]")?
+    b.rest()
+}
+
+priv fn steers_with_keys(mut b: zonda_ui.panels.connect.Bench, text: str) fails { probe.Refused } { type_and_press(mut b, text, ", \"ctrl\": true")? }
+
+/// Chat "one" is open and the AI works in it on "Make a poster", which is its turn 2.
+priv fn at_work() -> zonda_ui.panels.connect.Bench fails { zonda.i18n.Error, zonda.doc.DocError, probe.Refused } {
+    let b = with_two_ais()?
+    type_and_send(mut b, "Make a poster")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    takes(mut b, tag, HOME, "one", 2)
+    assert pane_is_turn_running(b.s.app.panels.chat.pane)
+    b
+}
+
+priv fn turn_is_over(mut b: zonda_ui.panels.connect.Bench, chat: str, turn: u64, why: zonda.acp.StopReason) { turn_ends(mut b, chat, turn, .TurnCompleted { stop_reason: why }) }
+
+test "Enter while the AI works queues the message with its skill and files, and it goes out when the turn is over" {
+    let b = at_work()?
+    b.s.app.panels.chat.picked_skill = .Some(PickedSkill { id: "s1", name: "Hook Writer" })
+    b.s.app.panels.chat.pane.stage_local_files(["/tmp/ref.png"])
+    type_and_send(mut b, "Now a reel")?
+    type_and_send(mut b, "Then a story")?
+    assert box_of(b) == "" && files(b) == 0 && b.s.app.panels.chat.picked_skill is .None
+    assert b.label("chat-waiting-1-text") == "Hook Writer: Now a reel" && b.label("chat-waiting-2-text") == "Then a story"
+    assert sent(b, PROMPT).is_empty() && sent(b, CANCEL).is_empty() && b.s.tree().warnings == []
+    // Shift+Enter still begins a new line.
+    type_and_press(mut b, "half", ", \"shift\": true")?
+    assert box_of(b) == "half\n" && !b.has("chat-waiting-3")
+
+    turn_is_over(mut b, "one", 2, .EndTurn)
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("Hook Writer: Now a reel") && body.contains("/tmp/ref.png") && body.contains("\"thread_id\":\"one\"")
+    // One at a time, in the order in which they were written.
+    assert take_out(mut b, PROMPT).0 == "" && b.has("chat-waiting-2") && !b.has("chat-waiting-1")
+    takes(mut b, tag, HOME, "one", 3)
+    turn_is_over(mut b, "one", 3, .EndTurn)
+    assert take_out(mut b, PROMPT).1.contains("Then a story") && box_of(b) == "half\n"
+}
+
+test "Ctrl+Enter ends the turn that runs, by its name, and the message goes out ahead of all that waits" {
+    let b = at_work()?
+    type_and_send(mut b, "Later")?
+    steers_with_keys(mut b, "In blue instead")?
+    let (_, cancel) = take_out(mut b, CANCEL)
+    assert cancel.contains("\"thread_id\":\"one\"") && cancel.contains("\"turn_id\":\"turn-2\"") && take_out(mut b, CANCEL).0 == ""
+    // Nothing goes out before the turn has ended.
+    assert box_of(b) == "" && b.has("chat-waiting-2") && sent(b, PROMPT).is_empty()
+    assert b.words().contains("Stopping the AI to send this next.") && !b.has("chat-waiting-2-steer") && b.has("chat-waiting-1-steer")
+    cancel_says(mut b, true)
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("In blue instead") && take_out(mut b, PROMPT).0 == "" && b.has("chat-waiting-1")
+    // It isn't interrupted itself.
+    takes(mut b, tag, HOME, "one", 3)
+    assert sent(b, CANCEL).is_empty()
+    turn_is_over(mut b, "one", 3, .EndTurn)
+    assert take_out(mut b, PROMPT).1.contains("Later")
+}
+
+test "a turn that ends by itself before it can be stopped doesn't keep the steering message, nor send it twice" {
+    // The daemon's answer that there was nothing to stop comes before or after the end of the turn.
+    for is_late in [false, true] {
+        let b = at_work()?
+        steers_with_keys(mut b, "In blue instead")?
+        if !is_late { cancel_says(mut b, false) }
+        turn_is_over(mut b, "one", 2, .EndTurn)
+        let (tag, body) = take_out(mut b, PROMPT)
+        assert body.contains("In blue instead")
+        if is_late { cancel_says(mut b, false) }
+        takes(mut b, tag, HOME, "one", 3)
+        assert sent(b, PROMPT).is_empty() && !b.has("chat-waiting-1") && box_of(b) == "" && !b.has("chat-error-banner")
+        // The one stop that was asked for named the turn before.
+        assert sent(b, CANCEL).len() == 1 && take_out(mut b, CANCEL).1.contains("\"turn-2\"")
+    }
+}
+
+test "while nobody works Ctrl+Enter sends like Enter" {
+    let b = with_two_ais()?
+    steers_with_keys(mut b, "Make a poster")?
+    assert take_out(mut b, PROMPT).1.contains("Make a poster") && sent(b, CANCEL).is_empty() && !b.has("chat-waiting-1")
+    // Without words there is nothing to steer with.
+    let b = at_work()?
+    b.s.play("[{\"key\": \"chat-composer-input\"}, {\"t\": 0.1, \"type\": \"key\", \"name\": \"Enter\", \"ctrl\": true}]")?
+    b.rest()
+    assert sent(b, CANCEL).is_empty() && !b.has("chat-waiting-1")
+}
+
+test "a message that still is on its way reaches the AI before it is interrupted" {
+    for is_new in [true, false] {
+        let b = zonda_ui.panels.connect.Bench.open(true)?
+        b.found("ready", "ready", "not_installed", "not_installed")
+        lists(mut b, HOME, if is_new { "" } else { "one" })
+        type_and_send(mut b, "Make a poster")?
+        steers_with_keys(mut b, "In blue")?
+        assert b.has("chat-waiting-1") && box_of(b) == "" && sent(b, CANCEL).is_empty()
+        // A new chat has the name that this window gave it.
+        let (chat, turn) = (b.s.app.panels.chat.shown_chat() ?? "", if is_new { 1u64 } else { 2u64 })
+        if is_new {
+            let (start, body) = take_out(mut b, START)
+            assert chat != "" && body.contains("\"$chat\"")
+            tell_chat(mut b, start, .Ok(chat_body(HOME, unit_empty_thread(chat), .None)))
+        }
+        let (tag, body) = take_out(mut b, PROMPT)
+        assert body.contains("Make a poster") && sent(b, CANCEL).is_empty()
+        takes(mut b, tag, HOME, chat, turn)
+        let (_, cancel) = take_out(mut b, CANCEL)
+        assert cancel.contains("\"$chat\"") && cancel.contains("\"turn-$turn\"") && sent(b, PROMPT).is_empty()
+        turn_is_over(mut b, chat, turn, .Cancelled)
+        assert take_out(mut b, PROMPT).1.contains("In blue")
+    }
+}
+
+test "the question of an AI that is steered goes away with its turn" {
+    let b = at_work()?
+    b.s.app.panels.chat.pane.push_permission_request("one", "turn-2", unit_permission_request("perm-1"))
+    b.rest()
+    assert pane_current_permission(b.s.app.panels.chat.pane) is .Some(_)
+    steers_with_keys(mut b, "Leave that file alone")?
+    assert pane_current_permission(b.s.app.panels.chat.pane) is .None && take_out(mut b, CANCEL).0 != ""
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    assert take_out(mut b, PROMPT).1.contains("Leave that file alone")
+    assert !waits_for_answer(b.s.app.panels.chat) && b.s.app.panels.chat.pane.held_permissions.is_empty()
+}
+
+test "what waits in one chat neither goes to another nor stops it" {
+    let b = at_work()?
+    type_and_send(mut b, "For one")?
+    shows_chat(mut b, HOME, "two")
+    assert !b.has("chat-waiting-1")
+    // Nobody works here, though the AI does in the other chat.
+    steers_with_keys(mut b, "For two")?
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("\"thread_id\":\"two\"") && body.contains("For two") && sent(b, CANCEL).is_empty()
+    takes(mut b, tag, HOME, "two", 2)
+    steers_with_keys(mut b, "For two, in blue")?
+    let (_, cancel) = take_out(mut b, CANCEL)
+    assert cancel.contains("\"thread_id\":\"two\"") && take_out(mut b, CANCEL).0 == ""
+    // The end of a turn in either chat sends only what waits there.
+    turn_is_over(mut b, "one", 2, .EndTurn)
+    let (_, first) = take_out(mut b, PROMPT)
+    assert first.contains("\"thread_id\":\"one\"") && first.contains("For one") && take_out(mut b, PROMPT).0 == ""
+    turn_is_over(mut b, "two", 2, .Cancelled)
+    let (_, second) = take_out(mut b, PROMPT)
+    assert second.contains("\"thread_id\":\"two\"") && second.contains("For two, in blue")
+}
+
+test "what waits in a chat that isn't on screen waits for a turn that this window didn't begin" {
+    let b = with_two_ais()?
+    b.s.app.panels.chat.pane.begin_optimistic_turn("one", "turn-2", 2, "From another window", "2026-12-24T10:00:00Z")
+    b.s.app.panels.chat.pane.set_thread_status("one", .Working)
+    b.rest()
+    type_and_send(mut b, "Mine")?
+    shows_chat(mut b, HOME, "two")
+    assert sent(b, PROMPT).is_empty()
+    turn_is_over(mut b, "one", 2, .EndTurn)
+    assert take_out(mut b, PROMPT).1.contains("Mine")
+}
+
+test "a message that waits can be sent now, changed or removed" {
+    let b = at_work()?
+    for words in ["First", "Second", "Third"] { type_and_send(mut b, words)? }
+    b.press("chat-waiting-2-edit")?
+    assert box_of(b) == "Second" && !b.has("chat-waiting-2")
+    b.press("chat-waiting-3-steer")?
+    assert take_out(mut b, CANCEL).1.contains("\"turn-2\"") && b.s.tree().warnings == []
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    assert take_out(mut b, PROMPT).1.contains("Third") && b.has("chat-waiting-1") && box_of(b) == "Second"
+}
+
+test "a stop that fails leaves the message in front, and it can be tried again" {
+    let b = at_work()?
+    type_and_send(mut b, "Later")?
+    steers_with_keys(mut b, "In blue")?
+    let (tag, _) = take_out(mut b, CANCEL)
+    tell_chat(mut b, tag, .Err("the disk is full"))
+    assert b.has("chat-waiting-2-steer")
+    b.press("chat-waiting-2-steer")?
+    assert take_out(mut b, CANCEL).0 != ""
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    assert take_out(mut b, PROMPT).1.contains("In blue")
+}
+
+test "a steering message outlives a lost daemon and is with what isn't sent" {
+    let b = at_work()?
+    type_and_send(mut b, "Later")?
+    steers_with_keys(mut b, "In blue")?
+    assert b.s.app.panels.chat.not_sent() == [KeptDraft { project_dir: HOME, text: "In blue Later" }]
+    lose(mut b)
+    reach(mut b, HOME, "one")?
+    assert take_out(mut b, PROMPT).1.contains("In blue") && b.has("chat-waiting-1")
+}
+
+test "while the AI works Stop stays, and a message can be queued or steer with a press" {
+    let b = at_work()?
+    let stop = b.s.get("chat-cancel-btn")?.rect
+    assert !b.has("chat-send-btn") && !b.has("chat-steer-btn")
+    assert b.label("chat-composer-hint") == "Enter to queue · Ctrl+Enter to steer"
+    for (key, routes) in [("chat-send-btn", 0u64), ("chat-steer-btn", 1u64)] {
+        type_in(mut b, "In blue")?
+        assert b.s.tree().warnings == []
+        assert b.s.get("chat-cancel-btn")?.rect[0] == stop[0]
+        b.press(key)?
+        assert box_of(b) == "" && sent(b, CANCEL).len() == routes
+    }
+    assert b.has("chat-waiting-1") && b.has("chat-waiting-2")
+    // Stop alone still stops.
+    b.s.app.errands.clear()
+    b.press("chat-cancel-btn")?
+    assert take_out(mut b, CANCEL).1.contains("\"turn-2\"")
+}
