@@ -14,6 +14,8 @@ struct Session {
     context: Option<std.json.Value> = .None
     context_text: Option<str> = .None
     context_updates: u64 = 0
+    /// Number of completed turns in this session (resets on `session/new`).
+    session_turns: u64 = 0
 }
 
 pub struct Agent {
@@ -114,6 +116,9 @@ priv fn Agent.reopen_session(mut a: Agent, id: std.json.Value, message: std.json
     }
     // ACP has no `sessionId` in this answer.
     respond(id, "{}")?
+    if a.options.usage is .Some((used, size)) {
+        report_usage(name, used, size)?
+    }
     true
 }
 
@@ -189,7 +194,25 @@ fn Prompt.of(message: std.json.Value) -> Prompt {
     p
 }
 
+/// Parses an inline `[usage:USED/SIZE]` prompt marker when present and valid (`size > 0`).
+priv fn prompt_usage_marker(text: str) -> Option<(u64, u64)> {
+    let marker = "[usage:"
+    let .Ok(start) = try text.find(marker) else { return .None }
+    let rest = "${text[(start + marker.len())..]}"
+    let .Ok(end) = try rest.find("]") else { return .None }
+    parse_usage_pair("${rest[..end]}")
+}
+
 /// Plays one turn as the marker in its prompt says. False when the agent should end.
+///
+/// Context usage & overflow markers (in addition to `--usage`, `--usage-step`, `--overflow-after`):
+/// - `[usage:USED/SIZE]`: emits `usage_update` with `used` and `size` before turn completion.
+/// - `[usage-breakdown]`: attaches cumulative token breakdown `usage` on the `session/prompt` response.
+/// - `[prompt-usage-only]`: omits `usage_update` and attaches cumulative `usage` only on the prompt response.
+/// - `[max-tokens]`: completes the turn with `stopReason: "max_tokens"`.
+/// - `[overflow]`: fails with JSON-RPC `-32603` `"Prompt is too long"` unless a `chat_recap` block is present.
+/// - `[overflow-codex]`: fails with JSON-RPC `-32603` `"Your input exceeds the context window of this model (context_length_exceeded)"` unless a `chat_recap` block is present.
+/// - `[overflow-always]`: always fails with JSON-RPC `-32603` `"Prompt is too long"`.
 priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) -> bool needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
 } fails { std.sys.IoError } {
@@ -201,6 +224,23 @@ priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) ->
     if has_context { a.session.context_updates += 1 }
     if context.is_some() { a.session.context = context }
     if prompt.context_text.is_some() { a.session.context_text = prompt.context_text.clone() }
+
+    if prompt.text.contains("[overflow-always]") {
+        refuse(id, -32603, "Prompt is too long")?
+        return true
+    }
+    if prompt.text.contains("[overflow]") && prompt.recap.is_none() {
+        refuse(id, -32603, "Prompt is too long")?
+        return true
+    }
+    if prompt.text.contains("[overflow-codex]") && prompt.recap.is_none() {
+        refuse(id, -32603, "Your input exceeds the context window of this model (context_length_exceeded)")?
+        return true
+    }
+    if a.options.overflow_after is .Some(limit) && a.session.session_turns >= limit {
+        refuse(id, -32603, "Prompt is too long")?
+        return true
+    }
 
     if prompt.text.contains("[acp-echo-context]") {
         say(session, """
@@ -287,6 +327,25 @@ priv fn Agent.play_plainly(mut a: Agent, id: std.json.Value, session: str, promp
     say(session, "Turn ${a.turns}: ")?
     say(session, "processed '${prompt.text}'.")?
     if !prompt.attachments.is_empty() { say(session, " Attachments: [${std.text.join(prompt.attachments, ", ")}].")? }
-    end_turn(id)?
+    let usage_to_send: Option<(u64, u64)> = if prompt.text.contains("[prompt-usage-only]") {
+        .None
+    } else if prompt_usage_marker(prompt.text) is .Some(pair) {
+        .Some(pair)
+    } else if a.options.usage is .Some((base_used, size)) {
+        .Some((base_used + a.session.session_turns * a.options.usage_step, size))
+    } else {
+        .None
+    }
+    if usage_to_send is .Some((used, size)) {
+        report_usage(session, used, size)?
+    }
+    let response_usage = if prompt.text.contains("[prompt-usage-only]") || prompt.text.contains("[usage-breakdown]") {
+        "{\"totalTokens\":${a.turns * 10000},\"inputTokens\":${a.turns * 7000},\"outputTokens\":${a.turns * 1000},\"cachedReadTokens\":${a.turns * 1500},\"cachedWriteTokens\":${a.turns * 500}}"
+    } else {
+        ""
+    }
+    let reason = if prompt.text.contains("[max-tokens]") { "max_tokens" } else { "end_turn" }
+    a.session.session_turns += 1
+    end_turn(id, reason, response_usage)?
     !prompt.text.contains("[exit-after-turn]")
 }
