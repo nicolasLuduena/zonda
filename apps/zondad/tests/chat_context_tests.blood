@@ -10,6 +10,7 @@ enum ContextScene {
     CompactRefusesRunningAndEmpty
     CompactSaveFailureDoesNotClaimSuccess
     OverflowAndCompactRetry
+    CompactRejectsTraversalAndInvalidProject
 }
 
 fn ContextScene.play(s: ContextScene, mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
@@ -20,6 +21,7 @@ fn ContextScene.play(s: ContextScene, mut t: Talk) needs { std.sys.Fs } fails { 
         .CompactRefusesRunningAndEmpty => play_compact_refuses_running_and_empty(mut t)?,
         .CompactSaveFailureDoesNotClaimSuccess => play_compact_save_failure(mut t)?,
         .OverflowAndCompactRetry => play_overflow_and_compact_retry(mut t)?,
+        .CompactRejectsTraversalAndInvalidProject => play_compact_rejects_traversal(mut t)?,
     }
 }
 
@@ -329,6 +331,25 @@ test "daemon classifies overflow as CONTEXT_OVERFLOW_TURN_ERROR and omits empty 
     provide { Machine, std.tasks.PoolTasks } { with_context_chats(.OverflowAndCompactRetry)? }
 }
 
+priv fn play_compact_rejects_traversal(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    // Path traversal in thread_id must be rejected with 400.
+    t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"../escape\"")?.is(400, "invalid")?
+    // Unknown/non-project project_dir must be rejected (400 or 404).
+    let bogus = "${t.project}-not-a-project"
+    std.sys.Fs.make_dir_all(bogus)?
+    t.asked += 1
+    let who = t.asked
+    let facts = Facts { pid: 1, stopping: false, chat_config_dir: .Some(t.config.clone()) }
+    let _ = t.jobs.send(.Ask { who, request: posted(zonda.chats.CHAT_COMPACT_PATH, "{\"project_dir\":${quoted(bogus)},\"thread_id\":\"chat-1\"}"), facts })
+    let got = t.answer(who)?
+    sure(got.status == 400 || got.status == 404, "expected 400 or 404 for non-project dir, got ${got.status}: ${got.body}")?
+}
+
 test "/v1/chats/compact is registered in daemon routes" {
     assert find_route(routes(), zonda.chats.CHAT_COMPACT_PATH).is_some()
+}
+
+test "/v1/chats/compact rejects traversal thread_id and non-project directory" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.CompactRejectsTraversalAndInvalidProject)? }
 }
