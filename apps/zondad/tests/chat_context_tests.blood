@@ -11,6 +11,7 @@ enum ContextScene {
     CompactSaveFailureDoesNotClaimSuccess
     OverflowAndCompactRetry
     CompactRejectsTraversalAndInvalidProject
+    PutBackPreservesNewerContextUsage
 }
 
 fn ContextScene.play(s: ContextScene, mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
@@ -22,6 +23,7 @@ fn ContextScene.play(s: ContextScene, mut t: Talk) needs { std.sys.Fs } fails { 
         .CompactSaveFailureDoesNotClaimSuccess => play_compact_save_failure(mut t)?,
         .OverflowAndCompactRetry => play_overflow_and_compact_retry(mut t)?,
         .CompactRejectsTraversalAndInvalidProject => play_compact_rejects_traversal(mut t)?,
+        .PutBackPreservesNewerContextUsage => play_put_back_preserves_newer_context(mut t)?,
     }
 }
 
@@ -345,6 +347,79 @@ priv fn play_compact_rejects_traversal(mut t: Talk) needs { std.sys.Fs } fails {
     sure(got.status == 400 || got.status == 404, "expected 400 or 404 for non-project dir, got ${got.status}: ${got.body}")?
 }
 
+priv fn play_put_back_preserves_newer_context(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    // 1. Agent A advertises resume and reports 120000/200000 usage on turn 1.
+    let agent_a = write_script_agent("${t.project}/putback_a.sh", "", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-old"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-old","update":{"sessionUpdate":"usage_update","used":120000,"size":200000}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"turn1"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"###)?
+    t.start("chat-pb", agent_a)?
+    t.prompt("chat-pb", "First turn")?.is(200, "turn-1")?
+    let _ = t.event("turn_completed")?
+    has(t.saved("chat-pb")?, ["\"used_tokens\": 120000", "\"size_tokens\": 200000"])?
+
+    // 2. Write a real local file so `prepare_turn` succeeds, then have the agent remove it during
+    //    `session/new` (`s-new`) so `start_agent` clears context_usage on disk and `build_prompt_blocks`
+    //    then fails (not `SessionClosed`), triggering `give_up` -> `put_back`.
+    let pic = "${t.project}/pic.png"
+    let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    std.sys.Fs.write(pic, png_bytes)?
+    let _ = t.ask(CLOSE_PATH, ",\"thread_id\":\"chat-pb\"")?
+    let agent_fresh = write_script_agent("${t.project}/putback_fresh.sh", "PIC='${pic}'", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"promptCapabilities":{"image":true}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      rm -f "$PIC"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-new"}}\n' "$id" ;;
+  esac
+done
+"###)?
+    let failed = t.ask(
+        PROMPT_PATH,
+        ",\"thread_id\":\"chat-pb\",\"profile\":\"mock\",\"program\":${quoted(agent_fresh)},\"prompt\":\"With image\",\"attachments\":[{\"kind\":\"local_file\",\"path\":${quoted(pic)}}]",
+    )?
+    sure(failed.status != 200, "expected prompt with removed image attachment to fail after agent start")?
+    // Prove agent_fresh ran `session/new` (deleting `pic`), and stale 120000/200000 did NOT return!
+    sure(!(std.sys.Fs.exists(pic)?), "agent_fresh did not reach session/new")?
+    lacks(t.saved("chat-pb")?, ["\"used_tokens\": 120000", "\"context_usage\""])?
+
+    // 3. Reopen `s-old` with an agent that emits an idle usage_update (42000/200000) during
+    //    `session/resume` and removes the attachment before `build_prompt_blocks`: `put_back`
+    //    must keep the newer 42000/200000 usage.
+    std.sys.Fs.write(pic, png_bytes)?
+    let _ = t.ask(CLOSE_PATH, ",\"thread_id\":\"chat-pb\"")?
+    let agent_b = write_script_agent("${t.project}/putback_b.sh", "PIC='${pic}'", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}},"promptCapabilities":{"image":true}}}\n' "$id" ;;
+    *'"method":"session/resume"'*)
+      rm -f "$PIC"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-old","update":{"sessionUpdate":"usage_update","used":42000,"size":200000}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"###)?
+    let failed2 = t.ask(
+        PROMPT_PATH,
+        ",\"thread_id\":\"chat-pb\",\"profile\":\"mock\",\"program\":${quoted(agent_b)},\"prompt\":\"Still image\",\"attachments\":[{\"kind\":\"local_file\",\"path\":${quoted(pic)}}]",
+    )?
+    sure(failed2.status != 200, "expected second prompt with removed image attachment to fail")?
+    sure(!(std.sys.Fs.exists(pic)?), "agent_b did not reach session/resume")?
+    has(t.saved("chat-pb")?, ["\"used_tokens\": 42000", "\"size_tokens\": 200000"])?
+}
+
 test "/v1/chats/compact is registered in daemon routes" {
     assert find_route(routes(), zonda.chats.CHAT_COMPACT_PATH).is_some()
 }
@@ -352,4 +427,9 @@ test "/v1/chats/compact is registered in daemon routes" {
 test "/v1/chats/compact rejects traversal thread_id and non-project directory" {
     if std.os.target() is .Windows { return () }
     provide { Machine, std.tasks.PoolTasks } { with_context_chats(.CompactRejectsTraversalAndInvalidProject)? }
+}
+
+test "put_back preserves newer context_usage and compactions when prompt fails after agent start" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.PutBackPreservesNewerContextUsage)? }
 }

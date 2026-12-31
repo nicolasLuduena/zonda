@@ -1,0 +1,106 @@
+/// Manual chat compaction (session rollover) and in-memory context usage override helpers.
+namespace zondad
+
+fn Chats.set_usage_override(mut c: Chats, id: u64, usage: Option<zonda.acp.ContextUsage>) {
+    if c.at(id) is .Some(i) { c.rooms[i].usage_override = .Some(usage.clone()) }
+}
+
+fn Chats.clear_usage_override(mut c: Chats, id: u64) {
+    if c.at(id) is .Some(i) { c.rooms[i].usage_override = .None }
+}
+
+fn Chats.usage_override(c: Chats, id: u64) -> Option<Option<zonda.acp.ContextUsage>> {
+    let .Some(i) = c.at(id) else { return .None }
+    c.rooms[i].usage_override.clone()
+}
+
+fn Chats.usage_for(c: Chats, project: str, thread: str) -> Option<Option<zonda.acp.ContextUsage>> {
+    let .Some(i) = c.find(project, thread) else { return .None }
+    c.rooms[i].usage_override.clone()
+}
+
+/// Compacts a chat by rolling over to a fresh agent session on the next prompt. Executed by
+/// the room's keeper so it cannot interleave with a prompt.
+fn ChatDesk.compact(d: ChatDesk, who: u64, body: [u8]) -> Option<Reply> needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { EditError } {
+    let (project, thread) = named_chat(body)?
+    let key = try { d.enter(project, thread, who)? } catch { e => fail EditError.Chat(e) }
+    let _ = d.chats.with { mut c => c.asked(who) }
+    if !d.hand_in(key, .Compact { who }) {
+        d.refuse_in(key, who, zonda.chats.CHAT_COMPACT_PATH, .SessionClosed)
+    }
+    .None
+}
+
+/// Compacts a chat thread while no turn is running: drops the saved agent session, clears
+/// context usage, appends a compaction marker (idempotent if already compacted after the latest
+/// turn), closes the live agent subprocess, and broadcasts `chat_compacted` to all clients.
+fn ChatDesk.compact_chat(
+    d: ChatDesk,
+    key: RoomKey,
+    move slot: SessionSlot,
+    who: u64,
+) -> SessionSlot needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let _ = who
+    d.hold_file(key.project, key.thread)
+    let outcome = try {
+        let store = zonda.chats.ChatStore.new(key.project)?
+        let (chat, _) = d.read_held_chat(store, key.project, key.thread)?
+        let has_any = chat.turns.any(|t| t.status != .Failed || t.error != .Some(SIGNED_OUT))
+        if !has_any {
+            fail zonda.acp.AcpError.HostRejected {
+                reason: "nothing to compact in chat thread `${key.thread}`",
+            }
+        }
+        let last_turn_id = chat.turns[chat.turns.len() - 1].turn_id.clone()
+        let already = !chat.compactions.is_empty()
+            && chat.compactions[chat.compactions.len() - 1].after_turn_id == .Some(last_turn_id.clone())
+        if already {
+            let existing = chat.compactions[chat.compactions.len() - 1].clone()
+            if chat.agent_session.is_some() || chat.context_usage.is_some() {
+                chat.agent_session = .None
+                chat.context_usage = .None
+                let _ = d.save_chat_indexed(store, key.project, chat)?
+            }
+            (false, existing)
+        } else {
+            let now = zonda.secrets.now_rfc3339()
+            let marker = zonda.chats.CompactionMarker {
+                compacted_at: now.clone(),
+                after_turn_id: .Some(last_turn_id),
+            }
+            chat.agent_session = .None
+            chat.context_usage = .None
+            chat.compactions.push(marker.clone())
+            chat.updated_at = now
+            let _ = d.save_chat_indexed(store, key.project, chat)?
+            (true, marker)
+        }
+    }
+    d.let_go(key.project, key.thread)
+    match move outcome {
+        .Err(e) => {
+            d.refuse_in(key, d.leave(key.id), zonda.chats.CHAT_COMPACT_PATH, e)
+            move slot
+        }
+        .Ok((compacted, marker)) => {
+            slot.close()
+            d.chats.with { mut c =>
+                c.agent_gone(key.id)
+                c.revoke(key.id)
+                c.clear_usage_override(key.id)
+            }
+            let client = d.leave(key.id)
+            if compacted {
+                d.show_compacted(key.project, key.thread, marker.clone())
+            }
+            let reply = zonda.chats.ChatCompactResponse {
+                project_dir: key.project.clone(),
+                thread_id: key.thread.clone(),
+                compacted,
+                marker: .Some(marker),
+            }
+            d.answer(client, zonda.chats.CHAT_COMPACT_PATH, Reply { status: 200, body: std.json.encode(reply) })
+            SessionSlot.empty()
+        }
+    }
+}
