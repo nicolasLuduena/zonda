@@ -13,19 +13,42 @@ fn image_labels(staged: [StagedChatAttachment]) -> Vec<str> {
     out
 }
 
-/// Where `text` refers to one of `labels`, first to last.
+/// Stages a pasted image under the next number that `written` doesn't refer to yet, and answers its label. One that is
+/// staged already keeps the label it has. `Err(())` when `MAX_ATTACHMENTS` would be exceeded.
+fn ChatPaneState.stage_pasted_image(mut s: ChatPaneState, path: str, written: str, label_of: |u64| -> str) -> Result<str, ()> {
+    let known: Option<u64> = for i in 0..s.staged_attachments_val.len() {
+        if s.staged_attachments_val[i] is .LocalFile { path: existing, .. } && existing == path { break .Some(i) }
+    } else { .None }
+    if known is .Some(i) && s.staged_attachments_val[i] is .LocalFile { name, image_no: .Some(_), .. } { return .Ok(name.clone()) }
+    if known is .None && s.staged_attachments_val.len() >= MAX_ATTACHMENTS { return .Err(()) }
+    let no = s.pasted_image_seq + 1u64
+    while written.contains(image_ref(label_of(no))) { no += 1u64 }
+    s.pasted_image_seq = no
+    let label = label_of(no)
+    let image = StagedChatAttachment.LocalFile { path: path.clone(), name: label.clone(), image_no: .Some(no) }
+    if known is .Some(i) { s.staged_attachments_val[i] = move image } else { s.staged_attachments_val.push(move image) }
+    s.bump_revision()
+    .Ok(label)
+}
+
+/// Where `text` refers to one of `labels`, first to last and none in another. Files can be called anything, also alike:
+/// of those that overlap, the first one counts, and the longest that starts there.
 fn image_ref_spans(text: str, labels: [str]) -> Vec<kit.TextSpan> {
-    let out: Vec<kit.TextSpan> = []
-    if labels.len == 0 || !text.contains("[") { return out }
+    let all: Vec<kit.TextSpan> = []
+    if labels.len == 0 || !text.contains("[") { return all }
     for label in labels {
+        if label.is_empty() { continue }
         let ref = image_ref(label)
         let from: u64 = 0
         while (try text.find_from(ref, from)) is .Ok(at) {
             from = at + ref.len()
-            out.push(kit.TextSpan { from: at, to: from })
+            all.push(kit.TextSpan { from: at, to: from })
         }
     }
-    out.sort_by(|a, b| a.from.cmp(b.from))
+    all.sort_by(|a, b| if a.from == b.from { b.to.cmp(a.to) } else { a.from.cmp(b.from) })
+    let out: Vec<kit.TextSpan> = []
+    let end: u64 = 0
+    for one in all { if one.from >= end { out.push(one); end = one.to } }
     out
 }
 
@@ -89,22 +112,41 @@ priv fn without(cuts: [kit.TextSpan], at: u64) -> u64 {
     at - less
 }
 
-/// `text` for the message that `present` is attached to and whose highest number so far is `last`, when it comes there
-/// with `incoming`. A number that was given there gets a new one, and an image that is there already goes by its label
-/// there, in the words too. So no reference ever means another image than before.
-fn merge_image_refs(text: str, mut incoming: Vec<StagedChatAttachment>, present: [StagedChatAttachment], mut last: u64) -> str {
+/// The label with the next number after `last` that neither text names, for the image `no` labelled `name`.
+priv fn next_label(name: str, no: u64, text: str, into: str, mut last: u64) -> str {
+    last += 1
+    let label = name.replace("$no", "$last")
+    while text.contains(image_ref(label)) || into.contains(image_ref(label)) {
+        last += 1
+        label = name.replace("$no", "$last")
+    }
+    label
+}
+
+/// `text` for the message that says `into`, that `present` is attached to and whose highest number so far is `last`, when
+/// it comes there with `incoming`. A number that was given or is named there gets a new one, and an image that is there
+/// already goes by its label there, in the words too. So no reference ever means another image than before.
+fn merge_image_refs(text: str, into: str, mut incoming: Vec<StagedChatAttachment>, present: [StagedChatAttachment], mut last: u64) -> str {
     let given = last
     for one in incoming { if one is .LocalFile { image_no: .Some(no), .. } { last = std.num.max(last, no) } }
     let (old, new): (Vec<str>, Vec<str>) = ([], [])
+    // What the words say of an image that is gone must not come to mean the one that has its number there.
+    let own = image_labels(incoming.view_of())
+    for one in present {
+        let .LocalFile { name, image_no: .Some(no), .. } = one else { continue }
+        if own.contains(name) || !text.contains(image_ref(name)) { continue }
+        old.push(name.clone())
+        new.push(next_label(name, no, text, into, mut last))
+    }
     for i in 0..incoming.len() {
         let .LocalFile { path, name, image_no: .Some(no) } = incoming[i].clone() else { continue }
         let there: Option<(str, u64)> = for one in present {
             if one is .LocalFile { path: same, name: label, image_no: .Some(its) } && same == path { break .Some((label.clone(), its)) }
         } else { .None }
-        if there is .None && no > given { continue }
+        if there is .None && no > given && !into.contains(image_ref(name)) { continue }
         let (label, now) = there ?? {
-            last += 1
-            (name.replace("$no", "$last"), last)
+            let label = next_label(name, no, text, into, mut last)
+            (label, last)
         }
         old.push(name)
         new.push(label.clone())
@@ -126,8 +168,11 @@ fn merge_image_refs(text: str, mut incoming: Vec<StagedChatAttachment>, present:
 /// highest number that an image got in it.
 fn State.take_back_message(mut s: State, written: str, skill: Option<PickedSkill>, staged: Vec<StagedChatAttachment>, last: u64 = 0) {
     let own: Vec<StagedChatAttachment> = [a.clone() for a in staged]
-    let words = merge_image_refs(written, mut own, s.pane.staged_attachments_val.view_of(), mut s.pane.pasted_image_seq)
+    let words = merge_image_refs(written, s.composer_input, mut own, s.pane.staged_attachments_val.view_of(), mut s.pane.pasted_image_seq)
     s.pane.pasted_image_seq = std.num.max(s.pane.pasted_image_seq, last)
     s.take_back(words, skill)
     s.pane.restore_pending_attachments(move own)
 }
+
+/// With nothing written or attached, the images count from 1: another chat is opened.
+fn State.count_images_anew(mut s: State) { if !s.has_message() { let _ = s.pane.take_staged_attachments() } }

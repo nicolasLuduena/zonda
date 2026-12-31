@@ -260,3 +260,217 @@ test "long words around references wrap, scroll and draw without a warning in bo
         }
     }
 }
+
+/// A turn whose attachments have these names, whoever wrote them, as it is read from the project.
+priv fn shows_turn(prompt: str, names: Vec<str>) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = open_paste_stage(.Some(HERE))?
+    let thread = unit_empty_thread("chat-1")
+    let files: Vec<zonda.chats.ChatAttachmentRecord> = [zonda.chats.ChatAttachmentRecord { name: name.clone(), mime_type: "image/png", size_bytes: 1, source_kind: .LocalFile, block_kind: .Image } for name in names]
+    thread.turns.push(zonda.chats.ChatTurn { turn_id: "turn-1", turn_index: 1, prompt: prompt.clone(), assistant_text: "Done", status: .Completed, attachments: move files, started_at: "2026-12-24T10:00:00Z" })
+    s.app.panels.chat.pane.select_loaded_thread(thread)
+    redraw(mut s)
+    s
+}
+
+test "a sent turn is shown whatever its attachments are called: alike, inside of each other, or like nothing" {
+    // The names of each, apart by "|".
+    for (prompt, names) in [
+        ("Use [photo.png] twice: [photo.png]", "photo.png|photo.png"),
+        ("[a] [b] and [b] [c]", "a|a] [b|b] [c|b"),
+        ("[[x]] [] [", "x|[x]||]|["),
+        ("¡[ñ]![ñ]", "ñ|ñ]![ñ"),
+    ] {
+        let s = shows_turn(prompt, ["$name" for name in names.split("|")])?
+        assert s.get("chat-turn-prompt-text-0")?.label == .Some(prompt.clone()) && s.tree().warnings == []
+    }
+}
+
+priv fn found(text: str, labels: [str]) -> Vec<str> { ["${text[one.from..one.to]}" for one in image_ref_spans(text, labels)] }
+
+test "of references that overlap the first counts, and the longest that starts there" {
+    assert found("[a] [b] and [b] [c]", ["a", "a] [b", "b] [c", "b"]) == ["[a] [b]", "[b] [c]"]
+    assert found("[p] [p]", ["p", "p"]) == ["[p]", "[p]"]
+    assert found("[] [ ]", [""]).is_empty()
+}
+
+test "two messages with the same image, left with one project, are one draft that has it once" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a")
+    let own = s.app.panels.chat.pane.staged_attachments_val.clone()
+    for text in ["Crop [Image 1]", "Blur [Image 1]", ""] { s.app.panels.chat.waiting.lay_down(HERE, text, .None, own, .None, 1) }
+    let _ = s.app.panels.chat.pane.take_staged_attachments()
+    s.app.panels.chat.set_draft("")
+    // It comes to a box that has the image under another number, and leaves it again with both.
+    assert paste(mut s, "z") && paste(mut s, "a")
+    s.app.panels.chat.find_draft(s.app.desk)
+    redraw(mut s)
+    assert written(s) == "[Image 1] [Image 2] Crop [Image 2] Blur [Image 2]" && highlighted(s).len() == 4
+    assert chips(s) == ["Image 2", "Image 1"] && s.tree().warnings == []
+}
+
+test "the draft of a project that is not open keeps as many files as a message can have" {
+    let s = open_paste_stage(.Some(HERE))?
+    for i in 0u64..MAX_ATTACHMENTS { assert paste(mut s, "$i") }
+    let first = s.app.panels.chat.pane.take_staged_attachments()
+    s.app.panels.chat.set_draft("")
+    assert paste(mut s, "more")
+    let more = s.app.panels.chat.pane.take_staged_attachments()
+    s.app.panels.chat.waiting.lay_down(HERE, "", .None, first)
+    s.app.panels.chat.waiting.lay_down(HERE, "and [Image 1]", .None, more)
+    let .Some(draft) = s.app.panels.chat.waiting.drafts.lookup(DraftPlace { project_dir: HERE }) else { assert false }
+    assert draft.attachments.len() == MAX_ATTACHMENTS && draft.text == "and [Image 13]"
+}
+
+test "a message that comes back takes no number that words name already, on either side" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a")
+    let old = s.app.panels.chat.pane.take_staged_attachments()
+    // What the box and the message say of images that are gone stays about none.
+    s.app.panels.chat.set_draft("like [Image 1] and [Image 2]")
+    s.app.panels.chat.take_back_message("Crop [Image 1], not [Image 3]", .None, old)
+    redraw(mut s)
+    assert chips(s) == ["Image 4"] && highlighted(s) == ["[Image 4]"]
+    assert written(s).contains("like [Image 1] and [Image 2]") && written(s).contains("Crop [Image 4], not [Image 3]")
+
+    // The same when the image is here, and what comes back names one with its number that is gone.
+    s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "b")
+    s.app.panels.chat.take_back_message("Crop [Image 1]", .None, [])
+    redraw(mut s)
+    assert chips(s) == ["Image 1"] && highlighted(s) == ["[Image 1]"] && written(s).contains("Crop [Image 2]")
+    assert paste(mut s, "c") && chips(s) == ["Image 1", "Image 3"]
+}
+
+test "each chat counts its own images, and goes on after the highest number it gave once it is open again" {
+    let b = with_two_ais()?
+    assert paste(mut b.s, "a") && paste(mut b.s, "b")
+    let _ = does(mut b.s, .RemoveAttachment(1))
+    shows_chat(mut b, HOME, "two")
+    assert box_of(b) == "" && chips(b.s).is_empty() && paste(mut b.s, "c")
+    assert chips(b.s) == ["Image 1"] && box_of(b) == "[Image 1] "
+
+    shows_chat(mut b, HOME, "one")
+    assert chips(b.s) == ["Image 1"] && box_of(b) == "[Image 1] " && highlighted(b.s) == ["[Image 1]"]
+    assert paste(mut b.s, "d") && chips(b.s) == ["Image 1", "Image 3"]
+    let _ = does(mut b.s, .ClearAttachments)
+
+    // With nothing left of it the message is over, and the next one begins with 1.
+    shows_chat(mut b, HOME, "two")
+    assert chips(b.s) == ["Image 1"] && highlighted(b.s) == ["[Image 1]"]
+    shows_chat(mut b, HOME, "one")
+    assert paste(mut b.s, "e") && chips(b.s) == ["Image 1"] && box_of(b) == "[Image 1] "
+}
+
+test "a new chat that gets another id, or that can't be made, keeps the numbers of its draft" {
+    for is_made in [true, false] {
+        let b = with_two_ais()?
+        let asked = press_new(mut b)
+        assert paste(mut b.s, "a") && paste(mut b.s, "b")
+        let _ = does(mut b.s, .RemoveAttachment(1))
+        shows_chat(mut b, HOME, "one")
+        assert chips(b.s).is_empty()
+        tell_chat(mut b, start_tag_for(asked), if is_made { .Ok(chat_body(HOME, unit_empty_thread("given"), .None)) } else { .Err("disk full") })
+        if is_made { shows_chat(mut b, HOME, "given") } else { let _ = press_new(mut b) }
+        assert chips(b.s) == ["Image 1"] && box_of(b) == "[Image 1] " && paste(mut b.s, "c")
+        assert chips(b.s) == ["Image 1", "Image 3"]
+    }
+}
+
+test "a queued message keeps its numbers, and gets new ones when it is put back beside other images" {
+    let b = at_work()?
+    assert paste(mut b.s, "a")
+    type_and_send(mut b, "over")?
+    // The next message counts from 1 again, and the one that waits stays as it was.
+    assert box_of(b) == "" && chips(b.s).is_empty() && b.label("chat-waiting-1-text").contains("[Image 1]")
+    assert paste(mut b.s, "b") && chips(b.s) == ["Image 1"]
+
+    let old = b.s.app.panels.chat.waiting.requests[0].text.clone()
+    b.press("chat-waiting-1-edit")?
+    assert !b.has("chat-waiting-1") && chips(b.s) == ["Image 2", "Image 1"]
+    assert box_of(b) == "[Image 1] ${old.replace("[Image 1]", "[Image 2]")}" && highlighted(b.s) == ["[Image 1]", "[Image 2]"]
+    let paths = [if a is .LocalFile { path, name, .. } { "${zonda_ui.folder_name(path)} $name" } else { "" } for a in b.s.app.panels.chat.pane.staged_attachments_val]
+    assert paths == ["a.png Image 2", "b.png Image 1"]
+
+    // Back in an empty box it is what it was.
+    let _ = does(mut b.s, .ClearAttachments)
+    b.s.app.panels.chat.set_draft("")
+    let _ = b.s.app.panels.chat.pane.take_staged_attachments()
+    assert paste(mut b.s, "c")
+    type_and_send(mut b, "again")?
+    b.press("chat-waiting-2-edit")?
+    assert chips(b.s) == ["Image 1"] && highlighted(b.s) == ["[Image 1]"]
+}
+
+test "queued and steering messages tell the daemon their own labels" {
+    let b = at_work()?
+    assert paste(mut b.s, "a")
+    type_and_send(mut b, "queued")?
+    assert paste(mut b.s, "b")
+    steers_with_keys(mut b, "steers")?
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("steers") && body.contains("[Image 1]") && body.contains("b.png\",\"label\":\"Image 1\"")
+    takes(mut b, tag, HOME, "one", 3)
+    turn_is_over(mut b, "one", 3, .EndTurn)
+    let (_, next) = take_out(mut b, PROMPT)
+    assert next.contains("queued") && next.contains("[Image 1]") && next.contains("a.png\",\"label\":\"Image 1\"")
+}
+
+test "a message that failed beside a newer draft joins it with numbers of its own when its chat is left" {
+    let b = with_two_ais()?
+    assert paste(mut b.s, "a")
+    type_and_send(mut b, "first")?
+    let (tag, _) = take_out(mut b, PROMPT)
+    assert paste(mut b.s, "b")
+    tell_chat(mut b, tag, .Err("agent offline"))
+    assert chips(b.s) == ["Image 1"] && b.s.app.panels.chat.failed_send is .Some(_)
+    shows_chat(mut b, HOME, "two")
+    assert chips(b.s).is_empty()
+    shows_chat(mut b, HOME, "one")
+    assert chips(b.s).len() == 2 && highlighted(b.s) == ["[Image 1]", "[Image 2]"] && box_of(b).contains("first")
+}
+
+test "a reference can be read on its pill and in the bubble of a turn, in both looks" {
+    for look in [kit.Look.Dark, kit.Look.Light] {
+        let t = kit.theme_of(look)
+        assert kit.contrast(t.text_primary, t.accent_soft) >= 4.5
+        let .Some(bubble) = kit.said_style(t).bg else { assert false }
+        assert kit.contrast(t.accent_text, bubble) >= 4.5
+    }
+}
+
+test "with as many files as fit, an image that is one of them can be pasted again, and a new one is refused" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess,
+        std.sys.SystemStdio, std.tasks.PoolTasks, std.os.Libc, ui.LinuxDesktop, ui.WindowHost, kit.FontFiles
+    } {
+        let dir = paste_tmp_dir("again")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let s = open_paste_stage(.Some(dir.clone()))?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "Again", .Dark, .Headless { scale: .Scale1x })
+        s.app.dress(mut sh)
+        defer { s.app.panels.chat.release_previews(mut sh); sh.close() }
+        let too_many = s.app.desk.say_about("chat-paste-too-many-attachments", "max", "${MAX_ATTACHMENTS}")
+        for (alpha, words, is_refused) in [(255u8, "[Image 1] ", false), (255u8, "[Image 1] [Image 1] ", false), (90u8, "[Image 1] [Image 1] ", true)] {
+            let png = zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer.new(4u32, 4u32, make_test_rgba(4u32, 4u32, alpha))?)?
+            s.app.tell(.Some(.Chat), .ClipboardRich { tag: TAG_PASTE_BOX, data: zonda_ui.ClipboardData { offered_types: ["image/png"], image_mime: .Some("image/png"), image_bytes: .Some(move png) } })
+            let _ = drain_chat_io_for_test(mut s.app.panels.chat, mut sh, s.app.desk)
+            assert written(s) == words && (s.app.panels.chat.pane.chat_error_val == .Some(too_many.clone())) == is_refused
+            for i in 1u64..MAX_ATTACHMENTS { s.app.panels.chat.pane.stage_local_files(["$dir/$i.txt"]) }
+            assert chips(s).len() == MAX_ATTACHMENTS
+        }
+    }
+}
+
+test "the arrow keys take the caret through a reference letter by letter, and select in it" {
+    let s = open_paste_stage(.Some(HERE))?
+    assert paste(mut s, "a")
+    acts(mut s, .Insert("on"))
+    let (words, there) = (written(s), pills(mut s))
+    let end = words.len()
+    for i in 0u64..end { acts(mut s, .MoveHorizontal { dir: .Left, mode: .Collapse }); assert s.app.panels.chat.box.selection.caret == end - 1 - i }
+    for i in 0u64..3 { acts(mut s, .MoveHorizontal { dir: .Right, mode: .Collapse }) }
+    for i in 0u64..3 { acts(mut s, .MoveHorizontal { dir: .Right, mode: .Extend }) }
+    assert s.app.panels.chat.box.selected_text() == "age"
+    assert written(s) == words && highlighted(s) == ["[Image 1]"] && pills(mut s) == there
+}
