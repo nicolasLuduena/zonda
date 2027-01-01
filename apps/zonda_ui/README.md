@@ -116,7 +116,9 @@ One AI answers for the whole window. `panels/connect` finds, connects and change
 
 It reaches its AI once, or its text and files go back to the project and the chat that they were for. It keeps back only later requests for its own chat. `fate_tests.blood` checks this table.
 
-| | Waits for an AI (`waiting.requests`) | Waits for its project (the same, without `project_dir`) | Its chat is being made, or it is on its way (`sending`) | The AI has it (`waiting.taken`) |
+While the AI works in a chat, what is sent there waits in `waiting.requests` too, and goes out when the turn is over, the oldest first. Ctrl+Enter (Cmd+Enter on macOS) and Steer put it in front of the others (`steers`) and end the turn that runs: `/v1/chats/cancel` with the `turn_id` of that turn, so that a cancel which comes too late ends no other. The message doesn't depend on the answer to that. It goes out when the turn is over, however it ended. A message that is still on its way isn't called off for this: the cancel follows once the daemon has it. Stop doesn't wait for that, because an agent can take long to start: it names no turn then (`blind_cancels`), and nothing goes out in that chat before it is answered. `waiting_tests.blood` and `interrupt_tests.blood` check this.
+
+| | Waits for an AI, or for its turn (`waiting.requests`) | Waits for its project (the same, without `project_dir`) | Its chat is being made, or it is on its way (`sending`) | The AI has it (`waiting.taken`) |
 |---|---|---|---|---|
 | An AI is connected | goes out, one at a time for each chat | waits on | goes on, to the AI it was sent to | goes on |
 | Its project is there | goes out if somebody can answer | now waits for an AI, or goes out | | |
@@ -124,7 +126,8 @@ It reaches its AI once, or its text and files go back to the project and the cha
 | The daemon goes away | waits, and goes out once it is back | becomes a draft of the next project | holds up nothing any more; its answer still comes, as a rule that it failed | forgotten: the turn on screen says that it failed |
 | The daemon refuses it, or it fails | | becomes a draft of the next project | back into the message box, after what stands there, once its chat is on screen | the turn says so |
 | Nobody is signed in to its AI | waits | waits | the AI that it went to is checked | that AI is told to be signed out. It waits again if that one is in use, and else goes back into the message box |
-| Cancel, or Remove | gone | not shown yet | while its chat is made: back into the message box, and the daemon forgets the empty chat (`discard_empty`). After that the daemon ends the turn; it is told again once it has the message, in case the cancel overtook it | the daemon ends the turn |
+| The turn before it in its chat is over | goes out, unless it is paused | | | |
+| Stop, Remove, or Edit | Stop pauses it (`is_paused`): it goes out when it is sent by hand, also when its chat was still being made, and what steers goes out just the same. Remove: gone. Edit: back into the message box | not shown yet | while its chat is made: back into the message box, and the daemon forgets the empty chat (`discard_empty`). After that the daemon ends the turn; it is told again once it has the message, in case the cancel overtook it | the daemon ends the turn |
 | The window closes | is in the message box of its project next time | is in the message box of the next project | as when it waits | |
 
 While a chat is being compacted nothing goes out to it: Send can't be pressed, and what is asked for elsewhere waits as above. The daemon also compacts chats by itself, between two turns (`chat_compacting`, then `chat_compacted`, or `chat_compacting` with why it `failed`): `State.auto_compactions` has those chats, and those that could not be compacted until somebody dismisses that. When events were missed, none counts as being compacted any more. A message that reaches the daemon meanwhile waits there and goes to the new session. A message that is sent again after an overflow waits too when a turn has begun meanwhile.

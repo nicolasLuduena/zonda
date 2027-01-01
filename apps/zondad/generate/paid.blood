@@ -131,7 +131,7 @@ priv fn Front.start_allowed(mut f: Front, chats: std.sync.Mutex<Chats>) needs { 
 
 /// Has the windows take away a question that nobody has to answer any more.
 priv fn Front.take_back(mut f: Front, q: PaidQuestion) needs { std.sys.Net, std.sys.Poll } {
-    f.show_event(q.job.project, "{\"type\":\"permission_closed\",\"project_dir\":${quoted(q.job.project)},\"thread_id\":${quoted(q.job.thread)},\"request_id\":${quoted(q.request_id)}}")
+    f.show_event(q.job.project, permission_closed_event(q.job.project, q.job.thread, q.request_id))
     let still_pending = f.media.paid.any(|p| p.job.project == q.job.project && p.job.thread == q.job.thread)
     f.chat_jobs.push(.PaidApproval { project: q.job.project.clone(), thread: q.job.thread.clone(), pending: still_pending })
 }
@@ -179,23 +179,25 @@ priv fn project_at(path: str) -> Option<str> needs { std.sys.Fs } {
     try zonda.doc.canonicalize_existing(path)
 }
 
-/// The chat that `request` stops or closes, when it is one that the chats will accept.
-priv fn chat_stopped_by(request: Request) -> Option<(str, str)> needs { std.sys.Fs } {
+/// The chat that `request` stops or closes, when it is one that the chats will accept, and the only turn that it stops,
+/// if it names one.
+priv fn chat_stopped_by(request: Request) -> Option<(str, str, Option<str>)> needs { std.sys.Fs } {
     if !(request.method is .Post) || request.path != CANCEL_PATH && request.path != CLOSE_PATH { return .None }
     let read = try {
-        let asked = read_chat_body(request.body.view_of(), ["project_dir", "thread_id"], if request.path == CLOSE_PATH { ["discard_empty"] } else { [] })?
+        let none: Option<str> = .None
+        let (asked, turn) = if request.path == CANCEL_PATH { read_cancel(request.body.view_of())? } else { (read_chat_body(request.body.view_of(), ["project_dir", "thread_id"], ["discard_empty"])?, move none) }
         if asked.get_view("discard_empty") is .Some(v) && v.as_bool() is .None { fail malformed("discard_empty") }
-        (text_of(asked, "project_dir")?, text_of(asked, "thread_id")?)
+        (text_of(asked, "project_dir")?, text_of(asked, "thread_id")?, move turn)
     }
-    let .Ok((folder, thread)) = move read else { return .None }
+    let .Ok((folder, thread, turn)) = move read else { return .None }
     let .Some(project) = project_at(folder) else { return .None }
-    .Some((project, thread))
+    .Some((project, thread, turn))
 }
 
 /// Refuses what a chat still asks about once its turn is stopped or the chat is closed: nobody sees the question any more.
 /// A chat that is closed also forgets which tools it may use without asking.
 fn Front.stop_paid(mut f: Front, request: Request, chats: std.sync.Mutex<Chats>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let .Some((project, thread)) = chat_stopped_by(request) else { return }
+    let .Some((project, thread, turn)) = chat_stopped_by(request) else { return }
     if request.path == CLOSE_PATH {
         f.media.paid_allowed = [a.clone() for a in f.media.paid_allowed if a.project != project || a.thread != thread]
         // A request of its agent may be on its way from a worker.
@@ -209,7 +211,7 @@ fn Front.stop_paid(mut f: Front, request: Request, chats: std.sync.Mutex<Chats>)
     let waiting = std.mem.take(mut f.media.paid)
     let stopped: Vec<PaidQuestion> = []
     for q in move waiting {
-        if q.job.project != project || q.job.thread != thread { f.media.paid.push(q); continue }
+        if q.job.project != project || q.job.thread != thread || turn is .Some(name) && q.job.turn != name { f.media.paid.push(q); continue }
         stopped.push(q)
     }
     let changed = !stopped.is_empty()

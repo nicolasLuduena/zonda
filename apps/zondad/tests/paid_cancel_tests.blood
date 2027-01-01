@@ -1,0 +1,41 @@
+/// A cancel that names its turn, and the question about a paid job that this turn waits with. The helpers are those of
+/// `service_options_tests.blood`.
+namespace zondad
+
+test "a cancel ends the question about a paid job of the turn that it names, and of no other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_paid_turn_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "own")
+        connect_all(dir, ["openai"])?
+        let p = std.sys.Fs.resolve(job_project(td.path(), "p")?)?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(dir.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let _ = chats.with { mut c => c.room_for(p, "t") }
+        let running = blank_turn()
+        running.turn_id = "turn-2"
+        chats.with { mut c => c.rooms[0].live = .Some(LiveTurn.new(running, 1_000, [])) }
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+        let window = window_on(mut f, p)?
+        defer { std.sys.Net.close(move window) ?? () }
+        call_as_agent(mut f, listener, chats, p, "generate_image", "{\"prompt\":\"x\",\"tool_id\":\"zonda.service.openai.images\"}", settings)?
+        assert f.media.paid.len() == 1 && f.media.paid[0].job.turn == "turn-2"
+        let asked = f.media.paid[0].request_id.clone()
+
+        // The turn before, which was over by itself before its cancel came, and names that are none.
+        let chat = "\"project_dir\":${quoted(p)},\"thread_id\":\"t\""
+        for turn in ["\"turn-1\"", "\"\"", "7"] {
+            send_in(mut f, listener, chats, CANCEL_PATH, "{${chat},\"turn_id\":${turn}}")?
+            assert f.media.paid.len() == 1
+        }
+        assert !seen_in(window)?.contains("permission_closed")
+
+        // Its own cancel. Nothing is left that somebody could still allow and pay for.
+        send_in(mut f, listener, chats, CANCEL_PATH, "{${chat},\"turn_id\":\"turn-2\"}")?
+        assert f.media.paid.is_empty() && f.media.queue.is_empty() && sent_to(listener)?.contains("the chat was stopped")
+        assert closes(seen_in(window)?, p, "t", asked)
+    }
+}

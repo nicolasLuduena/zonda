@@ -34,6 +34,8 @@ priv struct ActiveTurn {
     /// The fingerprints of the context and the selection that went with it, once it ends well.
     context_fingerprint: Option<str>
     workspace_fingerprint: Option<str>
+    /// The agent was told to end it, so nobody answers its questions any more.
+    is_cancelled: bool = false
 }
 
 /// What the agent has in its session of a part of Zonda's context.
@@ -912,7 +914,7 @@ pub fn AcpSession.respond_permission(
 }
 
 /// Sends an ACP `session/cancel` notification for the active session and declines any pending
-/// permission requests as [`PermissionDecision.Cancelled`].
+/// permission requests as [`PermissionDecision.Cancelled`], and those that still come in this turn.
 pub fn AcpSession.cancel(
     mut s: AcpSession,
 ) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
@@ -926,6 +928,7 @@ pub fn AcpSession.cancel(
     let res = try s.write_raw_line_within(msg, std.sys.Clock.now() + HANDSHAKE_TIMEOUT_NS)
     match move res {
         .Ok(()) => {
+            if s.active_turn.clone() is .Some(turn) { s.active_turn = .Some(ActiveTurn { is_cancelled: true, ..turn }) }
             s.decline_pending_permissions()
         },
         .Err(err) if is_broken_pipe_acp(err) => {
@@ -1065,6 +1068,8 @@ priv fn AcpSession.next_item_until(
     loop {
         if s.pop_queued() is .Some(entry) {
             match move entry {
+                // It was declined before anybody saw it.
+                .Item(.Permission(request)) if !s.pending_permissions.contains(request.request_id) => continue,
                 .Item(item) => return .Item(move item),
                 .Error(err) => fail err,
                 .EndOfTurn => return .Done,
@@ -1385,7 +1390,7 @@ priv fn AcpSession.handle_permission_request(
     let has_room = s.pending_permissions.len() < MAX_PENDING_PERMISSIONS
     let usable_id = is_usable_rpc_id(rpc_id)
 
-    if s.active_turn.is_some() && has_room && usable_id {
+    if s.active_turn is .Some(turn) && !turn.is_cancelled && has_room && usable_id {
         if params_opt is .Some(params) {
             s.next_permission = sat_add_u64(s.next_permission, 1)
             let request_id = "perm-${s.next_permission}"
@@ -1428,7 +1433,7 @@ priv fn AcpSession.answer_permission_internal(
     s.write_permission_result(entry.rpc_id_json, decision)?
 }
 
-priv fn AcpSession.write_permission_result(
+fn AcpSession.write_permission_result(
     mut s: AcpSession,
     rpc_id_json: str,
     decision: PermissionDecision,
@@ -1436,18 +1441,6 @@ priv fn AcpSession.write_permission_result(
     let result_json = decision.to_rpc_result()
     let reply = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_json,\"result\":$result_json}"
     s.send_reply(reply)?
-}
-
-priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
-    let keys: Vec<str> = []
-    for k in s.pending_permissions.keys_view() {
-        keys.push(k.clone())
-    }
-    for k in keys {
-        if s.pending_permissions.remove(k) is .Some(waiting) {
-            let _ = try s.write_permission_result(waiting.rpc_id_json, .Cancelled)
-        }
-    }
 }
 
 /// Checks whether the child exited or closed stdout while idle between turns, and processes

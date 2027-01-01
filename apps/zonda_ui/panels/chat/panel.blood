@@ -267,7 +267,10 @@ pub enum Msg {
     ComposerInput(str)
     /// The composer's field got the keyboard, or lost it.
     Typing(bool)
+    /// Sends what is in the message box, or has it wait while the AI works.
     SubmitComposer
+    /// Interrupts the AI for what is in the message box. While nobody works it is sent like any other message.
+    SteerComposer
     RetryFailedSend
     DismissError
     DismissAutoCompaction
@@ -301,6 +304,12 @@ pub enum Msg {
     ToggleAiAt(ui.Rect)
     /// Forgets the request with this number, which still waits.
     DropWaiting(u64)
+    /// Interrupts the AI for this request, ahead of the others that wait in its chat.
+    SteerWaiting(u64)
+    /// Sends this request, which was paused when the AI was stopped.
+    SendWaiting(u64)
+    /// Puts this request back into the message box.
+    EditWaiting(u64)
 }
 
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
@@ -534,7 +543,7 @@ fn State.is_sending(s: State) -> bool {
     s.sending.any(|p| !p.is_lost && !p.is_cancelled && s.is_here(p.project_dir) && p.thread_id == shown)
 }
 
-priv fn State.new_message_tag(mut s: State, kind: str) -> str {
+fn State.new_message_tag(mut s: State, kind: str) -> str {
     s.messages_so_far += 1
     "${kind}:${s.messages_so_far}"
 }
@@ -618,7 +627,7 @@ fn request_refresh(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
 }
 
 /// Calls off the message whose chat is still being made. No agent has it, so its text comes back.
-priv fn State.call_off(mut s: State) {
+fn State.call_off(mut s: State) {
     let shown = s.shown_chat()
     for i in 0..s.sending.len() {
         if s.sending[i].is_lost || s.sending[i].is_cancelled || !s.is_here(s.sending[i].project_dir) || s.sending[i].thread_id != shown { continue }
@@ -645,23 +654,6 @@ priv fn State.discard(mut s: State, project_dir: str, thread_id: str, mut out: z
     let body = "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"discard_empty\":true}"
     out.call(TAG_DISCARD, "/v1/chats/close", .Some(move body))
 }
-
-/// Asks the daemon to cancel the running turn on the active thread (mutating non-`/tx` POST).
-priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    let .Some(active) = s.pane.active_thread() else { s.call_off(); return }
-    let .Some(dir) = desk.project_dir() else { return }
-    let thread_id = active.id.clone()
-    s.pane.set_cancel_requested(true)
-    // Its own tag, for another chat's cancel may be on its way too.
-    let tag = s.new_message_tag(TAG_CANCEL)
-    let _ = s.pane.hold_permissions(thread_id, .None, tag)
-    // It may overtake its message, which goes another way to the daemon. Then the daemon finds nothing to
-    // cancel, and is told again once it has the message.
-    for one in mut s.sending { if !one.is_lost && s.waiting.here == .Some(one.project_dir.clone()) && one.thread_id == .Some(thread_id.clone()) { one.wants_cancel = true } }
-    out.call_project_edit(desk, tag, "/v1/chats/cancel", .Some(cancel_body(dir, thread_id)))
-}
-
-priv fn cancel_body(dir: str, thread_id: str) -> str { "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)}}" }
 
 /// Queues any untracked `render_frame` visual QA previews in the active thread for decoding in
 /// `pump_previews`.
@@ -888,12 +880,13 @@ priv fn ask_for(mut s: State, text: str, project_dir: Option<str>, desk: zonda_u
     if zonda.doc.is_blank(text) { return }
     // Another project was opened since: it belongs to the draft of its own.
     if project_dir is .Some(dir) && !desk.is_open(dir) { s.waiting.lay_down(dir, text, .None, []); return }
-    if must_wait(s, desk) { s.hold(text, .None, [], desk, mut out); return }
-    if pane_is_turn_running(s.pane) || s.is_sending() || s.is_compacting_chat(s.shown_chat()) || desk.mirror is .None {
+    let is_working = s.is_turn_running() || s.is_compacting_chat(s.shown_chat())
+    if is_working || must_wait(s, desk) {
         // It goes as soon as the AI is free, where that can be told.
-        if desk.mirror is .Some(_) && desk.ai.is_ready && desk.is_connected() { s.hold(text, .None, [], desk, mut out) } else { write_draft(mut s, text) }
+        if is_working && !desk.is_connected() { write_draft(mut s, text) } else { s.hold(text, .None, [], desk, mut out) }
         return
     }
+    if desk.mirror is .None { write_draft(mut s, text); return }
     let _ = s.composer_ui.close_all_notifying(mut out)
     s.close_list(mut out)
     send_message(mut s, desk, mut out, s.shown_chat(), text, .None, [])
@@ -1205,7 +1198,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 s.followed_turn = .None
             }
         }
-        .CancelTurn => request_cancel(mut s, desk, mut out)
+        .CancelTurn => s.stop(desk, mut out)
         .CheckAgent { profile, force } => {
             if desk.is_connected() && desk.project_dir().is_some() {
                 request_chat_agent_check_for(mut s, profile, desk, mut out, force)
@@ -1302,6 +1295,7 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .ComposerInput(txt) => s.set_draft(txt)
         // What is written stays in the box until somebody is there to take it.
         .SubmitComposer => if is_offline(desk) { s.reconnect(desk, mut out) } else if must_wait(s, desk) { s.hold_composer(desk, mut out) } else { submit_composer(mut s, desk, mut out) }
+        .SteerComposer => if s.can_steer(desk) { s.steer_composer(desk, mut out) } else { on_msg(mut s, .SubmitComposer, desk, mut out, mut cmds) }
         .RetryFailedSend => s.retry_failed_send(desk, mut out)
         .DismissError => { s.failed_send = .None; s.pane.set_chat_error(.None) }
         .DismissAutoCompaction => if s.shown_chat() is .Some(id) { s.forget_auto_compaction(id) }
@@ -1317,7 +1311,14 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .WriteDraft(text) => write_draft(mut s, text)
         .ToggleAi => toggle_overlay_at(mut s, .Ai, .None, mut out, mut cmds)
         .ToggleAiAt(rect) => toggle_overlay_at(mut s, .Ai, .Some(rect), mut out, mut cmds)
-        .DropWaiting(id) => s.waiting.drop(id)
+        .DropWaiting(id) => { let _ = s.waiting.take(id) }
+        .SteerWaiting(id) => s.steer(id, desk, mut out)
+        .SendWaiting(id) => s.waiting.resume(id)
+        .EditWaiting(id) => if s.waiting.take(id) is .Some(one) {
+            s.take_back(one.text, one.skill)
+            s.pane.restore_pending_attachments(one.attachments.clone())
+            cmds.focus(composer_input_id(desk))
+        }
         .ToggleSkills => toggle_overlay_at(mut s, .Skills, .None, mut out, mut cmds)
         .ToggleSkillsAt(rect) => toggle_overlay_at(mut s, .Skills, .Some(rect), mut out, mut cmds)
         .CloseComposerOverlays => if s.composer_ui.close_all_notifying(mut out) { cmds.focus(ui.Id.none()) }
@@ -1431,6 +1432,8 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             for lost in mut s.sending { lost.is_lost = true }
             // Agents end with their daemon.
             s.waiting.taken.clear()
+            s.waiting.stop_steering()
+            s.waiting.blind_cancels.clear()
         }
         .LocaleChanged | .PluginsChanged => {
             request_active_skills(desk, mut out)
@@ -1454,6 +1457,8 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
         .EventsMissed => {
             s.waiting.lose_sight()
             s.lose_sight_of_compacting()
+            // Whether the AI still works in the chats that aren't on screen.
+            request_list(desk, mut out)
             request_refresh(mut s, desk, mut out)
         }
         .Live { event: ws_ev } => {
@@ -1477,6 +1482,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             } else if start_tag_thread_id(tag) is .Some(asked) {
                 s.start_ended(asked)
             } else if tag.starts_with(TAG_CANCEL) {
+                s.waiting.cancel_failed(tag)
                 s.pane.set_cancel_requested(false)
                 let _ = s.pane.give_back_permissions(tag)
             } else if tag.starts_with(TAG_PERMISSION) {
@@ -1793,7 +1799,7 @@ priv fn handle_answer(
                         pending.thread_id = .Some(ack.thread_id.clone())
                         s.remember_sent_prompt_ack(ack, pending)
                         // Whichever project is open by now.
-                        if pending.wants_cancel { out.call(s.new_message_tag(TAG_CANCEL), "/v1/chats/cancel", .Some(cancel_body(ack.project_dir, ack.thread_id))) }
+                        if pending.wants_cancel { s.cancel_taken(ack.project_dir, ack.thread_id, ack.turn_id, mut out) }
                         s.waiting.is_taken(pending, ack.turn_id)
                         if desk.is_open(ack.project_dir) {
                             if s.shown_chat() == .Some(ack.thread_id.clone()) {
@@ -1965,39 +1971,5 @@ priv fn handle_answer(
         }
         return
     }
-    if tag.starts_with(TAG_CANCEL) {
-        match result {
-            .Ok(body) => {
-                let decoded = try decode_chat_cancel_response(body)
-                match decoded {
-                    .Ok(resp) => {
-                        let was_early = false
-                        for one in mut s.sending {
-                            if one.is_lost || !one.wants_cancel || one.project_dir != resp.project_dir || one.thread_id != .Some(resp.thread_id.clone()) { continue }
-                            if resp.cancelled { one.wants_cancel = false } else { was_early = true }
-                        }
-                        if resp.cancelled { s.pane.let_go_of_permissions(tag) } else { let _ = s.pane.give_back_permissions(tag) }
-                        if was_early { return }
-                        if !resp.cancelled && desk.is_open(resp.project_dir) && s.pane.active_thread() is .Some(active) && active.id == resp.thread_id {
-                            // Nothing was running, whatever the pane shows.
-                            s.pane.set_cancel_requested(false)
-                            request_refresh(mut s, desk, mut out)
-                        }
-                    }
-                    .Err(bad) => {
-                        s.pane.set_cancel_requested(false)
-                        let _ = s.pane.give_back_permissions(tag)
-                        let reason = "invalid chat cancel JSON (expected ${bad.expected})"
-                        s.pane.set_chat_error(.Some(what_failed(desk, reason)))
-                    }
-                }
-            }
-            .Err(reason) => {
-                s.pane.set_cancel_requested(false)
-                let _ = s.pane.give_back_permissions(tag)
-                s.pane.set_chat_error(.Some(what_failed(desk, reason)))
-            }
-        }
-        return
-    }
+    if tag.starts_with(TAG_CANCEL) { s.cancel_answered(tag, result, desk, mut out); return }
 }

@@ -142,6 +142,14 @@ fn named_chat(body: [u8]) -> (str, str) needs { std.sys.Fs } fails { EditError }
     chat_named_in(read_chat_body(body, ["project_dir", "thread_id"], [])?)?
 }
 
+/// What a request to [[CANCEL_PATH]] says, and the turn that it names, if any. All that end something for it read it
+/// here, so that none of them refuses what the others take.
+fn read_cancel(body: [u8]) -> (std.json.Value, Option<str>) fails { EditError } {
+    let asked = read_chat_body(body, ["project_dir", "thread_id"], ["turn_id"])?
+    let turn = some_text_of(asked, "turn_id")?
+    (move asked, move turn)
+}
+
 fn chat_named_in(asked: std.json.Value) -> (str, str) needs { std.sys.Fs } fails { EditError } {
     let thread = text_of(asked, "thread_id")?
     let (project, _) = open_chat_project(text_of(asked, "project_dir")?)?
@@ -451,13 +459,16 @@ fn ChatDesk.prepare_turn(
     }
 }
 
+/// Ends the turn that runs. With a `turn_id` it ends only that one: a client that wants it over for its next message
+/// would otherwise end the turn of that message, when the first one is over by itself before this arrives.
 fn ChatDesk.cancel(d: ChatDesk, who: u64, body: [u8]) -> Option<Reply> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { EditError } {
-    let (project, thread) = named_chat(body)?
-    if d.cancel_start(project, thread) {
+    let (asked, turn) = read_cancel(body)?
+    let (project, thread) = chat_named_in(asked)?
+    if d.cancel_start(project, thread, turn) {
         d.answer_cancel(who, RoomKey { id: 0, project, thread }, true)
         return .None
     }
-    let sent = d.chats.with { mut c => c.post_to_turn(project, thread, .Cancel { who }) }
+    let sent = d.chats.with { mut c => c.post_to_turn(project, thread, .Cancel { who }, turn) }
     if sent { return .None }
     // A chat that does not exist is an error, and one whose turn died with a daemon is mended.
     let _ = try { d.read_chat(project, thread)? } catch { e => fail EditError.Chat(e) }
@@ -564,10 +575,10 @@ fn ChatDesk.end_start(d: ChatDesk, project: str, thread: str, stopped: Closing, 
 }
 
 /// Cancels a turn whose agent is only starting. That agent finds nobody.
-fn ChatDesk.cancel_start(d: ChatDesk, project: str, thread: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn ChatDesk.cancel_start(d: ChatDesk, project: str, thread: str, turn: Option<str>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.hold_file(project, thread)
     defer { d.let_go(project, thread) }
-    let stopped = d.chats.with { mut c => c.start_cancelling(project, thread) }
+    let stopped = d.chats.with { mut c => c.start_cancelling(project, thread, turn) }
     d.end_start(project, thread, stopped, true)
     stopped is .Starting { .. }
 }
