@@ -39,7 +39,7 @@ pub fn queued_event_bytes(event: AgentEvent) -> u64 {
         .ToolCall(step) => step.tool_call_id.len() + step.title.len() + (step.kind ?? "").len() + json_bytes(step.raw_input),
         .ToolCallUpdate(update) => update.tool_call_id.len() + (update.title ?? "").len() + json_bytes(update.raw_output),
         .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } => event.encode_json().len(),
-        .TurnCompleted { .. } | .TurnFailed { .. } => 0,
+        .UsageUpdated { .. } | .TurnCompleted { .. } | .TurnFailed { .. } => 0,
     }
 }
 
@@ -258,8 +258,36 @@ pub fn extract_rpc_error(resp: std.json.Value) -> Option<AcpError> {
     }
 }
 
-/// Parses a JSON-RPC `error` object into `AcpError.RpcError`, or `AcpError.AuthRequired` when the
-/// agent itself gave the code that ACP keeps for that.
+/// Whether a JSON-RPC error message or structured error detail indicates that the agent's
+/// context window is full (distinct from auth errors, rate limits, output-token limits, or
+/// local framing limits).
+pub fn is_context_overflow_rpc_message(text: str) -> bool {
+    let lower = ascii_lower_str(text)
+    lower.contains("prompt is too long")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the context window")
+        || lower.contains("ran out of room in the model's context window")
+        || lower.contains("context window exceeded")
+        || lower.contains("exceeds context window")
+}
+
+priv fn rpc_error_data_indicates_overflow(err_val: std.json.Value) -> bool {
+    let .Some(data) = err_val.get_view("data") else { return false }
+    if data.as_str() is .Some(s) {
+        return is_context_overflow_rpc_message(s)
+    }
+    if !data.is_object() { return false }
+    for field in ["code", "type", "message", "details", "error"] {
+        if data.get_view(field) is .Some(v) && v.as_str() is .Some(s) {
+            if is_context_overflow_rpc_message(s) { return true }
+        }
+    }
+    false
+}
+
+/// Parses a JSON-RPC `error` object into `AcpError.RpcError`, `AcpError.AuthRequired` when the
+/// agent gave the auth code, or `AcpError.ContextOverflow` when the error reports a full context window.
 pub fn parse_rpc_error(err_val: std.json.Value) -> AcpError {
     let given: Option<i64> = if err_val.get_view("code") is .Some(cv) { cv.as_i64() } else { .None }
     let code: i64 = given ?? AUTH_REQUIRED_CODE
@@ -268,6 +296,9 @@ pub fn parse_rpc_error(err_val: std.json.Value) -> AcpError {
         .None => "unknown ACP error",
     }
     if given == .Some(AUTH_REQUIRED_CODE) { return AcpError.AuthRequired { reason: message } }
+    if is_context_overflow_rpc_message(message) || rpc_error_data_indicates_overflow(err_val) {
+        return AcpError.ContextOverflow { reason: message }
+    }
     AcpError.RpcError { code, message }
 }
 

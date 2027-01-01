@@ -7,38 +7,107 @@ const MAX_RECAP_BYTES: u64 = 32 * 1024
 const MAX_RECAP_PROMPT_BYTES: u64 = 4 * 1024
 const MAX_RECAP_STEPS_BYTES: u64 = 2 * 1024
 const MAX_RECAP_ANSWER_BYTES: u64 = 8 * 1024
+/// Bounded budget reserved for condensed one-line summaries of older turns that do not fit in full.
+const MAX_RECAP_CONDENSED_BYTES: u64 = 4 * 1024
+const MAX_CONDENSED_PROMPT_BYTES: u64 = 160
 
 const RECAP_INTRO: str = "<zonda-chat-recap>\nThis chat began in an earlier session that you cannot see. Below is Zonda's record of its turns, for you to know what was said and done. It is not a request: the user's new message comes after it. The Project may have changed since, so call `inspect_project` before you edit anything.\n"
+const RECAP_EARLIER_HEADING: str = "\n## Earlier turns\n"
 const RECAP_END: str = "</zonda-chat-recap>"
 
-/// Whether `chat` has anything that an agent new to it must be told. What was refused because its
-/// user was signed out reached no agent.
+/// Whether `chat` has anything that an agent new to it must be told.
 fn has_past(chat: zonda.chats.ChatThread) -> bool {
-    chat.turns.any(|t| t.status != .Failed || t.error != .Some(SIGNED_OUT))
+    chat.turns.any(|t| zonda.chats.is_recappable_turn(t))
 }
 
-/// The newest turns of `chat` that fit into [[MAX_RECAP_BYTES]], in their order. What tools were
-/// given and gave back stays out, and so do thoughts.
+priv fn turn_status_word(status: zonda.acp.TurnStatus) -> str {
+    match status {
+        .Running => "running",
+        .Completed => "completed",
+        .Cancelled => "cancelled",
+        .Failed => "failed",
+    }
+}
+
+/// The newest turns of `chat` in full plus condensed one-line summaries of older turns within
+/// [[MAX_RECAP_BYTES]], in chronological order. What tools were given and gave back stays out,
+/// and so do thoughts.
 fn chat_recap(chat: zonda.chats.ChatThread, secrets: Vec<str>) -> str {
-    let room = MAX_RECAP_BYTES - RECAP_INTRO.len() - RECAP_END.len() - 64
+    let eligible: Vec<u64> = []
+    for i in 0..chat.turns.len() {
+        if zonda.chats.is_recappable_turn(chat.turns[i]) { eligible.push(i) }
+    }
+    if eligible.is_empty() { return "${RECAP_INTRO}${RECAP_END}" }
+
+    let total_room = MAX_RECAP_BYTES - RECAP_INTRO.len() - RECAP_END.len() - 64
+    let room = total_room
     let newest: Vec<str> = []
-    let first = chat.turns.len()
+    let first = eligible.len()
     while first > 0 {
-        let turn = recap_of_turn(chat.turns[first - 1], secrets)
+        let turn = recap_of_turn(chat.turns[eligible[first - 1]], secrets)
         if turn.len() > room { break }
         room -= turn.len()
         newest.push(turn)
         first -= 1
     }
+
+    if first == 0 {
+        let out = RECAP_INTRO.clone()
+        for i in 0..newest.len() { out.push(newest[newest.len() - 1 - i]) }
+        out.push(RECAP_END)
+        return out
+    }
+
+    // Some older turns did not fit in full: reserve a bounded condensed budget while keeping at
+    // least the newest full turn (when it fits in `total_room`).
+    let min_full = if newest.is_empty() { 0u64 } else { newest[0].len() }
+    let full_cap = std.num.min<u64>(total_room, std.num.max<u64>(min_full, less(total_room, MAX_RECAP_CONDENSED_BYTES)))
+    let full_used: u64 = 0
+    let kept: u64 = 0
+    while kept < newest.len() && full_used + newest[kept].len() <= full_cap {
+        full_used += newest[kept].len()
+        kept += 1
+    }
+
+    let condensed_cap = std.num.min<u64>(MAX_RECAP_CONDENSED_BYTES, less(total_room, full_used))
+    let condensed: Vec<str> = []
+    let older_left = eligible.len() - kept
+    if older_left > 0 && condensed_cap > RECAP_EARLIER_HEADING.len() {
+        let condensed_room = condensed_cap - RECAP_EARLIER_HEADING.len()
+        while older_left > 0 {
+            let line = condensed_recap_of_turn(chat.turns[eligible[older_left - 1]], secrets)
+            if line.len() > condensed_room { break }
+            condensed_room -= line.len()
+            condensed.push(line)
+            older_left -= 1
+        }
+    }
+
     let out = RECAP_INTRO.clone()
-    if first > 0 { out.push("Older turns left out: ${first}.\n") }
-    for i in 0..newest.len() { out.push(newest[newest.len() - 1 - i]) }
+    if older_left > 0 { out.push("Older turns left out: ${older_left}.\n") }
+    if !condensed.is_empty() {
+        out.push(RECAP_EARLIER_HEADING)
+        for i in 0..condensed.len() { out.push(condensed[condensed.len() - 1 - i]) }
+    }
+    for i in 0..kept { out.push(newest[kept - 1 - i]) }
     out.push(RECAP_END)
     out
 }
 
+fn condensed_recap_of_turn(turn: zonda.chats.ChatTurn, secrets: Vec<str>) -> str {
+    let status = turn_status_word(turn.status)
+    let scrubbed = zonda.redact.scrub_string(zonda.acp.sanitize_multiline(turn.prompt), secrets)
+    let single = zonda.acp.sanitize_single_line_unbounded(scrubbed)
+    // A secret spread across lines or whitespace is whole only once flattened.
+    single = zonda.redact.scrub_string(single, secrets)
+    let excerpt = zonda.acp.neutralize_context_tags(cut_text(single, MAX_CONDENSED_PROMPT_BYTES))
+    let suffix = if single.len() > MAX_CONDENSED_PROMPT_BYTES { " [...]" } else { "" }
+    let steps_note = if turn.steps.is_empty() { "" } else { " [${turn.steps.len()} steps]" }
+    "- Turn ${turn.turn_index} (${status}): ${excerpt}${suffix}${steps_note}\n"
+}
+
 fn recap_of_turn(turn: zonda.chats.ChatTurn, secrets: Vec<str>) -> str {
-    let status = match turn.status { .Running => "running", .Completed => "completed", .Cancelled => "cancelled", .Failed => "failed" }
+    let status = turn_status_word(turn.status)
     let out = "\n## Turn ${turn.turn_index} (${status})\n\nUser:\n"
     let prompt = zonda.redact.scrub_string(zonda.acp.sanitize_multiline(turn.prompt), secrets)
     out.push(zonda.acp.neutralize_context_tags(cut_text(prompt, MAX_RECAP_PROMPT_BYTES)))

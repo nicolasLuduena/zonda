@@ -194,3 +194,52 @@ test "a script must be a small regular file with JSON in it" {
     }
 }
 
+test "usage options and markers emit usage_update and overflow resets on a fresh session" {
+    provide { std.sys.Host } {
+        // --usage + --usage-step + --overflow-after 1:
+        // Turn 1 emits 100000/200000; Turn 2 overflows; fresh session/new resets turn count and succeeds at 100000/200000.
+        let said = play(
+            ["--usage", "100000/200000", "--usage-step", "50000", "--overflow-after", "1"],
+            [
+                "{\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/p\",\"mcpServers\":[]}}",
+                prompt("first turn"),
+                prompt("second turn overflows"),
+                "{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/p\",\"mcpServers\":[]}}",
+                prompt("fresh session works"),
+            ],
+        )?
+        let usages: Vec<(u64, u64)> = []
+        let saw_overflow = false
+        for m in said {
+            if text_at(m, ["params", "update", "sessionUpdate"]) == .Some("usage_update") {
+                let u = at(m, ["params", "update", "used"]) ?? .Null
+                let s = at(m, ["params", "update", "size"]) ?? .Null
+                usages.push((u.as_u64() ?? 0u64, s.as_u64() ?? 0u64))
+            }
+            if (text_at(m, ["error", "message"]) ?? "").contains("Prompt is too long") {
+                saw_overflow = true
+            }
+        }
+        assert saw_overflow
+        assert usages == [(100000u64, 200000u64), (100000u64, 200000u64)]
+
+        // Prompt markers: [usage:160000/200000] and [overflow] (fails without recap, succeeds with recap).
+        let recap_prompt = """
+            {"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"sessionId":"mock-session-1","prompt":[{"type":"text","text":"<zonda-chat-recap>prior</zonda-chat-recap>","_meta":{"zondaRole":"chat_recap"}},{"type":"text","text":"retry [overflow]"}]}}
+            """
+        let said2 = play(
+            [],
+            [
+                "{\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/p\",\"mcpServers\":[]}}",
+                prompt("hello [usage:160000/200000] [max-tokens]"),
+                prompt("retry [overflow]"),
+                recap_prompt,
+            ],
+        )?
+        assert said2.any(|m| text_at(m, ["params", "update", "sessionUpdate"]) == .Some("usage_update") && (at(m, ["params", "update", "used"]) ?? .Null).as_u64() == .Some(160000u64))
+        assert said2.any(|m| text_at(m, ["result", "stopReason"]) == .Some("max_tokens"))
+        assert said2.any(|m| (text_at(m, ["error", "message"]) ?? "").contains("Prompt is too long"))
+        assert text_at(said2[said2.len() - 1], ["result", "stopReason"]) == .Some("end_turn")
+    }
+}
+

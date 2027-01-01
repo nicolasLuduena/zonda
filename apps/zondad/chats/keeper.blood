@@ -21,6 +21,7 @@ fn ChatDesk.keep(d: ChatDesk, key: RoomKey, move first: Order) needs { Parent, s
         match move order {
             .Prompt { start } => slot = d.run_turn(key, move slot, move start),
             .Config { change } => slot = d.configure(key, move slot, change),
+            .Compact => slot = d.compact_chat(key, move slot),
             // The turn these are about ended before they were read.
             .Cancel { who } => d.answer_cancel(who, key, false),
             .Permission { who, request } => d.answer_permission(who, key, request, false),
@@ -157,26 +158,38 @@ fn ChatDesk.start_agent(
         let id = session.session_id()
         if !zonda.acp.is_safe_session_id(id) { id = "" }
         old = .Some(zonda.chats.AgentSession { session_id: id, profile: kind, cwd: key.project.clone(), can_reopen: session.can_reopen(), needs_recap: chat.has_turns })
-        d.save_session(key, old)
+        d.save_session(key, old, true)
     }
     replay_saved_preferences(mut session, preferences)
+    let _ = d.take_agent_usage(key, mut session)
     if !session.initialize_result().supports_mcp_http { d.chats.with { mut c => c.revoke(key.id) } }
     SessionSlot { session: .Some(move session), record: old, external_mcp: .Some(external_mcp.clone()) }
 }
 
-/// Writes down which session the chat's agent has. A chat that cannot be saved just does not go on
-/// in that session later.
-fn ChatDesk.save_session(d: ChatDesk, key: RoomKey, session: Option<zonda.chats.AgentSession>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+/// Writes down which session the chat's agent has, optionally clearing persisted context usage
+/// when a fresh, non-reopened session replaces an earlier one. A chat that cannot be saved just
+/// does not go on in that session later.
+fn ChatDesk.save_session(d: ChatDesk, key: RoomKey, session: Option<zonda.chats.AgentSession>, clear_usage: bool = false) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     d.hold_file(key.project, key.thread)
-    defer { d.let_go(key.project, key.thread) }
     let is_open = d.chats.with { mut c => c.is_open(key.id) }
-    if !is_open { return }
+    if !is_open { d.let_go(key.project, key.thread); return }
+    let cleared_existing = false
     let saved = try {
         let store = zonda.chats.ChatStore.new(key.project)?
         let chat = store.load_thread(key.thread)?
         chat.agent_session = session.clone()
+        if clear_usage {
+            if chat.context_usage.is_some() { cleared_existing = true }
+            chat.context_usage = .None
+        }
         let _ = d.save_chat_indexed(store, key.project, chat)?
     }
+    if clear_usage {
+        if saved is .Ok(_) { d.chats.with { mut c => c.clear_usage_override(key.id) } }
+        else { d.chats.with { mut c => c.set_usage_override(key.id, .None) } }
+    }
+    d.let_go(key.project, key.thread)
+    if cleared_existing { d.show_usage(key.project, key.thread, .None) }
     if saved is .Err(e) { std.sys.Stdio.eprintln("zondad error: failed to save the session of thread `${key.thread}`: ${scrub_acp_error_secrets(e, d.secrets()).message()}") }
 }
 
@@ -261,6 +274,7 @@ fn ChatDesk.run_turn(d: ChatDesk, key: RoomKey, move slot: SessionSlot, move sta
                 }
             }
             let _ = d.take_agent_title(key, mut agent)
+            let _ = d.take_agent_usage(key, mut agent)
             kept = SessionSlot { session: .Some(move agent), record, external_mcp }
             end
         }
@@ -411,9 +425,13 @@ fn ChatDesk.put_back(d: ChatDesk, key: RoomKey, before: zonda.chats.ChatThread) 
     let saved = try {
         let store = zonda.chats.ChatStore.new(key.project)?
         let back = before.clone()
-        // The chat may have been renamed since.
+        // The chat may have been renamed, compacted, or had its session usage updated since.
         let newer = try store.load_thread(key.thread)
-        if newer is .Ok(now) { back.keep_names_of(now) }
+        if newer is .Ok(now) {
+            back.keep_names_of(now)
+            back.context_usage = now.context_usage.clone()
+            back.compactions = now.compactions.clone()
+        }
         let clean = d.clean_chat(key.project, back)
         let _ = d.save_chat_indexed(store, key.project, clean)?
         if newer is .Ok(now) && now.title != clean.title { d.show_title(key.project, clean.summary()) }
@@ -452,8 +470,9 @@ priv fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zond
                     // Forced scratch discard: stop immediately without waiting or saving.
                     return TurnEnd.stopped(.Cancelled, zonda.secrets.now_rfc3339())
                 }
-                // Nobody can enter for a prompt while there is a live turn.
+                // Nobody can enter for a prompt or compact while there is a live turn.
                 .Some(.Prompt { .. }) => (),
+                .Some(.Compact) => d.refuse_in(key, d.leave(key.id), zonda.chats.CHAT_COMPACT_PATH, .TurnInProgress),
             }
         }
         let now = std.sys.Clock.now()
@@ -484,6 +503,13 @@ priv fn ChatDesk.follow(d: ChatDesk, key: RoomKey, turn_id: str, mut agent: zond
             .Event(event) => {
                 if event is .ConfigOptionsUpdated { .. } || event is .CurrentModeUpdated { .. } {
                     d.note_config(key, turn_id, agent, event)
+                    continue
+                }
+                if event is .UsageUpdated { usage } {
+                    d.chats.with { mut c => c.set_usage_override(key.id, .Some(usage.clone())) }
+                    let told = d.chats.with { mut c => c.tell(key.id, .UsageUpdated { usage }) }
+                    has_unsaved = true
+                    d.show_all(key, turn_id, told)
                     continue
                 }
                 let told = d.chats.with { mut c => c.record(key.id, event) }
@@ -562,7 +588,10 @@ fn ChatDesk.save_progress(d: ChatDesk, key: RoomKey) -> u64 needs { std.sys.Cloc
     defer { d.let_go(key.project, key.thread) }
     let live = d.chats.with { mut c => c.raw_turn(key.id) }
     let .Some((turn, secrets)) = live else { return 0 }
-    save_running_turn(d, zonda.chats.ChatStore.new(key.project)?, key.project, key.thread, clean_turn(turn, secrets, true), zonda.secrets.now_rfc3339())?
+    let usage = d.chats.with { mut c => c.usage_override(key.id) }
+    let bytes = save_running_turn(d, zonda.chats.ChatStore.new(key.project)?, key.project, key.thread, clean_turn(turn, secrets, true), zonda.secrets.now_rfc3339(), usage)?
+    d.chats.with { mut c => c.clear_usage_override(key.id) }
+    bytes
 }
 
 /// Ends the room's live turn: saves it and then takes it out, so that a reader finds it in one
@@ -584,13 +613,15 @@ fn ChatDesk.save_held_end(d: ChatDesk, key: RoomKey, end: TurnEnd, receipt: Opti
         turn.diff_summary = .Some(saved_summary(r.summary))
     }
     let clean = clean_turn(turn, secrets, false)
+    let usage = d.chats.with { mut c => c.usage_override(key.id) }
     let last = end.clone()
     let unsaved: Option<UnsavedTurn> = .None
     let failure: Option<str> = .None
     match (try zonda.chats.ChatStore.new(key.project)) {
         .Err(e) => { failure = .Some(e.message()); unsaved = .Some(UnsavedTurn.new(clean, e.message())) }
         .Ok(store) => {
-            failure = save_ended_turn(d, store, key.project, key.thread, clean, zonda.secrets.now_rfc3339())
+            failure = save_ended_turn(d, store, key.project, key.thread, clean, zonda.secrets.now_rfc3339(), usage)
+            if failure is .None { d.chats.with { mut c => c.clear_usage_override(key.id) } }
             if failure is .Some(reason) && !is_saved_as_ended(store, key.thread, turn.turn_id) { unsaved = .Some(UnsavedTurn.new(clean, reason)) }
         }
     }

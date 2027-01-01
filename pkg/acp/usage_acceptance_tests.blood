@@ -1,0 +1,85 @@
+// Live acceptance tests for context window usage reporting and overflow rollover against the
+// built `zonda-mock-acp` binary.
+namespace zonda.acp
+
+test "mock_acp_live_context_usage_and_overflow_rollover" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-usage")?
+        defer tmp.close_quiet()
+
+        // 1. CLI --usage / --usage-step / --overflow-after with real mock binary.
+        let profile = mock_profile(["--usage", "40000/200000", "--usage-step", "25000", "--overflow-after", "2"], AcpLimits.default())?
+        let s1 = AcpSession.spawn(profile, tmp.path(), [])?
+        defer s1.close()
+
+        s1.start_prompt("Turn one [usage-breakdown]")?
+        let (ev1, stop1) = s1.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop1 == .EndTurn
+        let .Some(u1) = s1.latest_usage() else { assert false; return () }
+        assert u1.used_tokens == 40000u64
+        assert u1.size_tokens == 200000u64
+        assert u1.input_tokens == .Some(7000u64)
+        assert u1.output_tokens == .Some(1000u64)
+        assert u1.cached_read_tokens == .Some(1500u64)
+        assert u1.cached_write_tokens == .Some(500u64)
+        // UsageUpdated must arrive before TurnCompleted.
+        let saw_usage = false
+        let saw_turn_completed = false
+        for ev in ev1 {
+            match ev {
+                .UsageUpdated { .. } => { assert !saw_turn_completed; saw_usage = true },
+                .TurnCompleted { .. } => saw_turn_completed = true,
+                _ => (),
+            }
+        }
+        assert saw_usage
+        assert saw_turn_completed
+
+        s1.start_prompt("Turn two")?
+        let (_, stop2) = s1.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop2 == .EndTurn
+        assert s1.latest_usage() == .Some(ContextUsage { used_tokens: 65000u64, size_tokens: 200000u64 })
+
+        // Turn 3 exceeds --overflow-after 2 and must classify as AcpError.ContextOverflow.
+        s1.start_prompt("Turn three")?
+        let ov_res = try s1.collect_events_within(STEP_TIMEOUT_NS)
+        match move ov_res {
+            .Ok(_) => assert false,
+            .Err(err) => assert err is .ContextOverflow { .. },
+        }
+
+        // 2. Prompt-only usage without usage_update leaves latest_usage unknown.
+        let p2 = mock_profile([], AcpLimits.default())?
+        let s2 = AcpSession.spawn(p2, tmp.path(), [])?
+        defer s2.close()
+        s2.start_prompt("Only cumulative [prompt-usage-only]")?
+        let (_, stop_only) = s2.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop_only == .EndTurn
+        assert s2.latest_usage().is_none()
+
+        // Inline [usage:USED/SIZE] updates usage; [overflow] fails without recap and succeeds with recap.
+        s2.start_prompt("Check inline [usage:150000/200000]")?
+        let (_, stop_inline) = s2.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop_inline == .EndTurn
+        assert s2.latest_usage() == .Some(ContextUsage { used_tokens: 150000u64, size_tokens: 200000u64 })
+
+        s2.start_prompt("Too big [overflow]")?
+        let ov2 = try s2.collect_events_within(STEP_TIMEOUT_NS)
+        match move ov2 {
+            .Ok(_) => assert false,
+            .Err(err) => assert err is .ContextOverflow { .. },
+        }
+
+        // Fresh session with chat_recap succeeds on the same [overflow] prompt.
+        let p3 = mock_profile([], AcpLimits.default())?
+        let s3 = AcpSession.spawn(p3, tmp.path(), [])?
+        defer s3.close()
+        let blocks: Vec<PromptContentBlock> = [
+            .Recap { text: "Previous turn summary" },
+            .Text { text: "Too big [overflow]" },
+        ]
+        s3.start_prompt_blocks_with_context(blocks, .None)?
+        let (_, stop_rec) = s3.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop_rec == .EndTurn
+    }
+}

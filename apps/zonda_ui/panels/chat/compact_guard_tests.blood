@@ -1,0 +1,133 @@
+/// What compacting does to the messages around it: none is sent while it goes on, none is lost, and
+/// an overflow is only offered to be mended where that helps.
+namespace zonda_ui.panels.chat
+
+priv fn compacted(thread: str, after: str) -> str {
+    std.json.encode(zonda.chats.ChatCompactResponse {
+        project_dir: COMPOSER_DIR,
+        thread_id: thread.clone(),
+        compacted: true,
+        marker: .Some(zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:06:00Z", after_turn_id: .Some(after.clone()) }),
+    })
+}
+
+/// The bodies of the prompts among `asks`.
+priv fn prompts(asks: Vec<zonda_ui.Ask>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in asks { if a is .Call { route: "/v1/chats/prompt", body, .. } { out.push(body.clone() ?? "") } }
+    out
+}
+
+priv fn overflowed(idx: u64, prompt: str) -> zonda.chats.ChatTurn { ctx_turn(idx, prompt, "", .Failed, .Some(.Error), .Some(CONTEXT_OVERFLOW_TURN_ERROR)) }
+
+test "an old reply that was cut short is no overflow once a later turn comes near the limit" {
+    let thread = ctx_thread("chat-old", [
+        ctx_turn(1, "Write long", "Partial", .Completed, .Some(.MaxTokens), .None),
+        ctx_turn(2, "Go on", "The rest"),
+    ])
+    thread.context_usage = .Some(zonda.acp.ContextUsage { used_tokens: 190000, size_tokens: 200000 })
+    let s = ctx_stage_with(move thread)?
+    assert s.get("chat-turn-status-completed-0")?.label == .Some("Cut short")
+    assert s.tree().find("chat-overflow-banner-0") is .None
+}
+
+test "nothing is sent to a chat while it is compacted, and nothing written meanwhile is lost" {
+    let s = ctx_stage_with(ctx_thread("chat-busy", [ctx_turn(1, "Hi", "Hello")]))?
+    s.app.panels.chat.waiting.is_listing = false
+    let _ = ctx_send_msg(mut s, .CompactChat)
+    s.app.panels.chat.set_draft("Now a poster")
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get("chat-send-btn")?.disabled
+    assert prompts(ctx_send_msg(mut s, .SubmitComposer)).is_empty()
+    assert s.app.panels.chat.composer_input == "Now a poster"
+    // What another panel asks for goes as soon as the chat is free.
+    assert prompts(ctx_send_msg(mut s, .AskFor { text: "Trim the film", project_dir: .None })).is_empty()
+    let sent = prompts(ctx_answer(mut s, TAG_COMPACT, .Ok(compacted("chat-busy", "turn-1"))))
+    assert sent.len() == 1 && sent[0].contains("Trim the film")
+    assert s.app.panels.chat.composer_input == "Now a poster"
+}
+
+test "compacting one chat keeps no other from being written to" {
+    let s = ctx_stage_with(ctx_thread("chat-one", [ctx_turn(1, "Hi", "Hello")]))?
+    let _ = ctx_send_msg(mut s, .CompactChat)
+    s.app.panels.chat.pane.apply_thread_snapshot(ctx_thread("chat-two", [ctx_turn(1, "Hi", "Hello")]), .None, .Some(.Mock))
+    s.app.panels.chat.set_draft("Another matter")
+    let sent = prompts(ctx_send_msg(mut s, .SubmitComposer))
+    assert sent.len() == 1 && sent[0].contains("chat-two")
+}
+
+test "a message to be sent again waits when another window has begun a turn while the chat was compacted" {
+    let s = ctx_stage_with(ctx_thread("chat-race", [overflowed(1, "Too large")]))?
+    s.app.panels.chat.waiting.is_listing = false
+    let _ = ctx_send_msg(mut s, .CompactAndRetry { turn_id: "turn-1" })
+    let running = ctx_thread("chat-race", [overflowed(1, "Too large"), ctx_turn(2, "From elsewhere", "", .Running, .None, .None)])
+    s.app.panels.chat.pane.apply_thread_snapshot(move running, .Some(1u64), .Some(.Mock))
+    assert prompts(ctx_answer(mut s, TAG_COMPACT, .Ok(compacted("chat-race", "turn-1")))).is_empty()
+
+    let over = ctx_thread("chat-race", [overflowed(1, "Too large"), ctx_turn(2, "From elsewhere", "Done")])
+    s.app.panels.chat.pane.apply_thread_snapshot(move over, .None, .Some(.Mock))
+    let sent = prompts(ctx_send_msg(mut s, .DismissError))
+    assert sent.len() == 1 && sent[0].contains("Too large")
+}
+
+test "a message that overflowed can still be sent again after its chat was compacted, without compacting twice" {
+    let thread = ctx_thread("chat-after", [overflowed(1, "Too large")])
+    thread.compactions = [zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:10:00Z", after_turn_id: .Some("turn-1") }]
+    let s = ctx_stage_with(move thread)?
+    assert s.get("chat-compact-retry-btn-0")?.label == .Some("Retry")
+    let asks = ctx_send_msg(mut s, .CompactAndRetry { turn_id: "turn-1" })
+    assert !asks.any(|a| a is .Call { route, .. } && route == zonda.chats.CHAT_COMPACT_PATH)
+    let sent = prompts(asks)
+    assert sent.len() == 1 && sent[0].contains("Too large")
+}
+
+test "the window keeps no more compactions than a chat file may have" {
+    let s = ctx_stage_with(ctx_thread("chat-many", [ctx_turn(1, "Hi", "Hello")]))?
+    for i in 0u64..300 {
+        s.app.take_in(.Live(.ChatCompacted { project_dir: COMPOSER_DIR, thread_id: "chat-many", marker_json: "{\"compacted_at\":\"t${i}\",\"after_turn_id\":\"turn-1\"}" }))
+    }
+    let .Some(shown) = s.app.panels.chat.pane.active_thread() else { assert false; return }
+    assert shown.compactions.len() == 256 && shown.compactions[255].compacted_at == "t299"
+}
+
+test "usage that an agent tells during a turn is shown, and reading the chat again takes over its usage and compactions" {
+    let s = ctx_stage_with(ctx_thread("chat-live", [ctx_turn(1, "Hi", "", .Running, .None, .None)]))?
+    let usage = zonda.acp.ContextUsage { used_tokens: 84000, size_tokens: 200000 }
+    s.app.take_in(.Live(.AgentEvent {
+        project_dir: COMPOSER_DIR, thread_id: "chat-live", turn_id: "turn-1", sequence: 1u64,
+        event_json: zonda.acp.AgentEvent.UsageUpdated { usage }.encode_json(),
+    }))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get("chat-context-usage")?.label == .Some("42%")
+
+    let marker = zonda.chats.CompactionMarker { compacted_at: "2026-12-24T10:10:00Z", after_turn_id: .Some("turn-1") }
+    let saved = ctx_thread("chat-live", [ctx_turn(1, "Hi", "Hello")])
+    saved.context_usage = .Some(zonda.acp.ContextUsage { used_tokens: 100000, size_tokens: 200000 })
+    saved.compactions = [marker.clone()]
+    assert s.app.panels.chat.pane.refresh_active_thread(ChatThreadSnapshot { thread: move saved, live_sequence: .None, continues_with: .Some(.Mock) })
+    let .Some(shown) = s.app.panels.chat.pane.active_thread() else { assert false; return }
+    assert shown.context_usage is .Some(u) && u.used_tokens == 100000
+    assert shown.compactions == [marker]
+}
+
+test "the hint below the message box gives the usage chip the room it takes, and no more" {
+    for locale in ["en", "es"] {
+        for used in [84000u64, 184000] {
+            let s = opt_stage(locale, 900.0, 700.0)?
+            let thread = ctx_thread("chat-hint", [ctx_turn(1, "Hi", "Hello")])
+            thread.context_usage = .Some(zonda.acp.ContextUsage { used_tokens: used, size_tokens: 200000 })
+            s.app.panels.chat.pane.apply_thread_snapshot(move thread, .None, .Some(.Mock))
+            s.scene.invalidate()
+            s.pass(0.1)
+            assert s.tree().warnings == []
+            let bar = s.get("chat-composer-bar")?.rect
+            let hint = s.get("chat-composer-hint")?
+            let chip = s.get("chat-context-usage")?.rect
+            assert hint.rect[0] + hint.rect[2] <= chip[0] && chip[0] + chip[2] <= bar[0] + bar[2] + 0.5
+            // Words are only cut where they would run into the chip.
+            if hint.label is .Some(_) { assert chip[0] - (hint.rect[0] + hint.rect[2]) < 32.0 }
+        }
+    }
+}

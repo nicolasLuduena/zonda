@@ -78,6 +78,156 @@ pub struct ToolCallUpdate {
     pub raw_output: Option<std.json.Value> = .None
 }
 
+/// Context window occupancy reported by an ACP agent via `usage_update`, optionally enriched
+/// with cumulative token breakdown fields from a `session/prompt` response.
+/// `used_tokens > size_tokens` is valid on the wire; UI clamps only when displaying.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ContextUsage {
+    pub used_tokens: u64
+    pub size_tokens: u64
+    @std.Json(omit_empty: true) pub input_tokens: Option<u64> = .None
+    @std.Json(omit_empty: true) pub output_tokens: Option<u64> = .None
+    @std.Json(omit_empty: true) pub cached_read_tokens: Option<u64> = .None
+    @std.Json(omit_empty: true) pub cached_write_tokens: Option<u64> = .None
+}
+
+pub fn ContextUsage.push_json(u: ContextUsage, mut out: std.bytes.Bytes) {
+    out.push_str("{\"used_tokens\":")
+    out.push_u64(u.used_tokens)
+    out.push_str(",\"size_tokens\":")
+    out.push_u64(u.size_tokens)
+    if u.input_tokens is .Some(n) {
+        out.push_str(",\"input_tokens\":")
+        out.push_u64(n)
+    }
+    if u.output_tokens is .Some(n) {
+        out.push_str(",\"output_tokens\":")
+        out.push_u64(n)
+    }
+    if u.cached_read_tokens is .Some(n) {
+        out.push_str(",\"cached_read_tokens\":")
+        out.push_u64(n)
+    }
+    if u.cached_write_tokens is .Some(n) {
+        out.push_str(",\"cached_write_tokens\":")
+        out.push_u64(n)
+    }
+    out.push_byte('}')
+}
+
+pub fn ContextUsage.from_json_value(v: std.json.Value) -> ContextUsage fails { AcpError } {
+    let .Object { keys, values } = v else {
+        fail json_data("expected object for `usage`")
+    }
+    let used_tokens: Option<u64> = .None
+    let size_tokens: Option<u64> = .None
+    let has_input = false
+    let input_tokens: Option<u64> = .None
+    let has_output = false
+    let output_tokens: Option<u64> = .None
+    let has_cached_read = false
+    let cached_read_tokens: Option<u64> = .None
+    let has_cached_write = false
+    let cached_write_tokens: Option<u64> = .None
+
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let key = keys[i]
+        let val = values[i]
+        match key {
+            "used_tokens" => {
+                if used_tokens.is_some() { fail json_data("duplicate field `used_tokens`") }
+                let .Some(n) = parse_exact_u64(val) else { fail json_data("expected non-negative integer for `used_tokens`") }
+                used_tokens = .Some(n)
+            },
+            "size_tokens" => {
+                if size_tokens.is_some() { fail json_data("duplicate field `size_tokens`") }
+                let .Some(n) = parse_exact_u64(val) else { fail json_data("expected positive integer for `size_tokens`") }
+                if n == 0u64 { fail json_data("`size_tokens` must be greater than 0") }
+                size_tokens = .Some(n)
+            },
+            "input_tokens" => {
+                if has_input { fail json_data("duplicate field `input_tokens`") }
+                has_input = true
+                input_tokens = decode_optional_exact_u64(val, "input_tokens")?
+            },
+            "output_tokens" => {
+                if has_output { fail json_data("duplicate field `output_tokens`") }
+                has_output = true
+                output_tokens = decode_optional_exact_u64(val, "output_tokens")?
+            },
+            "cached_read_tokens" => {
+                if has_cached_read { fail json_data("duplicate field `cached_read_tokens`") }
+                has_cached_read = true
+                cached_read_tokens = decode_optional_exact_u64(val, "cached_read_tokens")?
+            },
+            "cached_write_tokens" => {
+                if has_cached_write { fail json_data("duplicate field `cached_write_tokens`") }
+                has_cached_write = true
+                cached_write_tokens = decode_optional_exact_u64(val, "cached_write_tokens")?
+            },
+            _ => fail json_data("unknown field `$key`"),
+        }
+    }
+    let .Some(used) = used_tokens else { fail json_data("missing field `used_tokens`") }
+    let .Some(size) = size_tokens else { fail json_data("missing field `size_tokens`") }
+    ContextUsage {
+        used_tokens: used,
+        size_tokens: size,
+        input_tokens,
+        output_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+    }
+}
+
+priv fn parse_exact_u64(v: std.json.Value) -> Option<u64> {
+    let .Number { value } = v else { return .None }
+    let text = value.text
+    if text.is_empty() || text.starts_with("-") || text.contains(".") || text.contains("e") || text.contains("E") {
+        return .None
+    }
+    let n = std.num.parse_u64(text) ?? return .None
+    .Some(n)
+}
+
+priv fn decode_optional_exact_u64(v: std.json.Value, field: str) -> Option<u64> fails { AcpError } {
+    if v.is_null() { return .None }
+    let .Some(n) = parse_exact_u64(v) else {
+        fail json_data("expected non-negative integer for `$field`")
+    }
+    .Some(n)
+}
+
+/// Parses optional cumulative breakdown fields from a `session/prompt` response's `usage` object
+/// and merges them onto a known `ContextUsage` (from `usage_update`). Never invents `used_tokens`
+/// or `size_tokens` from cumulative response usage. Returns `.None` when no valid breakdown fields
+/// are present.
+pub fn merge_prompt_usage_breakdown(result: std.json.Value, base: ContextUsage) -> Option<ContextUsage> {
+    let .Some(usage_val) = result.get_view("usage") else { return .None }
+    if !usage_val.is_object() { return .None }
+    let merged = base.clone()
+    let any_found = false
+    if usage_val.get_view("inputTokens") is .Some(v) && parse_exact_u64(v) is .Some(n) {
+        merged.input_tokens = .Some(n)
+        any_found = true
+    }
+    if usage_val.get_view("outputTokens") is .Some(v) && parse_exact_u64(v) is .Some(n) {
+        merged.output_tokens = .Some(n)
+        any_found = true
+    }
+    if usage_val.get_view("cachedReadTokens") is .Some(v) && parse_exact_u64(v) is .Some(n) {
+        merged.cached_read_tokens = .Some(n)
+        any_found = true
+    }
+    if usage_val.get_view("cachedWriteTokens") is .Some(v) && parse_exact_u64(v) is .Some(n) {
+        merged.cached_write_tokens = .Some(n)
+        any_found = true
+    }
+    if any_found { .Some(merged) } else { .None }
+}
+
 /// Ordered event emitted during an ACP prompt turn and forwarded over `zondad`'s WebSocket stream.
 @derive(Eq)
 pub enum AgentEvent {
@@ -87,6 +237,7 @@ pub enum AgentEvent {
     ToolCallUpdate(ToolCallUpdate)
     ConfigOptionsUpdated { config: SessionConfigState }
     CurrentModeUpdated { mode_id: str }
+    UsageUpdated { usage: ContextUsage }
     TurnCompleted { stop_reason: StopReason }
     TurnFailed { error: str }
 }
@@ -153,6 +304,11 @@ pub fn AgentEvent.encode_json(ev: AgentEvent) -> str {
             out.push_str(std.json.encode(mode_id))
             out.push_byte('}')
         },
+        .UsageUpdated { usage } => {
+            out.push_str("{\"event\":\"usage_updated\",\"usage\":")
+            usage.push_json(mut out)
+            out.push_byte('}')
+        },
         .TurnCompleted { stop_reason } => {
             out.push_str("{\"event\":\"turn_completed\",\"stop_reason\":")
             out.push_str(std.json.encode(stop_reason))
@@ -178,6 +334,7 @@ pub fn AgentEvent.decode_json(text: str) -> AgentEvent fails { AcpError } {
             "tool_call_update",
             "config_options_updated",
             "current_mode_updated",
+            "usage_updated",
             "turn_completed",
             "turn_failed",
         ],
@@ -200,6 +357,12 @@ pub fn AgentEvent.decode_json(text: str) -> AgentEvent fails { AcpError } {
             },
             "current_mode_updated" => AgentEvent.CurrentModeUpdated {
                 mode_id: decode_single_str_entry(entries, "mode_id")?,
+            },
+            "usage_updated" => {
+                let usage_val = decode_single_entry(entries, "usage")?
+                AgentEvent.UsageUpdated {
+                    usage: ContextUsage.from_json_value(usage_val)?,
+                }
             },
             "turn_completed" => {
                 let sr_val = decode_single_entry(entries, "stop_reason")?
@@ -249,6 +412,14 @@ pub fn AgentEvent.decode_json(text: str) -> AgentEvent fails { AcpError } {
                     fail json_data("expected string for `mode_id`")
                 }
                 AgentEvent.CurrentModeUpdated { mode_id: s }
+            },
+            "usage_updated" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                AgentEvent.UsageUpdated {
+                    usage: ContextUsage.from_json_value(items[0])?,
+                }
             },
             "turn_completed" => {
                 if items.len() != 1 {
@@ -538,6 +709,16 @@ pub fn parse_session_update(update: std.json.Value) -> Option<AgentEvent> {
             let .Some(raw_mode) = raw_val.as_str() else { return .None }
             let .Some(mode_id) = safe_identifier(raw_mode, MAX_CONFIG_ID_BYTES) else { return .None }
             .Some(.CurrentModeUpdated { mode_id })
+        },
+        "usage_update" => {
+            let .Some(used_val) = update.get_view("used") else { return .None }
+            let .Some(size_val) = update.get_view("size") else { return .None }
+            let .Some(used_tokens) = parse_exact_u64(used_val) else { return .None }
+            let .Some(size_tokens) = parse_exact_u64(size_val) else { return .None }
+            if size_tokens == 0u64 { return .None }
+            .Some(.UsageUpdated {
+                usage: ContextUsage { used_tokens, size_tokens },
+            })
         },
         _ => .None,
     }

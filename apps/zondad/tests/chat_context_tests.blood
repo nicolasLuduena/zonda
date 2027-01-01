@@ -1,0 +1,435 @@
+/// End-to-end daemon tests for chat context window usage forwarding/persistence,
+/// `/v1/chats/compact` session rollover, and context-overflow classification & recovery.
+namespace zondad
+
+@derive(Copy)
+enum ContextScene {
+    UsageStreamAndClear
+    IdleUsageAfterReopen
+    CompactRolloverAndIdempotence
+    CompactRefusesRunningAndEmpty
+    CompactSaveFailureDoesNotClaimSuccess
+    OverflowAndCompactRetry
+    CompactRejectsTraversalAndInvalidProject
+    PutBackPreservesNewerContextUsage
+}
+
+fn ContextScene.play(s: ContextScene, mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    match s {
+        .UsageStreamAndClear => play_usage_stream_and_clear(mut t)?,
+        .IdleUsageAfterReopen => play_idle_usage_after_reopen(mut t)?,
+        .CompactRolloverAndIdempotence => play_compact_rollover_and_idempotence(mut t)?,
+        .CompactRefusesRunningAndEmpty => play_compact_refuses_running_and_empty(mut t)?,
+        .CompactSaveFailureDoesNotClaimSuccess => play_compact_save_failure(mut t)?,
+        .OverflowAndCompactRetry => play_overflow_and_compact_retry(mut t)?,
+        .CompactRejectsTraversalAndInvalidProject => play_compact_rejects_traversal(mut t)?,
+        .PutBackPreservesNewerContextUsage => play_put_back_preserves_newer_context(mut t)?,
+    }
+}
+
+priv fn with_context_chats(scene: ContextScene) needs { Parent, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError, zonda.doc.DocError } {
+    let folder = zondad_test_temp_dir("zonda-chat-ctx-")?
+    defer std.test.TempDir.close_quiet(move folder)
+    let project = "${std.sys.Fs.resolve(folder.path())?}/project"
+    make_test_project(project, "ContextChats")?
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+    defer { std.sys.Waker.release(move waker) }
+    let jobs = std.sync.Channel.new<ChatJob>(0)
+    defer { std.sync.Channel.release(move jobs) }
+    let done = std.sync.Channel.new<Done>(0)
+    defer { std.sync.Channel.release(move done) }
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let outcome = scope {
+        let host = fork { host_chats(chats, done, waker, 1, "", jobs) }
+        let talk = Talk { chats, jobs, done, project: project.clone(), config: "${folder.path()}/config" }
+        let said: Option<str> = try { scene.play(mut talk)?; .None } catch {
+            Failure { message } => .Some(message),
+            std.Malformed { .. } => .Some("text is not UTF-8"),
+            std.sys.IoError { kind, .. } => .Some(kind.message()),
+        }
+        let _ = jobs.send(.Stop)
+        let last: Option<str> = try { while !talk.ended { talk.listen()? }; .None } catch { Failure { message } => .Some(message) }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move host)
+        (move said, move last, talk.turns)
+    }
+    let (said, last, turns) = move outcome
+    for trouble in [said, last] {
+        if trouble is .Some(message) {
+            std.sys.Stdio.eprintln(message)
+            fail Failure { message: message.clone() }
+        }
+    }
+    sure(turns == 0, "every turn ended cleanly")?
+}
+
+priv fn write_script_agent(path: str, prefix: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_exec_script(path, "#!/bin/sh\n${prefix}\n${body}\n")?
+    path.clone()
+}
+
+priv fn play_usage_stream_and_clear(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let agent1 = write_script_agent("${t.project}/agent1.sh", "", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-one"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-one","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-one","update":{"sessionUpdate":"usage_update","used":152000,"size":200000}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"totalTokens":160000,"inputTokens":140000,"outputTokens":12000}}}\n' "$id" ;;
+  esac
+done
+"###)?
+    t.start("chat-u", agent1)?
+    t.prompt("chat-u", "First")?.is(200, "turn-1")?
+    let usage_ev = t.event("usage_updated")?
+    has(usage_ev, ["\"used_tokens\":152000", "\"size_tokens\":200000"])?
+    let _ = t.event("turn_completed")?
+
+    // `/v1/chats/get` returns latest usage and disk has it persisted.
+    has(t.read("chat-u")?, ["\"used_tokens\":152000", "\"size_tokens\":200000", "\"input_tokens\":140000"])?
+    has(t.saved("chat-u")?, ["\"used_tokens\": 152000", "\"size_tokens\": 200000"])?
+
+    // Replacing with a new, non-reopened session (different program without usage_update) clears persisted usage.
+    let agent2 = write_script_agent("${t.project}/agent2.sh", "", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-two"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-two","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fresh"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"###)?
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat-u\",\"prompt\":\"Second\",\"program\":${quoted(agent2)}")?.is(200, "turn-2")?
+    let cleared_ev = t.event("chat_usage_updated")?
+    has(cleared_ev, ["\"context_usage\":null"])?
+    let _ = t.event("turn_completed")?
+    lacks(t.read("chat-u")?, ["\"context_usage\""])?
+    lacks(t.saved("chat-u")?, ["\"context_usage\""])?
+}
+
+priv fn play_idle_usage_after_reopen(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    // Agent supports session/resume and sends usage_update right after resume (outside a prompt turn).
+    let agent = write_script_agent("${t.project}/resume_agent.sh", "", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-res"}}\n' "$id" ;;
+    *'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-res","update":{"sessionUpdate":"usage_update","used":88000,"size":200000}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-res","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"###)?
+    t.start("chat-r", agent)?
+    t.prompt("chat-r", "Turn one")?.is(200, "turn-1")?
+    let _ = t.event("turn_completed")?
+    // Close live session so next config request reopens via session/resume (no prompt running!).
+    t.ask(CLOSE_PATH, ",\"thread_id\":\"chat-r\"")?.is(200, "\"closed\":true")?
+
+    // Triggering /v1/chats/config opens the agent via session/resume without a prompt turn.
+    t.ask(CONFIG_PATH, ",\"thread_id\":\"chat-r\",\"fallback_permission_policy\":\"auto_approve\",\"program\":${quoted(agent)}")?.is(200, "auto_approve")?
+    let idle_ev = t.event("chat_usage_updated")?
+    has(idle_ev, ["\"used_tokens\":88000", "\"size_tokens\":200000"])?
+    has(t.read("chat-r")?, ["\"used_tokens\":88000", "\"size_tokens\":200000"])?
+}
+
+priv fn play_compact_rollover_and_idempotence(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let heard = "${t.project}/compact-heard.log"
+    let agent = write_script_agent("${t.project}/compact_agent.sh", "HEARD='${heard}'", r###"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HEARD"
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-c","configOptions":[{"id":"model","name":"Model","category":"model","currentValue":"sonnet-4","options":[{"value":"sonnet-4","name":"Sonnet 4"},{"value":"opus-4","name":"Opus 4"}]}]}}\n' "$id" ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","currentValue":"opus-4","options":[{"value":"sonnet-4","name":"Sonnet 4"},{"value":"opus-4","name":"Opus 4"}]}]}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-c","update":{"sessionUpdate":"usage_update","used":170000,"size":200000}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"###)?
+    t.start("chat-c", agent)?
+    t.ask(CONFIG_PATH, ",\"thread_id\":\"chat-c\",\"config_id\":\"model\",\"value\":\"opus-4\",\"fallback_permission_policy\":\"auto_approve\"")?.is(200, "opus-4")?
+    t.prompt("chat-c", "Build launch reel")?.is(200, "turn-1")?
+    let _ = t.event("turn_completed")?
+    has(t.saved("chat-c")?, ["\"used_tokens\": 170000", "\"agent_session\""])?
+
+    // Compact: closes live agent, clears usage & agent_session, keeps turns & preferences, appends marker, broadcasts chat_compacted.
+    let c1 = t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"chat-c\"")?
+    c1.is(200, "\"compacted\":true")?
+    has(c1.body, ["\"after_turn_id\":\"turn-1\""])?
+    let compacted_ev = t.event("chat_compacted")?
+    has(compacted_ev, ["\"thread_id\":\"chat-c\"", "\"after_turn_id\":\"turn-1\""])?
+
+    let saved1 = t.saved("chat-c")?
+    has(saved1, ["Build launch reel", "\"model_id\": \"opus-4\"", "\"fallback_permission_policy\": \"auto_approve\"", "\"after_turn_id\": \"turn-1\""])?
+    lacks(saved1, ["\"context_usage\"", "\"agent_session\""])?
+
+    // Compacting again with no new turn adds NO second marker.
+    let c2 = t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"chat-c\"")?
+    c2.is(200, "\"compacted\":false")?
+    let thread_after: zonda.chats.ChatThread = std.json.decode<zonda.chats.ChatThread>(t.saved("chat-c")?) ?? fail Failure { message: "decode failed" }
+    sure(thread_after.compactions.len() == 1u64, "compacting again adds no second marker")?
+
+    // Next prompt starts a fresh session (session/new, NOT session/resume), replays opus-4 preference, and sends chat_recap!
+    std.sys.write_text(heard, "")?
+    t.prompt("chat-c", "Continue after compact")?.is(200, "turn-2")?
+    let _ = t.event("turn_completed")?
+    let log = std.sys.Fs.read_text(heard)?
+    has(log, ["\"method\":\"session/new\"", "\"method\":\"session/set_config_option\"", "\"opus-4\"", "\"chat_recap\"", "Build launch reel"])?
+    lacks(log, ["\"method\":\"session/resume\""])?
+}
+
+priv fn play_compact_refuses_running_and_empty(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let dir = "${t.project}/gated"
+    let agent = write_gated_agent(dir, [[says("working")]])?
+    t.start("chat-e", agent)?
+
+    // Empty chat has nothing to compact -> refused (400).
+    t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"chat-e\"")?.is(400, "nothing to compact")?
+
+    // Running turn -> refused with TurnInProgress (409).
+    t.prompt("chat-e", "Stay busy")?.is(200, "turn-1")?
+    let _ = t.event("working")?
+    t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"chat-e\"")?.is(409, "already in progress")?
+
+    // Release gate so turn finishes cleanly.
+    std.sys.write_text("${dir}/gate-1", "")?
+    let _ = t.event("turn_completed")?
+}
+
+priv fn play_compact_save_failure(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let agent = write_script_agent("${t.project}/ok_agent.sh", "", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-sf"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-sf","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"###)?
+    t.start("chat-sf", agent)?
+    t.prompt("chat-sf", "One turn")?.is(200, "turn-1")?
+    let _ = t.event("turn_completed")?
+
+    // Make .zonda/chats read-only so atomic write fails; restore mode in cleanup.
+    let chats = std.sys.Fs.open("${t.project}/.zonda/chats", .Read)?
+    defer std.sys.Fs.close_quiet(move chats)
+    std.sys.set_file_mode(chats, 0o555u32)?
+    let resp = try { t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"chat-sf\"")? }
+    std.sys.set_file_mode(chats, 0o755u32)?
+    let got = resp?
+    sure(got.status != 200, "save failure must not claim success (got ${got.status}: ${got.body})")?
+    sure(!t.events.any(|ev| ev.contains("chat_compacted")), "failed compact must not broadcast chat_compacted")?
+}
+
+priv fn play_overflow_and_compact_retry(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let heard = "${t.project}/overflow-heard.log"
+    // Fails with "Prompt is too long" whenever prompt contains [overflow] without a chat_recap; succeeds with recap.
+    let agent = write_script_agent("${t.project}/overflow_agent.sh", "HEARD='${heard}'", r###"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HEARD"
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-ov"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'[overflow]'*)
+          case "$line" in
+            *'"chat_recap"'*)
+              printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-ov","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered!"}}}}\n'
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+            *)
+              printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Prompt is too long"}}\n' "$id" ;;
+          esac ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-ov","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"First reply"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+      esac ;;
+  esac
+done
+"###)?
+    t.start("chat-ov", agent)?
+    t.prompt("chat-ov", "Warm up")?.is(200, "turn-1")?
+    let _ = t.event("turn_completed")?
+
+    // Turn 2 hits overflow.
+    t.prompt("chat-ov", "Do heavy work [overflow]")?.is(200, "turn-2")?
+    let fail_ev = t.event("turn_failed")?
+    has(fail_ev, [zonda.chats.CONTEXT_OVERFLOW_TURN_ERROR])?
+    has(t.saved("chat-ov")?, [zonda.chats.CONTEXT_OVERFLOW_TURN_ERROR])?
+
+    // Compact & retry: compact clears session, next send gets recap WITHOUT the empty overflowed turn-2 prompt!
+    t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"chat-ov\"")?.is(200, "\"compacted\":true")?
+    std.sys.write_text(heard, "")?
+    t.prompt("chat-ov", "Do heavy work [overflow]")?.is(200, "turn-3")?
+    let _ = t.event("Recovered!")?
+    let _ = t.event("turn_completed")?
+
+    let log = std.sys.Fs.read_text(heard)?
+    let prompt_lines = [l.clone() for l in log.split("\n") if l.contains("\"method\":\"session/prompt\"")]
+    sure(prompt_lines.len() == 1u64, "expected 1 prompt line after compact")?
+    has(prompt_lines[0], ["\"chat_recap\"", "Warm up"])?
+    // The empty overflowed turn-2 must NOT be duplicated inside the chat_recap block.
+    let recap_and_after = prompt_lines[0].split("<zonda-chat-recap>")[1].split("</zonda-chat-recap>")[0]
+    has(recap_and_after, ["Warm up"])?
+    lacks(recap_and_after, ["Do heavy work"])?
+}
+
+test "daemon streams and persists context usage and clears it on a new non-reopened session" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.UsageStreamAndClear)? }
+}
+
+test "daemon forwards and persists idle usage_update received after session/resume" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.IdleUsageAfterReopen)? }
+}
+
+test "daemon /v1/chats/compact rolls over session, preserves preferences, and is idempotent" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.CompactRolloverAndIdempotence)? }
+}
+
+test "daemon /v1/chats/compact refuses empty chats and running turns" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.CompactRefusesRunningAndEmpty)? }
+}
+
+test "daemon /v1/chats/compact reports save failure without claiming success" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.CompactSaveFailureDoesNotClaimSuccess)? }
+}
+
+test "daemon classifies overflow as CONTEXT_OVERFLOW_TURN_ERROR and omits empty overflow turn from recap on retry" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.OverflowAndCompactRetry)? }
+}
+
+priv fn play_compact_rejects_traversal(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    // Path traversal in thread_id must be rejected with 400.
+    t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"../escape\"")?.is(400, "invalid")?
+    // Unknown/non-project project_dir must be rejected (400 or 404).
+    let bogus = "${t.project}-not-a-project"
+    std.sys.Fs.make_dir_all(bogus)?
+    t.asked += 1
+    let who = t.asked
+    let facts = Facts { pid: 1, stopping: false, chat_config_dir: .Some(t.config.clone()) }
+    let _ = t.jobs.send(.Ask { who, request: posted(zonda.chats.CHAT_COMPACT_PATH, "{\"project_dir\":${quoted(bogus)},\"thread_id\":\"chat-1\"}"), facts })
+    let got = t.answer(who)?
+    sure(got.status == 400 || got.status == 404, "expected 400 or 404 for non-project dir, got ${got.status}: ${got.body}")?
+}
+
+priv fn play_put_back_preserves_newer_context(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    // 1. Agent A advertises resume and reports 120000/200000 usage on turn 1.
+    let agent_a = write_script_agent("${t.project}/putback_a.sh", "", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-old"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-old","update":{"sessionUpdate":"usage_update","used":120000,"size":200000}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"turn1"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"###)?
+    t.start("chat-pb", agent_a)?
+    t.prompt("chat-pb", "First turn")?.is(200, "turn-1")?
+    let _ = t.event("turn_completed")?
+    has(t.saved("chat-pb")?, ["\"used_tokens\": 120000", "\"size_tokens\": 200000"])?
+
+    // 2. Write a real local file so `prepare_turn` succeeds, then have the agent remove it during
+    //    `session/new` (`s-new`) so `start_agent` clears context_usage on disk and `build_prompt_blocks`
+    //    then fails (not `SessionClosed`), triggering `give_up` -> `put_back`.
+    let pic = "${t.project}/pic.png"
+    let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    std.sys.Fs.write(pic, png_bytes)?
+    let _ = t.ask(CLOSE_PATH, ",\"thread_id\":\"chat-pb\"")?
+    let agent_fresh = write_script_agent("${t.project}/putback_fresh.sh", "PIC='${pic}'", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"promptCapabilities":{"image":true}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      rm -f "$PIC"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-new"}}\n' "$id" ;;
+  esac
+done
+"###)?
+    let failed = t.ask(
+        PROMPT_PATH,
+        ",\"thread_id\":\"chat-pb\",\"profile\":\"mock\",\"program\":${quoted(agent_fresh)},\"prompt\":\"With image\",\"attachments\":[{\"kind\":\"local_file\",\"path\":${quoted(pic)}}]",
+    )?
+    sure(failed.status != 200, "expected prompt with removed image attachment to fail after agent start")?
+    // Prove agent_fresh ran `session/new` (deleting `pic`), and stale 120000/200000 did NOT return!
+    sure(!(std.sys.Fs.exists(pic)?), "agent_fresh did not reach session/new")?
+    lacks(t.saved("chat-pb")?, ["\"used_tokens\": 120000", "\"context_usage\""])?
+
+    // 3. Reopen `s-old` with an agent that emits an idle usage_update (42000/200000) during
+    //    `session/resume` and removes the attachment before `build_prompt_blocks`: `put_back`
+    //    must keep the newer 42000/200000 usage.
+    std.sys.Fs.write(pic, png_bytes)?
+    let _ = t.ask(CLOSE_PATH, ",\"thread_id\":\"chat-pb\"")?
+    let agent_b = write_script_agent("${t.project}/putback_b.sh", "PIC='${pic}'", r###"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}},"promptCapabilities":{"image":true}}}\n' "$id" ;;
+    *'"method":"session/resume"'*)
+      rm -f "$PIC"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-old","update":{"sessionUpdate":"usage_update","used":42000,"size":200000}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"###)?
+    let failed2 = t.ask(
+        PROMPT_PATH,
+        ",\"thread_id\":\"chat-pb\",\"profile\":\"mock\",\"program\":${quoted(agent_b)},\"prompt\":\"Still image\",\"attachments\":[{\"kind\":\"local_file\",\"path\":${quoted(pic)}}]",
+    )?
+    sure(failed2.status != 200, "expected second prompt with removed image attachment to fail")?
+    sure(!(std.sys.Fs.exists(pic)?), "agent_b did not reach session/resume")?
+    has(t.saved("chat-pb")?, ["\"used_tokens\": 42000", "\"size_tokens\": 200000"])?
+}
+
+test "/v1/chats/compact is registered in daemon routes" {
+    assert find_route(routes(), zonda.chats.CHAT_COMPACT_PATH).is_some()
+}
+
+test "/v1/chats/compact rejects traversal thread_id and non-project directory" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.CompactRejectsTraversalAndInvalidProject)? }
+}
+
+test "put_back preserves newer context_usage and compactions when prompt fails after agent start" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.PutBackPreservesNewerContextUsage)? }
+}

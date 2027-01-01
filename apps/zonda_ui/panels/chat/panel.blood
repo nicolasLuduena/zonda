@@ -139,6 +139,14 @@ pub struct State {
     pub unsent: Vec<(PendingChatPrompt, str)> = []
     /// Most recent failed send on the active thread, enabling inline Retry.
     pub failed_send: Option<FailedSend> = .None
+    /// Whether `POST /v1/chats/compact` is currently in flight (guards against double-click).
+    pub compacting: bool = false
+    /// `(project_dir, thread_id)` currently being compacted.
+    pub compacting_thread: Option<(str, str)> = .None
+    /// Deferred resend payload waiting for `TAG_COMPACT` to finish during Compact & retry.
+    pub pending_compact_retry: Option<PendingCompactRetry> = .None
+    /// Exact payloads of turns sent during this app session, keyed by `<thread_id>/<turn_id>`.
+    pub sent_turn_payloads: Map<str, SentTurnPayload> = Map.new()
     pub messages_so_far: u64 = 0
     /// The chats that this window made or was told to open. Another window's can have the id of a new one.
     pub own_chats: Vec<str> = []
@@ -260,6 +268,8 @@ pub enum Msg {
     SubmitComposer
     RetryFailedSend
     DismissError
+    CompactChat
+    CompactAndRetry { turn_id: str }
     ToggleModelPicker
     ToggleModelPickerAt(ui.Rect)
     ToggleEffortPicker
@@ -288,56 +298,6 @@ pub enum Msg {
     ToggleAiAt(ui.Rect)
     /// Forgets the request with this number, which still waits.
     DropWaiting(u64)
-}
-
-/// How wide the words of the conversation are. What has a box of its own stands `WORDS_IN` further out on both sides.
-fn chat_body_width<M>(mut v: ui.View<M>, desk: zonda_ui.Desk) -> f32 {
-    std.num.max<f32>(160.0, zonda_ui.pane_room(zonda_ui.pane_width_of(mut v, desk, .Chat)) - 2.0 * zonda_ui.WORDS_IN)
-}
-
-@overflow(wrap)
-priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: f32) -> u64 {
-    let h: u64 = 0xCBF2_9CE4_8422_2325u64
-    h = (h ^ pane_revision(s.pane)) * 0x1000_0000_01B3u64
-    h = (h ^ preview_cache_revision(s.preview_cache)) * 0x1000_0000_01B3u64
-    h = (h ^ s.preview_upload_rev) * 0x1000_0000_01B3u64
-    h = mix_str_hash(h, desk.i18n.resolved_locale())
-    h = s.sending_memo_hash(h)
-    // "Today" is another day tomorrow.
-    h = (h ^ ((desk.now_s + desk.zone.ahead(desk.now_s)) / 86_400).cast_unsigned()) * 0x1000_0000_01B3u64
-    if s.heard_turn { h = mix_str_hash(h, "${desk.pointed_at}") }
-    if desk.ai_works { h = mix_str_hash(h, "works") }
-    if desk.is_restoring { h = mix_str_hash(h, "goes back") }
-    if s.went_back is .Some(back) && back.is_done { h = mix_str_hash(h, "back to ${back.thread_id} ${back.turn_id} ${back.side}") }
-    if s.going_back is .Some(asked) { h = mix_str_hash(h, "asks ${asked.thread_id} ${asked.turn_id} ${asked.side}") }
-    // Which version is the one of now changes with every edit.
-    if desk.mirror is .Some(m) { h = (h ^ m.revision) * 0x1000_0000_01B3u64 }
-    if desk.project_dir() is .Some(dir) {
-        h = mix_str_hash(h, dir)
-    }
-    if s.comparing_turn is .Some((tid, tuid)) {
-        h = mix_str_hash(h, tid)
-        h = mix_str_hash(h, tuid)
-    }
-    let cmp_active: u64 = if desk.over_canvas == .Some(.Compare) { 1u64 } else { 0u64 }
-    h = (h ^ cmp_active) * 0x1000_0000_01B3u64
-    // What a turn that was refused says to do depends on the AI in use.
-    if !s.refused_by.is_empty() { h = mix_str_hash(h, "${profile_as_str(desk.ai.who)} ${desk.ai.is_ready}") }
-    let look_tag: u64 = match desk.theme.look { .Dark => 1u64, .Light => 2u64 }
-    h = (h ^ look_tag) * 0x1000_0000_01B3u64
-    h = (h ^ desk.text.fonts.revision) * 0x1000_0000_01B3u64
-    if desk.text.selection is .Some(sel) && sel.owner.starts_with(TEXT_OWNER) {
-        h = mix_str_hash(h, sel.owner)
-        h = (h ^ sel.span().from) * 0x1000_0000_01B3u64
-        h = (h ^ sel.span().to) * 0x1000_0000_01B3u64
-    }
-    let w_bucket = std.f32.round(avail_w * 4.0).to_u64()
-    h = (h ^ w_bucket) * 0x1000_0000_01B3u64
-    let h_bucket = std.f32.round(std.num.max<f32>(0.0, view_h) * 4.0).to_u64()
-    h = (h ^ h_bucket) * 0x1000_0000_01B3u64
-    let scroll_bucket = std.f32.round(std.num.max<f32>(0.0, s.turn_scroll_y) * 4.0).to_u64()
-    h = (h ^ scroll_bucket) * 0x1000_0000_01B3u64
-    if h == 0u64 { 1u64 } else { h }
 }
 
 pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
@@ -926,7 +886,7 @@ priv fn ask_for(mut s: State, text: str, project_dir: Option<str>, desk: zonda_u
     // Another project was opened since: it belongs to the draft of its own.
     if project_dir is .Some(dir) && !desk.is_open(dir) { s.waiting.lay_down(dir, text, .None, []); return }
     if must_wait(s, desk) { s.hold(text, .None, [], desk, mut out); return }
-    if pane_is_turn_running(s.pane) || s.is_sending() || desk.mirror is .None {
+    if pane_is_turn_running(s.pane) || s.is_sending() || s.is_compacting_chat(s.shown_chat()) || desk.mirror is .None {
         // It goes as soon as the AI is free, where that can be told.
         if desk.mirror is .Some(_) && desk.ai.is_ready && desk.is_connected() { s.hold(text, .None, [], desk, mut out) } else { write_draft(mut s, text) }
         return
@@ -982,7 +942,7 @@ fn edit_box(mut s: State, act: zonda_ui.panels.copy_docs.EditorAct, seen: f32, m
 fn State.has_message(s: State) -> bool { s.picked_skill is .Some(_) || s.pane.can_submit_prompt(s.composer_input) }
 
 fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
-    if pane_is_turn_running(s.pane) || s.is_sending() || desk.mirror is .None { return }
+    if pane_is_turn_running(s.pane) || s.is_sending() || s.is_compacting_chat(s.shown_chat()) || desk.mirror is .None { return }
     if !s.has_message() { return }
     let text = s.composer_input.clone()
     s.set_draft("")
@@ -1397,6 +1357,14 @@ fn on_msg(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             // matching Rust `ShellState::chat_choose_fallback_policy` (`shell.rs:7505-7507`).
             send_chat_config_update(mut s, desk, mut out, .None, .None, .Some(policy))
         }
+        .CompactChat => {
+            let _ = s.composer_ui.close_all_notifying(mut out)
+            request_compact_chat(mut s, desk, mut out)
+        }
+        .CompactAndRetry { turn_id } => {
+            let _ = s.composer_ui.close_all_notifying(mut out)
+            request_compact_and_retry(mut s, turn_id, desk, mut out)
+        }
     }
 }
 
@@ -1413,6 +1381,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.retire_all_attach_thumbs()
             s.refresh_pending = .None
             s.failed_send = .None
+            s.reset_compact_state(true)
             let _ = s.composer_ui.close_all_notifying(mut out)
             for one in mut s.sending { one.has_left = true }
             s.pending_config = .None
@@ -1454,6 +1423,7 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             s.pending_config = .None
             s.mock_config_check_pending = false
             s.undo_in_flight = false
+            s.reset_compact_state(false)
             s.starting = .None
             s.bootstrapped_for = .None
             for lost in mut s.sending { lost.is_lost = true }
@@ -1526,6 +1496,8 @@ fn hear_event(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out:
             } else if tag == TAG_UNDO_TURN || tag == TAG_AFTER_TURN {
                 s.undo_in_flight = false
                 s.went_back = .None
+            } else if tag == TAG_COMPACT {
+                s.reset_compact_state(false)
             }
         }
         _ => {}
@@ -1635,7 +1607,7 @@ priv fn handle_ws_event(
                 s.sidebar.sync_search_summary(summary)
             }
         }
-        _ => {}
+        other => { let _ = handle_context_ws_event(mut s, other, desk) }
     }
 }
 
@@ -1651,6 +1623,7 @@ priv fn handle_answer(
     mut out: zonda_ui.Out,
 ) {
     if handle_sidebar_answer(mut s, tag, result, desk, mut out) { return }
+    if handle_compact_answer(mut s, tag, result, desk, mut out) { return }
     if tag == TAG_RENAME {
         match result {
             .Ok(body) => {
@@ -1817,6 +1790,7 @@ priv fn handle_answer(
                 match decoded {
                     .Ok(ack) => {
                         pending.thread_id = .Some(ack.thread_id.clone())
+                        s.remember_sent_prompt_ack(ack, pending)
                         // Whichever project is open by now.
                         if pending.wants_cancel { out.call(s.new_message_tag(TAG_CANCEL), "/v1/chats/cancel", .Some(cancel_body(ack.project_dir, ack.thread_id))) }
                         s.waiting.is_taken(pending, ack.turn_id)

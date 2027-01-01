@@ -884,6 +884,8 @@ fn ChatPaneState.refresh_active_thread(
         updated.turns = thread.turns.clone()
         updated.title = thread.title.clone()
         updated.title_source = thread.title_source
+        updated.context_usage = thread.context_usage.clone()
+        updated.compactions = thread.compactions.clone()
         updated.updated_at = thread.updated_at.clone()
         s.active_thread_val = .Some(move updated)
     }
@@ -964,11 +966,12 @@ fn ChatPaneState.take_refresh_request(mut s: ChatPaneState) -> bool {
 }
 
 /// Whether the chosen agent gets a recap of the thread with the next message. A turn that is newer
-/// than what the daemon said about this leaves it open.
+/// than what the daemon said about this leaves it open. Deliberately compacted threads suppress
+/// the "can't reopen" warning because the compaction marker already explains the fresh session.
 priv fn pane_will_recap(s: ChatPaneState) -> bool {
     let .Some(thread) = s.active_thread_val else { return false }
-    // What was refused because its user was signed out reached no agent, so there is nothing to sum up.
-    let has_past = thread.turns.any(|t| t.status != .Failed || t.error != .Some(SIGNED_OUT_TURN_ERROR))
+    if thread.ended_with_compaction() { return false }
+    let has_past = thread.turns.any(|t| zonda.chats.is_recappable_turn(t))
     let is_known = has_past && thread.turns.len() == s.continues_after && !pane_is_turn_running(s)
     is_known && s.continues_with != .Some(s.selected_profile_val)
 }
@@ -1156,6 +1159,13 @@ fn ChatPaneState.apply_agent_event(
     if event is .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } {
         return false
     }
+    if event is .UsageUpdated { usage } {
+        let updated = active.clone()
+        updated.context_usage = .Some(usage.clone())
+        s.active_thread_val = .Some(move updated)
+        s.bump_revision()
+        return true
+    }
 
     let updated = active.clone()
     let turn_idx: u64 = match known_idx {
@@ -1291,10 +1301,12 @@ fn ChatPaneState.apply_agent_event(
             updated.turns[turn_idx].error = .Some(error.clone())
             s.cancel_requested_val = false
             s.needs_refresh = true
-            // The connect block says that nobody is signed in, and what to do about it.
-            if error != SIGNED_OUT_TURN_ERROR { s.chat_error_val = .Some(error.clone()) }
+            // The connect block says that nobody is signed in, and the turn itself shows overflow recovery.
+            if error != zonda.chats.SIGNED_OUT_TURN_ERROR && !zonda.chats.is_context_overflow_error(error) {
+                s.chat_error_val = .Some(error.clone())
+            }
         }
-        .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } => {}
+        .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } | .UsageUpdated { .. } => {}
     }
 
     let new_turn_count = updated.turns.len()

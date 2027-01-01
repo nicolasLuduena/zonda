@@ -127,6 +127,8 @@ It reaches its AI once, or its text and files go back to the project and the cha
 | Cancel, or Remove | gone | not shown yet | while its chat is made: back into the message box, and the daemon forgets the empty chat (`discard_empty`). After that the daemon ends the turn; it is told again once it has the message, in case the cancel overtook it | the daemon ends the turn |
 | The window closes | is in the message box of its project next time | is in the message box of the next project | as when it waits | |
 
+While a chat is being compacted nothing goes out to it: Send can't be pressed, and what is asked for elsewhere waits as above. A message that is sent again after an overflow waits too when a turn has begun meanwhile.
+
 While the daemon is away Send can't be pressed, and the text and the files stay in the message box. Reconnect above it, and Enter in it, ask the daemon for the list of chats, which brings it back. What the command bar asks for (`AskFor`) still goes out, or waits.
 
 A question of an AI leaves the screen while its answer, or a cancel, is on its way (`held_permissions`). It comes back when that fails. When the daemon says that nobody waited for the answer, it is asked once more, and then no more.

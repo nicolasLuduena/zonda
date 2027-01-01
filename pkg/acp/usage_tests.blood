@@ -1,0 +1,238 @@
+namespace zonda.acp
+
+test "parses valid usage_update and ignores malformed values" {
+    let basic = std.json.Value.parse("{\"sessionUpdate\":\"usage_update\",\"used\":42000,\"size\":200000}")?
+    assert parse_session_update(basic) == .Some(.UsageUpdated {
+        usage: ContextUsage { used_tokens: 42000, size_tokens: 200000 },
+    })
+
+    // Optional cost metadata is tolerated without breaking decoding.
+    let with_cost = std.json.Value.parse("{\"sessionUpdate\":\"usage_update\",\"used\":150000,\"size\":200000,\"cost\":{\"amount\":0.42,\"currency\":\"USD\"}}")?
+    assert parse_session_update(with_cost) == .Some(.UsageUpdated {
+        usage: ContextUsage { used_tokens: 150000, size_tokens: 200000 },
+    })
+
+    // used > size is valid (clamping happens only when displaying).
+    let over = std.json.Value.parse("{\"sessionUpdate\":\"usage_update\",\"used\":215000,\"size\":200000}")?
+    assert parse_session_update(over) == .Some(.UsageUpdated {
+        usage: ContextUsage { used_tokens: 215000, size_tokens: 200000 },
+    })
+
+    // used == 0 with positive size is valid.
+    let zero_used = std.json.Value.parse("{\"sessionUpdate\":\"usage_update\",\"used\":0,\"size\":128000}")?
+    assert parse_session_update(zero_used) == .Some(.UsageUpdated {
+        usage: ContextUsage { used_tokens: 0, size_tokens: 128000 },
+    })
+
+    // Malformed, negative, fractional, absent, or size == 0 must return .None.
+    for bad in [
+        "{\"sessionUpdate\":\"usage_update\",\"used\":100,\"size\":0}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":-1,\"size\":200000}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":100,\"size\":-200000}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":12.5,\"size\":200000}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":12.0,\"size\":200000}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":100,\"size\":200000.0}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":100,\"size\":1e5}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":100}",
+        "{\"sessionUpdate\":\"usage_update\",\"size\":200000}",
+        "{\"sessionUpdate\":\"usage_update\"}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":\"100\",\"size\":200000}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":100,\"size\":null}",
+        "{\"sessionUpdate\":\"usage_update\",\"used\":true,\"size\":200000}",
+    ] {
+        let v = std.json.Value.parse(bad)?
+        assert parse_session_update(v).is_none()
+    }
+}
+
+test "AgentEvent.UsageUpdated encodes and strictly decodes" {
+    let simple = AgentEvent.UsageUpdated {
+        usage: ContextUsage { used_tokens: 80000, size_tokens: 200000 },
+    }
+    let encoded_simple = simple.encode_json()
+    assert encoded_simple == "{\"event\":\"usage_updated\",\"usage\":{\"used_tokens\":80000,\"size_tokens\":200000}}"
+    assert AgentEvent.decode_json(encoded_simple)? == simple
+
+    let detailed = AgentEvent.UsageUpdated {
+        usage: ContextUsage {
+            used_tokens: 185000,
+            size_tokens: 200000,
+            input_tokens: .Some(120000),
+            output_tokens: .Some(4500),
+            cached_read_tokens: .Some(60000),
+            cached_write_tokens: .Some(500),
+        },
+    }
+    let encoded_detailed = detailed.encode_json()
+    assert AgentEvent.decode_json(encoded_detailed)? == detailed
+
+    // Sequence form supported like siblings.
+    let seq_json = "[\"usage_updated\",{\"used_tokens\":10,\"size_tokens\":100}]"
+    assert AgentEvent.decode_json(seq_json)? == AgentEvent.UsageUpdated {
+        usage: ContextUsage { used_tokens: 10, size_tokens: 100 },
+    }
+
+    // Strict decode rejects unknown fields, duplicate fields, size 0, negative, fractional, missing fields.
+    for bad in [
+        "{\"event\":\"usage_updated\",\"usage\":{\"used_tokens\":10,\"size_tokens\":0}}",
+        "{\"event\":\"usage_updated\",\"usage\":{\"used_tokens\":-1,\"size_tokens\":100}}",
+        "{\"event\":\"usage_updated\",\"usage\":{\"used_tokens\":10.5,\"size_tokens\":100}}",
+        "{\"event\":\"usage_updated\",\"usage\":{\"used_tokens\":10,\"size_tokens\":100,\"extra\":1}}",
+        "{\"event\":\"usage_updated\",\"usage\":{\"used_tokens\":10,\"used_tokens\":20,\"size_tokens\":100}}",
+        "{\"event\":\"usage_updated\",\"usage\":{\"used_tokens\":10}}",
+        "{\"event\":\"usage_updated\",\"usage\":{\"size_tokens\":100}}",
+        "{\"event\":\"usage_updated\",\"usage\":{\"used_tokens\":10,\"size_tokens\":100},\"extra\":1}",
+    ] {
+        assert (try AgentEvent.decode_json(bad)).is_err()
+    }
+}
+
+test "parse_rpc_error classifies context overflow without false positives" {
+    for msg in [
+        "Prompt is too long",
+        "API error: prompt is too long: 210000 tokens > 200000 maximum",
+        "context_length_exceeded",
+        "This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens.",
+        "Your input exceeds the context window of this model.",
+        "You ran out of room in the model's context window.",
+    ] {
+        let err_obj = std.json.Value.parse("{\"code\":-32603,\"message\":${std.json.encode(msg)}}")?
+        let parsed = parse_rpc_error(err_obj)
+        assert parsed == AcpError.ContextOverflow { reason: msg.clone() }
+        assert parsed.kind() == "ContextOverflow"
+    }
+
+    // Structured data.code match.
+    let data_err = std.json.Value.parse("{\"code\":-32603,\"message\":\"request failed\",\"data\":{\"code\":\"context_length_exceeded\"}}")?
+    assert parse_rpc_error(data_err) is .ContextOverflow { .. }
+
+    // Auth required (-32000) ALWAYS wins over overflow wording.
+    let auth_err = std.json.Value.parse("{\"code\":-32000,\"message\":\"Prompt is too long\"}")?
+    assert parse_rpc_error(auth_err) is .AuthRequired { .. }
+
+    // Negatives: rate limits, output-token limits, generic errors must NOT match ContextOverflow.
+    for non_overflow in [
+        "rate limit exceeded: too many tokens per minute",
+        "429 Too Many Requests: quota exceeded",
+        "maximum output tokens limit exceeded",
+        "output token limit reached (max_output_tokens)",
+        "overloaded",
+        "internal server error",
+    ] {
+        let err_obj = std.json.Value.parse("{\"code\":-32603,\"message\":${std.json.encode(non_overflow)}}")?
+        assert parse_rpc_error(err_obj) is .RpcError { code: -32603, .. }
+    }
+}
+
+test "AcpSession streams usage_update and response breakdown before TurnCompleted and ignores prompt-only usage" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        // Turn 1: prompt response has cumulative usage ONLY (no usage_update) -> no UsageUpdated event.
+        // Turn 2: emits malformed usage_update, valid usage_update, then response with breakdown -> UsageUpdated arrives before TurnCompleted.
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-u"}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-u","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Prompt is too long is just text."}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"totalTokens":9000,"inputTokens":8000,"outputTokens":1000}}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-u","update":{"sessionUpdate":"usage_update","used":-5,"size":0}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-u","update":{"sessionUpdate":"usage_update","used":150000,"size":200000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"totalTokens":300000,"inputTokens":120000,"outputTokens":5000,"cachedReadTokens":25000,"cachedWriteTokens":1000}}}'
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), "/tmp", [])?
+        defer session.close()
+
+        // Turn 1: prompt-only usage must not invent context usage, and assistant text mentioning overflow must not fail.
+        session.start_prompt("turn 1")?
+        let (ev1, reason1) = session.collect_events_within(5_000_000_000)?
+        assert reason1 == .EndTurn
+        assert !ev1.any(|e| e is .UsageUpdated { .. })
+        assert session.latest_usage().is_none()
+
+        // Turn 2: valid usage_update + prompt response breakdown emitted before TurnCompleted.
+        session.start_prompt("turn 2")?
+        let (ev2, reason2) = session.collect_events_within(5_000_000_000)?
+        assert reason2 == .EndTurn
+        assert ev2.len() >= 2
+        assert ev2[ev2.len() - 1] == .TurnCompleted { stop_reason: .EndTurn }
+        assert ev2[ev2.len() - 2] == .UsageUpdated {
+            usage: ContextUsage {
+                used_tokens: 150000,
+                size_tokens: 200000,
+                input_tokens: .Some(120000),
+                output_tokens: .Some(5000),
+                cached_read_tokens: .Some(25000),
+                cached_write_tokens: .Some(1000),
+            },
+        }
+        assert session.latest_usage() == .Some(ContextUsage {
+            used_tokens: 150000,
+            size_tokens: 200000,
+            input_tokens: .Some(120000),
+            output_tokens: .Some(5000),
+            cached_read_tokens: .Some(25000),
+            cached_write_tokens: .Some(1000),
+        })
+    }
+}
+
+test "AcpSession captures idle usage_update after reopen and surfaces ContextOverflow on RPC error" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"usage_update","used":95000,"size":200000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Prompt is too long"}}'
+"#
+        let session = AcpSession.spawn_reopening(AgentProfile.custom(.Mock, "sh", ["-c", script]), "/tmp", [], .None, "s-1")?
+        defer session.close()
+        assert session.was_reopened()
+        let taken = session.take_sent_usage()
+        assert taken == .Some(ContextUsage { used_tokens: 95000, size_tokens: 200000 })
+        assert session.take_sent_usage().is_none()
+
+        session.start_prompt("overflow me")?
+        let res = try session.collect_events_within(5_000_000_000)
+        assert res is .Err(.ContextOverflow { .. })
+    }
+}
+
+test "AcpSession reads idle usage_update between turns and ignores overflow phrases in tool text" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-idle"}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-idle","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"Check context_length_exceeded","status":"completed","rawInput":{"note":"Prompt is too long"}}}}'
+cat <<'END'
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":64000,"size":128000}}}
+END
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), "/tmp", [])?
+        defer session.close()
+
+        session.start_prompt("check tools")?
+        let (_, reason) = session.collect_events_within(5_000_000_000)?
+        assert reason == .EndTurn
+        // `cat` writes both lines at once, unlike `printf` of bash, so the idle usage_update is ready now.
+        session.read_idle()
+        assert session.take_sent_usage() == .Some(ContextUsage { used_tokens: 64000, size_tokens: 128000 })
+        assert session.take_sent_usage().is_none()
+    }
+}
+
+test "usage replayed by a reopen that failed is not taken for the new session" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        for refusal in ["{\"code\":-32602,\"message\":\"no such session\"}", "{\"code\":-32000,\"message\":\"Authentication required\"}"] {
+            let script = "read -r _; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}}'\nread -r _; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s-1\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":195000,\"size\":200000}}}'\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":${refusal}}'\nread -r _; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"sessionId\":\"s-2\"}}'\nread -r _\n"
+            let session = AcpSession.spawn_reopening(AgentProfile.custom(.Mock, "sh", ["-c", script]), "/tmp", [], .None, "s-1")?
+            defer session.close()
+            assert !session.was_reopened() && session.session_id() == "s-2"
+            assert session.latest_usage().is_none()
+            assert session.take_sent_usage().is_none()
+        }
+    }
+}
