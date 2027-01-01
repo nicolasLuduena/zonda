@@ -812,6 +812,8 @@ chat-attach-search-placeholder = Buscar en este proyecto…
 chat-attach-chip-copy-doc = Texto
 chat-attach-remove-tooltip = Quitar adjunto
 chat-attach-drop-hint = Suelta archivos aquí para adjuntar
+# On the chip of a pasted image, and in brackets in the words that refer to it.
+chat-image-label = Imagen { $number }
 chat-paste-no-project = Abre un proyecto antes de pegar imágenes.
 chat-paste-too-many-attachments = Puedes adjuntar hasta { $max } archivos a la vez.
 chat-paste-image-too-large = Esa imagen sigue siendo demasiado grande para adjuntarla después de reducirla.

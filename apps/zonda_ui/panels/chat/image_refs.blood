@@ -1,0 +1,178 @@
+/// References in a message to the images that were pasted into it. An image is labelled `Image 2` on its chip and
+/// `[Image 2]` stands for it in the words. The label is said once, when the image is pasted, and goes with it from then
+/// on: through drafts and failed sends to the daemon, which tells the agent, and into the turn.
+namespace zonda_ui.panels.chat
+
+/// How the words refer to the image labelled `label`.
+fn image_ref(label: str) -> str { "[$label]" }
+
+/// The labels of the pasted images among `staged`.
+fn image_labels(staged: [StagedChatAttachment]) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in staged { if one is .LocalFile { name, image_no: .Some(_), .. } { out.push(name.clone()) } }
+    out
+}
+
+/// Stages a pasted image under the next number that `written` doesn't refer to yet, and answers its label. One that is
+/// staged already keeps the label it has. `Err(())` when `MAX_ATTACHMENTS` would be exceeded.
+fn ChatPaneState.stage_pasted_image(mut s: ChatPaneState, path: str, written: str, label_of: |u64| -> str) -> Result<str, ()> {
+    let known: Option<u64> = for i in 0..s.staged_attachments_val.len() {
+        if s.staged_attachments_val[i] is .LocalFile { path: existing, .. } && existing == path { break .Some(i) }
+    } else { .None }
+    if known is .Some(i) && s.staged_attachments_val[i] is .LocalFile { name, image_no: .Some(_), .. } { return .Ok(name.clone()) }
+    if known is .None && s.staged_attachments_val.len() >= MAX_ATTACHMENTS { return .Err(()) }
+    let no = s.pasted_image_seq + 1u64
+    while written.contains(image_ref(label_of(no))) { no += 1u64 }
+    s.pasted_image_seq = no
+    let label = label_of(no)
+    let image = StagedChatAttachment.LocalFile { path: path.clone(), name: label.clone(), image_no: .Some(no) }
+    if known is .Some(i) { s.staged_attachments_val[i] = move image } else { s.staged_attachments_val.push(move image) }
+    s.bump_revision()
+    .Ok(label)
+}
+
+/// Where `text` refers to one of `labels`, first to last and none in another. Files can be called anything, also alike:
+/// of those that overlap, the first one counts, and the longest that starts there.
+fn image_ref_spans(text: str, labels: [str]) -> Vec<kit.TextSpan> {
+    let all: Vec<kit.TextSpan> = []
+    if labels.len == 0 || !text.contains("[") { return all }
+    for label in labels {
+        if label.is_empty() { continue }
+        let ref = image_ref(label)
+        let from: u64 = 0
+        while (try text.find_from(ref, from)) is .Ok(at) {
+            from = at + ref.len()
+            all.push(kit.TextSpan { from: at, to: from })
+        }
+    }
+    all.sort_by(|a, b| if a.from == b.from { b.to.cmp(a.to) } else { a.from.cmp(b.from) })
+    let out: Vec<kit.TextSpan> = []
+    let end: u64 = 0
+    for one in all { if one.from >= end { out.push(one); end = one.to } }
+    out
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
+
+/// Whether `b` stands right behind a word, without a space.
+priv fn is_closing(b: u8) -> bool { b is ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' }
+
+/// Whether `b` stands right before a word, without a space.
+priv fn is_opening(b: u8) -> bool { b is '(' | '[' | '{' }
+
+/// Has the message box say what `composer_input` says, which others may have written.
+priv fn State.catch_up_box(mut s: State) { if s.box.text() != s.composer_input { s.box.set_text(s.composer_input.clone()) } }
+
+/// Puts a reference to the image labelled `label` where the caret is, as one step that can be undone. The image comes
+/// a while after it was pasted, so what is selected by now stays, and a reference that the caret is in stays whole.
+fn State.insert_image_ref(mut s: State, label: str) {
+    s.catch_up_box()
+    let text = s.box.text()
+    let at = std.num.min(s.box.selection.caret, text.len())
+    for one in image_ref_spans(text, image_labels(pane_staged_attachments(s.pane)).view_of()) { if at > one.from && at < one.to { at = one.to } }
+    let before = if at == 0 || is_gap(text.byte(at - 1)) || is_opening(text.byte(at - 1)) { "" } else { " " }
+    let after = if at < text.len() && (is_gap(text.byte(at)) || is_closing(text.byte(at))) { "" } else { " " }
+    s.box.set_text_selection(at, at)
+    let _ = s.box.replace_selected_text("$before${image_ref(label)}$after")
+    s.composer_input = s.box.text()
+}
+
+/// Takes the references to `gone` out of the message box, as one step that can be undone. Caret and selection stay at
+/// the words they are at.
+fn State.drop_image_refs(mut s: State, gone: [StagedChatAttachment]) {
+    s.catch_up_box()
+    let text = s.box.text()
+    // Each with the space that would be one too many without it.
+    let cuts: Vec<kit.TextSpan> = []
+    for one in image_ref_spans(text, image_labels(gone).view_of()) {
+        let from = if cuts.is_empty() { one.from } else { std.num.max(one.from, cuts[cuts.len() - 1].to) }
+        let to = one.to
+        let is_spaced = from > 0 && text.byte(from - 1) == ' '
+        if to < text.len() && text.byte(to) == ' ' && (from == 0 || is_gap(text.byte(from - 1))) { to += 1 }
+        else if to < text.len() && is_closing(text.byte(to)) && is_spaced && (cuts.is_empty() || cuts[cuts.len() - 1].to < from) { from -= 1 }
+        cuts.push(kit.TextSpan { from, to })
+    }
+    if cuts.is_empty() { return }
+    let (lo, hi) = (cuts[0].from, cuts[cuts.len() - 1].to)
+    let kept = ""
+    for i in 1..cuts.len() { kept.push(text[cuts[i - 1].to..cuts[i].from]) }
+    let (was, scroll, follow) = (s.box.selection, s.box.scroll, s.box.follow_caret)
+    s.box.set_text_selection(lo, hi)
+    let _ = s.box.replace_selected_text(kept)
+    s.box.set_text_selection(without(cuts.view_of(), was.anchor), without(cuts.view_of(), was.caret))
+    s.box.scroll = scroll
+    s.box.follow_caret = follow
+    s.composer_input = s.box.text()
+}
+
+/// Where the place `at` is once `cuts` are taken out before it.
+priv fn without(cuts: [kit.TextSpan], at: u64) -> u64 {
+    let less: u64 = 0
+    for one in cuts { if at > one.from { less += std.num.min(at, one.to) - one.from } }
+    at - less
+}
+
+/// The label with the next number after `last` that neither text names, for the image `no` labelled `name`.
+priv fn next_label(name: str, no: u64, text: str, into: str, mut last: u64) -> str {
+    last += 1
+    let label = name.replace("$no", "$last")
+    while text.contains(image_ref(label)) || into.contains(image_ref(label)) {
+        last += 1
+        label = name.replace("$no", "$last")
+    }
+    label
+}
+
+/// `text` for the message that says `into`, that `present` is attached to and whose highest number so far is `last`, when
+/// it comes there with `incoming`. A number that was given or is named there gets a new one, and an image that is there
+/// already goes by its label there, in the words too. So no reference ever means another image than before.
+fn merge_image_refs(text: str, into: str, mut incoming: Vec<StagedChatAttachment>, present: [StagedChatAttachment], mut last: u64) -> str {
+    let given = last
+    for one in incoming { if one is .LocalFile { image_no: .Some(no), .. } { last = std.num.max(last, no) } }
+    let (old, new): (Vec<str>, Vec<str>) = ([], [])
+    // What the words say of an image that is gone must not come to mean the one that has its number there.
+    let own = image_labels(incoming.view_of())
+    for one in present {
+        let .LocalFile { name, image_no: .Some(no), .. } = one else { continue }
+        if own.contains(name) || !text.contains(image_ref(name)) { continue }
+        old.push(name.clone())
+        new.push(next_label(name, no, text, into, mut last))
+    }
+    for i in 0..incoming.len() {
+        let .LocalFile { path, name, image_no: .Some(no) } = incoming[i].clone() else { continue }
+        let there: Option<(str, u64)> = for one in present {
+            if one is .LocalFile { path: same, name: label, image_no: .Some(its) } && same == path { break .Some((label.clone(), its)) }
+        } else { .None }
+        if there is .None && no > given && !into.contains(image_ref(name)) { continue }
+        let (label, now) = there ?? {
+            let label = next_label(name, no, text, into, mut last)
+            (label, last)
+        }
+        old.push(name)
+        new.push(label.clone())
+        incoming[i] = .LocalFile { path, name: label, image_no: .Some(now) }
+    }
+    let out = ""
+    let at: u64 = 0
+    // In one pass, for a new label can be another one's old label.
+    for one in image_ref_spans(text, old.view_of()) {
+        out.push(text[at..one.from])
+        for i in 0..old.len() { if text[one.from..one.to] == image_ref(old[i]) { out.push(image_ref(new[i])); break } }
+        at = one.to
+    }
+    out.push(text[at..])
+    out
+}
+
+/// Puts a message that was not sent back into the message box, with its skill and what was attached to it. `last` is the
+/// highest number that an image got in it.
+fn State.take_back_message(mut s: State, written: str, skill: Option<PickedSkill>, staged: Vec<StagedChatAttachment>, last: u64 = 0) {
+    let own: Vec<StagedChatAttachment> = [a.clone() for a in staged]
+    let words = merge_image_refs(written, s.composer_input, mut own, s.pane.staged_attachments_val.view_of(), mut s.pane.pasted_image_seq)
+    s.pane.pasted_image_seq = std.num.max(s.pane.pasted_image_seq, last)
+    s.take_back(words, skill)
+    s.pane.restore_pending_attachments(move own)
+}
+
+/// With nothing written or attached, the images count from 1: another chat is opened.
+fn State.count_images_anew(mut s: State) { if !s.has_message() { let _ = s.pane.take_staged_attachments() } }
