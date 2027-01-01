@@ -1,12 +1,13 @@
 /// Nothing that somebody typed is lost: requests that wait until an AI is connected, and the drafts of
-/// the projects that aren't open. Both are kept in the config folder, so that they outlive the window.
+/// the chats that aren't open. Both are kept in the config folder, so that they outlive the window.
 /// The README has a table of what each event does to a request.
 namespace zonda_ui.panels.chat
 
 /// What `Ask.NewProject` is answered under.
 priv const TAG_NEW_PROJECT: str = "new-project"
 priv const KEEP_FILE: str = "chat_drafts.json"
-priv const KEEP_VERSION: u64 = 1
+/// Version 1 knew only of which project a draft was, not of which chat.
+priv const KEEP_VERSION: u64 = 2
 priv const MOST_BYTES: u64 = 4_194_304
 priv const MOST_KEPT: u64 = 256
 priv const MOST_WAITING: u64 = 20
@@ -18,7 +19,11 @@ priv const KEEP_AFTER_NS: u64 = 1_000_000_000
 /// without a chat it goes to the one that is on screen then.
 struct WaitingRequest { id: u64, text: str, skill: Option<PickedSkill> = .None, attachments: Vec<StagedChatAttachment> = [], project_dir: Option<str> = .None, thread_id: Option<str> = .None }
 
-/// What stood in the message box when its project was left.
+/// Whose a draft is: a chat's, or its project's when no chat had it. The project "" is the next one, whichever it is.
+@derive(Eq, Hash, Show)
+struct DraftPlace { project_dir: str, thread_id: Option<str> = .None }
+
+/// What stood in the message box when its chat was left.
 priv struct Draft { text: str = "", skill: Option<PickedSkill> = .None, attachments: Vec<StagedChatAttachment> = [] }
 
 /// A message that the daemon took, until its turn is seen to have ended.
@@ -33,7 +38,7 @@ priv struct Taken {
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
-struct KeptDraft { project_dir: str, text: str }
+struct KeptDraft { project_dir: str, thread_id: Option<str> = .None, text: str }
 
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
@@ -42,10 +47,15 @@ priv struct KeptDrafts { version: u64, drafts: Vec<KeptDraft> }
 pub struct Waiting {
     requests: Vec<WaitingRequest> = []
     priv last_id: u64 = 0
-    /// By the folder of the project. "" is for the next project, whichever it is.
-    priv drafts: Map<str, Draft> = Map.new()
+    priv drafts: Map<DraftPlace, Draft> = Map.new()
     /// The project whose draft is in the message box.
     priv here: Option<str> = .None
+    /// The chat whose draft that is. Without one it goes to the first chat that opens.
+    priv chat: Option<str> = .None
+    /// The new chats of the open project that the daemon hasn't made, as far as is known.
+    priv unmade: Vec<str> = []
+    /// Whose message box the files are for that somebody is choosing, while the system's dialog is open.
+    picking: Option<DraftPlace> = .None
     taken: Vec<Taken> = []
     /// How often each AI was taken into use.
     priv uses: Map<str, u64> = Map.new()
@@ -53,8 +63,10 @@ pub struct Waiting {
     priv is_refused: bool = false
     /// The open project's chats aren't there yet, so it isn't known which one a request goes on with.
     is_listing: bool = false
-    /// The projects whose drafts this window knows better than the file.
-    priv mine: Set<str> = Set.new()
+    /// The drafts that this window knows better than the file.
+    priv mine: Set<DraftPlace> = Set.new()
+    /// The chats that this window made and has seen in a list since.
+    priv listed: Set<DraftPlace> = Set.new()
     /// What the file has of this window for "". Other windows have drafts of their own there.
     priv free: Vec<str> = []
     priv is_loaded: bool = false
@@ -78,6 +90,9 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             if s.pane.selected_profile() != ai { s.pane.set_selected_profile(ai) }
             request_chat_agent_check_for(mut s, ai, desk, mut out, true)
         }
+        // Nothing was chosen, or there is no dialog to choose in.
+        .Unpicked { tag } if tag == TAG_ATTACH_PICK => s.waiting.picking = .None
+        .Answer { tag, .. } if tag == TAG_ATTACH_PICK => s.waiting.picking = .None
         .Ai(.CloseMenu) => if s.ai_menu_open() { let _ = s.composer_ui.close_all_notifying(mut out) }
         _ => hear_event(mut s, event, desk, mut out)
     }
@@ -169,26 +184,202 @@ priv fn State.project_made(mut s: State, dir: str) {
 
 priv fn joined(a: str, b: str) -> str { if zonda.doc.is_blank(a) { b.clone() } else if zonda.doc.is_blank(b) { a.clone() } else { "$a $b" } }
 
-/// Adds this to the draft of a project.
-fn Waiting.lay_down(mut w: Waiting, dir: str, text: str, skill: Option<PickedSkill>, attachments: Vec<StagedChatAttachment>) {
+/// Adds this to the draft of a chat, or of a project.
+fn Waiting.lay_down(mut w: Waiting, dir: str, text: str, skill: Option<PickedSkill>, attachments: Vec<StagedChatAttachment>, thread_id: Option<str> = .None) {
     if zonda.doc.is_blank(text) && skill is .None && attachments.is_empty() { return }
-    let draft = w.drafts.remove(dir) ?? Draft {}
+    let place = DraftPlace { project_dir: dir.clone(), thread_id: thread_id.clone() }
+    let draft = w.drafts.remove(place) ?? Draft {}
     if skill is .Some(_) && draft.skill is .Some(_) && draft.skill != skill { draft.text = joined(draft.text, asked_words(skill, text)) }
     else {
         if skill is .Some(_) { draft.skill = skill.clone() }
         draft.text = joined(draft.text, text)
     }
-    for a in attachments { draft.attachments.push(a.clone()) }
-    w.drafts.insert(dir.clone(), move draft)
+    for a in attachments { let _ = stage_into(mut draft.attachments, a) }
+    w.drafts.insert(move place, move draft)
+}
+
+/// The draft of a chat that the daemon never made is its project's. Only the open project has such chats: in another one the
+/// same id is a chat like any other.
+priv fn Waiting.place_of(w: Waiting, dir: str, thread_id: Option<str>) -> DraftPlace {
+    DraftPlace { project_dir: dir.clone(), thread_id: if thread_id is .Some(id) && !(w.here == .Some(dir.clone()) && w.unmade.contains(id)) { .Some(id.clone()) } else { .None } }
+}
+
+/// Whose draft is in the message box.
+fn State.box_place(s: State) -> DraftPlace { DraftPlace { project_dir: s.waiting.here.clone() ?? "", thread_id: s.waiting.chat.clone() } }
+
+/// Adds a stored draft to what is in the message box. The files that somebody is choosing for it follow.
+priv fn State.take_up(mut s: State, dir: str, thread_id: Option<str> = .None) {
+    let place = DraftPlace { project_dir: dir.clone(), thread_id: thread_id.clone() }
+    if s.waiting.drafts.remove(place) is .Some(draft) {
+        s.take_back(draft.text, draft.skill)
+        s.pane.restore_pending_attachments(draft.attachments.clone())
+    }
+    if s.waiting.picking == .Some(place.clone()) { s.waiting.picking = .Some(s.box_place()) }
+    if dir != "" { let _ = s.waiting.mine.insert(move place) }
+}
+
+/// Learns which of the new chats the daemon has made since, and whether the one on screen is still to be made.
+priv fn State.note_unmade(mut s: State) {
+    let open: Option<str> = if s.pane.active_thread_val is .Some(thread) { .Some(thread.id.clone()) } else { .None }
+    let known = pane_threads(s.pane)
+    if !s.waiting.unmade.is_empty() { s.waiting.unmade = [id.clone() for id in s.waiting.unmade if open != .Some(id.clone()) && !known.any(|t| t.id == id)] }
+    if open is .None && s.shown_chat() is .Some(id) && !known.any(|t| t.id == id) && !s.waiting.unmade.contains(id) { s.waiting.unmade.push(id) }
+}
+
+/// Nobody makes this new chat any more: the daemon couldn't, or went away, or was told to forget it.
+priv fn State.is_given_up(s: State, id: str) -> bool {
+    s.waiting.unmade.contains(id) && !s.starting.contains(id)
+        && !(s.pending_config is .Some(config) && config.thread_id == id)
+        && !s.sending.any(|p| !p.is_lost && s.is_here(p.project_dir) && p.thread_id == .Some(id.clone()))
+        && !s.waiting.requests.any(|r| r.project_dir is .Some(dir) && s.is_here(dir) && r.thread_id == .Some(id.clone()))
+}
+
+/// The message box goes with the chat on screen: when that is another one, what stands there stays with its own chat, and this
+/// one's draft comes back. What was written before any chat was open goes along to the first. The draft of a chat that is given
+/// up waits for the next new one.
+fn State.turn_page(mut s: State) {
+    let .Some(dir) = s.waiting.here.clone() else { return }
+    s.note_unmade()
+    let was = s.waiting.chat.clone()
+    if s.shown_chat() is .Some(id) && was != .Some(id.clone()) {
+        if std.mem.replace(mut s.waiting.chat, .Some(id.clone())) is .Some(left) {
+            s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val, .Some(left))
+            s.clear_box()
+        } else if s.waiting.picking == .Some(DraftPlace { project_dir: dir.clone() }) {
+            s.waiting.picking = .Some(s.box_place())
+        }
+        s.take_up(dir, .Some(id))
+    }
+    s.gather_given_up(dir)
+    // Only as it comes on screen: nothing gets into a message that is being written.
+    if s.waiting.chat is .Some(id) && was != s.waiting.chat && s.waiting.unmade.contains(id) { s.take_up(dir) }
+}
+
+/// Shows this chat as the daemon has it, with its own message box, so that what couldn't be sent there can come back into it.
+fn State.show_chat(mut s: State, move snap: ChatThreadSnapshot) {
+    let failure: Option<str> = .None
+    if s.shown_chat() != .Some(snap.thread.id.clone()) { s.keep_failed_words() }
+    // The same chat, read again, still offers to send what failed there.
+    else if s.failed_send is .Some(failed) && s.pane.chat_error_val == .Some(failed.error.clone()) { failure = .Some(failed.error.clone()) }
+    s.pane.list_thread(snap.thread)
+    s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence, snap.continues_with)
+    if failure is .Some(_) { s.pane.set_chat_error(failure) }
+    s.turn_page()
+}
+
+/// What was written for new chats that are given up is the project's, with the files that are being chosen for it. Then nothing
+/// is left to remember of those chats, but for the one on screen.
+priv fn State.gather_given_up(mut s: State, dir: str) {
+    if s.waiting.unmade.is_empty() { return }
+    for place in s.waiting.drafts.keys() {
+        if place.project_dir == dir && place.thread_id is .Some(id) && s.is_given_up(id) && s.waiting.drafts.remove(place) is .Some(draft) {
+            s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments)
+        }
+    }
+    if s.waiting.picking is .Some(place) && place.project_dir == dir && place.thread_id is .Some(id) && place.thread_id != s.waiting.chat && s.is_given_up(id) {
+        s.waiting.picking = .Some(DraftPlace { project_dir: dir.clone() })
+    }
+    s.waiting.unmade = [id.clone() for id in s.waiting.unmade if s.waiting.chat == .Some(id.clone()) || !s.is_given_up(id)]
+}
+
+/// Nothing of what stood in the message box is left there, nor in its undo, nor on its way into it.
+priv fn State.clear_box(mut s: State) {
+    s.composer_input = ""
+    s.box.set_text("")
+    s.box.composing = ""
+    s.picked_skill = .None
+    s.pane.staged_attachments_val = []
+    s.invalidate_pending_pastes()
+    s.retire_all_attach_thumbs()
+}
+
+/// A message that failed beside a newer draft offers to be sent again only while its chat is open. Before that is left, its
+/// words join the draft.
+fn State.keep_failed_words(mut s: State) {
+    let .Some(failed) = std.mem.replace(mut s.failed_send, .None) else { return }
+    if failed.restored_to_composer || !s.is_here(failed.project_dir) || failed.thread_id != s.shown_chat() { return }
+    s.take_back(failed.prompt, failed.skill)
+    s.pane.restore_pending_attachments(failed.attachments.clone())
+}
+
+/// The daemon no longer has to make this new chat: it did, or it can't.
+fn State.start_ended(mut s: State, asked: str) { s.starting = [id.clone() for id in s.starting if id != asked] }
+
+/// Asks for the new chat on screen.
+fn request_start_thread(s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let .Some(id) = s.pane.preferred_thread_id() else { return }
+    // A message that is sent before the answer goes to the same chat.
+    let body = chat_start_request_body(dir, s.pane.selected_profile(), .Some(id.clone()), .None)
+    out.call_project_edit(desk, start_tag_for(id), "/v1/chats/start", .Some(move body))
+}
+
+fn start_tag_for(id: str) -> str { "$TAG_START:$id" }
+
+/// The new chat that a request was to make.
+fn start_tag_thread_id(tag: str) -> Option<str> {
+    let prefix = "$TAG_START:"
+    if tag.starts_with(prefix) { .Some("${tag[prefix.len()..]}") } else { .None }
+}
+
+/// The daemon has made the new chat `asked`, under this id. What was written for it goes along when that is another one.
+fn State.note_made(mut s: State, asked: Option<str>, id: str) {
+    let .Some(dir) = s.waiting.here.clone() else { return }
+    let made = DraftPlace { project_dir: dir.clone(), thread_id: .Some(id.clone()) }
+    if asked is .Some(_) && asked != made.thread_id {
+        let was = DraftPlace { project_dir: dir.clone(), thread_id: asked.clone() }
+        if s.waiting.chat == asked { s.waiting.chat = made.thread_id.clone() }
+        if s.waiting.picking == .Some(was.clone()) { s.waiting.picking = .Some(made.clone()) }
+        if s.waiting.drafts.remove(was) is .Some(draft) { s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments, made.thread_id) }
+    }
+    let _ = s.waiting.mine.insert(move made)
+}
+
+/// A chat that is gone needs no draft. One that couldn't be read is still there, and one that this window made may be newer
+/// than the first list that has it.
+fn State.forget_gone_chats(mut s: State, listing: ChatListing) {
+    if !s.is_here(listing.project_dir) { return }
+    for t in listing.threads { if s.own_chats.contains(t.id) { let _ = s.waiting.listed.insert(DraftPlace { project_dir: listing.project_dir.clone(), thread_id: .Some(t.id.clone()) }) } }
+    if !listing.unreadable.is_empty() || listing.more_unreadable != 0 { return }
+    for place in s.waiting.drafts.keys() {
+        if place.project_dir != listing.project_dir { continue }
+        let .Some(id) = place.thread_id else { continue }
+        if listing.threads.any(|t| t.id == id) || s.own_chats.contains(id) && !s.waiting.listed.contains(place) || s.waiting.unmade.contains(id) { continue }
+        let _ = s.waiting.drafts.remove(place)
+        let _ = s.waiting.mine.insert(place.clone())
+    }
+}
+
+/// Somebody chose these files. They go to the message that the dialog was opened for, which may not be on screen any more. Says
+/// whether some had no room.
+fn State.add_picked_files(mut s: State, paths: Vec<str>) -> bool {
+    let to = std.mem.replace(mut s.waiting.picking, .None) ?? s.box_place()
+    if to == s.box_place() { return s.pane.stage_local_files_checked(paths.view_of()).1 }
+    let draft = s.waiting.drafts.remove(to) ?? Draft {}
+    let (_, overflowed) = stage_files(mut draft.attachments, paths.view_of())
+    s.waiting.lay_down(to.project_dir, draft.text, draft.skill, draft.attachments, to.thread_id)
+    overflowed
 }
 
 /// The project that was open is left: what stands in the message box waits for it, with what was to go to
 /// a new chat that could not be made.
 fn State.leave_draft(mut s: State) {
-    let dir = std.mem.replace(mut s.waiting.here, .None) ?? ""
-    s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val)
-    // It is a part of that draft now.
-    s.picked_skill = .None
+    s.turn_page()
+    s.keep_failed_words()
+    let dir = s.waiting.here.clone() ?? ""
+    // Whether its new chats get made isn't heard any more, so what is for them is the project's.
+    let chat = s.waiting.place_of(dir, s.waiting.chat).thread_id
+    if s.waiting.picking is .Some(place) { s.waiting.picking = .Some(s.waiting.place_of(place.project_dir, place.thread_id)) }
+    s.waiting.lay_down(dir, s.composer_input, s.picked_skill, s.pane.staged_attachments_val, chat)
+    s.clear_box()
+    for place in s.waiting.drafts.keys() {
+        if place.project_dir == dir && place.thread_id is .Some(id) && s.waiting.unmade.contains(id) && s.waiting.drafts.remove(place) is .Some(draft) {
+            s.waiting.lay_down(dir, draft.text, draft.skill, draft.attachments)
+        }
+    }
+    s.waiting.here = .None
+    s.waiting.chat = .None
+    s.waiting.unmade.clear()
     let i: u64 = 0
     while i < s.unsent.len() {
         if !s.unsent[i].0.tag.starts_with(TAG_PROMPT_START) { i += 1; continue }
@@ -199,17 +390,14 @@ fn State.leave_draft(mut s: State) {
     s.waiting.is_listing = false
 }
 
-/// The project that is open now gets its draft back, and what was written without a project.
+/// The project that is open now gets back what was written there for no chat, and what was written without a project. The
+/// drafts of its chats wait until those are open.
 fn State.find_draft(mut s: State, desk: zonda_ui.Desk) {
     let .Some(dir) = desk.project_dir() else { return }
     s.waiting.here = .Some(dir.clone())
-    s.waiting.mine.insert(dir.clone())
-    for from in [dir, ""] {
-        if s.waiting.drafts.remove(from) is .Some(draft) {
-            s.take_back(draft.text, draft.skill)
-            s.pane.restore_pending_attachments(draft.attachments.clone())
-        }
-    }
+    s.take_up(dir)
+    s.take_up("")
+    if s.waiting.chat.clone() is .Some(id) { s.take_up(dir, .Some(id)) }
 }
 
 /// The daemon took this message.
@@ -223,6 +411,7 @@ fn Waiting.lose_sight(mut w: Waiting) { for one in mut w.taken { one.is_watched 
 
 /// What follows from anything that happened in the chat.
 priv fn State.after(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.turn_page()
     s.see_question(desk)
     s.mind_going_back(desk)
     s.waiting.is_touched = true
@@ -325,29 +514,42 @@ pub fn view_waiting(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
 /// A skill that was picked before a word was written is nothing that somebody typed.
 priv fn typed_words(skill: Option<PickedSkill>, written: str) -> str { if zonda.doc.is_blank(written) { "" } else { asked_words(skill, written) } }
 
-/// Everything typed that isn't with the AI, by project, in the order in which it was typed.
+/// Everything typed that isn't with the AI, by project and chat, in the order in which it was typed.
 fn State.not_sent(s: State) -> Vec<KeptDraft> {
-    let here = s.waiting.here.clone() ?? ""
-    let all: Vec<KeptDraft> = []
-    for one in s.sending { all.push(KeptDraft { project_dir: one.project_dir.clone(), text: one.prompt.clone() }) }
-    for (one, _) in s.unsent { all.push(KeptDraft { project_dir: one.project_dir.clone(), text: one.prompt.clone() }) }
+    let all: Vec<(DraftPlace, str)> = []
+    for one in s.sending { all.push((s.waiting.place_of_message(one), one.prompt.clone())) }
+    for (one, _) in s.unsent { all.push((s.waiting.place_of_message(one), one.prompt.clone())) }
     if s.failed_send is .Some(failed) && !failed.restored_to_composer {
-        all.push(KeptDraft { project_dir: failed.project_dir.clone(), text: asked_words(failed.skill, failed.prompt) })
+        all.push((s.waiting.place_of(failed.project_dir, failed.thread_id), asked_words(failed.skill, failed.prompt)))
     }
-    for r in s.waiting.requests { all.push(KeptDraft { project_dir: "${r.project_dir ?? ""}", text: asked_words(r.skill, r.text) }) }
-    for dir in s.waiting.drafts.keys() { if s.waiting.drafts.get_view(dir) is .Some(draft) { all.push(KeptDraft { project_dir: dir.clone(), text: typed_words(draft.skill, draft.text) }) } }
-    all.push(KeptDraft { project_dir: here, text: typed_words(s.picked_skill, s.composer_input) })
-    by_project(all)
+    for r in s.waiting.requests { all.push((s.waiting.place_of(r.project_dir ?? "", r.thread_id), asked_words(r.skill, r.text))) }
+    for place in s.waiting.drafts.keys() {
+        if s.waiting.drafts.get_view(place) is .Some(draft) { all.push((s.waiting.place_of(place.project_dir, place.thread_id), typed_words(draft.skill, draft.text))) }
+    }
+    let here = s.box_place()
+    all.push((s.waiting.place_of(here.project_dir, here.thread_id), typed_words(s.picked_skill, s.composer_input)))
+    by_place(all)
 }
 
-/// One draft for each project, sorted.
-priv fn by_project(parts: Vec<KeptDraft>) -> Vec<KeptDraft> {
-    let all: Map<str, str> = Map.new()
-    for one in parts { all.insert(one.project_dir.clone(), joined(all.lookup(one.project_dir) ?? "", one.text)) }
-    let dirs = all.keys()
-    dirs.sort()
+/// Whose draft a message becomes that can't be sent. Without its chat it is the project's.
+priv fn Waiting.place_of_message(w: Waiting, one: PendingChatPrompt) -> DraftPlace {
+    w.place_of(one.project_dir, if one.tag.starts_with(TAG_PROMPT_START) { .None } else { one.thread_id.clone() })
+}
+
+fn KeptDraft.place(one: KeptDraft) -> DraftPlace { DraftPlace { project_dir: one.project_dir.clone(), thread_id: one.thread_id.clone() } }
+
+/// One draft for each chat, and one for each project without a chat, sorted.
+priv fn by_place(parts: Vec<(DraftPlace, str)>) -> Vec<KeptDraft> {
+    let all: Map<DraftPlace, str> = Map.new()
+    for (place, text) in parts { all.insert(place.clone(), joined(all.lookup(place) ?? "", text)) }
     let kept: Vec<KeptDraft> = []
-    for dir in dirs { if all.lookup(dir) is .Some(text) && !zonda.doc.is_blank(text) { kept.push(KeptDraft { project_dir: dir.clone(), text }) } }
+    for place in all.keys() {
+        if all.lookup(place) is .Some(text) && !zonda.doc.is_blank(text) { kept.push(KeptDraft { project_dir: place.project_dir.clone(), thread_id: place.thread_id.clone(), text }) }
+    }
+    kept.sort_by(|a: KeptDraft, b: KeptDraft| -> std.Ordering {
+        let by_project = std.text.cmp(a.project_dir, b.project_dir)
+        if by_project is .Equal { std.text.cmp(a.thread_id ?? "", b.thread_id ?? "") } else { by_project }
+    })
     kept
 }
 
@@ -355,8 +557,9 @@ priv fn read_kept(config_dir: str) -> Vec<KeptDraft> needs { std.sys.Fs } {
     let .Some(text) = zonda_ui.read_private(config_dir, KEEP_FILE, MOST_BYTES) else { return [] }
     let read = try std.json.decode<KeptDrafts>(text)
     let .Ok(it) = move read else { return [] }
-    if it.version != KEEP_VERSION || it.drafts.len() > MOST_KEPT { return [] }
-    it.drafts
+    if it.version == 0 || it.version > KEEP_VERSION || it.drafts.len() > MOST_KEPT { return [] }
+    // A chat without an id, or without a project, is none. The words are kept all the same.
+    [if one.project_dir == "" || one.thread_id == .Some("") { KeptDraft { thread_id: .None, ..one.clone() } } else { one.clone() } for one in it.drafts]
 }
 
 /// Reads the drafts once, and writes them a moment after they changed. Says whether the message box
@@ -368,10 +571,10 @@ pub fn State.keep_waiting(mut s: State, now_ns: u64, desk: zonda_ui.Desk) -> boo
         s.waiting.is_loaded = true
         let all = read_kept(dir)
         for one in all {
-            s.waiting.lay_down(one.project_dir, one.text, .None, [])
+            s.waiting.lay_down(one.project_dir, one.text, .None, [], one.thread_id)
             if one.project_dir == "" { s.waiting.free.push(one.text.clone()) }
         }
-        s.waiting.kept = by_project(all)
+        s.waiting.kept = by_place([(one.place(), one.text.clone()) for one in all])
         if s.waiting.here is .Some(_) { s.find_draft(desk) }
     }
     if s.waiting.is_touched {
@@ -387,7 +590,7 @@ pub fn State.close_waiting(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs
     if desk.config_dir is .Some(dir) && s.waiting.is_loaded && s.not_sent() != s.waiting.kept { s.write_kept(dir) }
 }
 
-/// Another window may have written since, so only the drafts of this window's projects are replaced, and of
+/// Another window may have written since, so only the drafts of the chats that this one had open are replaced, and of
 /// those without a project only what this window read or wrote itself.
 priv fn State.write_kept(mut s: State, config_dir: str) needs { std.sys.Fs } {
     s.waiting.keep_at_ns = 0
@@ -402,10 +605,10 @@ priv fn State.write_kept(mut s: State, config_dir: str) needs { std.sys.Fs } {
     let merged: Vec<KeptDraft> = []
     for one in read_kept(config_dir) {
         if one.project_dir == "" && old.contains(one.text) { old = [text.clone() for text in old if text != one.text]; continue }
-        if !s.waiting.mine.contains(one.project_dir) { merged.push(one.clone()) }
+        if !s.waiting.mine.contains(one.place()) { merged.push(one.clone()) }
     }
     if free != was && free != "" && merged.len() < MOST_KEPT { merged.push(KeptDraft { project_dir: "", text: free.clone() }) }
-    for one in all { if s.waiting.mine.contains(one.project_dir) && merged.len() < MOST_KEPT { merged.push(one.clone()) } }
+    for one in all { if s.waiting.mine.contains(one.place()) && merged.len() < MOST_KEPT { merged.push(one.clone()) } }
     if merged.is_empty() && s.waiting.kept.is_empty() { s.waiting.kept = move all; return }
     if zonda_ui.save_private(config_dir, KEEP_FILE, std.json.encode(KeptDrafts { version: KEEP_VERSION, drafts: merged })) { s.waiting.kept = move all; s.waiting.free = move new }
 }

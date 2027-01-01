@@ -120,7 +120,7 @@ It reaches its AI once, or its text and files go back to the project and the cha
 |---|---|---|---|---|
 | An AI is connected | goes out, one at a time for each chat | waits on | goes on, to the AI it was sent to | goes on |
 | Its project is there | goes out if somebody can answer | now waits for an AI, or goes out | | |
-| Another project is opened | waits until its own is open again | waits on | goes on; if it fails it waits there: in `unsent` for its chat, or in the draft if it has none | goes on; its end is seen when its chat is opened |
+| Another project is opened | waits until its own is open again | waits on | goes on; if it fails it waits there: in `unsent` for its chat, or in the draft of the project if it has none | goes on; its end is seen when its chat is opened |
 | The daemon goes away | waits, and goes out once it is back | becomes a draft of the next project | holds up nothing any more; its answer still comes, as a rule that it failed | forgotten: the turn on screen says that it failed |
 | The daemon refuses it, or it fails | | becomes a draft of the next project | back into the message box, after what stands there, once its chat is on screen | the turn says so |
 | Nobody is signed in to its AI | waits | waits | the AI that it went to is checked | that AI is told to be signed out. It waits again if that one is in use, and else goes back into the message box |
@@ -140,6 +140,18 @@ Before and After of a turn go back at once when nothing came after it. Otherwise
 A daemon that died is looked for again by itself, after 1 s, 2 s, 4 s and so on up to every minute (`Comeback` in `bridge.blood`). One that was stopped removed its `daemon.json`, and stays stopped until something is asked of it.
 
 A program that runs without a window looks for agents only with `--check-agents`. To see these states, use fake agents only, as `walk_tests.blood` does (`Lab.open_alone`): the real ones belong to somebody's account.
+
+#### Each chat has a message box of its own
+
+What is written, picked and attached stays with the chat on screen. `State.turn_page` in `waiting.blood` is the one place that sees another chat come on screen, whoever opened it: it puts the draft away under its project and chat (`DraftPlace`) and brings back the one of the chat that opened. A paste on its way goes into its own chat or nowhere. Files from the system's dialog go where the words of their message are by then (`Waiting.picking`), and one dialog is open at a time.
+
+- What was written while no chat was open yet goes along to the first one.
+- A new chat has an id before the daemon has made it. If it is never made, its draft waits for the next new chat. Several can be on their way at once (`State.starting`), each answered under a tag of its own. When another project is opened meanwhile, the draft is the project's and goes to the first chat that opens there.
+- A message that failed beside a newer draft offers Retry while its chat is open; when that is left, its words join the draft.
+- `chat_drafts.json` keeps the words of every draft by project and chat, but not the attachments. Version 1 had no chats: those drafts go to the first chat that opens in their project.
+- The draft of a chat that the daemon no longer lists is forgotten.
+
+`nothing_lost_tests.blood` checks this, and `flows/chat_drafts.desk` shows it in the real window.
 
 ### Where each panel is
 
