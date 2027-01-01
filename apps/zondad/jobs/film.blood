@@ -1,0 +1,293 @@
+/// Jobs about a film that the project itself keeps in `animations/`: looking at it, rendering it, and putting the
+/// render where the last one of it was. How it is built is in `bloodshot/films.blood`.
+namespace zondad
+
+/// What a job does with the film. Only a render changes the project.
+@derive(Eq)
+enum FilmTask {
+    Render,
+    Verify,
+    Params,
+    /// One picture for each of these frames or times.
+    Stills { at: Vec<str> },
+}
+
+/// `media_id`: the clip that the render is to replace, when the caller says which.
+@derive(Eq)
+struct ProjectFilm { source_path: str, task: FilmTask, media_id: Option<str> = .None }
+
+const MAX_FILM_STILLS: u64 = 12
+const MAX_FILM_REPORT_BYTES: u64 = 256 * 1024
+const FILM_STILLS_FOLDER: str = "film_stills"
+
+/// Whether `film` means a file of the project, and not a film that Bloodshot knows by its name.
+fn names_project_film(film: str) -> bool { film.starts_with("${zonda.doc.ANIMATIONS_DIR_NAME}/") }
+
+/// Reads `check` and `at`.
+fn read_film_task(params: Map<str, std.json.Value>) -> FilmTask fails { JobError } {
+    let at = params.lookup("at")
+    let .Some(check) = params.lookup("check") else {
+        if at is .Some(_) { fail invalid_job("video_gen at parameter belongs to `check`: `stills`") }
+        return .Render
+    }
+    for name in ["from", "to"] { if params.contains(name) { fail invalid_job("video_gen check parameter goes without `$name`") } }
+    let word = check.as_str() ?? ""
+    if word != "stills" && at is .Some(_) { fail invalid_job("video_gen at parameter belongs to `check`: `stills`") }
+    match word {
+        "verify" => .Verify,
+        "params" => .Params,
+        "stills" => {
+            let .Some(.Str { value: text }) = at else { fail invalid_job("video_gen check `stills` needs the string `at`, such as `f0,f30,1.5s`") }
+            let places: Vec<str> = []
+            for place in text.split(",") {
+                try { zonda.tools.validate_film_position(place, "at")? } catch { e => fail JobError { status: 400, message: e.message() } }
+                places.push(place.clone())
+            }
+            if places.len() > MAX_FILM_STILLS { fail invalid_job("video_gen at parameter names more than $MAX_FILM_STILLS stills") }
+            .Stills { at: places }
+        }
+        _ => fail invalid_job("video_gen check parameter must be `verify`, `params` or `stills`"),
+    }
+}
+
+/// The film of the project that the request is about, if it is about one. Its source has to be there.
+fn project_film(tool: zonda.tools.MediaToolManifest, params: Map<str, std.json.Value>, media_id: Option<str>, project_dir: str, project: zonda.doc.Project) -> Option<ProjectFilm> needs { std.sys.Fs } fails { JobError } {
+    if !tool.renders_film() { return .None }
+    let task = read_film_task(params)?
+    let .Some(.Str { value: source_path }) = params.lookup("film") else { return .None }
+    if !names_project_film(source_path) {
+        if task != .Render { fail invalid_job("video_gen check parameter is for a film of the project, such as `animations/logo.blood`") }
+        return .None
+    }
+    if tool.id != zonda.tools.BUILTIN_BLOODSHOT_TOOL_ID { fail invalid_job("only `${zonda.tools.BUILTIN_BLOODSHOT_TOOL_ID}` renders a film of the project") }
+    let _ = try { zonda.doc.read_animation_source(project_dir, source_path)? } catch { e => fail job_doc_error(e) }
+    let film = ProjectFilm { source_path, task, media_id: media_id.clone() }
+    if film.task == .Render { let _ = film_target(film, params, project)? }
+    else if film.media_id is .Some(_) { fail invalid_job("video_gen check parameter takes no media_id") }
+    .Some(film)
+}
+
+/// The asset that the render replaces: the one that the caller names, or else the one that was rendered from the same
+/// part of the film. Without one, the render is a new asset.
+fn film_target(film: ProjectFilm, params: Map<str, std.json.Value>, project: zonda.doc.Project) -> Option<str> fails { JobError } {
+    if film.media_id is .Some(id) {
+        let .Some(media) = project.media.lookup(id) else { fail job_doc_error(.MissingReference { kind: "smart_media", id: id.clone() }) }
+        if media.source_path != .Some(film.source_path.clone()) { fail invalid_job("`$id` was not rendered from ${film.source_path}; leave media_id out to add the render as a new asset") }
+        return .Some(id.clone())
+    }
+    let record = provenance_of(project)?
+    let found: Vec<str> = []
+    for id in zonda.doc.sorted_keys(project.media) {
+        let .Some(media) = project.media.get_view(id) else { continue }
+        if media.source_path != .Some(film.source_path.clone()) { continue }
+        let .Some(made) = record.entries.lookup(id) else { found.push(id.clone()); continue }
+        if ["from", "to"].all(|end| made.sanitized_params.lookup(end) == params.lookup(end)) { found.push(id.clone()) }
+    }
+    if found.len() > 1 { fail invalid_job("${found.len()} assets were rendered from ${film.source_path} (${std.text.join(found, ", ")}); name the one to replace in media_id") }
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// The parameters of a render: those of the request, or the ones that the asset was rendered with last when the request
+/// says only which film and which asset.
+fn film_params_as_before(film: ProjectFilm, params: Map<str, std.json.Value>, project: zonda.doc.Project) -> Map<str, std.json.Value> fails { JobError } {
+    let .Some(id) = film.media_id else { return params.clone() }
+    if params.len() > 1 { return params.clone() }
+    let out = params.clone()
+    let .Some(made) = provenance_of(project)?.entries.lookup(id) else { return out }
+    for name in ["from", "to", "set", "params_json"] {
+        let .Some(value) = made.sanitized_params.lookup(name) else { continue }
+        // The project keeps no secrets and no places on this computer, only that there was one.
+        let text = value.encode()
+        if text.contains("[REDACTED") || text.contains("[TRUNCATED]") { fail invalid_job("`$id` was rendered with a `$name` that the project didn't keep all of; give the parameters again") }
+        out.insert(name.clone(), value)
+    }
+    // Whoever made the project wrote these, not our own caller.
+    validate_video_params(out, true)?
+    out
+}
+
+/// Builds the film and does with it what the job asks for. Answers `false` when the job was cancelled.
+fn run_film_job(spec: MediaJobSpec, film: ProjectFilm, backend: zonda.tools.SubprocessBackendConfig, store: zonda.secrets.UserSecretStore, raw_secrets: Vec<str>, mut secrets: Vec<str>, mut files: JobFiles, stopped: || -> bool, report: |f32| -> (), on_spawn: |u32| -> ()) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {
+    let text = try { zonda.doc.read_animation_source(spec.project_dir, film.source_path)? } catch { e => fail job_doc_error(e) }
+    let checkout = find_bloodshot_checkout(zonda.run_tool.locate_tool_binary(backend.binary, std.sys.Env.var("PATH") ?? "") ?? "")?
+    let program_secrets = raw_secrets.clone()
+    let own = tool_environment(backend, store, mut program_secrets, mut secrets)?
+    let env = try { zonda.run_tool.build_sanitized_env(.InheritSanitized(zonda.run_tool.snapshot_host_env()), own)? } catch { e => fail job_tool_error(e) }
+
+    let .Some((dir, lock)) = take_film_folder(spec.config_dir, stopped)? else { return false }
+    defer std.sys.Fs.close_quiet(move lock)
+    copy_checkout(checkout, dir)?
+    let slot = stage_film(dir, film, spec.project_dir, text)?
+
+    let max = job_artifact_limit(spec.tool)
+    let stills = ""
+    let args: Vec<str> = match film.task {
+        .Render => {
+            files.artifact = allocate_job_file(spec.project_dir, backend.output_extension ?? "mp4")?
+            ["render", slot.clone(), files.artifact.clone()]
+        }
+        .Verify => ["verify", slot.clone(), "--json"],
+        .Params => ["params", slot.clone()],
+        .Stills { at } => {
+            stills = film_stills_folder(spec.project_dir, film.source_path)?
+            ["render", slot.clone(), "--stills=$stills", "--at", std.text.join(at, ",")]
+        }
+    }
+    for name in ["from", "to", "set"] {
+        if spec.params.lookup(name) is .Some(.Str { value }) { args.push("--$name"); args.push(value.clone()) }
+    }
+    if text_for_program(spec)? is .Some((ext, params)) {
+        files.text = allocate_job_file(spec.project_dir, ext)?
+        write_new_job_file(files.text, std.bytes.of_str(params))?
+        // In one word: the script that starts the film takes the path after a space for the name of the video.
+        args.push("--params-json=${files.text}")
+    }
+    let program = JobProgram {
+        tool_id: spec.tool.id.clone(), binary: "$dir/$FILM_WORKSPACE/scripts/bloodshot", args, env, timeout_ms: backend.timeout_ms, max_output_bytes: MAX_FILM_REPORT_BYTES
+        keep_stdout: film.task is .Verify | .Params, prints_findings: film.task is .Verify, secrets: program_secrets, guard: spec.guard.clone()
+    }
+    let ran = try { run_job_program_with_spawn(program, stopped, report, on_spawn)? } catch {
+        e => fail JobError { status: e.status, message: in_project_words(e.message, slot, film.source_path) }
+    }
+    let .Some(printed) = ran else { return false }
+    if film.task is .Render {
+        if verify_bounded_artifact_file(files.artifact, spec.tool.id, max)? == 0 { fail invalid_job("media tool produced an empty output artifact") }
+        return true
+    }
+    files.film_check = film_check_report(spec.project_dir, film, printed, stills, secrets)?
+    true
+}
+
+/// Where the stills of the film go: a folder in the project's cache that holds those of its last job.
+fn film_stills_folder(project_dir: str, source_path: str) -> str needs { std.sys.Fs } fails { JobError } {
+    let folder = "${film_stills_parent(project_dir)?}/${try { zonda.doc.animation_name(source_path)? } catch { e => fail job_doc_error(e) }}"
+    discard_job_file(folder)
+    folder
+}
+
+/// The folder with the stills of all films. Fails when a link on the way leads elsewhere.
+fn film_stills_parent(project_dir: str) -> str needs { std.sys.Fs } fails { JobError } {
+    let dir = project_dir.clone()
+    for name in [zonda.doc.INTERNALS_DIR_NAME, "cache", FILM_STILLS_FOLDER] { dir = checked_subfolder(dir, name)? }
+    dir
+}
+
+/// The names of the pictures in `folder`. The film was a program that ran, so what it left is looked at again: nothing
+/// is found through a link, and there are no more than can be asked for.
+fn drawn_stills(project_dir: str, folder: str) -> Vec<str> needs { std.sys.Fs } fails { JobError } {
+    let _ = film_stills_parent(project_dir)?
+    let none = invalid_job("Bloodshot drew no still")
+    let there = std.sys.Fs.lstat(folder) ?? fail none
+    if there.kind is .Symlink { fail traversal(folder) }
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder) ?? [] if entry.name.ends_with(".png") && is_file_at("$folder/${entry.name}")]
+    if names.is_empty() { fail none }
+    names.sort()
+    while names.len() > MAX_FILM_STILLS { let _ = names.pop() ?? "" }
+    names
+}
+
+/// The report about a film in what Bloodshot printed, or `.None` when that is something else, or is nested too deep.
+fn read_film_report(printed: [u8]) -> Option<std.json.Value> {
+    if (try zonda.doc.validate_json_depth(printed, zonda.doc.DEFAULT_MAX_JSON_DEPTH)).is_err() { return .None }
+    let text = std.text.from_utf8_slice(printed) ?? return .None
+    let found = std.json.Value.parse(text.trim()) ?? return .None
+    if found is .Object { .. } | .List { .. } { .Some(found) } else { .None }
+}
+
+/// The report `found` ([[film_check_report]]) without `secrets`.
+fn film_check_without(found: str, secrets: Vec<str>) -> str {
+    let .Some(report) = read_film_report(std.bytes.of_str(found)) else { return "null" }
+    sanitize_job_value(report, secrets, 0).encode()
+}
+
+/// What the caller gets to know of a look at the film: the report that Bloodshot printed, or where the stills are.
+/// The film may print what it likes, also the secrets that its program got.
+fn film_check_report(project_dir: str, film: ProjectFilm, printed: Vec<u8>, stills: str, secrets: Vec<str>) -> str needs { std.sys.Fs } fails { JobError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("film", film.source_path)
+    if film.task is .Stills { .. } {
+        w.field_str("check", "stills")
+        w.key("stills")
+        w.begin_array()
+        for name in drawn_stills(project_dir, stills)? { w.str("${stills[project_dir.len() + 1..]}/$name") }
+        w.end_array()
+    } else {
+        w.field_str("check", if film.task is .Verify { "verify" } else { "params" })
+        w.key("report")
+        let .Some(found) = read_film_report(printed) else { fail invalid_job("Bloodshot printed no report") }
+        w.raw(found.encode()) ?? w.null()
+    }
+    w.end_object()
+    film_check_without(w.finish(), secrets)
+}
+
+/// Brings the render into the project. One that replaces another takes its file, so that no copy is left behind, and
+/// its id, so that every clip that plays it stays as it is.
+fn commit_film(spec: MediaJobSpec, film: ProjectFilm, artifact: str, max_bytes: u64, secrets: Vec<str>, own: OwnDoor, commit_lock: std.sync.Channel<()>) -> Committed needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi } fails { JobError } {
+    let checked = check_artifact(spec.tool.kind, artifact, max_bytes)?
+    let _ = commit_lock.recv() ?? fail JobError { status: 500, message: "the daemon is stopping" }
+    defer { let _ = commit_lock.send(()) }
+    let before = load_job_project(spec.project_dir)?
+    let target = film_target(film, spec.params, before)?
+    let id = new_asset_id(spec.tool.id, before.media)
+    let media = try {
+        media_import.smart_media_import(spec.project_dir, artifact, id, media_import.ImportOptions { asset_file_name: .Some("${id}.${checked.extension}"), is_ai_generated: true })?
+    } catch { e => fail JobError { status: 500, message: e.message() } }
+    media.source_path = .Some(film.source_path.clone())
+    let imported = std.path.join(spec.project_dir, media.asset_path)
+    let taken: Option<TakenPlace> = .None
+    if target is .Some(old_id) && before.media.lookup(old_id) is .Some(old) {
+        media.id = old_id
+        taken = try { take_place(spec.project_dir, before, old, imported)? } catch { e => { discard_job_file(imported); fail e } }
+        if taken is .Some(_) { media.asset_path = old.asset_path; media.storage = old.storage }
+    }
+    let accepted = try {
+        check_imported(spec, media, checked, max_bytes)?
+        send_commit(spec, media, checked.video, secrets, own)?
+    }
+    match move accepted {
+        .Ok(.Yes { made }) => {
+            if taken is .Some(place) { discard_job_file(place.kept) }
+            Committed { asset_id: media.id, relative_path: media.asset_path, made }
+        }
+        .Ok(.Unknown { reason }) => {
+            if taken is .Some(place) && before.media.lookup(media.id) is .Some(old) && !place.goes_back(spec.project_dir, old) {
+                reason = "$reason; the file of the last render is kept at ${place.kept[spec.project_dir.len() + 1..]}"
+            }
+            fail JobError { status: 502, message: reason }
+        }
+        .Err(e) => {
+            match taken { .Some(place) => std.sys.Fs.rename(place.kept, place.file) ?? (), .None => discard_job_file(imported) }
+            fail e
+        }
+    }
+}
+
+/// A file that took the place of `file`, whose old content is at `kept` until the project has the new one.
+struct TakenPlace { file: str, kept: str }
+
+/// Puts the old file back when the project still has `old`, its record. Otherwise both files stay, for the project may
+/// have the new one by now. Answers whether the old one is back.
+fn TakenPlace.goes_back(place: TakenPlace, project_dir: str, old: zonda.doc.SmartMedia) -> bool needs { std.sys.Fs } {
+    let now = load_job_project(project_dir) ?? return false
+    let .Some(there) = now.media.lookup(old.id) else { return false }
+    there.sha256 == old.sha256 && there.asset_path == old.asset_path && (try std.sys.Fs.rename(place.kept, place.file)).is_ok()
+}
+
+/// Puts the file `fresh` in the place of the file of `old`. `.None` when that file isn't ours to replace: it lies
+/// outside the project, is gone, is of another format, or another asset uses it too. The render then stays a file of its own.
+fn take_place(project_dir: str, project: zonda.doc.Project, old: zonda.doc.SmartMedia, fresh: str) -> Option<TakenPlace> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {
+    if old.storage is .PathReference || file_extension(old.asset_path) != file_extension(fresh) { return .None }
+    let file = zonda.doc.resolve_smart_media_path(project_dir, old) ?? return .None
+    for id in project.media.keys_view() {
+        // One path can be written in several ways.
+        if id != old.id && project.media.get_view(id) is .Some(other) && (try zonda.doc.resolve_smart_media_path(project_dir, other)) == .Ok(file.clone()) { return .None }
+    }
+    let kept = allocate_job_file(project_dir, file_extension(fresh) ?? "mp4")?
+    try {
+        let _ = std.sys.Fs.copy_file_with(file, kept, std.sys.CopyOptions {})?
+        std.sys.Fs.rename(fresh, file)?
+    } catch { e => { discard_job_file(kept); fail job_io_error(file, e) } }
+    .Some(TakenPlace { file, kept })
+}

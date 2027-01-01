@@ -105,6 +105,10 @@ A before/after visual and structural comparison between the pre-turn and post-tu
 
 A non-destructive media reference record inside `zonda-doc` that links a Composition, Layer, or Clip to an immutable source audio, video, image, or font asset along with probed metadata, checksum/size, proxy references, and exact `zonda-time` in/out/rate mappings—never mutating the underlying source file on disk.
 
+## Animation Source
+
+A Bloodshot film that a Project keeps as `animations/<name>.blood`. **Smart Media** that was rendered from it names it in `source_path`, so it can be changed and rendered again into the same record. Snapshots hold its text.
+
 ## Smart Media Import
 
 The non-destructive ingestion workflow in `zonda-media` that creates a **Smart Media** record while balancing portability and disk usage without ever mutating source files:

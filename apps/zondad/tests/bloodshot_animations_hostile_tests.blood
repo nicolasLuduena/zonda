@@ -1,0 +1,227 @@
+// Films that a project keeps in `animations/`, when the project, the film, the checkout or the answer of our front door
+// is not what it should be. The stand-ins are those of `bloodshot_animations_tests.blood`.
+namespace zondad
+
+const VERIFY_LOGO: str = "{\"film\":\"animations/logo.blood\",\"check\":\"verify\"}"
+
+fn FilmPlace.write_film(p: FilmPlace, text: str) needs { std.sys.Fs } fails { zonda.doc.DocError } { zonda.doc.write_animation_source(p.project, LOGO, "namespace films.logo\n$text\n")? }
+
+test "parameters that a project says it was rendered with are looked at like any others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_record_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let id = p.render("{\"film\":\"animations/logo.blood\",\"from\":\"0.25s\",\"set\":\"lift=3.25\"}")?
+        let again = ",\"config_dir\":\"${p.config}\",\"media_id\":\"$id\",\"params\":{\"film\":\"animations/logo.blood\"}"
+        let good = std.sys.Fs.read_text("${p.project}/zonda.json")?
+        assert plan_start(p.project, BLOODSHOT, again, PluginFolders {}) is .Start(_)
+        for (kept, bad) in [("0.25s", "--stills=/tmp/x"), ("0.25s", "f0 --out"), ("lift=3.25", "../bad=1"), ("lift=3.25", "--at=1")] {
+            let text = good.replace(kept, bad)
+            assert text != good
+            put_text("${p.project}/zonda.json", text)?
+            assert plan_start(p.project, BLOODSHOT, again, PluginFolders {}) is .Refuse(Reply { status: 400, .. })
+        }
+        assert p.calls().len() == 1
+    }
+}
+
+test "the last render comes back when the project didn't take the new one, and is kept when nobody knows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_unknown_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let id = p.render("{\"film\":\"animations/logo.blood\"}")?
+        let before = p.media(id)?
+        let file = "${p.project}/${before.asset_path}"
+        p.write_film("v2")?
+        let lost = p.run("{\"film\":\"animations/logo.blood\"}", "", "500 Internal Server Error")?
+        assert lost.outcome is .Failed { .. } && lost.left == 0 && lost.assets == 1
+        assert zonda.doc.sha256_bytes(std.sys.Fs.read(file)?) == before.sha256
+
+        // A project that can't be read, or that has another render by now, doesn't say that the old file is wanted.
+        let kept = "${p.project}/.zonda/cache/media_jobs/old.mp4"
+        let good = std.sys.Fs.read_text("${p.project}/zonda.json")?
+        for text in ["{", good.replace(before.sha256, std.text.repeat("b", 64))] {
+            put_text(kept, "old")?
+            put_text("${p.project}/zonda.json", text)?
+            assert !TakenPlace { file: file.clone(), kept: kept.clone() }.goes_back(p.project, before)
+            assert std.sys.Fs.read_text(kept)? == "old" && zonda.doc.sha256_bytes(std.sys.Fs.read(file)?) == before.sha256
+        }
+    }
+}
+
+test "a file that another asset uses too is not replaced, however its path is written" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_shared_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let id = p.render("{\"film\":\"animations/logo.blood\"}")?
+        let clip = p.media(id)?
+        let project = zonda.doc.load_project_dir(p.project)?
+        let other = clip.clone()
+        other.id = "other"
+        other.source_path = .None
+        other.asset_path = clip.asset_path.replace("assets/", "assets/.//")
+        project.media.insert("other", other)
+        let _ = zonda.doc.save_project_dir(p.project, project)?
+        p.write_film("v2")?
+        assert p.render("{\"film\":\"animations/logo.blood\"}")? == id
+        assert p.media(id)?.asset_path != clip.asset_path
+        assert zonda.doc.sha256_bytes(std.sys.Fs.read("${p.project}/${clip.asset_path}")?) == clip.sha256
+    }
+}
+
+test "a report tells no secret, and one that is no report or too deep is an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_report_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let secrets = zonda.secrets.UserSecretStore.load_from_config_dir(p.config)?
+        let _ = secrets.set_secret("JOB_KEY", JOB_SECRET)?
+        let _ = secrets.save_atomic(p.config)?
+        p.write_film("says {\"clean\":true,\"notes\":[\"key ${JOB_SECRET}!\"]}")?
+        let done = p.run(VERIFY_LOGO)?
+        assert done.outcome is .Succeeded { made: .Film_check(found), .. } && found.contains("\"clean\":true") && found.contains("[REDACTED]") && !found.contains(JOB_SECRET)
+
+        for text in ["says ${std.text.repeat("[", 5_000)}${std.text.repeat("]", 5_000)}", "says building", "says "] {
+            p.write_film(text)?
+            assert p.run(VERIFY_LOGO)?.outcome is .Failed { reason } && reason.contains("no report")
+        }
+        // What the compiler has to say is not lost behind other words that were printed.
+        p.write_film("fails says building...")?
+        assert p.run(VERIFY_LOGO)?.outcome is .Failed { reason } && reason.contains("rejected at animations/logo.blood:4:2")
+        // Only a check for faults ends with an exit code of its own.
+        p.write_film("fails says {\"params\":[]}")?
+        assert p.run("{\"film\":\"animations/logo.blood\",\"check\":\"params\"}")?.outcome is .Failed { reason } && reason.contains("rejected at animations/logo.blood:4:2")
+        assert p.run(VERIFY_LOGO)?.outcome is .Succeeded { .. }
+    }
+}
+
+test "a secret that was deleted while a film was looked at is in no report" {
+    provide { std.sys.Host } {
+        let f = job_front()?
+        let job = add_job(mut f.media.store, "/p", "2026-01-02")?.job_id
+        f.job_ended(1, .Succeeded { asset_id: "", relative_path: "", made: .Film_check("{\"film\":\"animations/logo.blood\",\"check\":\"verify\",\"report\":{\"note\":\"a ${JOB_SECRET}\"}}") })
+        let found = there(f.media.store.get("/p", job))?.film_check
+        assert found.contains("\"check\":\"verify\"") && found.contains("[REDACTED]") && !found.contains(JOB_SECRET)
+    }
+}
+
+test "only pictures in the folder for them are stills, and no more than can be asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_stills_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let ask = "{\"film\":\"animations/logo.blood\",\"check\":\"stills\",\"at\":\"f0\"}"
+        p.write_film("links")?
+        assert p.run(ask)?.outcome is .Succeeded { made: .Film_check(found), .. } && found.ends_with("\"stills\":[\".zonda/cache/film_stills/logo/f0.png\"]}")
+        p.write_film("many")?
+        assert p.run(ask)?.outcome is .Succeeded { made: .Film_check(found), .. } && found.split(".png").len() == MAX_FILM_STILLS + 1
+        put_text("${p.checkout}/assets/private.png", "x")?
+        p.write_film("elsewhere")?
+        assert p.run(ask)?.outcome is .Failed { .. }
+        assert std.sys.Fs.exists("${p.checkout}/assets/private.png")?
+    }
+}
+
+test "a broken note about the workspace, or a link in it, does no harm" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_note_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let note = "${p.config}/tools/bloodshot-films/copied"
+        assert p.run(VERIFY_LOGO)?.outcome is .Succeeded { .. }
+        put_text("${td.path()}/mine", "mine")?
+        for text in ["", p.checkout.clone(), "${p.checkout}\n", "${p.checkout}\nx\nassets/v1.mp4\t1\n../../../../mine\t1\n/${td.path()}/mine\t1\nsrc/../../../../../mine\t1\n\t1"] {
+            put_text(note, text)?
+            assert p.run(VERIFY_LOGO)?.outcome is .Succeeded { .. }
+            assert std.sys.Fs.read_text(note)?.starts_with("${p.checkout}\n") && std.sys.Fs.exists("${p.checkout}/assets/v1.mp4")? && std.sys.Fs.read_text("${td.path()}/mine")? == "mine"
+        }
+        // A link in the place of a copy is replaced, and what it leads to stays as it is.
+        let copy = "${p.workspace()}/pkg/engine.blood"
+        std.sys.Fs.remove(copy)?
+        std.sys.Fs.symlink("${td.path()}/mine", copy)?
+        put_text("${p.checkout}/pkg/engine.blood", "namespace engine\n// newer\n")?
+        assert p.run(VERIFY_LOGO)?.outcome is .Succeeded { .. }
+        assert is_file_at(copy) && std.sys.Fs.read_text(copy)?.contains("newer") && std.sys.Fs.read_text("${td.path()}/mine")? == "mine"
+    }
+}
+
+test "the workspace follows what is linked, and a file that became a folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_linked_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        put_text("${p.checkout}/tools/kit", "x")?
+        assert p.run(VERIFY_LOGO)?.outcome is .Succeeded { .. }
+        // The toolchain is made by the first build in the checkout, which changes none of the files that are copied.
+        assert !std.sys.Fs.exists("${p.workspace()}/.toolchain")?
+        std.sys.Fs.make_dir_all("${p.checkout}/.toolchain/bin")?
+        assert p.run(VERIFY_LOGO)?.outcome is .Succeeded { .. }
+        assert std.sys.Fs.exists("${p.workspace()}/.toolchain/bin")?
+        std.sys.Fs.remove("${p.checkout}/tools/kit")?
+        std.sys.Fs.make_dir_all("${p.checkout}/tools/kit")?
+        put_text("${p.checkout}/tools/kit/a.blood", "namespace a\n")?
+        assert p.run(VERIFY_LOGO)?.outcome is .Succeeded { .. }
+        assert is_file_at("${p.workspace()}/tools/kit/a.blood")
+    }
+}
+
+test "a checkout with a name that the note can't hold is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_names_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        for name in ["a\nassets", "a\tb", "a\rb"] {
+            put_text("${p.checkout}/tools/$name", "x")?
+            assert p.run(VERIFY_LOGO)?.outcome is .Failed { reason } && reason.contains("control characters")
+            std.sys.Fs.remove("${p.checkout}/tools/$name")?
+        }
+        assert p.run(VERIFY_LOGO)?.outcome is .Succeeded { .. }
+    }
+}
+
+test "a film that an agent has rendered is part of its turn, and other media jobs are not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, mix.MixFfi, zonda.https_client.HttpsFfi } {
+        let td = zondad_test_temp_dir("zondad_film_agent_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = film_place(td.path())?
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = job_front()?
+        for params in ["{\"film\":\"animations/logo.blood\"}", "{\"film\":\"celadon\"}"] {
+            let i = f.new_client(listener)?
+            f.clients[i].agent = "token-one"
+            f.media_planned(i, plan_film(p.project, p.config, params))
+        }
+        assert f.media.queue.len() == 2 && f.media.queue[0].agent == "token-one" && f.media.queue[1].agent == ""
+        // The change is made with the agent's token, so that it counts to the turn, and is no change by others.
+        let done = try_spec(f.media.queue[0], "200 OK", "{\"revision\":2}", || false)?
+        assert done.outcome is .Succeeded { .. } && done.asked.contains("token-one")
+    }
+}
+
+test "a restore that fails half way leaves the project's films as they were" {
+    provide {
+        Machine, std.tasks.PoolTasks, media_import.MediaImportFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        frames.FramesFfi, mix.MixFfi, std.Unsafe
+    } {
+        let td = zondad_test_temp_dir("zondad_film_restore_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "half")?
+        for name in ["a", "b", "z"] { zonda.doc.write_animation_source(folder, "animations/$name.blood", "first")? }
+        let d = desk_for(folder)?
+        let (made, _) = d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(folder)},\"label\":\"one\"}")?
+        assert made.status == 200
+        let one = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
+        for name in ["a", "z"] { std.sys.Fs.remove("$folder/animations/$name.blood")? }
+        zonda.doc.write_animation_source(folder, "animations/b.blood", "second")?
+        // Nothing can be written where there is a folder.
+        std.sys.Fs.make_dir_all("$folder/animations/z.blood")?
+        let went = try goes_to(mut d, folder, one)
+        assert !(went is .Ok(true))
+        assert !std.sys.Fs.exists("$folder/animations/a.blood")? && zonda.doc.read_animation_source(folder, "animations/b.blood")? == "second"
+    }
+}

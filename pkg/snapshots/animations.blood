@@ -1,0 +1,37 @@
+/// The animation sources in a snapshot. They are no part of the project's document, but what a clip was rendered from
+/// goes back in time with it. A table of its own, as for who made a snapshot, so that a Zonda from before it still
+/// reads and writes the same history.
+namespace zonda.snapshots
+
+const ANIMATIONS_SQL: str = "CREATE TABLE IF NOT EXISTS snapshot_animations (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    source_path TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes >= 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, source_path)
+                ) STRICT;"
+
+fn encode_animations(animations: Map<str, str>) -> Vec<EncodedEntry> fails { SnapshotError } {
+    if animations.len() > zonda.doc.MAX_ANIMATION_SOURCES { fail SnapshotError.CorruptSnapshot { reason: "snapshot animation source count exceeds maximum allowed entries" } }
+    let out: Vec<EncodedEntry> = []
+    for source_path in zonda.doc.sorted_keys(animations) {
+        let .Some(text) = animations.get_view(source_path) else { continue }
+        try { zonda.doc.validate_animation_source_path(source_path)? } catch { e => fail SnapshotError.Doc(e) }
+        if text.len() > zonda.doc.MAX_ANIMATION_SOURCE_BYTES { fail SnapshotError.Doc(.FileTooLarge { actual: text.len(), max: zonda.doc.MAX_ANIMATION_SOURCE_BYTES }) }
+        let compressed = compress_gzip(text)
+        out.push(EncodedEntry { key: source_path.clone(), uncomp_i64: text.len().to_i64(), comp_i64: compressed.len().to_i64(), sha: zonda.doc.sha256_bytes(text), compressed })
+    }
+    out
+}
+
+fn insert_animations(mut db: bsqlite.Database, snapshot_id: str, animations: Vec<EncodedEntry>) needs { std.sys.Fs } fails { SnapshotError } {
+    for a in animations {
+        let row: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(snapshot_id), bsqlite.OwnedVal.text(a.key), bsqlite.OwnedVal.Int(a.uncomp_i64), bsqlite.OwnedVal.Int(a.comp_i64), bsqlite.OwnedVal.text(a.sha),
+            bsqlite.OwnedVal.blob(a.compressed.view_of()),
+        ]
+        let _ = db_exec_params(mut db, "INSERT INTO snapshot_animations (snapshot_id, source_path, uncompressed_bytes, compressed_bytes, payload_sha256, payload_compressed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", row.view_of())?
+    }
+}

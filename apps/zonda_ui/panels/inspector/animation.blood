@@ -1,0 +1,95 @@
+/// The film of the project that a clip was rendered from: which file it is, and rendering it again.
+namespace zonda_ui.panels.inspector
+
+const TAG_RENDER_FILM: str = "inspector-render-film"
+
+/// A render that was asked for here. The daemon has yet to answer as long as there is no `job_id`.
+@derive(Eq, Show)
+struct FilmRender { dir: str, media_id: str, job_id: Option<str> = .None }
+
+/// The asset that the picked clip plays, and its film, if it was rendered from one.
+fn film_of(proj: zonda.doc.Project, sel: ResolvedSelectedClip) -> Option<(str, str)> {
+    let .Some(media) = proj.media.get_view(sel.media_id) else { return .None }
+    let .Some(source_path) = media.source_path else { return .None }
+    .Some((sel.media_id.clone(), source_path.clone()))
+}
+
+/// What became of the last render of this asset that was asked for here.
+priv fn State.film_job(s: State, media_id: str) -> Option<zonda_ui.panels.providers.MediaJobState> {
+    let .Some(one) = s.film_render else { return .None }
+    if one.media_id != media_id { return .None }
+    let .Some(job_id) = one.job_id else { return .Some(.Queued) }
+    let .Some(job) = s.jobs.jobs.find(|j| j.job_id == job_id) else { return .None }
+    .Some(job.state.clone())
+}
+
+/// Whether a render that was asked for here still goes on. They are asked for one at a time.
+priv fn State.renders_film(s: State) -> bool { s.film_render is .Some(one) && s.film_job(one.media_id) is .Some(.Queued | .Running { .. }) }
+
+fn film_section(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, proj: zonda.doc.Project, sel: ResolvedSelectedClip, room: f32) {
+    let .Some((media_id, source_path)) = film_of(proj, sel) else { return }
+    let t = desk.theme
+    let job = s.film_job(media_id)
+    let renders = job is .Some(.Queued | .Running { .. })
+    let words_w = room - 2.0 * zonda_ui.WORDS_IN
+    v.col("inspector-animation", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }) { mut v =>
+        probe.name(mut v, "inspector-animation")
+        kit.section_heading(mut v, "inspector-animation-heading", desk.say("inspector-animation-heading"), "", t) { mut _v => }
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_HAIR, style: v.style(ui.Style { pad: ui.Insets.xy(zonda_ui.WORDS_IN, 0.0) }) }) { mut v =>
+            wide_readout(mut v, "inspector-animation-source", source_path, kit.font_small_medium(), t.text_primary, words_w, desk)
+        }
+        hint(mut v, "inspector-animation-hint", desk.say("inspector-animation-hint"), t)
+        let render = desk.say(if renders { "inspector-animation-rendering" } else { "inspector-animation-render" })
+        kit.button(mut v, "btn-animation-render", render, kit.ButtonSpec { kind: .Secondary, fill: true, disabled: s.renders_film() || !desk.is_connected() }, t, Msg.RenderFilm { media_id: media_id.clone(), source_path: source_path.clone() })
+        kit.button(mut v, "btn-animation-show", desk.say("inspector-animation-show"), kit.ButtonSpec { fill: true, ..zonda_ui.QUIET }, t, Msg.ShowFilm(source_path.clone()))
+        if job is .Some(.Failed { reason }) {
+            zonda_ui.banner(mut v, "inspector-animation-error", .Error, desk.say_about("media-jobs-action-failed", "reason", reason), room, desk, text_msg)
+        }
+    }
+}
+
+/// Without any other parameter the daemon renders the asset with those that it had.
+fn film_start_body(project_dir: str, media_id: str, source_path: str, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    let cfg = zonda_ui.panels.providers.config_dir_field(config_dir)?
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"tool_id\":\"${zonda_ui.panels.media.FILM_TOOL_ID}\",\"media_id\":${zonda_ui.json_text(media_id)},\"params\":{\"film\":${zonda_ui.json_text(source_path)}}$cfg}"
+}
+
+fn render_film(mut s: State, media_id: str, source_path: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    if s.renders_film() { return }
+    match try film_start_body(m.project_dir, media_id, source_path, desk.launch.config_dir) {
+        .Ok(body) => {
+            s.film_render = .Some(FilmRender { dir: m.project_dir.clone(), media_id: media_id.clone() })
+            out.call_project_edit(desk, TAG_RENDER_FILM, "/v1/media-jobs/start", .Some(move body))
+        }
+        .Err(err) => out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", err.message())))
+    }
+}
+
+/// The daemon took the render, or says why it can't.
+fn film_answered(mut s: State, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(asked) = s.film_render.clone() else { return }
+    if asked.job_id is .Some(_) || !desk.is_open(asked.dir) { return }
+    s.film_render = .None
+    let why = match result {
+        .Ok(body) => match try zonda_ui.panels.generate.decode_media_job_envelope(body) {
+            .Ok((dir, job)) => {
+                if desk.is_open(dir) && desk.is_open(job.project_dir) {
+                    s.film_render = .Some(FilmRender { dir: asked.dir, media_id: asked.media_id, job_id: .Some(job.job_id.clone()) })
+                    s.jobs.upsert_job(move job)
+                }
+                return
+            }
+            .Err(err) => err.message()
+        }
+        .Err(reason) => reason.clone()
+    }
+    out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", why)))
+}
+
+/// The folder of the film shows in the system's file browser. The file itself is never opened: what a project holds
+/// may be no text at all, and the system would choose the program by that.
+fn show_film(source_path: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if desk.project_dir() is .Some(dir) { out.ask(.RevealExportPath { project_dir: dir, raw_path: source_path.clone(), lies: .Animation }) }
+}
