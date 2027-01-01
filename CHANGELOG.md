@@ -2,6 +2,21 @@
 
 All notable user-facing changes to Zonda are recorded in this file via [`.changesets/`](.changesets/README.md).
 
+## [0.15.0] - 2027-01-01
+
+### Features
+
+- Long chats are compacted automatically between turns once they use 120k tokens, so they go on in a fresh session with a summary instead of running into the context limit. Settings → AI Assistant turns this off or changes the threshold, and the chat shows where it happened.
+- Added chat context window usage visibility near the composer, manual chat compaction (`/v1/chats/compact`, chat header button, usage chip, and command palette), inline compaction markers in the thread timeline, condensed older-turn recaps on session rollover, and graceful overflow recovery with one-click Compact & retry.
+- Pasted images in the chat are now called `Image 1`, `Image 2` and so on, and a highlighted `[Image 1]` appears in your message where you paste, so you can say "use the layout of [Image 1] with the colors of [Image 2]". Numbers are never reused within a message, and the AI is told which image is which.
+- Redesigned Zonda UI with Midnight Plum (Dark) and Warm Cream (Light) Matte Editorial design tokens, Hanken Grotesk + Piazzolla bundled typography, full 3-wave Zonda Wave brand mark, draggable left/right outer activity rails with persisted layout, cleaner top bar / two-line project switcher / icon-enriched command palette, and compact 26 pt layer rows.
+- Bloodshot animations now live in the project. An AI writes them to `animations/<name>.blood`, can check them and look at stills before rendering, and rendering a changed one updates its clip in place. Edit shows which file a clip was made from and can render it again. Versions bring back the animation files too. Building them needs a Bloodshot source checkout.
+- Write to the AI while it works: Enter queues a message for when it is done, Ctrl+Enter (Cmd+Enter on macOS) or Steer interrupts it and sends the message right away. Queued messages can be edited, removed or sent ahead, and Stop stays in reach and pauses them.
+
+### Fixes & Improvements
+
+- Each chat now keeps its own unsent message. Switching chats or starting a new one no longer carries over what you were writing, its skill or its attachments, and the text of every chat's draft is still there after a restart.
+
 ## [0.14.0] - 2026-12-30
 
 ### Features
