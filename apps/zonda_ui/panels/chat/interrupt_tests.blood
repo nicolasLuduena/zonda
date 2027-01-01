@@ -169,6 +169,89 @@ test "Stop in one chat pauses nothing in another" {
     assert take_out(mut b, PROMPT).1.contains("For one")
 }
 
+test "what was paused for a chat that couldn't be made is its project's once that is left" {
+    let b = with_nobody("")?
+    type_and_send(mut b, "First")?
+    connect_chatgpt(mut b)?
+    type_and_send(mut b, "Second")?
+    let (start, _) = take_out(mut b, START)
+    b.press("chat-cancel-btn")?
+    tell_chat(mut b, start, .Err("disk full"))
+    opens(mut b, OTHER, "two")?
+    assert [one.thread_id.clone() for one in b.s.app.panels.chat.not_sent()] == [Option<str>.None]
+}
+
+test "what is queued while a chat is made goes to the id that the chat got" {
+    let b = with_nobody("")?
+    type_and_send(mut b, "First")?
+    connect_chatgpt(mut b)?
+    type_and_send(mut b, "Second")?
+    let (start, _) = take_out(mut b, START)
+    tell_chat(mut b, start, .Ok(chat_body(HOME, unit_empty_thread("given"), .None)))
+    let (tag, body) = take_out(mut b, PROMPT)
+    assert body.contains("First") && body.contains("\"given\"") && b.has("chat-waiting-2")
+    takes(mut b, tag, HOME, "given", 1)
+    turn_is_over(mut b, "given", 1, .EndTurn)
+    let (_, next) = take_out(mut b, PROMPT)
+    assert next.contains("Second") && next.contains("\"given\"") && sent(b, START).is_empty()
+}
+
+test "a message that is put back to be changed joins the draft of its own chat" {
+    let b = at_work()?
+    type_and_send(mut b, "Now a reel")?
+    b.press("chat-cancel-btn")?
+    type_in(mut b, "half a")?
+    shows_chat(mut b, HOME, "two")
+    assert box_of(b) == "" && !b.has("chat-waiting-1")
+    type_in(mut b, "for two")?
+    shows_chat(mut b, HOME, "one")
+    b.press("chat-waiting-1-edit")?
+    assert box_of(b) == "half a Now a reel" && !b.has("chat-waiting-1")
+    shows_chat(mut b, HOME, "two")
+    assert box_of(b) == "for two"
+}
+
+priv fn compacts(mut b: zonda_ui.panels.connect.Bench, chat: str, is_done: bool) {
+    let marker = "{\"compacted_at\":\"2026-12-24T10:06:00Z\",\"after_turn_id\":\"turn-2\",\"auto_at_tokens\":125432}"
+    b.s.app.take_in(.Live(if is_done { .ChatCompacted { project_dir: HOME, thread_id: chat.clone(), marker_json: marker } } else { .ChatCompacting { project_dir: HOME, thread_id: chat.clone(), failed: .None } }))
+    b.rest()
+}
+
+test "while a chat is compacted nothing steers, and what was paused goes out after it, and only when it is sent" {
+    let b = at_work()?
+    type_and_send(mut b, "Later")?
+    b.press("chat-cancel-btn")?
+    turn_is_over(mut b, "one", 2, .Cancelled)
+    compacts(mut b, "one", false)
+    // There is no turn to end for it, so what is written stays in the box.
+    steers_with_keys(mut b, "In blue")?
+    assert box_of(b) == "In blue" && !b.has("chat-steer-btn") && b.s.get("chat-send-btn")?.disabled && b.has("chat-compacting-status")
+    compacts(mut b, "one", true)
+    assert sent(b, PROMPT).is_empty() && b.words().contains(PAUSED)
+
+    compacts(mut b, "one", false)
+    b.press("chat-waiting-1-send")?
+    assert sent(b, PROMPT).is_empty() && b.has("chat-waiting-1") && !b.words().contains(PAUSED)
+    compacts(mut b, "one", true)
+    assert take_out(mut b, PROMPT).1.contains("Later") && !b.has("chat-waiting-1") && box_of(b) == "In blue"
+}
+
+test "a message that the daemon keeps until its chat is compacted can be steered past and queued behind" {
+    let b = at_work()?
+    type_and_send(mut b, "Now a reel")?
+    turn_is_over(mut b, "one", 2, .EndTurn)
+    let (tag, _) = take_out(mut b, PROMPT)
+    compacts(mut b, "one", false)
+    type_in(mut b, "In blue")?
+    assert b.has("chat-steer-btn") && b.has("chat-cancel-btn") && !b.s.get("chat-send-btn")?.disabled && b.s.tree().warnings == []
+    b.press("chat-send-btn")?
+    assert box_of(b) == "" && b.has("chat-waiting-2") && sent(b, PROMPT).is_empty()
+    compacts(mut b, "one", true)
+    takes(mut b, tag, HOME, "one", 3)
+    turn_is_over(mut b, "one", 3, .EndTurn)
+    assert take_out(mut b, PROMPT).1.contains("In blue")
+}
+
 test "nothing goes out while a cancel without a turn's name could still end it" {
     for is_steering in [true, false] {
         let b = with_two_ais()?
