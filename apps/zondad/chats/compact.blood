@@ -1,22 +1,30 @@
-/// Manual chat compaction (session rollover) and in-memory context usage override helpers.
+/// Chat compaction (session rollover), as somebody asks for it, and the context usage
+/// that is yet to be saved. Chats that are compacted without that are in `auto_compact.blood`.
 namespace zondad
 
-fn Chats.set_usage_override(mut c: Chats, id: u64, usage: Option<zonda.acp.ContextUsage>) {
-    if c.at(id) is .Some(i) { c.rooms[i].usage_override = .Some(usage.clone()) }
+/// Notes what the agent says of its context window until that is saved, or with `.None` that another
+/// session begins. The first count stays beside the latest, for the first is what compacting has left.
+fn Chats.note_usage(mut c: Chats, id: u64, usage: Option<zonda.acp.ContextUsage>) {
+    let .Some(i) = c.at(id) else { return }
+    if usage is .None { c.rooms[i].unsaved_usage.clear() }
+    let counts: u64 = 0
+    for told in c.rooms[i].unsaved_usage { if told is .Some(_) { counts += 1 } }
+    if counts > 1 { let _ = c.rooms[i].unsaved_usage.try_remove(c.rooms[i].unsaved_usage.len() - 1) }
+    c.rooms[i].unsaved_usage.push(usage.clone())
 }
 
-fn Chats.clear_usage_override(mut c: Chats, id: u64) {
-    if c.at(id) is .Some(i) { c.rooms[i].usage_override = .None }
+fn Chats.usage_saved(mut c: Chats, id: u64) { if c.at(id) is .Some(i) { c.rooms[i].unsaved_usage.clear() } }
+
+fn Chats.unsaved_usage(c: Chats, id: u64) -> Vec<Option<zonda.acp.ContextUsage>> {
+    let .Some(i) = c.at(id) else { return [] }
+    c.rooms[i].unsaved_usage.clone()
 }
 
-fn Chats.usage_override(c: Chats, id: u64) -> Option<Option<zonda.acp.ContextUsage>> {
-    let .Some(i) = c.at(id) else { return .None }
-    c.rooms[i].usage_override.clone()
-}
-
+/// The usage that readers of the chat are shown instead of what its file has, if there is a newer one.
 fn Chats.usage_for(c: Chats, project: str, thread: str) -> Option<Option<zonda.acp.ContextUsage>> {
     let .Some(i) = c.find(project, thread) else { return .None }
-    c.rooms[i].usage_override.clone()
+    let told = c.rooms[i].unsaved_usage
+    if told.is_empty() { .None } else { .Some(told[told.len() - 1].clone()) }
 }
 
 /// Compacts a chat by rolling over to a fresh agent session on the next prompt. Executed by
@@ -29,6 +37,44 @@ fn ChatDesk.compact(d: ChatDesk, who: u64, body: [u8]) -> Option<Reply> needs { 
         d.refuse_in(key, who, zonda.chats.CHAT_COMPACT_PATH, .SessionClosed)
     }
     .None
+}
+
+/// Rolls `chat` over for whoever holds its file: saves it without its session and usage, with a marker.
+/// Answers that, or the one from before when no turn has followed it. `auto_at` has the tokens in use
+/// when nobody asked for it.
+fn ChatDesk.roll_over(d: ChatDesk, key: RoomKey, store: zonda.chats.ChatStore, mut chat: zonda.chats.ChatThread, auto_at: Option<u64>) -> (bool, zonda.chats.CompactionMarker) needs { std.sys.Clock, std.sys.Fs } fails { zonda.acp.AcpError } {
+    if !chat.has_compactable_turns() {
+        fail zonda.acp.AcpError.HostRejected { reason: "nothing to compact in chat thread `${key.thread}`" }
+    }
+    if chat.ended_with_compaction() {
+        let existing = chat.compactions[chat.compactions.len() - 1].clone()
+        if chat.agent_session.is_some() || chat.context_usage.is_some() {
+            chat.agent_session = .None
+            chat.take_usage(.None)
+            let _ = d.save_chat_indexed(store, key.project, chat)?
+        }
+        return (false, existing)
+    }
+    let now = zonda.secrets.now_rfc3339()
+    let marker = zonda.chats.CompactionMarker {
+        compacted_at: now.clone(),
+        after_turn_id: .Some(chat.turns[chat.turns.len() - 1].turn_id.clone()),
+        auto_at_tokens: auto_at,
+    }
+    chat.compact(marker)
+    chat.updated_at = now
+    let _ = d.save_chat_indexed(store, key.project, chat)?
+    (true, marker)
+}
+
+/// Stops the agent of a chat that was rolled over.
+fn ChatDesk.end_session(d: ChatDesk, key: RoomKey, move slot: SessionSlot) needs { std.sys.Clock, std.sys.Process } {
+    slot.close()
+    d.chats.with { mut c =>
+        c.agent_gone(key.id)
+        c.revoke(key.id)
+        c.usage_saved(key.id)
+    }
 }
 
 /// Compacts a chat thread while no turn is running: drops the saved agent session, clears
@@ -44,33 +90,7 @@ fn ChatDesk.compact_chat(
         if !d.chats.with({ mut c => c.may_save(key.id) }) { fail zonda.acp.AcpError.SessionClosed }
         let store = zonda.chats.ChatStore.new(key.project)?
         let (chat, _) = d.read_held_chat(store, key.project, key.thread)?
-        if !chat.has_compactable_turns() {
-            fail zonda.acp.AcpError.HostRejected {
-                reason: "nothing to compact in chat thread `${key.thread}`",
-            }
-        }
-        let last_turn_id = chat.turns[chat.turns.len() - 1].turn_id.clone()
-        if chat.ended_with_compaction() {
-            let existing = chat.compactions[chat.compactions.len() - 1].clone()
-            if chat.agent_session.is_some() || chat.context_usage.is_some() {
-                chat.agent_session = .None
-                chat.context_usage = .None
-                let _ = d.save_chat_indexed(store, key.project, chat)?
-            }
-            (false, existing)
-        } else {
-            let now = zonda.secrets.now_rfc3339()
-            let marker = zonda.chats.CompactionMarker {
-                compacted_at: now.clone(),
-                after_turn_id: .Some(last_turn_id),
-            }
-            chat.agent_session = .None
-            chat.context_usage = .None
-            chat.add_compaction(marker)
-            chat.updated_at = now
-            let _ = d.save_chat_indexed(store, key.project, chat)?
-            (true, marker)
-        }
+        d.roll_over(key, store, mut chat, .None)?
     }
     d.let_go(key.project, key.thread)
     match move outcome {
@@ -79,12 +99,7 @@ fn ChatDesk.compact_chat(
             move slot
         }
         .Ok((compacted, marker)) => {
-            slot.close()
-            d.chats.with { mut c =>
-                c.agent_gone(key.id)
-                c.revoke(key.id)
-                c.clear_usage_override(key.id)
-            }
+            d.end_session(key, move slot)
             let client = d.leave(key.id)
             if compacted {
                 d.show_compacted(key.project, key.thread, marker.clone())

@@ -1,6 +1,6 @@
 /// What the user decides for all projects: where new ones go, when media is copied into them, whether files that
 /// other programs change are taken up while a project is open, how the canvas and the timeline behave, where and
-/// how well exports are written, and which states of a project are kept by themselves.
+/// how well exports are written, which states of a project are kept by themselves, and when chats are compacted.
 ///
 /// It is `<config_dir>/preferences.json`, private to its owner, written next to its place and renamed.
 /// Without a file everything is as it is by default. A file that can't be trusted is never used, not even in part.
@@ -24,6 +24,10 @@ const DEFAULT_ROTATION_STEP: u32 = 15
 const DEFAULT_AUTO_CHECKPOINTS: u32 = 20
 const MIN_AUTO_CHECKPOINTS: u32 = 5
 const MAX_AUTO_CHECKPOINTS: u32 = 100
+const DEFAULT_COMPACT_TOKENS: u32 = 120_000
+/// With less than this, what every session begins with would be too much.
+const MIN_COMPACT_TOKENS: u32 = 10_000
+const MAX_COMPACT_TOKENS: u32 = 2_000_000
 
 /// When a video or a sound is copied into the project, rather than left where it is.
 @derive(Copy, Eq, Show)
@@ -58,6 +62,10 @@ pub struct Preferences {
     auto_checkpoint_ai_turns: bool = true,
     /// How many snapshots that nobody asked for stay in a project.
     max_auto_checkpoints: u32 = DEFAULT_AUTO_CHECKPOINTS,
+    /// Whether a chat is compacted by itself when its context window fills up.
+    auto_compact_chats: bool = true,
+    /// From how many tokens in use.
+    auto_compact_threshold_tokens: u32 = DEFAULT_COMPACT_TOKENS,
 }
 
 @derive(std.Json)
@@ -75,6 +83,8 @@ struct PreferencesFile {
     default_export_quality: str = "social",
     auto_checkpoint_ai_turns: bool = true,
     max_auto_checkpoints: u32 = DEFAULT_AUTO_CHECKPOINTS,
+    auto_compact_chats: bool = true,
+    auto_compact_threshold_tokens: u32 = DEFAULT_COMPACT_TOKENS,
 }
 
 /// What a client gets: the preferences, and where new projects go with them.
@@ -92,6 +102,8 @@ struct PreferencesReply {
     default_export_quality: str,
     auto_checkpoint_ai_turns: bool,
     max_auto_checkpoints: u32,
+    auto_compact_chats: bool,
+    auto_compact_threshold_tokens: u32,
 }
 
 /// The fields that a client wants changed.
@@ -109,6 +121,8 @@ struct PreferencesChange {
     default_export_quality: Option<ExportQuality> = .None,
     auto_checkpoint_ai_turns: Option<bool> = .None,
     max_auto_checkpoints: Option<u32> = .None,
+    auto_compact_chats: Option<bool> = .None,
+    auto_compact_threshold_tokens: Option<u32> = .None,
 }
 
 /// Why the file in the folder is not used.
@@ -134,6 +148,8 @@ fn is_sound_photo(ms: u32) -> bool { ms >= MIN_PHOTO_MS && ms <= MAX_PHOTO_MS }
 
 fn is_sound_checkpoints(n: u32) -> bool { n >= MIN_AUTO_CHECKPOINTS && n <= MAX_AUTO_CHECKPOINTS }
 
+fn is_sound_compact_tokens(n: u32) -> bool { n >= MIN_COMPACT_TOKENS && n <= MAX_COMPACT_TOKENS }
+
 fn is_folder(path: str) -> bool needs { std.sys.Fs } {
     let there = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
     there is .Ok(st) && st.kind is .Dir
@@ -152,12 +168,14 @@ fn decode_preferences(raw: str) -> Preferences fails { BadPreferences } {
     if f.default_export_dir is .Some(dir) && !is_sound_folder(dir) { fail .Broken("names a folder for exports that is not an absolute path") }
     let .Some(quality) = ExportQuality.parse(f.default_export_quality) else { fail .Broken("has an unknown `default_export_quality`") }
     if !is_sound_checkpoints(f.max_auto_checkpoints) { fail .Broken("has a `max_auto_checkpoints` out of range") }
+    if !is_sound_compact_tokens(f.auto_compact_threshold_tokens) { fail .Broken("has an `auto_compact_threshold_tokens` out of range") }
     Preferences {
         default_projects_dir: f.default_projects_dir, smart_media_policy: policy,
         smart_media_copy_threshold_mb: f.smart_media_copy_threshold_mb, live_reload_enabled: f.live_reload_enabled,
         default_photo_duration_ms: f.default_photo_duration_ms, rotation_snap_deg: f.rotation_snap_deg, snap_to_guides: f.snap_to_guides,
         default_export_dir: f.default_export_dir, default_export_quality: quality,
         auto_checkpoint_ai_turns: f.auto_checkpoint_ai_turns, max_auto_checkpoints: f.max_auto_checkpoints,
+        auto_compact_chats: f.auto_compact_chats, auto_compact_threshold_tokens: f.auto_compact_threshold_tokens,
     }
 }
 
@@ -209,6 +227,7 @@ fn preferences_reply(p: Preferences, facts: Facts) -> Reply {
         default_photo_duration_ms: p.default_photo_duration_ms, rotation_snap_deg: p.rotation_snap_deg, snap_to_guides: p.snap_to_guides,
         default_export_dir: p.default_export_dir.clone(), default_export_quality: p.default_export_quality.name(),
         auto_checkpoint_ai_turns: p.auto_checkpoint_ai_turns, max_auto_checkpoints: p.max_auto_checkpoints,
+        auto_compact_chats: p.auto_compact_chats, auto_compact_threshold_tokens: p.auto_compact_threshold_tokens,
     }) }
 }
 
@@ -217,9 +236,10 @@ fn decode_preferences_change(body: [u8]) -> PreferencesChange fails { EditError 
     try { read_preferences_change(text)? } catch { e => fail bad_json(e) }
 }
 
-const PREFERENCES_FIELDS: [str; 11] = [
+const PREFERENCES_FIELDS: [str; 13] = [
     "default_projects_dir", "smart_media_policy", "smart_media_copy_threshold_mb", "live_reload_enabled", "default_photo_duration_ms",
     "rotation_snap_deg", "snap_to_guides", "default_export_dir", "default_export_quality", "auto_checkpoint_ai_turns", "max_auto_checkpoints",
+    "auto_compact_chats", "auto_compact_threshold_tokens",
 ]
 
 fn read_preferences_change(text: str) -> PreferencesChange fails { zonda.doc.DocError } {
@@ -252,6 +272,8 @@ fn read_preferences_change(text: str) -> PreferencesChange fails { zonda.doc.Doc
             }
             "auto_checkpoint_ai_turns" => change.auto_checkpoint_ai_turns = .Some(r.read_bool()?),
             "max_auto_checkpoints" => change.max_auto_checkpoints = .Some(r.read_u32()?),
+            "auto_compact_chats" => change.auto_compact_chats = .Some(r.read_bool()?),
+            "auto_compact_threshold_tokens" => change.auto_compact_threshold_tokens = .Some(r.read_u32()?),
             _ => fail malformed_body("unknown field `${key}`, expected ${expected([], [one.clone() for one in PREFERENCES_FIELDS])}"),
         }
         seen.push(key)
@@ -299,6 +321,11 @@ fn change_preferences(config_dir: str, change: PreferencesChange) -> Preferences
         if !is_sound_checkpoints(n) { fail bad_preference("`max_auto_checkpoints` must be from ${MIN_AUTO_CHECKPOINTS} to ${MAX_AUTO_CHECKPOINTS}") }
         p.max_auto_checkpoints = n
     }
+    if change.auto_compact_chats is .Some(yes) { p.auto_compact_chats = yes }
+    if change.auto_compact_threshold_tokens is .Some(n) {
+        if !is_sound_compact_tokens(n) { fail bad_preference("`auto_compact_threshold_tokens` must be from ${MIN_COMPACT_TOKENS} to ${MAX_COMPACT_TOKENS}") }
+        p.auto_compact_threshold_tokens = n
+    }
     try { write_preferences(config_dir, p)? } catch {
         std.sys.IoError { kind, .. } => fail EditError.Refused { status: 500, message: "${PREFERENCES_FILE_NAME} can't be written: ${kind.message()}" },
     }
@@ -312,6 +339,7 @@ fn write_preferences(config_dir: str, p: Preferences) needs { std.sys.Fs } fails
         default_photo_duration_ms: p.default_photo_duration_ms, rotation_snap_deg: p.rotation_snap_deg, snap_to_guides: p.snap_to_guides,
         default_export_dir: p.default_export_dir.clone(), default_export_quality: p.default_export_quality.name(),
         auto_checkpoint_ai_turns: p.auto_checkpoint_ai_turns, max_auto_checkpoints: p.max_auto_checkpoints,
+        auto_compact_chats: p.auto_compact_chats, auto_compact_threshold_tokens: p.auto_compact_threshold_tokens,
     })
     let (pid, seed) = std.sys.Fs.temp_seed(PREFERENCES_FILE_NAME)
     let next = std.path.join(config_dir, ".${PREFERENCES_FILE_NAME}.tmp.${pid}.${seed}")

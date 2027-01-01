@@ -1,0 +1,385 @@
+/// Chats that are compacted by themselves: when that happens, when it doesn't, and that nothing that
+/// was asked meanwhile is lost.
+namespace zondad
+
+@derive(Copy)
+enum AutoScene { FromTheThreshold, TurnedOff, NotTwiceInARow, NotDuringATurn, QueuedPromptGoesOn, AfterAnOverflow, FirstCountIsTheFloor }
+
+fn AutoScene.play(s: AutoScene, mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    match s {
+        .FromTheThreshold => play_from_the_threshold(mut t)?,
+        .TurnedOff => play_turned_off(mut t)?,
+        .NotTwiceInARow => play_not_twice_in_a_row(mut t)?,
+        .NotDuringATurn => play_not_during_a_turn(mut t)?,
+        .QueuedPromptGoesOn => play_queued_prompt_goes_on(mut t)?,
+        .AfterAnOverflow => play_after_an_overflow(mut t)?,
+        .FirstCountIsTheFloor => play_first_count_is_the_floor(mut t)?,
+    }
+}
+
+/// An agent that says it uses as many tokens as the file `used` has, one count after the other, can go on with its sessions, and
+/// keeps the lines it gets in the file `heard`. A prompt with `[overflow]` is too long for it,
+/// unless a recap stands for the turns before. With a file `gate` it waits for the file `open` before it ends its turn.
+priv fn write_counting_agent(dir: str, used: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("${dir}/used", "${used}")?
+    let path = "${dir}/agent.sh"
+    write_exec_script(path, "#!/bin/sh\ndir='${dir}'\n${r###"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$dir/heard"
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id" ;;
+    *'"method":"session/resume"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      for used in $(cat "$dir/used"); do printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":%s,"size":200000}}}\n' "$used"; done
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}\n'
+      tries=0
+      while [ -f "$dir/gate" ] && [ ! -f "$dir/open" ] && [ "$tries" -lt 400 ]; do tries=$((tries + 1)); sleep 0.05; done
+      case "$line" in
+        *chat_recap*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        *'[overflow]'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Prompt is too long"}}\n' "$id" ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+      esac ;;
+  esac
+done
+"###}")?
+    path
+}
+
+/// The chat as its file says it is.
+priv fn Talk.thread(t: Talk, id: str) -> zonda.chats.ChatThread needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    std.json.decode<zonda.chats.ChatThread>(t.saved(id)?) ?? fail Failure { message: "the chat file can't be read" }
+}
+
+/// Has a turn, and waits until the chat is at rest after it: nobody is let in before that.
+priv fn Talk.whole_turn(mut t: Talk, chat: str, text: str) fails { Failure } {
+    t.prompt(chat, text)?.is(200, "turn-")?
+    let _ = t.event("turn_completed")?
+    t.ask(CONFIG_PATH, ",\"thread_id\":${quoted(chat)},\"fallback_permission_policy\":\"ask\"")?.is(200, "ask")?
+}
+
+priv fn Talk.heard_of(t: Talk, what: str) -> u64 { let n: u64 = 0; for e in t.events { if e.contains(what) { n += 1 } }; n }
+
+const COMPACTING: str = "\"type\":\"chat_compacting\""
+const COMPACTED: str = "\"type\":\"chat_compacted\""
+
+priv fn play_from_the_threshold(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let dir = "${t.project}/agent"
+    let agent = write_counting_agent(dir, 119999)?
+    t.compacts_from(.Some(120_000))?
+    t.start("chat", agent)?
+    t.whole_turn("chat", "Make a reel")?
+    sure(t.heard_of(COMPACTING) == 0 && t.thread("chat")?.compactions.is_empty(), "nothing is compacted below the threshold")?
+
+    std.sys.write_text("${dir}/used", "125432")?
+    t.whole_turn("chat", "Make it longer")?
+    // First that it begins, then that it is done.
+    let at = [i for i in 0..t.events.len() if t.events[i].contains(COMPACTING) || t.events[i].contains(COMPACTED) || t.events[i].contains("turn_completed")]
+    sure(at.len() == 4, "the events are two ends of turns and two of compacting")?
+    has(t.events[at[1]], ["turn_completed"])?
+    has(t.events[at[2]], [COMPACTING, "\"thread_id\":\"chat\""])?
+    has(t.events[at[3]], [COMPACTED, "\"after_turn_id\":\"turn-2\"", "\"auto_at_tokens\":125432"])?
+    let chat = t.thread("chat")?
+    sure(chat.compactions.len() == 1 && chat.compactions[0].auto_at_tokens == .Some(125432), "the chat keeps when it was compacted")?
+    sure(chat.turns.len() == 2 && chat.turns[0].prompt == "Make a reel" && chat.turns[1].assistant_text == "Done.", "every turn stays")?
+    sure(chat.context_usage is .None, "the new session has no usage yet")?
+
+    // The next message goes to a new session, with a recap.
+    std.sys.write_text("${dir}/heard", "")?
+    std.sys.write_text("${dir}/used", "30000")?
+    t.whole_turn("chat", "And louder")?
+    let log = std.sys.Fs.read_text("${dir}/heard")?
+    has(log, ["\"chat_recap\"", "Make a reel", "And louder"])?
+    lacks(log, ["session/resume"])?
+    sure(t.heard_of(COMPACTED) == 1, "a chat with room is left alone")?
+}
+
+priv fn play_turned_off(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let agent = write_counting_agent("${t.project}/agent", 190000)?
+    t.compacts_from(.None)?
+    t.start("chat", agent)?
+    t.whole_turn("chat", "One")?
+    t.whole_turn("chat", "Two")?
+    sure(t.heard_of(COMPACTING) == 0 && t.heard_of(COMPACTED) == 0, "nothing is compacted when that is off")?
+    has(t.saved("chat")?, ["\"used_tokens\": 190000"])?
+    // By hand it still can be, and that is said to be by hand.
+    t.ask(zonda.chats.CHAT_COMPACT_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"compacted\":true")?
+    sure(t.thread("chat")?.compactions[0].auto_at_tokens is .None, "a person did it")?
+    // Turning it on counts from the next turn on, in the daemon that runs.
+    t.whole_turn("chat", "Three")?
+    t.compacts_from(.Some(150_000))?
+    std.sys.write_text("${t.project}/agent/used", "199000")?
+    t.whole_turn("chat", "Four")?
+    sure(t.heard_of(COMPACTING) == 0, "it is as full right after compacting, and has hardly grown")?
+    t.compacts_from(.Some(195_000))?
+    t.whole_turn("chat", "Five")?
+    sure(t.thread("chat")?.compactions.len() == 2, "the setting of now holds")?
+}
+
+priv fn play_not_twice_in_a_row(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let dir = "${t.project}/agent"
+    // Every session begins with more than the person allows.
+    let agent = write_counting_agent(dir, 30000)?
+    t.compacts_from(.Some(20_000))?
+    t.start("chat", agent)?
+    t.whole_turn("chat", "One")?
+    sure(t.thread("chat")?.compactions.len() == 1, "the first time is worth a try")?
+    for text in ["Two", "Three", "Four"] { t.whole_turn("chat", text)? }
+    sure(t.thread("chat")?.compactions.len() == 1 && t.heard_of(COMPACTING) == 1, "it doesn't help, so it isn't done again and again")?
+    // Also after the agent was closed, as by a restart.
+    t.ask(CLOSE_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"closed\":true")?
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Five\",\"program\":${quoted(agent)}")?.is(200, "turn-5")?
+    let _ = t.event("turn_completed")?
+    sure(t.thread("chat")?.context_floor == .Some(30000), "the file knows how little compacting left free")?
+    std.sys.write_text("${dir}/used", "40000")?
+    t.whole_turn("chat", "Six")?
+    sure(t.thread("chat")?.compactions.len() == 2, "once it has grown it is worth it again")?
+}
+
+priv fn play_not_during_a_turn(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let dir = "${t.project}/agent"
+    let agent = write_counting_agent(dir, 180000)?
+    std.sys.write_text("${dir}/gate", "")?
+    t.compacts_from(.Some(120_000))?
+    t.start("chat", agent)?
+    t.prompt("chat", "One")?.is(200, "turn-1")?
+    let _ = t.event("\"used_tokens\":180000")?
+    let _ = t.event("Done.")?
+    // Settings may change during a turn. The keeper sees to that and to the stream, and compacts nothing.
+    t.ask(CONFIG_PATH, ",\"thread_id\":\"chat\",\"fallback_permission_policy\":\"auto_approve\"")?.is(200, "auto_approve")?
+    t.prompt("chat", "Two")?.is(409, "already in progress")?
+    sure(t.heard_of(COMPACTING) == 0 && t.thread("chat")?.compactions.is_empty(), "the turn goes on undisturbed")?
+    std.sys.write_text("${dir}/open", "")?
+    let _ = t.event("turn_completed")?
+    has(t.event(COMPACTED)?, ["\"after_turn_id\":\"turn-1\""])?
+}
+
+priv fn play_queued_prompt_goes_on(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let dir = "${t.project}/agent"
+    let agent = write_counting_agent(dir, 180000)?
+    std.sys.write_text("${t.project}/notes.txt", "bigger letters")?
+    t.compacts_from(.Some(120_000))?
+    t.start("chat", agent)?
+    t.prompt("chat", "First")?.is(200, "turn-1")?
+    // As the window does with what waits: as soon as the turn is over, with its attachment.
+    let _ = t.event("turn_completed")?
+    std.sys.write_text("${dir}/used", "20000")?
+    let queued = t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Queued\",\"attachments\":[{\"kind\":\"local_file\",\"path\":${quoted("${t.project}/notes.txt")}}]")?
+    queued.is(200, "turn-2")?
+    let _ = t.event("turn_completed")?
+    let chat = t.thread("chat")?
+    sure(chat.compactions.len() == 1 && chat.compactions[0].after_turn_id == .Some("turn-1"), "compacted between the turns")?
+    sure(chat.turns.len() == 2 && chat.turns[1].prompt == "Queued" && chat.turns[1].status is .Completed, "the queued message got its turn")?
+    sure(chat.turns[1].attachments.len() == 1 && chat.turns[1].attachments[0].name == "notes.txt", "with its attachment")?
+    let log = std.sys.Fs.read_text("${dir}/heard")?
+    let asked = [l.clone() for l in log.split("\n") if l.contains("\"method\":\"session/prompt\"")]
+    sure(asked.len() == 2, "each message is sent once")?
+    has(asked[1], ["\"chat_recap\"", "First", "Queued", "notes.txt"])?
+    lacks(log, ["session/resume"])?
+}
+
+priv fn play_after_an_overflow(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let agent = write_counting_agent("${t.project}/agent", 199000)?
+    t.compacts_from(.Some(120_000))?
+    t.start("chat", agent)?
+    t.prompt("chat", "Too much [overflow]")?.is(200, "turn-1")?
+    has(t.event("turn_failed")?, [zonda.chats.CONTEXT_OVERFLOW_TURN_ERROR])?
+    has(t.event(COMPACTED)?, ["\"after_turn_id\":\"turn-1\"", "\"auto_at_tokens\":199000"])?
+    std.sys.write_text("${t.project}/agent/used", "20000")?
+    t.whole_turn("chat", "Less")?
+    sure(t.thread("chat")?.turns.len() == 2, "and it goes on")?
+}
+
+priv fn play_first_count_is_the_floor(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    let dir = "${t.project}/agent"
+    let agent = write_counting_agent(dir, 30000)?
+    t.compacts_from(.Some(20_000))?
+    t.start("chat", agent)?
+    t.whole_turn("chat", "One")?
+    // The new session begins with 30000 and grows by half in its first turn.
+    std.sys.write_text("${dir}/used", "30000 38000 45000")?
+    t.whole_turn("chat", "Two")?
+    let chat = t.thread("chat")?
+    sure(chat.compactions.len() == 2 && chat.compactions[1].auto_at_tokens == .Some(45000), "it has grown enough since it was compacted")?
+}
+
+test "a chat that grows a lot in its first turn after compacting is measured by where that turn began" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.FirstCountIsTheFloor))? }
+}
+
+test "a chat is compacted by itself once a turn ends at the threshold, and goes on in a new session with a recap" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.FromTheThreshold))? }
+}
+
+test "nothing is compacted by itself when that is turned off, and the setting holds for the next turn" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.TurnedOff))? }
+}
+
+test "a chat that compacting leaves over the threshold is not compacted after every turn" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.NotTwiceInARow))? }
+}
+
+test "a chat is never compacted while its turn runs" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.NotDuringATurn))? }
+}
+
+test "a message that waited for the turn goes on after compacting, once and with its attachments" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.QueuedPromptGoesOn))? }
+}
+
+test "a chat whose context window was full is compacted by itself too" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } { with_context_chats(.Auto(.AfterAnOverflow))? }
+}
+
+/// A chat at rest whose turn has just ended with 150000 tokens in use, saved by a daemon with defaults.
+priv fn save_full_chat(store: zonda.chats.ChatStore, project: str) needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let chat = zonda.chats.ChatThread.new("full", project, .Mock, .None, "2026-12-24T10:00:00Z")?
+    chat.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-1", turn_index: 1, prompt: "Ask", assistant_text: "Done", status: .Completed,
+        stop_reason: .Some(.EndTurn), started_at: "2026-12-24T10:00:00Z", completed_at: .Some("2026-12-24T10:00:05Z"),
+    })
+    chat.context_usage = .Some(zonda.acp.ContextUsage { used_tokens: 150000, size_tokens: 200000 })
+    let _ = store.save_thread(chat)?
+}
+
+test "when compacting by itself can't be saved the chat keeps its session, says so, and lets the next message in" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-auto-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let store = zonda.chats.ChatStore.new(project)?
+        save_full_chat(store, project)?
+        let before = std.sys.Fs.read_text(store.thread_path("full")?)?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let done = std.sync.Channel.new<Done>(64)
+        defer { std.sync.Channel.release(move done) }
+        let desk = ChatDesk { chats, done, waker, port: 0, guard: "" }
+        let id = chats.with { mut c => let i = c.room_for(project, "full"); c.rooms[i].keeper = true; c.rooms[i].id }
+        let key = RoomKey { id, project: project.clone(), thread: "full" }
+        chats.with { mut c => c.must_settle(id) }
+        assert chats.with({ mut c => c.enter(project, "full", 8) }) is .Wait
+
+        let agent = zonda.acp.AcpSession.spawn_with_context(zonda.acp.AgentProfile.custom(.Mock, "sh", ["-c", r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}'
+read -r _
+"#]), project, [], .None)?
+        let slot = SessionSlot { session: .Some(move agent), record: .None, external_mcp: .None }
+        defer slot.close()
+        let folder = std.sys.Fs.open("${project}/.zonda/chats", .Read)?
+        defer std.sys.Fs.close_quiet(move folder)
+        std.sys.set_file_mode(folder, 0o555u32)?
+        desk.settle(key, mut slot)
+        std.sys.set_file_mode(folder, 0o755u32)?
+
+        let events: Vec<str> = []
+        while done.recv_timeout(1_000_000) is .Ok(news) { if news is .ChatEvent { event, .. } { events.push(event.clone()) } }
+        assert events.len() == 2 && events[0].contains("chat_compacting") && !events[0].contains("failed") && events[1].contains("\"failed\":")
+        assert slot.session is .Some(_) && std.sys.Fs.read_text(store.thread_path("full")?)? == before
+        assert chats.with({ mut c => c.enter(project, "full", 8) }) is .In { .. }
+        assert !chats.with { c => c.holds_files_of(project) }
+    }
+}
+
+test "somebody who changes a setting as a turn ends is waited for, and a room that closes is left alone" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-auto-wait")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let store = zonda.chats.ChatStore.new(project)?
+        save_full_chat(store, project)?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let done = std.sync.Channel.new<Done>(64)
+        defer { std.sync.Channel.release(move done) }
+        let desk = ChatDesk { chats, done, waker, port: 0, guard: "" }
+        let id = chats.with { mut c => let i = c.room_for(project, "full"); c.rooms[i].keeper = true; c.rooms[i].id }
+        let key = RoomKey { id, project: project.clone(), thread: "full" }
+        let slot = SessionSlot.empty()
+        defer slot.close()
+
+        assert chats.with({ mut c => c.enter(project, "full", NO_CLIENT) }) is .In { .. }
+        chats.with { mut c => c.must_settle(id) }
+        desk.settle(key, mut slot)
+        assert store.load_thread("full")?.compactions.is_empty()
+        // It leaves, and a message doesn't slip in before the keeper has looked.
+        let _ = desk.leave(id)
+        assert chats.with({ mut c => c.enter(project, "full", 8) }) is .Wait
+        desk.settle(key, mut slot)
+        assert store.load_thread("full")?.compactions.len() == 1
+
+        save_full_chat(store, project)?
+        chats.with { mut c => c.must_settle(id); if c.at(id) is .Some(i) { c.rooms[i].closing = true } }
+        desk.settle(key, mut slot)
+        assert store.load_thread("full")?.compactions.is_empty()
+    }
+}
+
+test "a keeper without an agent stays for a chat that is due, until whoever is in the room has left" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-auto-stay")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let store = zonda.chats.ChatStore.new(project)?
+        save_full_chat(store, project)?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let chats = std.sync.Mutex.new(Chats.new())
+        defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+        let done = std.sync.Channel.new<Done>(64)
+        defer { std.sync.Channel.release(move done) }
+        let desk = ChatDesk { chats, done, waker, port: 0, guard: "" }
+        let id = chats.with { mut c => let i = c.room_for(project, "full"); c.rooms[i].keeper = true; c.rooms[i].id }
+        let key = RoomKey { id, project: project.clone(), thread: "full" }
+        // As after an overflow, which leaves no agent, while somebody reads the settings to change them.
+        assert chats.with({ mut c => c.enter(project, "full", NO_CLIENT) }) is .In { .. }
+        chats.with { mut c => c.must_settle(id) }
+        let bell = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move bell)
+        assert chats.with({ mut c => c.next_order(id, false, bell) }) is .Idle
+        assert !std.sync.Shared.with(bell, |f| f.is_set())
+        let _ = desk.leave(id)
+        assert std.sync.Shared.with(bell, |f| f.is_set())
+        let slot = SessionSlot.empty()
+        defer slot.close()
+        assert desk.await_order(key, mut slot) is .None
+        assert store.load_thread("full")?.compactions.len() == 1
+        // Whoever closes the room doesn't wait for that.
+        chats.with { mut c => c.must_settle(id); if c.at(id) is .Some(i) { c.rooms[i].leaving = false; c.rooms[i].closing = true } }
+        assert desk.await_order(key, mut slot) is .None
+    }
+}
+
+test "a keeper that hangs its bell just after the room was left looks at once" {
+    provide { Machine } {
+        let c = Chats.new()
+        defer c.release()
+        let i = c.room_for("/p", "t")
+        let id = c.rooms[i].id
+        c.rooms[i].keeper = true
+        assert c.enter("/p", "t", NO_CLIENT) is .In { .. }
+        c.must_settle(id)
+        let _ = c.leave(id)
+        let bell = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move bell)
+        assert c.next_order(id, true, bell) is .Idle && std.sync.Shared.with(bell, |f| f.is_set())
+    }
+}

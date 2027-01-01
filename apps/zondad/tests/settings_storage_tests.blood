@@ -46,7 +46,7 @@ test "preferences are the defaults without a file, change one by one, and are th
         std.sys.Fs.make_dir_all("${root}/films")?
 
         let first = shown(facts)
-        assert first.status == 200 && first.body == "{\"default_projects_dir\":null,\"projects_dir\":${quoted("${root}/projects")},\"smart_media_policy\":\"copy_under_threshold\",\"smart_media_copy_threshold_mb\":100,\"live_reload_enabled\":true,\"default_photo_duration_ms\":3000,\"rotation_snap_deg\":15,\"snap_to_guides\":true,\"default_export_dir\":null,\"default_export_quality\":\"social\",\"auto_checkpoint_ai_turns\":true,\"max_auto_checkpoints\":20}"
+        assert first.status == 200 && first.body == "{\"default_projects_dir\":null,\"projects_dir\":${quoted("${root}/projects")},\"smart_media_policy\":\"copy_under_threshold\",\"smart_media_copy_threshold_mb\":100,\"live_reload_enabled\":true,\"default_photo_duration_ms\":3000,\"rotation_snap_deg\":15,\"snap_to_guides\":true,\"default_export_dir\":null,\"default_export_quality\":\"social\",\"auto_checkpoint_ai_turns\":true,\"max_auto_checkpoints\":20,\"auto_compact_chats\":true,\"auto_compact_threshold_tokens\":120000}"
         assert !std.sys.Fs.exists("${root}/config")?
 
         assert patched("{\"default_projects_dir\":${quoted("${root}/films")}}", facts).status == 200
@@ -141,6 +141,38 @@ test "a change that makes no sense is refused whole" {
             assert said.status == 400 || said.status == 413
             assert std.sys.Fs.read("${root}/config/${PREFERENCES_FILE_NAME}")? == before
         }
+    }
+}
+
+test "chats are compacted by themselves unless that is turned off, from as many tokens as is said" {
+    provide { Machine } {
+        let td = zondad_test_temp_dir("zondad_prefs_compact_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let facts = settings_facts("${root}/config", "${root}/projects")
+        std.sys.Fs.make_dir_all("${root}/config")?
+        let file = "${root}/config/${PREFERENCES_FILE_NAME}"
+        // As the version before this one wrote it: on, from the usual number.
+        std.sys.Fs.write(file, std.bytes.of_str("{\"version\":1,\"live_reload_enabled\":false}"))?
+        let old = load_preferences(facts.config_dir)?
+        assert old.auto_compact_chats && old.auto_compact_threshold_tokens == 120_000
+        assert shown(facts).body.contains("\"auto_compact_chats\":true,\"auto_compact_threshold_tokens\":120000")
+
+        assert patched("{\"auto_compact_chats\":false}", facts).status == 200
+        for tokens in ["10000", "2000000", "80000"] { assert patched("{\"auto_compact_threshold_tokens\":${tokens}}", facts).body.contains("\"auto_compact_threshold_tokens\":${tokens}") }
+        // Read anew from the disk, as after a restart.
+        let kept = Preferences { live_reload_enabled: false, auto_compact_chats: false, auto_compact_threshold_tokens: 80_000 }
+        assert load_preferences(facts.config_dir)? == kept
+        for body in [
+            "{\"auto_compact_threshold_tokens\":9999}", "{\"auto_compact_threshold_tokens\":2000001}", "{\"auto_compact_threshold_tokens\":0}", "{\"auto_compact_threshold_tokens\":-1}",
+            "{\"auto_compact_threshold_tokens\":null}", "{\"auto_compact_threshold_tokens\":\"80000\"}", "{\"auto_compact_chats\":1}", "{\"auto_compact_chats\":null}",
+            "{\"auto_compact_chats\":true,\"auto_compact_threshold_tokens\":1}",
+        ] {
+            assert patched(body, facts).status == 400
+            assert load_preferences(facts.config_dir)? == kept
+        }
+        std.sys.Fs.write(file, std.bytes.of_str("{\"version\":1,\"auto_compact_threshold_tokens\":1}"))?
+        assert shown(facts).status == 409 && preferences_or_default(facts.config_dir) == Preferences {}
     }
 }
 

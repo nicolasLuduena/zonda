@@ -149,3 +149,48 @@ test "a chat that was compacted very often forgets its oldest compaction for a n
         assert kept.len() == 256 && kept[0].after_turn_id == .Some("gone-1") && kept[255].after_turn_id == .Some("turn-1")
     }
 }
+
+test "the first count that a compacted chat is told stays its floor, however many come before one is saved" {
+    if std.os.target() is .Windows { return () }
+    provide { Machine, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zondad-usage-floor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = make_sidebar_project(tmp.path(), "proj")?
+        let store = zonda.chats.ChatStore.new(project)?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        defer { std.sys.Waker.release(move waker) }
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"usage_update","used":95000,"size":200000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+read -r _
+"#
+        for how in ["running", "ended", "idle"] {
+            save_guard_chat(store, project, how, 1)?
+            // Compacted, and nothing told since.
+            let fresh = store.load_thread(how)?
+            fresh.take_usage(.None)
+            let _ = store.save_thread(fresh)?
+            let chats = std.sync.Mutex.new(Chats.new())
+            defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+            let done = std.sync.Channel.new<Done>(64)
+            defer { std.sync.Channel.release(move done) }
+            let desk = ChatDesk { chats, done, waker, port: 0, guard: "" }
+            let key = desk.enter(project, how, 7)?
+            for used in [30_000u64, 60_000, 95_000] { chats.with { mut c => c.note_usage(key.id, .Some(zonda.acp.ContextUsage { used_tokens: used, size_tokens: 200000 })) } }
+            let told = chats.with { c => c.unsaved_usage(key.id) }
+            match how {
+                "running" => { let _ = save_running_turn(desk, store, project, how, guard_turn(2), "2026-12-24T10:01:00Z", told)? }
+                "ended" => { let _ = save_ended_turn(desk, store, project, how, guard_turn(2), "2026-12-24T10:01:00Z", told) }
+                _ => {
+                    let agent = zonda.acp.AcpSession.spawn_reopening(zonda.acp.AgentProfile.custom(.Mock, "sh", ["-c", script.clone()]), project, [], .None, "s-1")?
+                    defer agent.close()
+                    assert desk.take_agent_usage(key, mut agent)
+                }
+            }
+            let saved = store.load_thread(how)?
+            assert saved.context_floor == .Some(30_000) && saved.context_usage is .Some(now) && now.used_tokens == 95_000
+        }
+    }
+}

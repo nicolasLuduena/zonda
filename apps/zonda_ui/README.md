@@ -106,7 +106,7 @@ Good to know:
 
 Light or dark, the panes' widths, the rail view assignments (`left_views`, `right_views`), and the volume are in `<config dir>/window.json` (`window_settings.blood`). The shell writes it after a change, never while a splitter or the volume is held; a window always starts with its sound on; `--look` wins and isn't written. A missing, older, or malformed file falls back to validated defaults (deduplicating views, dropping unknown names, restoring missing views to their default rail). The drafts of copy docs have their own journal.
 
-What holds for all projects and not for the window (where new ones go, when media is copied, whether files are followed, how long photos stay, how things rotate, where exports go, which versions are kept) is the daemon's: `preferences.json`, read and changed over `/v1/settings/preferences` (`panels/settings/storage.blood`, and `studio.blood` for the later ones). Panels read it in `desk.preferences`: it is asked for on connecting, and the settings say with `out.ask(.GoBy(now))` what the daemon answered since.
+What holds for all projects and not for the window (where new ones go, when media is copied, whether files are followed, how long photos stay, how things rotate, where exports go, which versions are kept, from how many tokens on chats are compacted by themselves) is the daemon's: `preferences.json`, read and changed over `/v1/settings/preferences` (`panels/settings/storage.blood`, and `studio.blood` for the later ones). Panels read it in `desk.preferences`: it is asked for on connecting, and the settings say with `out.ask(.GoBy(now))` what the daemon answered since.
 
 ### Which AI answers
 
@@ -127,7 +127,7 @@ It reaches its AI once, or its text and files go back to the project and the cha
 | Cancel, or Remove | gone | not shown yet | while its chat is made: back into the message box, and the daemon forgets the empty chat (`discard_empty`). After that the daemon ends the turn; it is told again once it has the message, in case the cancel overtook it | the daemon ends the turn |
 | The window closes | is in the message box of its project next time | is in the message box of the next project | as when it waits | |
 
-While a chat is being compacted nothing goes out to it: Send can't be pressed, and what is asked for elsewhere waits as above. A message that is sent again after an overflow waits too when a turn has begun meanwhile.
+While a chat is being compacted nothing goes out to it: Send can't be pressed, and what is asked for elsewhere waits as above. The daemon also compacts chats by itself, between two turns (`chat_compacting`, then `chat_compacted`, or `chat_compacting` with why it `failed`): `State.auto_compactions` has those chats, and those that could not be compacted until somebody dismisses that. When events were missed, none counts as being compacted any more. A message that reaches the daemon meanwhile waits there and goes to the new session. A message that is sent again after an overflow waits too when a turn has begun meanwhile.
 
 While the daemon is away Send can't be pressed, and the text and the files stay in the message box. Reconnect above it, and Enter in it, ask the daemon for the list of chats, which brings it back. What the command bar asks for (`AskFor`) still goes out, or waits.
 
