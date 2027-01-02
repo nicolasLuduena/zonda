@@ -6,6 +6,7 @@ namespace orch.runtime
 
 priv struct RecoveryFaultState {
     fail_claim_busy: u32,
+    fail_claim_corrupt: bool,
     fail_finalize_busy: u32,
     fail_finalize_unit: bool,
     fail_settle_busy: u32,
@@ -21,6 +22,7 @@ priv struct RecoveryFaultState {
 priv fn new_recovery_fault_state() -> RecoveryFaultState {
     RecoveryFaultState {
         fail_claim_busy: 0u32,
+        fail_claim_corrupt: false,
         fail_finalize_busy: 0u32,
         fail_finalize_unit: false,
         fail_settle_busy: 0u32,
@@ -57,17 +59,24 @@ priv layer RecoveryFaultPort(
     fn write(move req: orch.store.WriteReq) {
         match move req {
             orch.store.WriteReq.ClaimEffects { lane, admission_class, deleted_thread_cleanup, limit, claim_token, now_ms, reply } => {
-                let inject_claim_busy = std.sync.Shared.with_mutex(faults) { mut f =>
+                let (inject_claim_busy, inject_claim_corrupt) = std.sync.Shared.with_mutex(faults) { mut f =>
                     f.claim_calls = f.claim_calls + 1u64
                     f.claim_tokens.push(claim_token.clone())
-                    if f.fail_claim_busy > 0u32 {
+                    if f.fail_claim_corrupt {
+                        (false, true)
+                    } else if f.fail_claim_busy > 0u32 {
                         f.fail_claim_busy = f.fail_claim_busy - 1u32
-                        true
+                        (true, false)
                     } else {
-                        false
+                        (false, false)
                     }
                 }
                 let _ = std.sync.Sink.try_send(notify_sink, ())
+                if inject_claim_corrupt {
+                    let _ = std.sync.Sink.send(reply, .Err(orch.store.Error.Corrupt { message: "injected permanent claim error" }))
+                    std.sync.Sink.release(move reply)
+                    return
+                }
                 if inject_claim_busy {
                     let _ = std.sync.Sink.send(reply, .Err(orch.store.Error.Busy { message: "injected claim busy" }))
                     std.sync.Sink.release(move reply)

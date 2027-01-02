@@ -631,7 +631,7 @@ priv fn run_turns_worker_loop(
     let claim_seq: u64 = 0u64
 
     loop {
-        let claim_failed_transient = false
+        let claim_err_backoff_ns: u64 = 0u64
         loop {
             claim_seq = claim_seq + 1u64
             let claim_now = now_epoch_ms()
@@ -644,8 +644,10 @@ priv fn run_turns_worker_loop(
             )) {
                 .Ok(entries) => entries,
                 .Err(e) => {
-                    if is_transient_store_error(e) {
-                        claim_failed_transient = true
+                    claim_err_backoff_ns = if is_transient_store_error(e) {
+                        50_000_000u64
+                    } else {
+                        250_000_000u64
                     }
                     break
                 },
@@ -674,9 +676,10 @@ priv fn run_turns_worker_loop(
         if is_shutdown_requested(shutdown_requested) {
             break
         }
-        if claim_failed_transient {
-            // Claim failed transiently: never enter unbounded sleep; wait briefly and retry.
-            match std.sync.Channel.recv_timeout(turns_wake, 50_000_000u64) {
+        if claim_err_backoff_ns > 0u64 {
+            // Back off on every claim error (50 ms transient, 250 ms non-temporary) and never
+            // fall through to NextRunnableAvailableAt's 1 ms clamp after a failed claim.
+            match std.sync.Channel.recv_timeout(turns_wake, claim_err_backoff_ns) {
                 .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => continue,
                 .Err(std.sync.RecvTimeoutError.Closed) => break,
             }

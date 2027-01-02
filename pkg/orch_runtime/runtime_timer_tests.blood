@@ -325,3 +325,80 @@ test "shutdown interrupting FinalizeRun retry leaves effect unsettled without ma
         }
     }
 }
+
+test "permanent claim_effects error backs off without 1ms busy-looping and shuts down cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_claim_perm")?
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new([]))
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_cp"))
+        let fstate = new_recovery_fault_state()
+        fstate.fail_claim_corrupt = true
+        let faults = std.sync.Shared.new_mutex(fstate)
+        let faults_inspect = std.sync.Shared.share(faults)
+        defer std.sync.Shared.release_mutex(move faults_inspect)
+
+        let turns_wake = std.sync.Channel.new<()>(2u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        let notify_ch = std.sync.Channel.new<()>(32u64)
+        let notify_sink = std.sync.Channel.sink(notify_ch)
+        defer {
+            std.sync.Channel.release(move turns_wake)
+            std.sync.Channel.release(move notify_ch)
+        }
+
+        provide {
+            RecoveryFaultPort(move model, move wake_sink, move faults, move notify_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(default_test_config(), turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_cp1")?
+                let rid = orch.core.RunId.parse("run_cp1")?
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_cp1")?,
+                    project_id: orch.core.ProjectId.parse("proj_cp")?,
+                    thread_id: tid.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/cp",
+                    title: .None,
+                })?
+                // Enqueue a runnable turn so NextRunnableAvailableAt would return a past due time
+                // if a permanent claim_effects error ever fell through to the 1 ms wait clamp.
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_cp1")?,
+                    thread_id: tid,
+                    run_id: rid,
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Trigger runnable head under permanent claim error",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                // Wait for at least one permanent-error claim attempt, then verify no busy-loop
+                // notifications arrive during a 120 ms window (250 ms permanent backoff).
+                loop {
+                    let cc = std.sync.Shared.with_mutex(faults_inspect) { mut f => f.claim_calls }
+                    if cc >= 1u64 { break }
+                    if std.sync.Channel.recv_timeout(notify_ch, 5_000_000_000u64) is .Err(_) { break }
+                }
+                let extra_wakes: u32 = 0u32
+                while extra_wakes < 10u32 {
+                    match std.sync.Channel.recv_timeout(notify_ch, 120_000_000u64) {
+                        .Ok(_) => extra_wakes = extra_wakes + 1u32,
+                        .Err(_) => break,
+                    }
+                }
+                rt.shutdown()
+            })
+        }
+
+        let total_claims = std.sync.Shared.with_mutex(faults_inspect) { mut f => f.claim_calls }
+        // With 250 ms backoff on non-temporary claim errors, a 120 ms quiet window completes
+        // with strictly bounded claim attempts (1..=4) rather than a 1 ms busy loop (~100+).
+        assert total_claims >= 1u64 && total_claims <= 4u64
+    }
+}
