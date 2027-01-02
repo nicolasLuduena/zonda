@@ -1,0 +1,700 @@
+// Wire framing, incoming JSON-RPC routing, permission wire I/O, child stream transport,
+// and prompt/env encoding for `AcpSession`.
+namespace zonda.acp
+
+/// Fails when an answer that could not be given has ended the session.
+fn AcpSession.fail_if_ended(mut s: AcpSession) fails { AcpError } {
+    if s.reply_failure is .Some(err) {
+        let why = err.clone()
+        s.fail_active_turn(why.clone())
+        fail why
+    }
+}
+
+fn AcpSession.fail_active_turn(mut s: AcpSession, move err: AcpError) {
+    s.turn_requests.clear()
+    for i in 0..s.sessions.len() {
+        s.sessions[i].pending_permissions.clear()
+        if s.sessions[i].active_turn.is_some() {
+            s.sessions[i].active_turn = .None
+            s.push_queued_control_at(i, .Error(err.clone()))
+            s.push_queued_control_at(i, .EndOfTurn)
+        }
+    }
+}
+
+fn AcpSession.clear_permissions_at(mut s: AcpSession, idx: u64) {
+    s.sessions[idx].pending_permissions.clear()
+}
+
+fn AcpSession.clear_early_updates(mut s: AcpSession) {
+    s.early_updates.clear()
+    s.early_updates_bytes = 0
+}
+
+priv fn early_session_state_bytes(sid: str, st: EarlySessionState) -> u64 {
+    let bytes = sid.len() + 64u64
+    if st.sent_title is .Some(t) { bytes += t.len() }
+    if !st.session_config.options.is_empty() {
+        let buf = std.bytes.Bytes.new()
+        st.session_config.push_json(mut buf)
+        bytes += buf.len()
+    }
+    bytes
+}
+
+priv fn AcpSession.record_early_update(mut s: AcpSession, sid: str, update: std.json.Value) {
+    let existing = s.early_updates.remove(sid)
+    let prev_bytes: u64 = match existing {
+        .Some(prev) => early_session_state_bytes(sid, prev),
+        .None => 0u64,
+    }
+    if existing.is_none() && s.early_updates.len() >= MAX_EARLY_SESSIONS {
+        return ()
+    }
+    let state = match move existing {
+        .Some(st) => move st,
+        .None => EarlySessionState {},
+    }
+    let prev_snapshot = EarlySessionState {
+        session_config: state.session_config.clone(),
+        sent_title: state.sent_title.clone(),
+        latest_usage: state.latest_usage.clone(),
+        sent_usage: state.sent_usage.clone(),
+    }
+    if parse_session_title(update) is .Some(title) {
+        state.sent_title = .Some(title)
+    }
+    if parse_session_update(update) is .Some(event) {
+        match event {
+            .ConfigOptionsUpdated { config } => {
+                if SessionConfigState.update_replaces_config(update) {
+                    state.session_config = config.clone()
+                } else {
+                    merge_config_state(mut state.session_config, config.clone())
+                }
+            },
+            .CurrentModeUpdated { mode_id } => {
+                let _ = state.session_config.apply_current_mode_update(mode_id)
+            },
+            .UsageUpdated { usage } => {
+                state.latest_usage = .Some(usage.clone())
+                state.sent_usage = .Some(usage.clone())
+            },
+            _ => (),
+        }
+    }
+    let next_bytes = early_session_state_bytes(sid, state)
+    let base_bytes = if s.early_updates_bytes >= prev_bytes { s.early_updates_bytes - prev_bytes } else { 0u64 }
+    if sat_add_u64(base_bytes, next_bytes) > MAX_EARLY_UPDATES_BYTES {
+        if prev_bytes > 0u64 {
+            s.early_updates.insert(sid.clone(), move prev_snapshot)
+        }
+        return ()
+    }
+    s.early_updates_bytes = base_bytes + next_bytes
+    s.early_updates.insert(sid.clone(), move state)
+}
+
+priv fn extract_frame_session_id(params: std.json.Value) -> Option<str> {
+    let .Some(sv) = params.get_view("sessionId") else { return .None }
+    match sv.as_str() {
+        .Some(sid) if !sid.is_empty() => .Some(sid),
+        _ => .None,
+    }
+}
+
+fn AcpSession.parse_incoming_frame(
+    mut s: AcpSession,
+    line: Vec<u8>,
+) -> std.json.Value fails { AcpError } {
+    let bytes = line.view_of()
+    let shape_res = try validate_json_shape(bytes, s.limits.max_json_depth, MAX_ACP_JSON_VALUES)
+    if shape_res is .Err(err) {
+        s.closed = true
+        s.fail_active_turn(err.clone())
+        fail err
+    }
+
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            let valid_up_to = utf8_valid_up_to(bytes)
+            let err = AcpError.InvalidUtf8 {
+                valid_up_to,
+                reason: "invalid UTF-8 at byte $valid_up_to",
+            }
+            s.closed = true
+            s.fail_active_turn(err.clone())
+            fail err
+        },
+    }
+
+    let parsed = try std.json.Value.parse(text)
+    match move parsed {
+        .Ok(v) => v,
+        .Err(bad) => {
+            let err = if is_sign_in_prompt(s.profile_kind, bytes) {
+                s.wants_code = true
+                AcpError.AuthRequired { reason: "the agent asks for a sign-in code in its own terminal" }
+            } else {
+                AcpError.MalformedJson { class: classify_json_error(text, bad), reason: bad.format() }
+            }
+            s.closed = true
+            s.fail_active_turn(err.clone())
+            fail err
+        },
+    }
+}
+
+/// Dispatches one parsed JSON-RPC object from agent stdout. Returns `.Some(Result)` when the
+/// frame is the JSON-RPC response matching `await_rpc_id`.
+fn AcpSession.handle_incoming_json(
+    mut s: AcpSession,
+    value: std.json.Value,
+    await_rpc_id: Option<u64>,
+) -> Option<Result<std.json.Value, AcpError>> needs { std.sys.Process, std.sys.Clock } {
+    if !value.is_object() { return .None }
+
+    if value.get_view("method") is .Some(mv) && mv.as_str() is .Some(method) {
+        if method == "session/update" {
+            if value.get_view("params") is .Some(params) {
+                if extract_frame_session_id(params) is .Some(sid) {
+                    if params.get_view("update") is .Some(update) {
+                        if s.session_index.lookup(sid) is .Some(idx) {
+                            if parse_session_title(update) is .Some(title) {
+                                s.sessions[idx].sent_title = .Some(title)
+                            }
+                            if parse_session_update(update) is .Some(event) {
+                                match event {
+                                    .ConfigOptionsUpdated { config } => {
+                                        if SessionConfigState.update_replaces_config(update) {
+                                            s.sessions[idx].session_config = config.clone()
+                                        } else {
+                                            merge_config_state(mut s.sessions[idx].session_config, config.clone())
+                                        }
+                                    },
+                                    .CurrentModeUpdated { mode_id } => {
+                                        let _ = s.sessions[idx].session_config.apply_current_mode_update(mode_id)
+                                    },
+                                    .UsageUpdated { usage } => s.record_usage_update_at(idx, usage),
+                                    _ => (),
+                                }
+                                if s.sessions[idx].active_turn.is_some() {
+                                    s.push_queued_streaming_at(idx, .Item(.Event(move event)))
+                                } else if s.reopening_session_id != .Some(sid) {
+                                    s.push_post_turn_event_at(idx, move event)
+                                }
+                            }
+                        } else if s.asked == "session/new" {
+                            // Preserve early title/usage/config updates sent for the session being
+                            // opened right before the `session/new` response arrives, isolated by sid.
+                            s.record_early_update(sid, update)
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+
+        if method == "session/request_permission" {
+            if value.get_view("id") is .Some(req_id) {
+                s.handle_permission_request(req_id, value.get_view("params"))
+            }
+            return .None
+        }
+
+        if method == "auth/status_update" {
+            if value.get_view("params") is .Some(params) { s.auth_state = AuthState.parse(params) }
+            return .None
+        }
+
+        // Any other client-bound JSON-RPC request (with an `id`), including dropped ACP `fs/*`
+        // callbacks: respond with -32601 Method Not Found so the agent never deadlocks waiting for
+        // a reply.
+        if value.get_view("id") is .Some(req_id) {
+            let id_json = req_id.encode()
+            // A method of any length would make an answer too long to wait for the agent.
+            let named = if method.len <= MAX_NAMED_METHOD_BYTES { " `$method`" } else { "" }
+            let err_msg = std.json.encode("unsupported client method$named")
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":$err_msg}}"
+            match (try s.send_reply(reply)) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+        }
+        return .None
+    }
+
+    if value.get_view("id") is .Some(id_val) && id_val.as_u64() is .Some(resp_id) {
+        let rpc_err = extract_rpc_error(value)
+
+        if s.turn_requests.lookup(resp_id) is .Some(turn_sid) {
+            let _ = s.turn_requests.remove(resp_id)
+            if s.session_index.lookup(turn_sid) is .Some(idx) {
+                if s.sessions[idx].active_turn.clone() is .Some(turn) && turn.request_id == resp_id {
+                    s.clear_permissions_at(idx)
+                    s.sessions[idx].active_turn = .None
+                    match move rpc_err {
+                        .Some(err) => {
+                            s.push_queued_control_at(idx, .Error(move err))
+                            s.push_queued_control_at(idx, .EndOfTurn)
+                        },
+                        .None => {
+                            let raw_stop: Option<str> = match value.get_view("result") {
+                                .Some(res) => match res.get_view("stopReason") {
+                                    .Some(sv) => sv.as_str(),
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            }
+                            let stop_reason = parse_stop_reason(raw_stop)
+                            if s.sessions[idx].concurrent_overflow {
+                                let dropped = s.sessions[idx].dropped_events
+                                let already_reported = s.sessions[idx].overflow_reported
+                                s.sessions[idx].concurrent_overflow = false
+                                s.sessions[idx].overflow_reported = false
+                                if !already_reported {
+                                    s.push_queued_control_at(idx, .Error(AcpError.Protocol {
+                                        reason: "ACP session `$turn_sid` event queue overflowed ($dropped event(s) dropped while reading another session)",
+                                    }))
+                                }
+                                s.push_queued_control_at(idx, .EndOfTurn)
+                            } else {
+                                if stop_reason is .EndTurn | .MaxTokens {
+                                    if turn.context_fingerprint is .Some(fp) { s.sessions[idx].told_context = .Known { fingerprint: fp.clone() } }
+                                    if turn.workspace_fingerprint is .Some(fp) { s.sessions[idx].told_workspace = .Known { fingerprint: fp.clone() } }
+                                }
+                                if value.get_view("result") is .Some(res) { s.enrich_prompt_usage_at(idx, res) }
+                                s.push_queued_control_at(idx, .Item(.Event(.TurnCompleted { stop_reason })))
+                                s.push_queued_control_at(idx, .EndOfTurn)
+                            }
+                        },
+                    }
+                    return .None
+                }
+            }
+        }
+
+        if await_rpc_id is .Some(expected_id) && expected_id == resp_id {
+            return match move rpc_err {
+                .Some(err) => .Some(.Err(move err)),
+                .None => {
+                    let result = match value.get_view("result") {
+                        .Some(r) => r.to_owned(),
+                        .None => std.json.Value.Null,
+                    }
+                    .Some(.Ok(move result))
+                },
+            }
+        }
+
+        // Retain a late reply for an in-flight `ask_within` (e.g. `open_session_within` that
+        // timed out while another session was read) so retrying the same call receives it.
+        if !s.asked.is_empty() && s.asked_id == resp_id {
+            let outcome: Result<std.json.Value, AcpError> = match move rpc_err {
+                .Some(err) => .Err(move err),
+                .None => {
+                    let result = match value.get_view("result") {
+                        .Some(r) => r.to_owned(),
+                        .None => std.json.Value.Null,
+                    }
+                    .Ok(move result)
+                },
+            }
+            s.asked_result = .Some(move outcome)
+        }
+    }
+
+    .None
+}
+
+priv fn AcpSession.handle_permission_request(
+    mut s: AcpSession,
+    rpc_id: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) needs { std.sys.Process, std.sys.Clock } {
+    let rpc_id_json = rpc_id.encode()
+    let usable_id = is_usable_rpc_id(rpc_id)
+
+    if usable_id && params_opt is .Some(params) {
+        if extract_frame_session_id(params) is .Some(sid) {
+            if s.session_index.lookup(sid) is .Some(idx) {
+                let has_room = s.sessions[idx].pending_permissions.len() < MAX_PENDING_PERMISSIONS
+                if s.sessions[idx].active_turn is .Some(turn) && !turn.is_cancelled && has_room {
+                    s.next_permission = sat_add_u64(s.next_permission, 1)
+                    let request_id = "perm-${s.next_permission}"
+                    if parse_permission_request(params, request_id) is .Some(request) {
+                        let option_ids: Vec<str> = []
+                        for opt in request.options {
+                            option_ids.push(opt.option_id.clone())
+                        }
+                        s.sessions[idx].pending_permissions.insert(request.request_id.clone(), PendingPermission {
+                            rpc_id_json,
+                            option_ids: move option_ids,
+                        })
+                        s.push_queued_control_at(idx, .Item(.Permission(move request)))
+                        return ()
+                    }
+                }
+            }
+        }
+    }
+
+    match (try s.write_permission_result(rpc_id_json, .Cancelled)) {
+        .Ok(()) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Checks whether the child exited or closed stdout while idle between turns, and processes
+/// a bounded batch of any unsolicited notifications that arrived while idle.
+fn AcpSession.put_child(mut s: AcpSession, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let prev = std.mem.replace(mut s.child, .Some(move c))
+    if move prev is .Some(old) {
+        old.abort()
+    }
+}
+
+fn AcpSession.child_has_exited(mut s: AcpSession) -> bool needs { std.sys.Process } {
+    let child_opt = std.mem.replace(mut s.child, .None)
+    match move child_opt {
+        .Some(c) => {
+            let wait_res = try c.try_wait()
+            let exited = match wait_res {
+                .Ok(.Some(_)) => true,
+                .Ok(.None) => false,
+                .Err(_) => true,
+            }
+            s.put_child(move c)
+            exited
+        },
+        .None => true,
+    }
+}
+
+fn AcpSession.explain_startup_failure(
+    mut s: AcpSession,
+    move err: AcpError,
+) -> AcpError needs { std.sys.Process, std.sys.Clock } {
+    if !(err is .SessionClosed || is_broken_pipe_acp(err)) {
+        return err
+    }
+    let deadline = sat_add_u64(std.sys.Clock.now(), STDERR_DRAIN_GRACE_NS)
+    let scratch = std.bytes.Bytes.new()
+    while !s.stderr_eof {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let rem = deadline - now
+        let slice = if rem < STDOUT_POLL_SLICE_NS { rem } else { STDOUT_POLL_SLICE_NS }
+        scratch.clear()
+        let child_opt = std.mem.replace(mut s.child, .None)
+        let res: Result<u64, std.sys.IoError> = match move child_opt {
+            .Some(c) => {
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(c.read_stderr_within(mut scratch, slice)?)
+                } catch {
+                    e => .Err(e),
+                }
+                s.put_child(move c)
+                r
+            },
+            .None => {
+                s.stderr_eof = true
+                break
+            },
+        }
+        match res {
+            .Ok(0) => { s.stderr_eof = true; break },
+            .Ok(_) => append_stderr_tail(mut s.stderr_tail, scratch.view_of()),
+            .Err(io_err) if io_err.kind == .TimedOut => {
+                if std.sys.Clock.now() >= deadline { break }
+            },
+            .Err(io_err) if is_efbig_io(io_err) => {
+                if std.sys.Clock.now() >= deadline { break }
+            },
+            .Err(_) => { s.stderr_eof = true; break },
+        }
+    }
+    let detail = summarize_stderr_tail(whole_words(s.stderr_tail.view_of()))
+    let final_detail = if detail.is_empty() { "it wrote no error output" } else { detail }
+    AcpError.AgentExited {
+        program: s.program.clone(),
+        detail: final_detail,
+    }
+}
+
+fn AcpSession.drain_stderr_nonblocking(mut s: AcpSession) needs { std.sys.Process } {
+    if s.stderr_eof { return () }
+    let scratch = std.bytes.Bytes.new()
+    let child_opt = std.mem.replace(mut s.child, .None)
+    if move child_opt is .Some(c) {
+        let chunks: u64 = 0
+        while chunks < STDERR_DRAIN_MAX_CHUNKS {
+            scratch.clear()
+            let r: Result<u64, std.sys.IoError> = try {
+                .Ok(c.read_stderr_within(mut scratch, 0u64)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r {
+                .Ok(0) => { s.stderr_eof = true; break },
+                .Ok(_) => {
+                    append_stderr_tail(mut s.stderr_tail, scratch.view_of())
+                    chunks += 1
+                },
+                .Err(_) => break,
+            }
+        }
+        s.put_child(move c)
+    }
+}
+
+/// Answers a request of the agent without waiting for it to take the answer: what it leaves is
+/// given to it while its output is read. An answer that cannot be given ends the session.
+fn AcpSession.send_reply(mut s: AcpSession, line: str) needs { std.sys.Process } fails { AcpError } {
+    if s.reply_failure is .Some(err) { fail err.clone() }
+    s.outbox.consume(s.outbox_at)
+    s.outbox_at = 0
+    s.outbox.push_str(line)
+    s.outbox.push_byte('\n')
+    s.flush_outbox()?
+    if s.outbox.len() - s.outbox_at > MAX_WAITING_REPLY_BYTES {
+        fail s.end_for(AcpError.Protocol { reason: "the agent asks for more and more without reading the answers" })
+    }
+}
+
+priv fn AcpSession.end_for(mut s: AcpSession, move err: AcpError) -> AcpError {
+    s.closed = true
+    s.outbox.clear()
+    s.outbox_at = 0
+    s.reply_failure = .Some(err.clone())
+    err
+}
+
+/// Gives the agent as much of the outbox as it takes now. Failing to ends the session.
+priv fn AcpSession.flush_outbox(mut s: AcpSession) needs { std.sys.Process } fails { AcpError } {
+    while s.outbox_at < s.outbox.len() {
+        let child_opt = std.mem.replace(mut s.child, .None)
+        let write_res: Result<u64, std.sys.IoError> = match move child_opt {
+            .Some(c) => {
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(c.write_some(s.outbox.view_of()[s.outbox_at..])?)
+                } catch {
+                    e => .Err(e),
+                }
+                s.put_child(move c)
+                r
+            },
+            .None => fail AcpError.SessionClosed,
+        }
+        match write_res {
+            .Ok(0) => fail s.end_for(AcpError.Io { path: "<acp-stdin>", kind: "BrokenPipe", reason: "broken pipe" }),
+            .Ok(n) => s.outbox_at += n,
+            .Err(io_err) if io_err.kind == .WouldBlock => return,
+            .Err(io_err) => fail s.end_for(acp_io_error("<acp-stdin>", io_err)),
+        }
+    }
+    s.outbox.clear()
+    s.outbox_at = 0
+}
+
+/// Writes one message, after what is in the outbox. When the agent does not take all of it in time
+/// the session is closed: the part that is in the pipe would run together with the next message.
+fn AcpSession.write_raw_line_within(
+    mut s: AcpSession,
+    line: str,
+    deadline_ns: u64,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    s.outbox.push_str(line)
+    s.outbox.push_byte('\n')
+    loop {
+        s.flush_outbox()?
+        if s.outbox.is_empty() { return }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail s.end_for(AcpError.Protocol { reason: "timed out writing ACP frame" })
+        }
+        s.drain_stderr_nonblocking()
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+fn AcpSession.read_bounded_line_until(
+    mut s: AcpSession,
+    deadline: u64,
+) -> LineRead needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let max_bytes = s.limits.max_message_bytes
+    let nonblock_reads: u64 = 0
+    // The start of the buffer that has no newline, so that a large message is searched once.
+    let searched: u64 = 0
+    loop {
+        // Why it failed is kept, and what the agent said before is still read.
+        match (try s.flush_outbox()) {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+        let buf_view = s.stdout_buf.view_of()
+        if std.bytes.find_byte_opt(buf_view[searched..], '\n') is .Some(found) {
+            let nl_pos = searched + found
+            if nl_pos > max_bytes {
+                s.stdout_buf.consume(nl_pos + 1)
+                fail AcpError.MessageTooLarge { actual: nl_pos, max: max_bytes }
+            }
+            let end = if nl_pos > 0 && buf_view[nl_pos - 1] == '\r' { nl_pos - 1 } else { nl_pos }
+            let out: Vec<u8> = Vec.with_capacity(end)
+            for i in 0..end { out.push(buf_view[i]) }
+            s.stdout_buf.consume(nl_pos + 1)
+            return .Line(move out)
+        }
+        searched = buf_view.len
+        if buf_view.len > max_bytes {
+            let actual = buf_view.len
+            s.stdout_buf.clear()
+            fail AcpError.MessageTooLarge { actual, max: max_bytes }
+        }
+        if deadline == 0u64 && nonblock_reads >= 16u64 {
+            return .TimedOut
+        }
+
+        let wait_ns: u64 = if deadline == 0u64 {
+            nonblock_reads += 1
+            0u64
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline { return .TimedOut }
+            let rem = deadline - now
+            if rem < STDOUT_POLL_SLICE_NS { rem } else { STDOUT_POLL_SLICE_NS }
+        }
+
+        let child_opt = std.mem.replace(mut s.child, .None)
+        let read_res: Result<u64, std.sys.IoError> = match move child_opt {
+            .Some(c) => {
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(c.read_stdout_within(mut s.stdout_buf, wait_ns)?)
+                } catch {
+                    e => .Err(e),
+                }
+                s.put_child(move c)
+                r
+            },
+            .None => return .Eof,
+        }
+        s.drain_stderr_nonblocking()
+
+        match read_res {
+            .Ok(0) => {
+                let rem = s.stdout_buf.view_of()
+                if rem.len == 0 {
+                    return .Eof
+                }
+                if rem.len > max_bytes {
+                    let actual = rem.len
+                    s.stdout_buf.clear()
+                    fail AcpError.MessageTooLarge { actual, max: max_bytes }
+                }
+                let end = if rem[rem.len - 1] == '\r' { rem.len - 1 } else { rem.len }
+                let out: Vec<u8> = Vec.with_capacity(end)
+                for i in 0..end { out.push(rem[i]) }
+                s.stdout_buf.clear()
+                return .Line(move out)
+            },
+            .Ok(_) => continue,
+            .Err(io_err) if io_err.kind == .TimedOut => {
+                // Nothing more is there, and nothing can be answered: no use in waiting.
+                if s.reply_failure is .Some(_) { return .TimedOut }
+                if deadline == 0u64 || std.sys.Clock.now() >= deadline { return .TimedOut }
+                continue
+            },
+            .Err(io_err) if is_efbig_io(io_err) => {
+                // `IoChild.read_stdout_within` only raises `EFBIG` when its sibling stderr
+                // buffer hits `MAX_CAPTURE_BYTES`; `drain_stderr_nonblocking` above already
+                // emptied that buffer into our 4 KiB tail, so keep the healthy session alive.
+                if deadline == 0u64 || std.sys.Clock.now() >= deadline { return .TimedOut }
+                continue
+            },
+            .Err(io_err) => fail acp_io_error("<acp-stdout>", io_err),
+        }
+    }
+}
+
+fn encode_prompt_request_line(
+    request_id: u64,
+    session_id: str,
+    blocks: Vec<PromptContentBlock>,
+    context: Option<ClientSessionContext>,
+    workspace: Option<RenderedWorkspaceSelection>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(request_id)
+    out.push_str(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode(session_id))
+    out.push_str(",\"prompt\":[")
+    let first = true
+    if context is .Some(ctx) {
+        push_role_block_json(mut out, ctx.rendered_markdown, SESSION_CONTEXT_PROMPT_ROLE, ctx.fingerprint)
+        first = false
+    }
+    if workspace is .Some(selection) {
+        if !first { out.push_byte(',') }
+        push_role_block_json(mut out, selection.rendered_markdown, WORKSPACE_SELECTION_PROMPT_ROLE, selection.fingerprint)
+        first = false
+    }
+    for block in blocks {
+        if !first { out.push_byte(',') }
+        first = false
+        block.push_acp_json(mut out)
+    }
+    out.push_byte(']')
+    if context is .Some(ctx) {
+        out.push_str(",\"_meta\":{\"zondaContext\":")
+        out.push_str(ctx.meta_json)
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// A text block that says which part of Zonda's context it is.
+priv fn push_role_block_json(mut out: std.bytes.Bytes, text: str, role: str, fingerprint: str) {
+    out.push_str("{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(text))
+    out.push_str(",\"_meta\":{\"zondaRole\":")
+    out.push_str(std.json.encode(role))
+    out.push_str(",\"fingerprint\":")
+    out.push_str(std.json.encode(fingerprint))
+    out.push_str("}}")
+}
+
+fn env_key_is_overridden(key: str, overrides: Map<str, str>, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return overrides.contains(key)
+    }
+    let key_lower = ascii_lower_str(key)
+    for k in overrides.keys_view() {
+        if ascii_lower_str(k) == key_lower {
+            return true
+        }
+    }
+    false
+}
+
+fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let case_insensitive = std.os.target() is .Windows
+    let entries: Vec<str> = []
+    for raw in std.sys.Env.vars_bytes() {
+        let k_res = try std.text.from_utf8_slice(raw.key.view_of())
+        let v_res = try std.text.from_utf8_slice(raw.value.view_of())
+        if k_res is .Ok(k) && v_res is .Ok(v) {
+            if !env_key_is_overridden(k, overrides, case_insensitive) {
+                entries.push("$k=$v")
+            }
+        }
+    }
+    for k in overrides.keys_view() {
+        let v = overrides.lookup(k) ?? ""
+        entries.push("$k=$v")
+    }
+    entries
+}

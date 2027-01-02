@@ -156,33 +156,35 @@ read -r _
         let title_found: Option<str> = .None
         let d0 = std.sys.Clock.now() + 3_000_000_000u64
         while title_found.is_none() && std.sys.Clock.now() < d0 {
-            session.read_idle()
+            let _ = session.poll_idle_within(50_000_000u64)?
             title_found = session.take_sent_title_for(sid_a)
-            std.sys.Clock.sleep(std.time.millis(10))
         }
         assert title_found == .Some("IdleTitle")
         let disabled_batch = session.drain_post_turn_events_for(sid_a)
         assert disabled_batch.events.is_empty() && disabled_batch.dropped == 0u64
 
-        // 2. Enabled: post-turn updates route per sessionId and report exact drops on overflow.
+        // 2. Enabled: post-turn updates route per sessionId and report exact kept/dropped counts
+        //    and FIFO ordering once the buffer saturates at MAX_QUEUED_ITEMS (256).
         session.enable_post_turn_events(true)
         session.start_prompt_for(sid_a, "trigger burst")?
         let (_, stop2) = session.collect_events_for_within(sid_a, 5_000_000_000u64)?
         assert stop2 == .EndTurn
 
-        let total_a: u64 = 0
-        let dropped_a: u64 = 0
+        // Poll until `post-turn-b` arrives (written after all 260 `s-a` post-turn updates) before
+        // draining `s-a`, so `s-a`'s post-turn buffer saturates deterministically at 256 kept + 4 dropped.
         let post_b: Vec<AgentEvent> = []
         let d1 = std.sys.Clock.now() + 3_000_000_000u64
-        while (post_b.is_empty() || total_a + dropped_a < 260u64) && std.sys.Clock.now() < d1 {
+        while post_b.is_empty() && std.sys.Clock.now() < d1 {
             let _ = session.poll_idle_within(50_000_000u64)?
-            let ba = session.drain_post_turn_events_for(sid_a)
-            total_a += ba.events.len()
-            dropped_a += ba.dropped
             let bb = session.drain_post_turn_events_for(sid_b)
             for ev in move bb.events { post_b.push(move ev) }
         }
-        assert total_a + dropped_a == 260u64
+        let ba = session.drain_post_turn_events_for(sid_a)
+        assert ba.events.len() == 256u64
+        assert ba.dropped == 4u64
+        for i in 0u64..256u64 {
+            assert ba.events[i] == .MessageChunk { text: "p$i" }
+        }
         assert post_b == [.MessageChunk { text: "post-turn-b" }]
     }
 }
@@ -448,7 +450,8 @@ while [ "$$i" -lt 270 ]; do
 done
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a-done"}}}}'
 printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
-# Wait for client to decline perm-b-old AND send session/cancel for s-b, then emit a late chunk and finish id=5!
+# Wait for client to decline perm-b-old AND send session/cancel for s-b, then emit a late chunk
+# AND a late permission inside the overflow drain, confirm perm-b-late is auto-declined, then finish id=5!
 got_perm=""
 got_cancel=""
 while [ -z "$$got_perm" ] || [ -z "$$got_cancel" ]; do
@@ -458,8 +461,16 @@ while [ -z "$$got_perm" ] || [ -z "$$got_cancel" ]; do
         *'"session/cancel"'*) got_cancel="$$line" ;;
     esac
 done
-printf '%s\n%s\n' "$$got_perm" "$$got_cancel" > '${seen_cancel_file}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LATE-OLD-CHUNK"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":"perm-b-late","method":"session/request_permission","params":{"sessionId":"s-b","toolCall":{"toolCallId":"tc-late","title":"Late perm","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+got_late_perm=""
+while [ -z "$$got_late_perm" ]; do
+    read -r line || exit 0
+    case "$$line" in
+        *'"perm-b-late"'*) got_late_perm="$$line" ;;
+    esac
+done
+printf '%s\n%s\n%s\n' "$$got_perm" "$$got_cancel" "$$got_late_perm" > '${seen_cancel_file}'
 printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"cancelled"}}'
 # Now serve a fresh prompt on s-b (id=6) cleanly.
 read -r _
@@ -487,6 +498,7 @@ read -r _
         let cancel_log = std.sys.Fs.read_text(seen_cancel_file)?
         assert cancel_log.contains("\"perm-b-old\"") && cancel_log.contains("\"cancelled\"")
         assert cancel_log.contains("\"session/cancel\"") && cancel_log.contains("\"s-b\"")
+        assert cancel_log.contains("\"perm-b-late\"")
 
         // Next prompt on s-b receives ONLY fresh-b-only (zero late chunks or old permissions mixed in).
         session.start_prompt_for(sid_b, "fresh B")?
@@ -607,5 +619,117 @@ read -r _
         let processed = session.poll_idle_within(500_000_000u64)?
         assert processed == 0u64
         assert std.sys.Clock.now() - t0 < 2_000_000_000u64
+    }
+}
+
+test "overflow cancel write failure fails active turn with SessionClosed instead of repeating overflow" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-overflow-broken-cancel")?
+        defer tmp.close_quiet()
+        // Close stdin (exec 0<&-) right after reading prompts A & B so writing `session/cancel`
+        // during B's overflow drain hits BrokenPipe while stdout stays open long enough to buffer.
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-a"}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-b"}}'
+read -r _ # prompt A (id=4)
+read -r _ # prompt B (id=5)
+exec 0<&-
+i=0
+while [ "$i" -lt 270 ]; do
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"b%s"}}}}\n' "$i"
+    i=$((i + 1))
+done
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a-ok"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+sleep 5
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let sid_a = session.session_id()
+        let sid_b = session.open_session([], .None)?
+
+        session.start_prompt_for(sid_a, "run A")?
+        session.start_prompt_for(sid_b, "overflow B")?
+        let (_, stop_a) = session.collect_events_for_within(sid_a, 5_000_000_000u64)?
+        assert stop_a == .EndTurn
+
+        // Drain the 256 buffered items on B, then the next poll attempts `session/cancel` on the
+        // closed stdin pipe and must fail with SessionClosed (and subsequent reads also see SessionClosed).
+        let res1 = try session.collect_events_for_within(sid_b, 5_000_000_000u64)
+        assert res1 is .Err(.SessionClosed)
+        let res2 = try session.next_item_for_within(sid_b, 100_000_000u64)
+        assert res2 is .Err(.SessionClosed)
+    }
+}
+
+test "overflow reports Protocol once then returns TimedOut and drains progress on zero-timeout polls until Done" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-overflow-zero-poll")?
+        defer tmp.close_quiet()
+        let gate_file = tmp.join("release_cancel.gate")?
+        let script = """
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-a"}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-b"}}'
+read -r _ # prompt A (id=4)
+read -r _ # prompt B (id=5)
+i=0
+while [ "$$i" -lt 265 ]; do
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"q%s"}}}}\n' "$$i"
+    i=$$((i + 1))
+done
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a-done"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+# Wait for session/cancel, then hold until test creates gate_file before sending late chunks + cancel reply.
+while read -r line; do
+    case "$$line" in
+        *'"session/cancel"'*) break ;;
+    esac
+done
+while [ ! -f '${gate_file}' ]; do sleep 0.01; done
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late-1"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late-2"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"cancelled"}}'
+read -r _
+"""
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let sid_a = session.session_id()
+        let sid_b = session.open_session([], .None)?
+
+        session.start_prompt_for(sid_a, "run A")?
+        session.start_prompt_for(sid_b, "overflow B")?
+        let (_, stop_a) = session.collect_events_for_within(sid_a, 5_000_000_000u64)?
+        assert stop_a == .EndTurn
+
+        // Drain the 256 queued items for B first.
+        for _ in 0u64..256u64 {
+            let p = session.next_item_for_within(sid_b, 1_000_000_000u64)?
+            assert p is .Item(_)
+        }
+        // First overflow poll with 0 timeout sends session/cancel and reports Protocol ONCE.
+        let first_err = try session.next_item_for_within(sid_b, 0u64)
+        assert first_err is .Err(.Protocol { reason }) && reason.contains("overflowed")
+
+        // Second poll while cancel reply has not arrived returns TimedOut (not Protocol again).
+        let second_poll = session.next_item_for_within(sid_b, 0u64)?
+        assert second_poll is .TimedOut
+
+        // Release gate so agent sends 2 late chunks + cancel reply; zero-timeout polls must make
+        // progress reading lines and finish cleanly with Done.
+        std.sys.write_text(gate_file, "go")?
+        let finished = false
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while !finished && std.sys.Clock.now() < deadline {
+            match session.next_item_for_within(sid_b, 0u64)? {
+                .Done => finished = true,
+                .TimedOut => (),
+                .Item(_) => assert false,
+            }
+        }
+        assert finished
     }
 }

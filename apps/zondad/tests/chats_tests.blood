@@ -259,8 +259,11 @@ fn write_gated_agent(folder: str, parts: Vec<Vec<str>>) -> str needs { std.sys.F
         for update in parts[i] { lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":${update}}}\n") }
         std.sys.write_text("${folder}/part-${i}", lines)?
     }
-    let script = "#!/bin/sh\ntrap '' TERM\ndir='${folder}'\n"
+    let script = "#!/bin/sh\ntrap '' TERM\ndir='${folder}'\ncur_sid='s-1'\n"
     script.push(r###"echo $$ > "$dir/pid"
+emit_with_sid() {
+  sed "s/\"sessionId\":\"s\"/\"sessionId\":\"$cur_sid\"/" "$1"
+}
 wait_for() {
   tries=0
   while [ ! -f "$1" ]; do
@@ -279,9 +282,10 @@ while IFS= read -r line; do
       if [ -f "$dir/tools" ]; then can='"mcpCapabilities":{"http":true}'; else can=$(cat "$dir/can" 2>/dev/null); fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}}}\n' "$id" "$can" ;;
     *'"method":"session/new"'*)
-      if [ -f "$dir/early" ]; then cat "$dir/early"; fi
+      cur_sid="s-$(grep -c '"method":"session/new"' "$dir/heard")"
+      if [ -f "$dir/early" ]; then emit_with_sid "$dir/early"; fi
       if [ -f "$dir/stillborn" ]; then rm "$dir/stillborn"; exec 0<&-; dies=1; fi
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s"%s}}\n' "$id" "$(grep -c '"method":"session/new"' "$dir/heard")" "$(cat "$dir/config" 2>/dev/null)"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"%s}}\n' "$id" "$cur_sid" "$(cat "$dir/config" 2>/dev/null)"
       if [ "$dies" ]; then exit 0; fi
       if [ -f "$dir/large" ]; then
         # The shell reads byte by byte, which takes too long here.
@@ -290,6 +294,8 @@ while IFS= read -r line; do
       fi
       if [ -f "$dir/stuck" ]; then rm "$dir/stuck"; wait_for "$dir/never"; fi ;;
     *'"method":"session/resume"'*|*'"method":"session/load"'*)
+      req_sid=${line#*\"sessionId\":\"}
+      if [ "$req_sid" != "$line" ]; then cur_sid=${req_sid%%\"*}; fi
       cat "$dir/replay" 2>/dev/null
       case "$(cat "$dir/reopening" 2>/dev/null)" in
         refuses) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"no such session"}}\n' "$id" ;;
@@ -301,15 +307,17 @@ while IFS= read -r line; do
     *'"method":"session/set_config_option"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
+      req_sid=${line#*\"sessionId\":\"}
+      if [ "$req_sid" != "$line" ]; then cur_sid=${req_sid%%\"*}; fi
       part=0
       while [ -f "$dir/part-$part" ]; do
         if [ "$part" -gt 0 ]; then wait_for "$dir/gate-$part"; fi
-        cat "$dir/part-$part"
+        emit_with_sid "$dir/part-$part"
         part=$((part + 1))
       done
       wait_for "$dir/gate-$part"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-      if [ -f "$dir/later" ]; then wait_for "$dir/now"; cat "$dir/later"; if [ -f "$dir/leave" ]; then exit 0; fi; fi
+      if [ -f "$dir/later" ]; then wait_for "$dir/now"; emit_with_sid "$dir/later"; if [ -f "$dir/leave" ]; then exit 0; fi; fi
       if [ -f "$dir/quits" ]; then rm "$dir/quits"; exit 0; fi ;;
   esac
 done
@@ -1467,7 +1475,7 @@ test "a recap in a turn that ran and then failed does not come again" {
 /// The agent's answers to a prompt are the lines of the file `answer`, with `ID` for its number.
 fn write_answering_agent(folder: str, session: str, can: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
-    let script = "#!/bin/sh\ndir='${folder}'\nsession='${session}'\ncan='${can}'\n"
+    let script = "#!/bin/sh\ndir='${folder}'\nsession='${session}'\ncan='${can}'\ncur_sid='${session}'\n"
     script.push(r###"answer() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$dir/heard"
@@ -1476,12 +1484,18 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) answer "\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{$can}}" ;;
     *'"method":"session/new"'*)
       if [ -f "$dir/gone" ]; then exit 1; fi
-      answer "\"result\":{\"sessionId\":\"$session$(cat "$dir/next" 2>/dev/null)\"$(cat "$dir/config" 2>/dev/null)}" ;;
+      cur_sid="$session$(cat "$dir/next" 2>/dev/null)"
+      answer "\"result\":{\"sessionId\":\"$cur_sid\"$(cat "$dir/config" 2>/dev/null)}" ;;
     *'"method":"session/resume"'*)
+      req_sid=${line#*\"sessionId\":\"}
+      if [ "$req_sid" != "$line" ]; then cur_sid=${req_sid%%\"*}; fi
       if [ -f "$dir/said" ]; then cat "$dir/said" >&2; fi
       if [ -f "$dir/refuses" ]; then answer '"error":{"code":-32002,"message":"no such session"}'; else answer '"result":{}'; fi ;;
     *'"method":"session/set_config_option"'*) answer "\"error\":{\"code\":-32002,\"message\":\"cannot set config on session $session\"}" ;;
-    *'"method":"session/prompt"'*) sed "s/\"ID\"/$id/" "$dir/answer" ;;
+    *'"method":"session/prompt"'*)
+      req_sid=${line#*\"sessionId\":\"}
+      if [ "$req_sid" != "$line" ]; then cur_sid=${req_sid%%\"*}; fi
+      sed "s/\"ID\"/$id/; s/\"sessionId\":\"s\"/\"sessionId\":\"$cur_sid\"/" "$dir/answer" ;;
   esac
 done
 "###)

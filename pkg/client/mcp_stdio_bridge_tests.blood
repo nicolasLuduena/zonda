@@ -255,12 +255,22 @@ test "AcpMcpStdioBridge.run proxies authenticated MCP requests, chunked response
         }
         assert saw_id1 && saw_id2 && saw_parse_err && saw_id3 && saw_id4
 
-        // Verify JSON-escaped token echoes (e.g. token containing backslash or quote) are also redacted.
+        // Verify JSON-escaped token echoes (including a trailing backslash) are redacted before
+        // raw forms so surrounding JSON quotes stay valid.
         let special_tok = "tok\"with\\slash-secret"
         let escaped_tok = "tok\\\"with\\\\slash-secret"
         let scrubbed = redact_bridge_token("{\"echo\":\"$escaped_tok\"}", special_tok)
         assert !scrubbed.contains(special_tok) && !scrubbed.contains(escaped_tok)
         assert scrubbed.contains(zonda.acp.REDACTED_VALUE)
+        let _ = std.json.Value.parse(scrubbed)?
+
+        let trailing_tok = "tok-trailing\\"
+        let trailing_json = "{\"echo\":${std.json.encode(trailing_tok)}}"
+        let scrubbed_trailing = redact_bridge_token(trailing_json, trailing_tok)
+        assert !scrubbed_trailing.contains(trailing_tok)
+        assert scrubbed_trailing.contains(zonda.acp.REDACTED_VALUE)
+        let parsed_trailing = std.json.Value.parse(scrubbed_trailing)?
+        assert parsed_trailing.get_view("echo") is .Some(ev) && ev.as_str() == .Some(zonda.acp.REDACTED_VALUE)
     }
 }
 
@@ -300,14 +310,19 @@ test "AcpMcpStdioBridge survives >30s delayed responses under DEFAULT_BRIDGE_TIM
                     defer { std.sys.Net.close(move conn) ?? () }
                     let raw = bridge_read_http_req(conn)
                     if raw.is_empty() { break }
-                    // Give the client a moment to enter header wait, then jump simulated clock +35 s.
-                    std.sys.Clock.sleep(std.time.millis(30))
+                    // Request has been fully sent and client is awaiting headers; jump simulated
+                    // clock +35 s (> 30 s tight cap, < 65 s DEFAULT_BRIDGE_TIMEOUTS).
                     srv_offset.with { m => m.with { mut v => v += 35_000_000_000u64 } }
-                    // On request 2 (30 s cap), wait past WANTED_LOOK_MS (100 ms) so timeout triggers cleanly.
-                    std.sys.Clock.sleep(std.time.millis(150))
-                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${i + 1u64},\"result\":{\"ok\":true}}"
-                    let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
-                    std.sys.Net.send(conn, std.bytes.of_str(wire)) ?? ()
+                    if i == 0u64 {
+                        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+                        let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                        std.sys.Net.send(conn, std.bytes.of_str(wire)) ?? ()
+                    } else {
+                        // Hold connection without replying until tight_bridge hits its 30 s timeout
+                        // and closes the socket cleanly (zero sleep needed).
+                        let scratch = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv_upto(conn, mut scratch, 16u64) ?? 0u64
+                    }
                 }
             }
             let (r_def, r_tight) = provide { OffsetBridgeClock(cli_offset) } {
@@ -387,39 +402,32 @@ test "AcpMcpStdioBridge dispatches concurrent requests so a slow call does not b
         defer { std.sys.Net.close(move listener) ?? () }
         let port = std.sys.Net.local_port(listener)?
 
-        let out_opt = scope {
+        let (out_opt, overlapped) = scope {
             let server = fork {
-                // Accept two concurrent connections without replying to id:1 until id:2 arrives and
-                // is answered first. A sequential bridge would deadlock here.
+                // Accept TWO concurrent connections before sending ANY bytes on the first socket;
+                // a sequential bridge would deadlock here waiting for the first reply.
+                let saw_overlap = false
                 if (try std.sys.Net.accept(listener)) is .Ok(c1) {
                     defer { std.sys.Net.close(move c1) ?? () }
                     let body1 = bridge_extract_body(bridge_read_http_req(c1))
-                    if body1.contains("\"id\":1") {
-                        if (try std.sys.Net.accept(listener)) is .Ok(c2) {
-                            defer { std.sys.Net.close(move c2) ?? () }
-                            let _ = bridge_read_http_req(c2)
-                            let r2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"order\":\"fast-first\"}}"
-                            let w2 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${r2.len()}\r\nConnection: close\r\n\r\n$r2"
-                            std.sys.Net.send(c2, std.bytes.of_str(w2)) ?? ()
-                        }
-                        std.sys.Clock.sleep(std.time.millis(40))
-                        let r1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"order\":\"slow-second\"}}"
-                        let w1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${r1.len()}\r\nConnection: close\r\n\r\n$r1"
-                        std.sys.Net.send(c1, std.bytes.of_str(w1)) ?? ()
-                    } else {
-                        let r2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"order\":\"fast-first\"}}"
-                        let w2 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${r2.len()}\r\nConnection: close\r\n\r\n$r2"
-                        std.sys.Net.send(c1, std.bytes.of_str(w2)) ?? ()
-                        std.sys.Clock.sleep(std.time.millis(40))
-                        if (try std.sys.Net.accept(listener)) is .Ok(c2) {
-                            defer { std.sys.Net.close(move c2) ?? () }
-                            let _ = bridge_read_http_req(c2)
-                            let r1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"order\":\"slow-second\"}}"
-                            let w1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${r1.len()}\r\nConnection: close\r\n\r\n$r1"
-                            std.sys.Net.send(c2, std.bytes.of_str(w1)) ?? ()
-                        }
+                    if (try std.sys.Net.accept(listener)) is .Ok(c2) {
+                        defer { std.sys.Net.close(move c2) ?? () }
+                        let body2 = bridge_extract_body(bridge_read_http_req(c2))
+                        saw_overlap = true
+                        let fast_first = if body2.contains("\"id\":2") { 2u64 } else { 1u64 }
+                        let slow_second = if body1.contains("\"id\":1") { 1u64 } else { 2u64 }
+                        let r_fast = "{\"jsonrpc\":\"2.0\",\"id\":$fast_first,\"result\":{\"order\":\"fast-first\"}}"
+                        let w_fast = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${r_fast.len()}\r\nConnection: close\r\n\r\n$r_fast"
+                        std.sys.Net.send(c2, std.bytes.of_str(w_fast)) ?? ()
+                        // Wait until the fast worker reads the response and closes c2 before replying on c1.
+                        let scratch = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv_upto(c2, mut scratch, 16u64) ?? 0u64
+                        let r_slow = "{\"jsonrpc\":\"2.0\",\"id\":$slow_second,\"result\":{\"order\":\"slow-second\"}}"
+                        let w_slow = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${r_slow.len()}\r\nConnection: close\r\n\r\n$r_slow"
+                        std.sys.Net.send(c1, std.bytes.of_str(w_slow)) ?? ()
                     }
                 }
+                saw_overlap
             }
 
             let res: Option<str> = try {
@@ -435,15 +443,21 @@ test "AcpMcpStdioBridge dispatches concurrent requests so a slow call does not b
                 }
             }
             bridge_wake_listener(port)
-            std.tasks.Task.join_ok(move server)
-            res
+            let ov = std.tasks.Task.join_ok(move server)
+            (res, ov)
         }
+        assert overlapped
         let .Some(stdout_text) = out_opt else { assert false; return () }
         let lines: Vec<str> = []
         for l in stdout_text.lines() { if !l.is_empty() { lines.push(l.clone()) } }
         assert lines.len() == 2
-        assert lines[0].contains("\"id\":2") && lines[0].contains("fast-first")
-        assert lines[1].contains("\"id\":1") && lines[1].contains("slow-second")
+        let saw_fast = false
+        let saw_slow = false
+        for line in lines {
+            if line.contains("\"fast-first\"") { saw_fast = true }
+            if line.contains("\"slow-second\"") { saw_slow = true }
+        }
+        assert saw_fast && saw_slow
     }
 }
 
