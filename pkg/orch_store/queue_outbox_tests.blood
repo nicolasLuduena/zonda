@@ -1,0 +1,286 @@
+namespace orch.store
+
+// ============================================================================
+// #564 Store Tests: 3-Lane QueuedRunOrder, MoveQueuedRun Re-Space, HoldQueue,
+// QueueFull Refusal, 4-Lane Causal Bypasses, and RecordCleanShutdown
+// ============================================================================
+
+priv fn make_submit_lane_cmd(
+    cid: str,
+    tid: str,
+    rid: str,
+    lane: orch.core.QueueLane,
+    intent: orch.core.FollowUpIntent,
+    prompt: str,
+) -> orch.core.Command fails { orch.core.InvalidId } {
+    orch.core.Command.SubmitMessage {
+        command_id: orch.core.CommandId.parse(cid)?,
+        thread_id: orch.core.ThreadId.parse(tid)?,
+        run_id: orch.core.RunId.parse(rid)?,
+        queue_lane: lane,
+        intent,
+        prompt: prompt.clone(),
+        attachments_json: .None,
+        requested_modes: .None,
+        requested_model: .None,
+        output_schema_json: .None,
+    }
+}
+
+test "3-lane QueuedRunOrder drains completion > notification > message, supports MoveQueuedRun re-space, HoldQueue, and QueueFull refusal" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let env = orch.core.EnvironmentId.parse("env_q")?
+        let cfg = LiveStoreConfig {
+            db_path: "/queue_order.db",
+            origin_host_id: env.clone(),
+            log_run_id: "lr_q",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+        writer.set_max_queued_runs(4u32)
+
+        let caller = test_human_caller()
+        let tid = orch.core.ThreadId.parse("thr_q")?
+        let ct = make_create_thread_cmd("cmd_ct_q", "thr_q", .Some("Q"))?
+        assert writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })? is CommitOutcome.Committed { .. }
+
+        // Start active run R0
+        let sm0 = make_submit_lane_cmd("cmd_r0", "thr_q", "run_0", orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "R0")?
+        assert writer.commit_command(caller, sm0, orch.core.canonical_payload_hash(sm0), orch.core.EpochMs { ms: 1_010 })? is CommitOutcome.Committed { .. }
+
+        // Pause queue via HoldQueue(true)
+        let hq_on = orch.core.Command.HoldQueue {
+            command_id: orch.core.CommandId.parse("cmd_hq_on")?,
+            thread_id: tid.clone(),
+            held: true,
+        }
+        assert writer.commit_command(caller, hq_on, orch.core.canonical_payload_hash(hq_on), orch.core.EpochMs { ms: 1_015 })? is CommitOutcome.Committed { .. }
+
+        // Enqueue 4 queued runs: Message M1 (earliest), Message M2, Notification N1, Completion C1 (latest)
+        let sm_m1 = make_submit_lane_cmd("cmd_m1", "thr_q", "run_m1", orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "M1")?
+        assert writer.commit_command(caller, sm_m1, orch.core.canonical_payload_hash(sm_m1), orch.core.EpochMs { ms: 1_020 })? is CommitOutcome.Committed { .. }
+        let sm_m2 = make_submit_lane_cmd("cmd_m2", "thr_q", "run_m2", orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "M2")?
+        assert writer.commit_command(caller, sm_m2, orch.core.canonical_payload_hash(sm_m2), orch.core.EpochMs { ms: 1_030 })? is CommitOutcome.Committed { .. }
+        let sm_n1 = make_submit_lane_cmd("cmd_n1", "thr_q", "run_n1", orch.core.QueueLane.Notification, orch.core.FollowUpIntent.Queue, "N1")?
+        assert writer.commit_command(caller, sm_n1, orch.core.canonical_payload_hash(sm_n1), orch.core.EpochMs { ms: 1_040 })? is CommitOutcome.Committed { .. }
+        let sm_c1 = make_submit_lane_cmd("cmd_c1", "thr_q", "run_c1", orch.core.QueueLane.Completion, orch.core.FollowUpIntent.Queue, "C1")?
+        assert writer.commit_command(caller, sm_c1, orch.core.canonical_payload_hash(sm_c1), orch.core.EpochMs { ms: 1_050 })? is CommitOutcome.Committed { .. }
+
+        // 5th queued run MUST be refused with RejectedWithoutReceipt(QueueFull) — never evicting, zero receipt!
+        let sm_over = make_submit_lane_cmd("cmd_over", "thr_q", "run_over", orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "OVER")?
+        let over_out = writer.commit_command(caller, sm_over, orch.core.canonical_payload_hash(sm_over), orch.core.EpochMs { ms: 1_060 })?
+        assert over_out is CommitOutcome.RejectedWithoutReceipt { code: "QueueFull", .. }
+        assert writer.read(ReadReq.GetReceipt { command_id: orch.core.CommandId.parse("cmd_over")? })? == ReadResp.Receipt(.None)
+
+        // Move M2 before M1 using MoveQueuedRun!
+        let mv = orch.core.Command.MoveQueuedRun {
+            command_id: orch.core.CommandId.parse("cmd_mv_m2")?,
+            thread_id: tid.clone(),
+            run_id: orch.core.RunId.parse("run_m2")?,
+            before_run_id: .Some(orch.core.RunId.parse("run_m1")?),
+            after_run_id: .None,
+        }
+        assert writer.commit_command(caller, mv, orch.core.canonical_payload_hash(mv), orch.core.EpochMs { ms: 1_065 })? is CommitOutcome.Committed { .. }
+
+        // Interrupt R0 (pre-dispatch) while queue is HELD -> thread becomes idle, nothing auto-promoted!
+        let intr0 = orch.core.Command.InterruptRun {
+            command_id: orch.core.CommandId.parse("cmd_intr0")?,
+            thread_id: tid.clone(),
+            run_id: orch.core.RunId.parse("run_0")?,
+            reason: .Some("pause_check"),
+        }
+        assert writer.commit_command(caller, intr0, orch.core.canonical_payload_hash(intr0), orch.core.EpochMs { ms: 1_070 })? is CommitOutcome.Committed { .. }
+        let ReadResp.ThreadSnapshot { thread: t_paused, runs: r_paused, .. } = writer.read(ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 20u32 })? else {
+            assert false
+            return ()
+        }
+        assert t_paused.queue_paused
+        assert t_paused.active_run_id.is_none()
+        // HoldQueue never mutates per-run hold_reason!
+        for r in r_paused {
+            if r.status == orch.core.RunStatus.Queued {
+                assert !r.queue_held
+                assert r.hold_reason.is_none()
+            }
+        }
+
+        // Unhold queue -> MUST promote Completion (run_c1) FIRST despite latest requested_at!
+        let hq_off = orch.core.Command.HoldQueue {
+            command_id: orch.core.CommandId.parse("cmd_hq_off")?,
+            thread_id: tid.clone(),
+            held: false,
+        }
+        assert writer.commit_command(caller, hq_off, orch.core.canonical_payload_hash(hq_off), orch.core.EpochMs { ms: 1_080 })? is CommitOutcome.Committed { .. }
+
+        let expected_order: Vec<str> = ["run_c1", "run_n1", "run_m2", "run_m1"]
+        for i in 0u64..expected_order.len() {
+            let exp_rid = orch.core.RunId.parse(expected_order[i])?
+            let ReadResp.ThreadSnapshot { thread: t_cur, .. } = writer.read(ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 20u32 })? else {
+                assert false
+                return ()
+            }
+            assert t_cur.active_run_id == .Some(exp_rid.clone())
+            // Interrupt each starting run to trigger next promotion in order.
+            let intr = orch.core.Command.InterruptRun {
+                command_id: orch.core.CommandId.parse("cmd_step_${i}")?,
+                thread_id: tid.clone(),
+                run_id: exp_rid,
+                reason: .Some("next"),
+            }
+            assert writer.commit_command(caller, intr, orch.core.canonical_payload_hash(intr), orch.core.EpochMs { ms: 1_100 + i.to_i64() * 10 })? is CommitOutcome.Committed { .. }
+        }
+        let ReadResp.ThreadSnapshot { thread: t_end, .. } = writer.read(ReadReq.GetThreadSnapshot { thread_id: tid, max_items: 20u32 })? else {
+            assert false
+            return ()
+        }
+        assert t_end.active_run_id.is_none()
+        assert t_end.work_state == orch.core.WorkState.ResultAvailable
+    }
+}
+
+test "MoveQueuedRun re-spaces lane cleanly in one TX when sparse integer gap is exhausted" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let cfg = LiveStoreConfig {
+            db_path: "/respace.db",
+            origin_host_id: orch.core.EnvironmentId.parse("env_rs")?,
+            log_run_id: "lr_rs",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+        let caller = test_human_caller()
+        let tid = orch.core.ThreadId.parse("thr_rs")?
+        let ct = make_create_thread_cmd("cmd_ct_rs", "thr_rs", .None)?
+        assert writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })? is CommitOutcome.Committed { .. }
+
+        // Start R0, then queue A, B, C in Message lane
+        for i in 0u32..4u32 {
+            let sm = make_submit_lane_cmd("cmd_rs_${i}", "thr_rs", "run_rs_${i}", orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "P${i}")?
+            assert writer.commit_command(caller, sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_010 + i.to_i64() })? is CommitOutcome.Committed { .. }
+        }
+        let r_a = orch.core.RunId.parse("run_rs_1")?
+        let r_b = orch.core.RunId.parse("run_rs_2")?
+        let r_c = orch.core.RunId.parse("run_rs_3")?
+
+        // Repeatedly bisect between r_a and r_b until gap <= 1 triggers single-TX re-spacing (log2(2_000_000) ~= 21).
+        let saw_respace = false
+        for step in 0u32..24u32 {
+            let mv = orch.core.Command.MoveQueuedRun {
+                command_id: orch.core.CommandId.parse("cmd_bisect_${step}")?,
+                thread_id: tid.clone(),
+                run_id: if step % 2u32 == 0u32 { r_c.clone() } else { r_b.clone() },
+                after_run_id: .Some(r_a.clone()),
+                before_run_id: .Some(if step % 2u32 == 0u32 { r_b.clone() } else { r_c.clone() }),
+            }
+            let CommitOutcome.Committed { receipt, .. } = writer.commit_command(caller, mv, orch.core.canonical_payload_hash(mv), orch.core.EpochMs { ms: 2_000 + step.to_i64() })? else {
+                assert false
+                return ()
+            }
+            if receipt.result_json is .Some(rj) {
+                let decoded = std.json.decode<orch.core.MoveQueuedRunResult>(rj)?
+                if decoded.respaced { saw_respace = true; break }
+            }
+        }
+        assert saw_respace
+    }
+}
+
+test "4-lane outbox enforces all 4 bypasses, asymmetry, and RecordCleanShutdown refunds REPLAY_SAFE only" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let cfg = LiveStoreConfig {
+            db_path: "/bypasses.db",
+            origin_host_id: orch.core.EnvironmentId.parse("env_bp")?,
+            log_run_id: "lr_bp",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+        let tid = orch.core.ThreadId.parse("thr_bp")?
+        let t0 = orch.core.EpochMs { ms: 2_000 }
+
+        // 1. Enqueue pending ProviderTurnSteer (seq 1) on Turns
+        let steer_id = orch.core.EffectId.parse("eff_bp_steer")?
+        let _ = writer.enqueue_effect(EnqueueEffectSpec {
+            effect_id: steer_id.clone(),
+            kind: orch.core.EffectKind.ProviderTurnSteer,
+            lane: orch.core.EffectLane.Turns,
+            admission_class: orch.core.AdmissionClass.Foreground,
+            thread_id: .Some(tid.clone()), run_id: .None, attempt_id: .None,
+            provider_instance_id: .None, model: .None, restore_files: true,
+            deleted_thread_cleanup: false, dedupe_key: .None, priority: 0,
+            max_attempts: 3u32, available_at: t0, payload_json: "{}",
+        }, t0)?
+
+        // 2. Enqueue ProviderTurnInterrupt (seq 2) and RuntimeRequestRespond (seq 3) on Control/Interrupt -> BOTH bypass pending Steer!
+        let intr_id = orch.core.EffectId.parse("eff_bp_intr")?
+        let r_intr = writer.enqueue_effect(EnqueueEffectSpec {
+            effect_id: intr_id.clone(),
+            kind: orch.core.EffectKind.ProviderTurnInterrupt,
+            lane: orch.core.EffectLane.Control,
+            admission_class: orch.core.AdmissionClass.Interrupt,
+            thread_id: .Some(tid.clone()), run_id: .None, attempt_id: .None,
+            provider_instance_id: .None, model: .None, restore_files: true,
+            deleted_thread_cleanup: false, dedupe_key: .None, priority: 100,
+            max_attempts: 3u32, available_at: t0, payload_json: "{}",
+        }, t0)?
+        assert r_intr.enqueued
+        assert r_intr.woken_lanes.contains(orch.core.EffectLane.Control)
+
+        let resp_id = orch.core.EffectId.parse("eff_bp_resp")?
+        let r_resp = writer.enqueue_effect(EnqueueEffectSpec {
+            effect_id: resp_id.clone(),
+            kind: orch.core.EffectKind.RuntimeRequestRespond,
+            lane: orch.core.EffectLane.Control,
+            admission_class: orch.core.AdmissionClass.Interrupt,
+            thread_id: .Some(tid.clone()), run_id: .None, attempt_id: .None,
+            provider_instance_id: .None, model: .None, restore_files: true,
+            deleted_thread_cleanup: false, dedupe_key: .None, priority: 50,
+            max_attempts: 3u32, available_at: t0, payload_json: "{}",
+        }, t0)?
+        assert r_resp.enqueued
+
+        // Claim Control/Interrupt -> gets ProviderTurnInterrupt while Steer is still pending!
+        let claimed_ctrl = writer.claim_effects(orch.core.EffectLane.Control, orch.core.AdmissionClass.Interrupt, false, 1u32, "ct1", t0)?
+        assert claimed_ctrl.len() == 1u64
+        assert claimed_ctrl[0].id == intr_id
+
+        // Asymmetry: while ProviderTurnInterrupt is RUNNING, earlier pending Steer is NOW BLOCKED!
+        let blocked_steer = writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 4u32, "tt1", t0)?
+        assert blocked_steer.is_empty()
+
+        // Enqueue REPLAY_SAFE ThreadTitleGenerate (Bypass 1: isolated to Titles) and claim it so both a PROCESS_BOUND and REPLAY_SAFE effect are running!
+        let title_id = orch.core.EffectId.parse("eff_bp_title")?
+        let _ = writer.enqueue_effect(EnqueueEffectSpec {
+            effect_id: title_id.clone(),
+            kind: orch.core.EffectKind.ThreadTitleGenerate,
+            lane: orch.core.EffectLane.Titles,
+            admission_class: orch.core.AdmissionClass.Other,
+            thread_id: .Some(tid.clone()), run_id: .None, attempt_id: .None,
+            provider_instance_id: .None, model: .None, restore_files: true,
+            deleted_thread_cleanup: false, dedupe_key: .None, priority: 0,
+            max_attempts: 3u32, available_at: t0, payload_json: "{}",
+        }, t0)?
+        let claimed_title = writer.claim_effects(orch.core.EffectLane.Titles, orch.core.AdmissionClass.Other, false, 1u32, "tit1", t0)?
+        assert claimed_title.len() == 1u64
+        assert claimed_title[0].attempt_count == 1u32
+
+        // RecordCleanShutdown refunds REPLAY_SAFE (ThreadTitleGenerate: 1 -> 0) and does NOT refund PROCESS_BOUND (ProviderTurnInterrupt: stays 1)!
+        let maint = writer.run_maintenance(MaintenanceOp.RecordCleanShutdown, orch.core.EpochMs { ms: 9_999 })?
+        let MaintenanceResult.CleanShutdownRecorded { refunded_effects, .. } = maint else { assert false; return () }
+        assert refunded_effects == 1u64
+        assert writer.read(ReadReq.GetMetaInt { key: "last_clean_shutdown_at" })? == ReadResp.MetaInt(.Some(9_999))
+
+        let ReadResp.Effects(unsettled) = writer.read(ReadReq.ListUnsettledEffects { thread_id: .Some(tid) })? else {
+            assert false
+            return ()
+        }
+        for e in unsettled {
+            if e.id == title_id { assert e.attempt_count == 0u32 }
+            if e.id == intr_id { assert e.attempt_count == 1u32 }
+        }
+    }
+}

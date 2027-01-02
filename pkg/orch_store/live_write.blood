@@ -20,6 +20,7 @@ pub linear struct LiveWriter {
     priv origin_host_id: orch.core.EnvironmentId,
     priv log_run_id: str,
     priv strict_durability: bool,
+    priv max_queued_runs_per_thread: u32,
     priv commits_since_checkpoint: u32,
     priv checkpoint_count: u64,
 }
@@ -37,8 +38,18 @@ pub fn LiveWriter.open(
         origin_host_id: config.origin_host_id.clone(),
         log_run_id: config.log_run_id.clone(),
         strict_durability: config.strict_durability,
+        max_queued_runs_per_thread: orch.core.DEFAULT_MAX_QUEUED_RUNS_PER_THREAD,
         commits_since_checkpoint: 0u32,
         checkpoint_count: 0u64,
+    }
+}
+
+/// Configures the per-thread queued run cap (0 resets to `DEFAULT_MAX_QUEUED_RUNS_PER_THREAD`).
+pub fn LiveWriter.set_max_queued_runs(mut w: LiveWriter, cap: u32) {
+    w.max_queued_runs_per_thread = if cap == 0u32 {
+        orch.core.DEFAULT_MAX_QUEUED_RUNS_PER_THREAD
+    } else {
+        cap
     }
 }
 
@@ -67,6 +78,7 @@ pub fn LiveWriter.open_existing(
             origin_host_id: config.origin_host_id.clone(),
             log_run_id: config.log_run_id.clone(),
             strict_durability: config.strict_durability,
+            max_queued_runs_per_thread: orch.core.DEFAULT_MAX_QUEUED_RUNS_PER_THREAD,
             commits_since_checkpoint: 0u32,
             checkpoint_count: 0u64,
         },
@@ -348,6 +360,263 @@ priv fn next_work_state_after_terminal_tx(
         e => fail map_bsqlite_error(e, tx.is_poisoned()),
     }
     if !q_rows.is_empty() { "working" } else { "result_available" }
+}
+
+/// Inserts an effect into `effect_outbox` (deduping unsettled `dedupe_key`) and refreshes
+/// `effect_runnable_heads` (handling both thread-scoped causal FIFO and threadless direct heads).
+priv fn enqueue_effect_tx(
+    mut tx: bsqlite.Database,
+    spec: EnqueueEffectSpec,
+    now_ms: orch.core.EpochMs,
+    mut woken_lanes: Vec<orch.core.EffectLane>,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let seq_order = next_effect_seq_order(mut tx, now_ms)?
+    let eid_s = orch.core.EffectId.as_str(spec.effect_id)
+    let lane_s = effect_lane_str(spec.lane)
+    let class_s = admission_class_str(spec.admission_class)
+    let kind_s = orch.core.effect_kind_to_wire(spec.kind)
+    let tid_param = match spec.thread_id {
+        .Some(t) => val_text(orch.core.ThreadId.as_str(t)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let rid_param = match spec.run_id {
+        .Some(r) => val_text(orch.core.RunId.as_str(r)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let aid_param = match spec.attempt_id {
+        .Some(a) => val_text(orch.core.AttemptId.as_str(a)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let pinst_param = match spec.provider_instance_id {
+        .Some(p) => val_text(orch.core.ProviderInstanceId.as_str(p)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let max_atts: i64 = if spec.max_attempts == 0u32 { 5 } else { spec.max_attempts.to_i64() }
+    let p_eff: Vec<bsqlite.OwnedVal> = [
+        val_text(eid_s),
+        bsqlite.OwnedVal.Int(seq_order),
+        val_text(lane_s),
+        val_text(class_s),
+        val_text(kind_s),
+        tid_param,
+        rid_param,
+        aid_param,
+        pinst_param,
+        val_opt_text(spec.model),
+        bsqlite.OwnedVal.Int(if spec.restore_files { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(if spec.deleted_thread_cleanup { 1 } else { 0 }),
+        val_opt_text(spec.dedupe_key),
+        bsqlite.OwnedVal.Int(spec.priority),
+        bsqlite.OwnedVal.Int(max_atts),
+        bsqlite.OwnedVal.Int(spec.available_at.ms),
+        bsqlite.OwnedVal.Int(now_ms.ms),
+        val_text(spec.payload_json),
+    ]
+    let inserted = try {
+        tx.returning_params(
+            "INSERT INTO effect_outbox (effect_id, seq_order, lane, admission_class, kind, status, thread_id, run_id, attempt_id, provider_instance_id, model, restore_files, deleted_thread_cleanup, claim_token, dedupe_key, priority, attempt_count, max_attempts, failure_class, available_at, claimed_at, completed_at, created_at, last_error, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, 0, ?15, NULL, ?16, NULL, NULL, ?17, NULL, ?18) ON CONFLICT(dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running') DO NOTHING RETURNING effect_id",
+            p_eff.view_of(),
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    if inserted.is_empty() {
+        return false
+    }
+    if spec.thread_id is .Some(tid) {
+        recompute_runnable_heads_tx(mut tx, tid, mut woken_lanes)?
+    } else {
+        let pinst_h = match spec.provider_instance_id {
+            .Some(p) => val_text(orch.core.ProviderInstanceId.as_str(p)),
+            .None => bsqlite.OwnedVal.Null,
+        }
+        let p_h: Vec<bsqlite.OwnedVal> = [
+            val_text(eid_s),
+            val_text(lane_s),
+            val_text(class_s),
+            bsqlite.OwnedVal.Int(if spec.deleted_thread_cleanup { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(spec.available_at.ms),
+            bsqlite.OwnedVal.Int(spec.priority),
+            bsqlite.OwnedVal.Int(seq_order),
+            pinst_h,
+            val_opt_text(spec.model),
+        ]
+        let _ = try {
+            tx.exec_params(
+                "INSERT INTO effect_runnable_heads (effect_id, lane, admission_class, deleted_thread_cleanup, available_at, priority, seq_order, thread_id, provider_instance_id, model) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+                p_h.view_of(),
+            )?
+        } catch {
+            e => fail map_bsqlite_error(e, tx.is_poisoned()),
+        }
+        push_unique_lane(mut woken_lanes, spec.lane)
+    }
+    true
+}
+
+/// Cancels unsettled `ProviderTurnSteer` effects for `run_id` when the run ends.
+priv fn cancel_run_steers_tx(
+    mut tx: bsqlite.Database,
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    now_ms: orch.core.EpochMs,
+    mut woken_lanes: Vec<orch.core.EffectLane>,
+) needs { std.sys.Fs } fails { Error } {
+    let rid_s = orch.core.RunId.as_str(run_id)
+    let cancelled = try {
+        tx.returning_params(
+            "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?1, last_error = 'run_ended' WHERE run_id = ?2 AND kind = 'provider_turn_steer' AND status IN ('pending', 'running') RETURNING effect_id",
+            [bsqlite.OwnedVal.Int(now_ms.ms), val_text(rid_s)],
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    if !cancelled.is_empty() {
+        recompute_runnable_heads_tx(mut tx, thread_id, mut woken_lanes)?
+    }
+}
+
+/// Promotes the next unheld queued run on `thread_id` according to 3-lane priority
+/// (`completion` > `notification` > `message`, within each lane by `queue_position ASC,
+/// requested_at ASC, run_id ASC` via §4.3 query #3) if `!threads.queue_paused` and
+/// `threads.active_run_id IS NULL`. Returns the promoted `RunId`, if any.
+priv fn promote_next_queued_run_tx(
+    mut tx: bsqlite.Database,
+    thread_id: orch.core.ThreadId,
+    now_ms: orch.core.EpochMs,
+    mut events: Vec<orch.core.DomainEvent>,
+    mut woken_lanes: Vec<orch.core.EffectLane>,
+) -> Option<orch.core.RunId> needs { std.sys.Fs } fails { Error } {
+    let tid_s = orch.core.ThreadId.as_str(thread_id)
+    let t_rows = try {
+        tx.query_params(
+            "SELECT status, queue_paused, active_run_id, kind, project_id, provider_instance_id, model, runtime_mode, interaction_mode FROM threads WHERE thread_id = ?1",
+            [val_text(tid_s)],
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    if t_rows.is_empty() { return .None }
+    if cell_str(t_rows, 0u64, 0u64)? != "active" { return .None }
+    if cell_bool(t_rows, 0u64, 1u64)? { return .None }
+    if cell_opt_str(t_rows, 0u64, 2u64)?.is_some() { return .None }
+
+    let is_subagent = cell_str(t_rows, 0u64, 3u64)? == "subagent"
+    let proj_id = parse_id_corrupt(try orch.core.ProjectId.parse(cell_str(t_rows, 0u64, 4u64)?))?
+    let t_pinst = parse_id_corrupt(try orch.core.ProviderInstanceId.parse(cell_str(t_rows, 0u64, 5u64)?))?
+    let t_model = cell_str(t_rows, 0u64, 6u64)?
+    let t_modes = orch.core.ExecutionModes {
+        runtime_mode: parse_runtime_mode(cell_str(t_rows, 0u64, 7u64)?)?,
+        interaction_mode: parse_interaction_mode(cell_str(t_rows, 0u64, 8u64)?)?,
+    }
+
+    // §4.3 query #3 in strict lane priority order: completion > notification > message.
+    let lanes: Vec<str> = ["completion", "notification", "message"]
+    let chosen: Option<(str, Option<str>, Option<str>)> = for lane_s in lanes {
+        let rows = try {
+            tx.query_params(
+                "SELECT run_id, requested_modes_json, requested_model_json FROM runs WHERE thread_id = ?1 AND status = 'queued' AND queue_held = 0 AND queue_lane = ?2 ORDER BY queue_position ASC, requested_at ASC, run_id ASC LIMIT 1",
+                [val_text(tid_s), val_text(lane_s)],
+            )?
+        } catch {
+            e => fail map_bsqlite_error(e, tx.is_poisoned()),
+        }
+        if !rows.is_empty() {
+            break .Some((
+                cell_str(rows, 0u64, 0u64)?,
+                cell_opt_str(rows, 0u64, 1u64)?,
+                cell_opt_str(rows, 0u64, 2u64)?,
+            ))
+        }
+    } else { .None }
+
+    let .Some((rid_s, req_modes_raw, req_model_raw)) = chosen else { return .None }
+    let rid = parse_id_corrupt(try orch.core.RunId.parse(rid_s))?
+    let eff_modes = match req_modes_raw {
+        .Some(s) => try { std.json.decode<orch.core.ExecutionModes>(s)? } catch { _ => fail Error.Corrupt { message: "corrupt requested_modes_json" } },
+        .None => t_modes,
+    }
+    let (eff_pinst, eff_model) = match decode_opt_model_selection(req_model_raw)? {
+        .Some(m) => (m.provider_instance_id, m.model),
+        .None => (t_pinst, t_model),
+    }
+
+    let eff_id = derive_effect_id("eff_start", rid_s)?
+    let payload_dto = orch.core.SubmitMessageResult {
+        thread_id: thread_id.clone(),
+        run_id: rid.clone(),
+        disposition: orch.core.Disposition.StartedNow,
+        effect_id: .Some(eff_id.clone()),
+    }
+    let payload_json = std.json.encode<orch.core.SubmitMessageResult>(payload_dto)
+    let evt_id = derive_event_id_parts("evt_promo", [rid_s.clone(), "${now_ms.ms}"])?
+    let evt = append_event_tx(
+        mut tx,
+        evt_id,
+        "run.started",
+        "system",
+        "system",
+        .Some(thread_id.clone()),
+        .Some(proj_id),
+        .Some(rid.clone()),
+        .None,
+        now_ms,
+        payload_json,
+    )?
+    events.push(evt.clone())
+
+    let started_modes_json = std.json.encode<orch.core.ExecutionModes>(eff_modes)
+    let _ = try {
+        tx.exec_params(
+            "UPDATE runs SET status = 'starting', started_at = ?1, started_modes_json = ?2, last_sequence = ?3 WHERE run_id = ?4",
+            [
+                bsqlite.OwnedVal.Int(now_ms.ms),
+                val_text(started_modes_json),
+                bsqlite.OwnedVal.Int(evt.sequence.seq),
+                val_text(rid_s),
+            ],
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    let _ = try {
+        tx.exec_params(
+            "UPDATE threads SET active_run_id = ?1, work_state = 'working', last_sequence = ?2, updated_at = ?3 WHERE thread_id = ?4",
+            [
+                val_text(rid_s),
+                bsqlite.OwnedVal.Int(evt.sequence.seq),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+                val_text(tid_s),
+            ],
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+
+    let _ = enqueue_effect_tx(
+        mut tx,
+        EnqueueEffectSpec {
+            effect_id: eff_id,
+            kind: orch.core.EffectKind.ProviderTurnStart,
+            lane: orch.core.EffectLane.Turns,
+            admission_class: if is_subagent { orch.core.AdmissionClass.Delegate } else { orch.core.AdmissionClass.Foreground },
+            thread_id: .Some(thread_id.clone()),
+            run_id: .Some(rid.clone()),
+            attempt_id: .None,
+            provider_instance_id: .Some(eff_pinst),
+            model: .Some(eff_model),
+            restore_files: true,
+            deleted_thread_cleanup: false,
+            dedupe_key: .Some("turn_start:${rid_s}"),
+            priority: 0,
+            max_attempts: 5u32,
+            available_at: now_ms,
+            payload_json: "{}",
+        },
+        now_ms,
+        mut woken_lanes,
+    )?
+    .Some(rid)
 }
 
 // ============================================================================

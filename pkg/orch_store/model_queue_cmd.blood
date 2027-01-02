@@ -1,0 +1,466 @@
+namespace orch.store
+
+// ============================================================================
+// ModelStore Command Handlers for SteerRun, InterruptRun, MoveQueuedRun, HoldQueue
+// Exact 1:1 parity with `live_queue_cmd.blood`.
+// ============================================================================
+
+priv fn model_insert_turn_item(
+    mut m: ModelStore,
+    item_id: orch.core.TurnItemId,
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    attempt_id: Option<orch.core.AttemptId>,
+    kind: orch.core.TurnItemKind,
+    text_body: Option<str>,
+    payload_json: str,
+    now_ms: orch.core.EpochMs,
+) {
+    let max_ord: i64 = 0
+    for it in m.items {
+        if it.thread_id == thread_id && it.ordinal > max_ord {
+            max_ord = it.ordinal
+        }
+    }
+    m.items.push(orch.core.TurnItem {
+        id: item_id.clone(),
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        attempt_id: attempt_id.clone(),
+        ordinal: max_ord + 1,
+        kind: kind.clone(),
+        status: orch.core.TurnItemStatus.Completed,
+        text: text_body.clone(),
+        payload_json: payload_json.clone(),
+        created_at: now_ms,
+        updated_at: now_ms,
+    })
+}
+
+priv fn model_has_dispatched_attempt(m: ModelStore, run_id: orch.core.RunId) -> bool {
+    for a in m.attempts {
+        if a.run_id == run_id && a.prompt_dispatched_at.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn model_count_queued_runs(m: ModelStore, thread_id: orch.core.ThreadId) -> u32 {
+    let cnt: u32 = 0u32
+    for r in m.runs {
+        if r.thread_id == thread_id && r.status == orch.core.RunStatus.Queued {
+            cnt = cnt + 1u32
+        }
+    }
+    cnt
+}
+
+priv fn model_apply_steer(
+    mut m: ModelStore,
+    cid: orch.core.CommandId,
+    actor_kind: str,
+    actor_id: str,
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    message: str,
+    now_ms: orch.core.EpochMs,
+    mut events: Vec<orch.core.DomainEvent>,
+    mut woken_lanes: Vec<orch.core.EffectLane>,
+) -> (orch.core.Sequence, orch.core.TurnItemId, orch.core.EffectId) fails { Error } {
+    let cid_s = orch.core.CommandId.as_str(cid)
+    let rid_s = orch.core.RunId.as_str(run_id)
+    let .Some(t_idx) = model_find_thread_idx(m, thread_id) else {
+        fail Error.NotFound { entity: "thread", id: orch.core.ThreadId.as_str(thread_id) }
+    }
+    let .Some(r_idx) = model_find_run_idx(m, run_id) else {
+        fail Error.NotFound { entity: "run", id: rid_s }
+    }
+    let is_sub = m.threads[t_idx].kind == orch.core.ThreadKind.Subagent
+    let pinst = m.threads[t_idx].model_selection.provider_instance_id.clone()
+    let model = m.threads[t_idx].model_selection.model.clone()
+    let proj_id = m.threads[t_idx].project_id.clone()
+    let att_opt = m.runs[r_idx].active_attempt_id.clone()
+
+    let steer_item_id = derive_item_id_parts("itm_steer", [cid_s.clone(), rid_s.clone()])?
+    let eff_id = derive_effect_id_parts("eff_steer", [cid_s.clone(), rid_s.clone()])?
+    let eff_payload = std.json.encode<orch.core.SteerEffectPayload>(orch.core.SteerEffectPayload {
+        steer_item_id: steer_item_id.clone(),
+        message: message.clone(),
+    })
+    model_insert_turn_item(
+        mut m,
+        steer_item_id,
+        thread_id,
+        run_id,
+        att_opt,
+        orch.core.TurnItemKind.SteerRequest,
+        .Some(message.clone()),
+        eff_payload,
+        now_ms,
+    )
+    let res_dto = orch.core.SteerRunResult {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        steer_item_id: steer_item_id.clone(),
+        effect_id: eff_id.clone(),
+    }
+    let evt_id = derive_event_id_parts("evt_steer", [cid_s.clone(), rid_s.clone()])?
+    let evt = model_append_event(
+        mut m,
+        evt_id,
+        "run.steer_requested",
+        actor_kind,
+        actor_id,
+        .Some(thread_id.clone()),
+        .Some(proj_id),
+        .Some(run_id.clone()),
+        .Some(cid.clone()),
+        now_ms,
+        std.json.encode<orch.core.SteerRunResult>(res_dto),
+    )
+    events.push(evt.clone())
+    let _ = model_enqueue_effect_inner(
+        mut m,
+        EnqueueEffectSpec {
+            effect_id: eff_id.clone(),
+            kind: orch.core.EffectKind.ProviderTurnSteer,
+            lane: orch.core.EffectLane.Turns,
+            admission_class: if is_sub { orch.core.AdmissionClass.Delegate } else { orch.core.AdmissionClass.Foreground },
+            thread_id: .Some(thread_id.clone()),
+            run_id: .Some(run_id.clone()),
+            attempt_id: att_opt,
+            provider_instance_id: .Some(pinst),
+            model: .Some(model),
+            restore_files: true,
+            deleted_thread_cleanup: false,
+            dedupe_key: .None,
+            priority: 0,
+            max_attempts: 3u32,
+            available_at: now_ms,
+            payload_json: eff_payload,
+        },
+        now_ms,
+        mut woken_lanes,
+    )
+    m.threads[t_idx].last_sequence = evt.sequence
+    m.threads[t_idx].updated_at = now_ms
+    (evt.sequence, steer_item_id, eff_id)
+}
+
+priv fn model_apply_interrupt(
+    mut m: ModelStore,
+    cid: orch.core.CommandId,
+    actor_kind: str,
+    actor_id: str,
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    reason: Option<str>,
+    auto_promote: bool,
+    now_ms: orch.core.EpochMs,
+    mut events: Vec<orch.core.DomainEvent>,
+    mut woken_lanes: Vec<orch.core.EffectLane>,
+) -> (orch.core.Sequence, bool, Option<orch.core.EffectId>) fails { Error } {
+    let cid_s = orch.core.CommandId.as_str(cid)
+    let rid_s = orch.core.RunId.as_str(run_id)
+    let .Some(t_idx) = model_find_thread_idx(m, thread_id) else {
+        fail Error.NotFound { entity: "thread", id: orch.core.ThreadId.as_str(thread_id) }
+    }
+    let .Some(r_idx) = model_find_run_idx(m, run_id) else {
+        fail Error.NotFound { entity: "run", id: rid_s }
+    }
+    let proj_id = m.threads[t_idx].project_id.clone()
+    let att_opt = m.runs[r_idx].active_attempt_id.clone()
+    let pre_dispatch = m.runs[r_idx].status == orch.core.RunStatus.Starting
+        && !model_has_dispatched_attempt(m, run_id)
+    let stop_reason = match reason { .Some(r) => r.clone(), .None => "interrupted" }
+
+    if pre_dispatch {
+        for i in 0u64..m.effects.len() {
+            if m.effects[i].run_id == .Some(run_id.clone())
+                && m.effects[i].lane == orch.core.EffectLane.Turns
+                && (m.effects[i].status == orch.core.EffectStatus.Pending || m.effects[i].status == orch.core.EffectStatus.Running)
+            {
+                m.effects[i].status = orch.core.EffectStatus.Cancelled
+                m.effects[i].completed_at = .Some(now_ms)
+                m.effects[i].last_error = .Some("interrupted")
+            }
+        }
+        for i in 0u64..m.attempts.len() {
+            if m.attempts[i].run_id == run_id
+                && (m.attempts[i].status == orch.core.AttemptStatus.Starting || m.attempts[i].status == orch.core.AttemptStatus.Running)
+            {
+                m.attempts[i].status = orch.core.AttemptStatus.Interrupted
+                m.attempts[i].liveness = orch.core.ResourceLiveness.Exited
+                m.attempts[i].ended_at = .Some(now_ms)
+            }
+        }
+        model_recompute_heads(mut m, thread_id, mut woken_lanes)
+        let item_id = derive_item_id_parts("itm_ires", [cid_s.clone(), rid_s.clone()])?
+        let intr_payload = std.json.encode<orch.core.InterruptEffectPayload>(orch.core.InterruptEffectPayload { reason: .Some(stop_reason.clone()) })
+        model_insert_turn_item(
+            mut m,
+            item_id,
+            thread_id,
+            run_id,
+            att_opt,
+            orch.core.TurnItemKind.InterruptResult,
+            .Some(stop_reason.clone()),
+            intr_payload,
+            now_ms,
+        )
+        let evt_id = derive_event_id_parts("evt_intr", [cid_s.clone(), rid_s.clone()])?
+        let evt = model_append_event(
+            mut m,
+            evt_id,
+            "run.interrupted",
+            actor_kind,
+            actor_id,
+            .Some(thread_id.clone()),
+            .Some(proj_id),
+            .Some(run_id.clone()),
+            .Some(cid.clone()),
+            now_ms,
+            intr_payload,
+        )
+        events.push(evt.clone())
+        m.runs[r_idx].status = orch.core.RunStatus.Interrupted
+        m.runs[r_idx].ended_at = .Some(now_ms)
+        m.runs[r_idx].stop_reason = .Some(stop_reason)
+        m.runs[r_idx].last_sequence = evt.sequence
+        let has_q = model_has_queued_runs(m, thread_id)
+        m.threads[t_idx].active_run_id = .None
+        m.threads[t_idx].work_state = if has_q { orch.core.WorkState.Working } else { orch.core.WorkState.ResultAvailable }
+        m.threads[t_idx].last_sequence = evt.sequence
+        m.threads[t_idx].updated_at = now_ms
+        if auto_promote {
+            let _ = model_promote_next_queued_run(mut m, thread_id, now_ms, mut events, mut woken_lanes)?
+        }
+        return (evt.sequence, true, .None)
+    }
+
+    let eff_id = derive_effect_id_parts("eff_intr", [rid_s.clone(), cid_s.clone()])?
+    let eff_payload = std.json.encode<orch.core.InterruptEffectPayload>(orch.core.InterruptEffectPayload { reason: .Some(stop_reason.clone()) })
+    let req_item_id = derive_item_id_parts("itm_ireq", [cid_s.clone(), rid_s.clone()])?
+    model_insert_turn_item(
+        mut m,
+        req_item_id,
+        thread_id,
+        run_id,
+        att_opt,
+        orch.core.TurnItemKind.InterruptRequest,
+        .Some(stop_reason),
+        eff_payload,
+        now_ms,
+    )
+    let res_dto = orch.core.InterruptRunResult {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        immediate: false,
+        effect_id: .Some(eff_id.clone()),
+    }
+    let evt_id = derive_event_id_parts("evt_ireq", [cid_s.clone(), rid_s.clone()])?
+    let evt = model_append_event(
+        mut m,
+        evt_id,
+        "run.interrupt_requested",
+        actor_kind,
+        actor_id,
+        .Some(thread_id.clone()),
+        .Some(proj_id),
+        .Some(run_id.clone()),
+        .Some(cid.clone()),
+        now_ms,
+        std.json.encode<orch.core.InterruptRunResult>(res_dto),
+    )
+    events.push(evt.clone())
+    let _ = model_enqueue_effect_inner(
+        mut m,
+        EnqueueEffectSpec {
+            effect_id: eff_id.clone(),
+            kind: orch.core.EffectKind.ProviderTurnInterrupt,
+            lane: orch.core.EffectLane.Control,
+            admission_class: orch.core.AdmissionClass.Interrupt,
+            thread_id: .Some(thread_id.clone()),
+            run_id: .Some(run_id.clone()),
+            attempt_id: att_opt,
+            provider_instance_id: .None,
+            model: .None,
+            restore_files: true,
+            deleted_thread_cleanup: false,
+            dedupe_key: .Some("interrupt:${rid_s}"),
+            priority: 100,
+            max_attempts: 3u32,
+            available_at: now_ms,
+            payload_json: eff_payload,
+        },
+        now_ms,
+        mut woken_lanes,
+    )
+    m.threads[t_idx].last_sequence = evt.sequence
+    m.threads[t_idx].updated_at = now_ms
+    (evt.sequence, false, .Some(eff_id))
+}
+
+priv fn model_apply_move_queued(
+    mut m: ModelStore,
+    cid: orch.core.CommandId,
+    actor_kind: str,
+    actor_id: str,
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    before_run_id: Option<orch.core.RunId>,
+    after_run_id: Option<orch.core.RunId>,
+    now_ms: orch.core.EpochMs,
+    mut events: Vec<orch.core.DomainEvent>,
+) -> (orch.core.Sequence, str) fails { Error } {
+    let cid_s = orch.core.CommandId.as_str(cid)
+    let rid_s = orch.core.RunId.as_str(run_id)
+    let .Some(t_idx) = model_find_thread_idx(m, thread_id) else {
+        fail Error.NotFound { entity: "thread", id: orch.core.ThreadId.as_str(thread_id) }
+    }
+    let .Some(r_idx) = model_find_run_idx(m, run_id) else {
+        fail Error.NotFound { entity: "run", id: rid_s }
+    }
+    let lane = m.runs[r_idx].queue_lane
+    let after_pos: Option<i64> = match after_run_id {
+        .Some(ar) => match model_find_run_idx(m, ar) {
+            .Some(idx) => .Some(m.runs[idx].queue_position),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let before_pos: Option<i64> = match before_run_id {
+        .Some(br) => match model_find_run_idx(m, br) {
+            .Some(idx) => .Some(m.runs[idx].queue_position),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let respaced = false
+    let new_pos = match orch.core.move_queued_run_position(after_pos, before_pos) {
+        .Some(p) => p,
+        .None => {
+            respaced = true
+            let lane_idxs: Vec<u64> = []
+            for i in 0u64..m.runs.len() {
+                if m.runs[i].thread_id == thread_id
+                    && m.runs[i].status == orch.core.RunStatus.Queued
+                    && m.runs[i].queue_lane == lane
+                {
+                    lane_idxs.push(i)
+                }
+            }
+            // Selection-sort indices by (queue_position ASC, requested_at ASC, run_id ASC).
+            for a in 0u64..lane_idxs.len() {
+                let best = a
+                for b in (a + 1u64)..lane_idxs.len() {
+                    let rb = m.runs[lane_idxs[b]]
+                    let rbest = m.runs[lane_idxs[best]]
+                    let less = if rb.queue_position != rbest.queue_position {
+                        rb.queue_position < rbest.queue_position
+                    } else if rb.requested_at.ms != rbest.requested_at.ms {
+                        rb.requested_at.ms < rbest.requested_at.ms
+                    } else {
+                        orch.core.RunId.as_str(rb.id) < orch.core.RunId.as_str(rbest.id)
+                    }
+                    if less { best = b }
+                }
+                if best != a {
+                    let tmp = lane_idxs[a]
+                    lane_idxs[a] = lane_idxs[best]
+                    lane_idxs[best] = tmp
+                }
+            }
+            let new_lo: Option<i64> = .None
+            let new_hi: Option<i64> = .None
+            for i in 0u64..lane_idxs.len() {
+                let idx = lane_idxs[i]
+                let spaced = orch.core.last_queue_position(i.to_i64() + 1)
+                m.runs[idx].queue_position = spaced
+                if after_run_id == .Some(m.runs[idx].id.clone()) { new_lo = .Some(spaced) }
+                if before_run_id == .Some(m.runs[idx].id.clone()) { new_hi = .Some(spaced) }
+            }
+            orch.core.move_queued_run_position(new_lo, new_hi) ?? orch.core.QUEUE_GAP
+        },
+    }
+
+    let res_dto = orch.core.MoveQueuedRunResult {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        queue_lane: lane,
+        queue_position: new_pos,
+        respaced,
+    }
+    let result_json = std.json.encode<orch.core.MoveQueuedRunResult>(res_dto)
+    let evt_id = derive_event_id_parts("evt_mv", [cid_s, rid_s])?
+    let evt = model_append_event(
+        mut m,
+        evt_id,
+        "run.moved",
+        actor_kind,
+        actor_id,
+        .Some(thread_id.clone()),
+        .Some(m.threads[t_idx].project_id.clone()),
+        .Some(run_id.clone()),
+        .Some(cid.clone()),
+        now_ms,
+        result_json,
+    )
+    events.push(evt.clone())
+    m.runs[r_idx].queue_position = new_pos
+    m.runs[r_idx].last_sequence = evt.sequence
+    m.threads[t_idx].last_sequence = evt.sequence
+    m.threads[t_idx].updated_at = now_ms
+    (evt.sequence, result_json)
+}
+
+priv fn model_apply_hold_queue(
+    mut m: ModelStore,
+    cid: orch.core.CommandId,
+    actor_kind: str,
+    actor_id: str,
+    thread_id: orch.core.ThreadId,
+    held: bool,
+    now_ms: orch.core.EpochMs,
+    mut events: Vec<orch.core.DomainEvent>,
+    mut woken_lanes: Vec<orch.core.EffectLane>,
+) -> (orch.core.Sequence, str) fails { Error } {
+    let cid_s = orch.core.CommandId.as_str(cid)
+    let tid_s = orch.core.ThreadId.as_str(thread_id)
+    let .Some(t_idx) = model_find_thread_idx(m, thread_id) else {
+        fail Error.NotFound { entity: "thread", id: tid_s }
+    }
+    m.threads[t_idx].queue_paused = held
+    m.threads[t_idx].updated_at = now_ms
+    let promoted: Option<orch.core.RunId> = if !held {
+        model_promote_next_queued_run(mut m, thread_id, now_ms, mut events, mut woken_lanes)?
+    } else {
+        .None
+    }
+    let res_dto = orch.core.HoldQueueResult {
+        thread_id: thread_id.clone(),
+        held,
+        promoted_run_id: promoted,
+    }
+    let result_json = std.json.encode<orch.core.HoldQueueResult>(res_dto)
+    let evt_id = derive_event_id_parts("evt_hq", [cid_s, tid_s])?
+    let evt = model_append_event(
+        mut m,
+        evt_id,
+        "thread.queue_hold_changed",
+        actor_kind,
+        actor_id,
+        .Some(thread_id.clone()),
+        .Some(m.threads[t_idx].project_id.clone()),
+        .None,
+        .Some(cid.clone()),
+        now_ms,
+        result_json,
+    )
+    events.push(evt.clone())
+    m.threads[t_idx].last_sequence = evt.sequence
+    m.threads[t_idx].updated_at = now_ms
+    (evt.sequence, result_json)
+}

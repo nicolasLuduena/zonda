@@ -177,6 +177,14 @@ pub enum ProviderBatchUnit {
         kind: orch.core.TurnItemKind,
         text_chunk: str,
     },
+    RecordSteerOutcome {
+        thread_id: orch.core.ThreadId,
+        run_id: orch.core.RunId,
+        attempt_id: orch.core.AttemptId,
+        steer_item_id: orch.core.TurnItemId,
+        delivered: bool,
+        reason: Option<str>,
+    },
     FinalizeRun {
         thread_id: orch.core.ThreadId,
         run_id: orch.core.RunId,
@@ -230,6 +238,107 @@ pub enum SettleEffectResult {
 }
 
 @derive(Eq, Show)
+pub struct EnqueueEffectSpec {
+    pub effect_id: orch.core.EffectId,
+    pub kind: orch.core.EffectKind,
+    pub lane: orch.core.EffectLane,
+    pub admission_class: orch.core.AdmissionClass,
+    pub thread_id: Option<orch.core.ThreadId>,
+    pub run_id: Option<orch.core.RunId>,
+    pub attempt_id: Option<orch.core.AttemptId>,
+    pub provider_instance_id: Option<orch.core.ProviderInstanceId>,
+    pub model: Option<str>,
+    pub restore_files: bool,
+    pub deleted_thread_cleanup: bool,
+    pub dedupe_key: Option<str>,
+    pub priority: i64,
+    pub max_attempts: u32,
+    pub available_at: orch.core.EpochMs,
+    pub payload_json: str,
+}
+
+@derive(Eq, Show)
+pub struct EnqueueEffectResult {
+    pub enqueued: bool,
+    pub woken_lanes: Vec<orch.core.EffectLane>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MaintenanceOp {
+    RecordCleanShutdown,
+    WalCheckpointTruncate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MaintenanceResult {
+    CleanShutdownRecorded {
+        refunded_effects: u64,
+        wal_frames_after: i64,
+    },
+    WalCheckpointed {
+        busy: i64,
+        log_frames: i64,
+        checkpointed_frames: i64,
+    },
+}
+
+/// All 4 repeatable cap-1 outbox lane wake sinks (`§5.1`, `§5.3`).
+pub linear struct LaneWakeSinks {
+    pub control: std.sync.Sink<()>,
+    pub turns: std.sync.Sink<()>,
+    pub titles: std.sync.Sink<()>,
+    pub housekeeping: std.sync.Sink<()>,
+}
+
+pub fn LaneWakeSinks.new(
+    move control: std.sync.Sink<()>,
+    move turns: std.sync.Sink<()>,
+    move titles: std.sync.Sink<()>,
+    move housekeeping: std.sync.Sink<()>,
+) -> LaneWakeSinks {
+    LaneWakeSinks { control: move control, turns: move turns, titles: move titles, housekeeping: move housekeeping }
+}
+
+pub fn LaneWakeSinks.wake_lane(sinks: view LaneWakeSinks, lane: orch.core.EffectLane) {
+    match lane {
+        orch.core.EffectLane.Control => { let _ = std.sync.Sink.try_send(sinks.control, ()) },
+        orch.core.EffectLane.Turns => { let _ = std.sync.Sink.try_send(sinks.turns, ()) },
+        orch.core.EffectLane.Titles => { let _ = std.sync.Sink.try_send(sinks.titles, ()) },
+        orch.core.EffectLane.Housekeeping => { let _ = std.sync.Sink.try_send(sinks.housekeeping, ()) },
+    }
+}
+
+pub fn LaneWakeSinks.wake_lanes(sinks: view LaneWakeSinks, lanes: Vec<orch.core.EffectLane>) {
+    for l in lanes {
+        LaneWakeSinks.wake_lane(sinks, l)
+    }
+}
+
+pub fn LaneWakeSinks.share(sinks: view LaneWakeSinks) -> LaneWakeSinks {
+    LaneWakeSinks {
+        control: std.sync.Sink.share(sinks.control),
+        turns: std.sync.Sink.share(sinks.turns),
+        titles: std.sync.Sink.share(sinks.titles),
+        housekeeping: std.sync.Sink.share(sinks.housekeeping),
+    }
+}
+
+pub fn LaneWakeSinks.close_all(sinks: view LaneWakeSinks) {
+    std.sync.Sink.close(sinks.control)
+    std.sync.Sink.close(sinks.turns)
+    std.sync.Sink.close(sinks.titles)
+    std.sync.Sink.close(sinks.housekeeping)
+}
+
+pub fn LaneWakeSinks.release(move sinks: LaneWakeSinks) {
+    let LaneWakeSinks { control, turns, titles, housekeeping } = move sinks
+    std.sync.Sink.release(move control)
+    std.sync.Sink.release(move turns)
+    std.sync.Sink.release(move titles)
+    std.sync.Sink.release(move housekeeping)
+}
+
+@derive(Eq, Show)
 pub enum ReadReq {
     GetThreadSnapshot {
         thread_id: orch.core.ThreadId,
@@ -250,6 +359,12 @@ pub enum ReadReq {
         admission_class: orch.core.AdmissionClass,
         deleted_thread_cleanup: bool,
     },
+    GetMetaInt {
+        key: str,
+    },
+    ListUnsettledEffects {
+        thread_id: Option<orch.core.ThreadId>,
+    },
 }
 
 @derive(Eq, Show)
@@ -268,6 +383,8 @@ pub enum ReadResp {
         events: Vec<orch.core.DomainEvent>,
     },
     NextAvailableAt(Option<orch.core.EpochMs>),
+    MetaInt(Option<i64>),
+    Effects(Vec<orch.core.EffectOutboxEntry>),
 }
 
 /// Closed request union for the single-owner writer task (zero capturing closures).
@@ -276,6 +393,7 @@ pub enum WriteReq {
         caller: orch.core.AuthContext,
         cmd: orch.core.Command,
         payload_hash: str,
+        supports_steer: bool,
         now_ms: orch.core.EpochMs,
         reply: std.sync.Sink<Result<CommitOutcome, Error>>,
     },
@@ -303,6 +421,16 @@ pub enum WriteReq {
         outcome: EffectSettlement,
         now_ms: orch.core.EpochMs,
         reply: std.sync.Sink<Result<SettleEffectResult, Error>>,
+    },
+    EnqueueEffect {
+        spec: EnqueueEffectSpec,
+        now_ms: orch.core.EpochMs,
+        reply: std.sync.Sink<Result<EnqueueEffectResult, Error>>,
+    },
+    RunMaintenance {
+        op: MaintenanceOp,
+        now_ms: orch.core.EpochMs,
+        reply: std.sync.Sink<Result<MaintenanceResult, Error>>,
     },
 }
 
@@ -332,6 +460,14 @@ pub fn drop_write_req(move req: WriteReq) {
             std.sync.Sink.release(move reply)
         },
         WriteReq.SettleEffect { reply, .. } => {
+            let _ = std.sync.Sink.send(reply, .Err(Error.Io { message: "writer closed" }))
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.EnqueueEffect { reply, .. } => {
+            let _ = std.sync.Sink.send(reply, .Err(Error.Io { message: "writer closed" }))
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.RunMaintenance { reply, .. } => {
             let _ = std.sync.Sink.send(reply, .Err(Error.Io { message: "writer closed" }))
             std.sync.Sink.release(move reply)
         },

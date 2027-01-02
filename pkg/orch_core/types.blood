@@ -52,6 +52,11 @@ pub enum TurnItemKind {
     UserMessage,
     AssistantMessage,
     Reasoning,
+    InterruptRequest,
+    InterruptResult,
+    SteerRequest,
+    SteerApplied,
+    SteerDeclined,
     FailureNotice,
     Unknown(str),
 }
@@ -61,6 +66,11 @@ pub fn turn_item_kind_to_wire(k: TurnItemKind) -> str {
         TurnItemKind.UserMessage => "user_message",
         TurnItemKind.AssistantMessage => "assistant_message",
         TurnItemKind.Reasoning => "reasoning",
+        TurnItemKind.InterruptRequest => "interrupt_request",
+        TurnItemKind.InterruptResult => "interrupt_result",
+        TurnItemKind.SteerRequest => "steer_request",
+        TurnItemKind.SteerApplied => "steer_applied",
+        TurnItemKind.SteerDeclined => "steer_declined",
         TurnItemKind.FailureNotice => "failure_notice",
         TurnItemKind.Unknown(raw) => raw.clone(),
     }
@@ -70,6 +80,11 @@ pub fn turn_item_kind_from_wire(raw: str) -> TurnItemKind {
     if raw == "user_message" { TurnItemKind.UserMessage }
     else if raw == "assistant_message" { TurnItemKind.AssistantMessage }
     else if raw == "reasoning" { TurnItemKind.Reasoning }
+    else if raw == "interrupt_request" { TurnItemKind.InterruptRequest }
+    else if raw == "interrupt_result" { TurnItemKind.InterruptResult }
+    else if raw == "steer_request" { TurnItemKind.SteerRequest }
+    else if raw == "steer_applied" { TurnItemKind.SteerApplied }
+    else if raw == "steer_declined" { TurnItemKind.SteerDeclined }
     else if raw == "failure_notice" { TurnItemKind.FailureNotice }
     else { TurnItemKind.Unknown(raw.clone()) }
 }
@@ -139,52 +154,7 @@ impl std.Json for TurnItemStatus {
     }
 }
 
-@derive(Eq, Hash, Show)
-pub enum EffectKind {
-    ProviderTurnStart,
-    ProviderTurnRestart,
-    ProviderRuntimeContinue,
-    Unknown(str),
-}
-
-pub fn effect_kind_to_wire(k: EffectKind) -> str {
-    match k {
-        EffectKind.ProviderTurnStart => "provider_turn_start",
-        EffectKind.ProviderTurnRestart => "provider_turn_restart",
-        EffectKind.ProviderRuntimeContinue => "provider_runtime_continue",
-        EffectKind.Unknown(raw) => raw.clone(),
-    }
-}
-
-pub fn effect_kind_from_wire(raw: str) -> EffectKind {
-    if raw == "provider_turn_start" { EffectKind.ProviderTurnStart }
-    else if raw == "provider_turn_restart" { EffectKind.ProviderTurnRestart }
-    else if raw == "provider_runtime_continue" { EffectKind.ProviderRuntimeContinue }
-    else { EffectKind.Unknown(raw.clone()) }
-}
-
-pub fn effect_is_process_bound(k: EffectKind) -> bool {
-    match k {
-        EffectKind.ProviderTurnStart | EffectKind.ProviderTurnRestart => true,
-        _ => false,
-    }
-}
-
-impl std.Json for EffectKind {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.Json.to_json(effect_kind_to_wire(x), mut out, mut at)
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> EffectKind fails { std.json.Bad } {
-        std.Json.from_json_at<EffectKind>(bytes, mut at, 0u64)?
-    }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> EffectKind fails { std.json.Bad } {
-        let raw = std.Json.from_json_at<str>(bytes, mut at, depth)?
-        effect_kind_from_wire(raw)
-    }
-    fn absent() -> EffectKind fails { std.json.Bad } {
-        fail std.json.Bad { at: 0u64, field: .None, expected: "EffectKind", found: .Missing }
-    }
-}
+// (EffectKind, EffectHead, and can_bypass live in outbox.blood)
 
 // ============================================================================
 // Closed State-Machine Enums (matching named SQL CONSTRAINT ck_* checks)
@@ -378,7 +348,10 @@ pub enum FollowUpIntent {
 @std.Json(rename_all: "snake_case")
 pub enum Disposition {
     StartedNow,
+    SteeredLive,
     Queued,
+    InterruptedAndStarted,
+    RejectedQueueFull,
 }
 
 // ============================================================================
@@ -466,6 +439,7 @@ pub struct ThreadProjection {
     pub native_ref_strength: NativeRefStrength,
     pub latest_turn_ordinal: i64,
     pub origin_host_id: EnvironmentId,
+    pub queue_paused: bool,
     pub work_state: WorkState,
     pub last_sequence: Sequence,
     pub created_at: EpochMs,
@@ -594,155 +568,5 @@ pub struct DomainEvent {
     pub payload_json: str,
 }
 
-// ============================================================================
-// Single-Turn Wire Commands, Results & Canonical Payload Hash (P2-15)
-// ============================================================================
-
-@derive(Eq, Show, std.Json)
-@std.Json(tag: "type", rename_all: "snake_case", deny_unknown_fields)
-pub enum Command {
-    CreateThread {
-        command_id: CommandId,
-        project_id: ProjectId,
-        thread_id: ThreadId,
-        kind: ThreadKind,
-        model_selection: ModelSelection,
-        execution_modes: ExecutionModes,
-        workspace_root: str,
-        title: Option<str>,
-    },
-    SubmitMessage {
-        command_id: CommandId,
-        thread_id: ThreadId,
-        run_id: RunId,
-        queue_lane: QueueLane,
-        intent: FollowUpIntent,
-        prompt: str,
-        attachments_json: Option<str>,
-        requested_modes: Option<ExecutionModes>,
-        requested_model: Option<ModelSelection>,
-        output_schema_json: Option<str>,
-    },
-}
-
-pub fn command_id_of(cmd: Command) -> CommandId {
-    match cmd {
-        Command.CreateThread { command_id, .. } => command_id.clone(),
-        Command.SubmitMessage { command_id, .. } => command_id.clone(),
-    }
-}
-
-pub fn command_type_name(cmd: Command) -> str {
-    match cmd {
-        Command.CreateThread { .. } => "create_thread",
-        Command.SubmitMessage { .. } => "submit_message",
-    }
-}
-
-pub fn command_thread_id(cmd: Command) -> Option<ThreadId> {
-    match cmd {
-        Command.CreateThread { thread_id, .. } => .Some(thread_id.clone()),
-        Command.SubmitMessage { thread_id, .. } => .Some(thread_id.clone()),
-    }
-}
-
-@derive(Eq, Show, std.Json)
-@std.Json(deny_unknown_fields)
-pub struct CreateThreadResult {
-    pub thread_id: ThreadId,
-}
-
-@derive(Eq, Show, std.Json)
-@std.Json(deny_unknown_fields)
-pub struct SubmitMessageResult {
-    pub thread_id: ThreadId,
-    pub run_id: RunId,
-    pub disposition: Disposition,
-    pub effect_id: Option<EffectId>,
-}
-
-/// Semantic payload structures used for `canonical_payload_hash` (P2-15):
-/// explicitly exclude freshly generated output IDs (`thread_id` on `CreateThread`,
-/// `run_id` on `SubmitMessage`) so retries with identical semantic inputs replay
-/// as `Duplicate` rather than false `Conflict`.
-@derive(std.Json)
-priv struct SemanticCreateThread {
-    project_id: ProjectId,
-    kind: ThreadKind,
-    model_selection: ModelSelection,
-    execution_modes: ExecutionModes,
-    workspace_root: str,
-    title: Option<str>,
-}
-
-@derive(std.Json)
-priv struct SemanticSubmitMessage {
-    thread_id: ThreadId,
-    queue_lane: QueueLane,
-    intent: FollowUpIntent,
-    prompt: str,
-    attachments_json: Option<str>,
-    requested_modes: Option<ExecutionModes>,
-    requested_model: Option<ModelSelection>,
-    output_schema_json: Option<str>,
-}
-
-/// SHA-256 hex digest over canonical JSON of caller-supplied semantic fields only (P2-15).
-pub fn canonical_payload_hash(cmd: Command) -> str {
-    let encoded = match cmd {
-        Command.CreateThread {
-            project_id, kind, model_selection, execution_modes, workspace_root, title, ..
-        } => {
-            let sem = SemanticCreateThread {
-                project_id: project_id.clone(),
-                kind,
-                model_selection: model_selection.clone(),
-                execution_modes,
-                workspace_root: workspace_root.clone(),
-                title: title.clone(),
-            }
-            "create_thread:${std.json.encode<SemanticCreateThread>(sem)}"
-        },
-        Command.SubmitMessage {
-            thread_id, queue_lane, intent, prompt, attachments_json,
-            requested_modes, requested_model, output_schema_json, ..
-        } => {
-            let sem = SemanticSubmitMessage {
-                thread_id: thread_id.clone(),
-                queue_lane,
-                intent,
-                prompt: prompt.clone(),
-                attachments_json: attachments_json.clone(),
-                requested_modes,
-                requested_model: requested_model.clone(),
-                output_schema_json: output_schema_json.clone(),
-            }
-            "submit_message:${std.json.encode<SemanticSubmitMessage>(sem)}"
-        },
-    }
-    let bytes = std.bytes.of_str(encoded)
-    sha256_hex(bytes.view_of())
-}
-
-// ============================================================================
-// Causal Outbox Bypass Predicate (pure kernel; zero @budget in prod per DEF-03)
-// ============================================================================
-
-@derive(Eq, Show)
-pub struct EffectHead {
-    pub seq_order: i64,
-    pub kind: EffectKind,
-    pub status: EffectStatus,
-    pub restore_files: bool,
-}
-
-/// Conservative per-thread causal bypass predicate for the single-turn slice.
-/// Unknown effects never bypass; turn effects preserve strict per-thread FIFO.
-pub fn can_bypass(candidate: view EffectHead, blocker: view EffectHead) -> bool {
-    let _ = candidate
-    let _ = blocker
-    false
-}
-
-/// Sparse integer spacing constant for `runs.queue_position` (I-9).
-pub const QUEUE_GAP: i64 = 2_000_000
+// (Command, Result DTOs, canonical_payload_hash live in commands.blood;
+// QueuedRunOrder and QUEUE_GAP live in queue_order.blood.)

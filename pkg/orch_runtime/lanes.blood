@@ -1,0 +1,659 @@
+namespace orch.runtime
+
+// ============================================================================
+// Active Live Sessions & 4-Lane Bounded Effect Outbox Worker Pools (§5.3)
+// ============================================================================
+
+priv struct ActiveSessionEntry {
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    attempt_id: orch.core.AttemptId,
+    session: orch.core.SessionHandleId,
+    provider_turn_id: Option<orch.core.ProviderTurnId>,
+}
+
+priv struct ActiveSessionTable {
+    entries: Vec<ActiveSessionEntry>,
+}
+
+priv fn new_active_session_table() -> ActiveSessionTable {
+    ActiveSessionTable { entries: [] }
+}
+
+priv fn active_sessions_register(
+    tbl: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    attempt_id: orch.core.AttemptId,
+    session: orch.core.SessionHandleId,
+    provider_turn_id: Option<orch.core.ProviderTurnId>,
+) {
+    std.sync.Shared.with_mutex(tbl) { mut t =>
+        let kept: Vec<ActiveSessionEntry> = []
+        for e in t.entries {
+            if e.run_id != run_id { kept.push(e.clone()) }
+        }
+        kept.push(ActiveSessionEntry {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            attempt_id: attempt_id.clone(),
+            session: session.clone(),
+            provider_turn_id: provider_turn_id.clone(),
+        })
+        t.entries = move kept
+    }
+}
+
+priv fn active_sessions_lookup_thread(
+    tbl: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    thread_id: orch.core.ThreadId,
+) -> Option<ActiveSessionEntry> {
+    std.sync.Shared.with_mutex(tbl) { mut t =>
+        for e in t.entries {
+            if e.thread_id == thread_id { return .Some(e.clone()) }
+        }
+        .None
+    }
+}
+
+priv fn active_sessions_lookup_run(
+    tbl: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    run_id: orch.core.RunId,
+) -> Option<ActiveSessionEntry> {
+    std.sync.Shared.with_mutex(tbl) { mut t =>
+        for e in t.entries {
+            if e.run_id == run_id { return .Some(e.clone()) }
+        }
+        .None
+    }
+}
+
+priv fn active_sessions_unregister(
+    tbl: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    run_id: orch.core.RunId,
+    attempt_id: orch.core.AttemptId,
+) {
+    std.sync.Shared.with_mutex(tbl) { mut t =>
+        let kept: Vec<ActiveSessionEntry> = []
+        for e in t.entries {
+            if !(e.run_id == run_id && e.attempt_id == attempt_id) {
+                kept.push(e.clone())
+            }
+        }
+        t.entries = move kept
+    }
+}
+
+// ============================================================================
+// Lane Slot Caps & Admission Reserves (§5.3)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct LaneSlotConfig {
+    lane: orch.core.EffectLane,
+    soft_slots: u32,
+    hard_cap: u32,
+    soft_release_ms: u64,
+    interrupt_soft_reserve: u32,
+    interrupt_hard_reserve: u32,
+    foreground_hard_reserve: u32,
+}
+
+@derive(Copy)
+priv struct LaneSlotState {
+    active_soft: u32,
+    active_hard: u32,
+}
+
+priv linear struct IndexedTask {
+    id: u64,
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+priv struct LaneJob {
+    job_id: u64,
+    entry: orch.core.EffectOutboxEntry,
+}
+
+priv fn lane_slot_config_for(config: OrchestratorConfig, lane: orch.core.EffectLane) -> LaneSlotConfig {
+    let turns_rel = if config.turns_soft_release_ms == 0u64 { 10_000u64 } else { config.turns_soft_release_ms }
+    let other_rel = if config.other_soft_release_ms == 0u64 { 30_000u64 } else { config.other_soft_release_ms }
+    match lane {
+        orch.core.EffectLane.Control => {
+            let s = if config.control_soft_slots == 0u32 { 8u32 } else { config.control_soft_slots }
+            let h = if config.control_hard_cap < s { s } else { config.control_hard_cap }
+            LaneSlotConfig {
+                lane,
+                soft_slots: s,
+                hard_cap: h,
+                soft_release_ms: other_rel,
+                interrupt_soft_reserve: if s >= 2u32 { 2u32 } else { 1u32 },
+                interrupt_hard_reserve: if h >= 4u32 { 4u32 } else { 1u32 },
+                foreground_hard_reserve: 0u32,
+            }
+        },
+        orch.core.EffectLane.Turns => {
+            let s = if config.turns_soft_slots == 0u32 { 20u32 } else { config.turns_soft_slots }
+            let h = if config.turns_hard_cap < s { s } else { config.turns_hard_cap }
+            LaneSlotConfig {
+                lane,
+                soft_slots: s,
+                hard_cap: h,
+                soft_release_ms: turns_rel,
+                interrupt_soft_reserve: 0u32,
+                interrupt_hard_reserve: 0u32,
+                foreground_hard_reserve: if h >= 2u32 { 1u32 } else { 0u32 },
+            }
+        },
+        orch.core.EffectLane.Titles => {
+            let s = if config.titles_soft_slots == 0u32 { 3u32 } else { config.titles_soft_slots }
+            let h = if config.titles_hard_cap < s { s } else { config.titles_hard_cap }
+            LaneSlotConfig {
+                lane,
+                soft_slots: s,
+                hard_cap: h,
+                soft_release_ms: other_rel,
+                interrupt_soft_reserve: 0u32,
+                interrupt_hard_reserve: 0u32,
+                foreground_hard_reserve: 0u32,
+            }
+        },
+        orch.core.EffectLane.Housekeeping => {
+            let s = if config.housekeeping_soft_slots == 0u32 { 4u32 } else { config.housekeeping_soft_slots }
+            let h = if config.housekeeping_hard_cap < s { s } else { config.housekeeping_hard_cap }
+            LaneSlotConfig {
+                lane,
+                soft_slots: s,
+                hard_cap: h,
+                soft_release_ms: other_rel,
+                interrupt_soft_reserve: 0u32,
+                interrupt_hard_reserve: 0u32,
+                foreground_hard_reserve: 0u32,
+            }
+        },
+    }
+}
+
+priv fn reap_finished_tasks(
+    mut tasks: Vec<IndexedTask>,
+    done_ch: view std.sync.Channel<u64>,
+) needs { std.tasks.Tasks } {
+    loop {
+        match std.sync.Channel.try_recv(done_ch) {
+            .Ok(done_id) => {
+                let idx_opt: Option<u64> = for i in 0u64..tasks.len() {
+                    if tasks[i].id == done_id { break .Some(i) }
+                } else { .None }
+                if idx_opt is .Some(idx) {
+                    if (try std.Vec.swap_remove(mut tasks, idx)) is .Ok(it) {
+                        let IndexedTask { task, .. } = move it
+                        std.tasks.Task.join_ok(move task)
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn execute_steer_effect(
+    entry: orch.core.EffectOutboxEntry,
+    batch_ch: view std.sync.Channel<BatchCommitReq>,
+    sessions: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+) -> orch.store.EffectSettlement needs { ProviderAdapter, std.sys.Clock } {
+    let .Some(tid) = entry.thread_id else {
+        return orch.store.EffectSettlement.Failed {
+            failure_class: "undecodable", code: "missing_thread_id", message: "steer missing thread_id",
+        }
+    }
+    let .Some(rid) = entry.run_id else {
+        return orch.store.EffectSettlement.Failed {
+            failure_class: "undecodable", code: "missing_run_id", message: "steer missing run_id",
+        }
+    }
+    let payload = match (try std.json.decode<orch.core.SteerEffectPayload>(entry.payload_json)) {
+        .Ok(p) => p,
+        .Err(_) => return orch.store.EffectSettlement.Failed {
+            failure_class: "undecodable", code: "bad_steer_payload", message: "invalid steer payload_json",
+        },
+    }
+    let .Some(sess) = active_sessions_lookup_run(sessions, rid) else {
+        return orch.store.EffectSettlement.Completed
+    }
+    let .Some(pturn_id) = sess.provider_turn_id else {
+        return orch.store.EffectSettlement.Completed
+    }
+    let steer_res = try ProviderAdapter.steer_turn(sess.session, SteerTurnReq {
+        run_id: rid.clone(),
+        provider_turn_id: pturn_id,
+        steer_item_id: payload.steer_item_id.clone(),
+        message: payload.message,
+    })
+    let (delivered, reason): (bool, Option<str>) = match steer_res {
+        .Ok(_) => (true, .None),
+        .Err(ProviderError.SteerDeclined { reason: r }) => (false, .Some(r)),
+        .Err(e) => (false, .Some("${e}")),
+    }
+    let _ = batcher_commit_checked(
+        batch_ch,
+        [orch.store.ProviderBatchUnit.RecordSteerOutcome {
+            thread_id: tid.clone(),
+            run_id: rid.clone(),
+            attempt_id: sess.attempt_id,
+            steer_item_id: payload.steer_item_id,
+            delivered,
+            reason,
+        }],
+        now_epoch_ms(),
+    )
+    orch.store.EffectSettlement.Completed
+}
+
+priv fn execute_control_effect(
+    entry: orch.core.EffectOutboxEntry,
+    sessions: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+) -> orch.store.EffectSettlement needs { ProviderAdapter } {
+    match entry.kind {
+        orch.core.EffectKind.ProviderTurnInterrupt => {
+            let sess_opt = match entry.run_id {
+                .Some(rid) => active_sessions_lookup_run(sessions, rid),
+                .None => match entry.thread_id {
+                    .Some(tid) => active_sessions_lookup_thread(sessions, tid),
+                    .None => Option<ActiveSessionEntry>.None,
+                },
+            }
+            if sess_opt is .Some(sess) {
+                if sess.provider_turn_id is .Some(pturn_id) {
+                    match (try ProviderAdapter.interrupt_turn(sess.session, pturn_id)) {
+                        .Ok(_) | .Err(_) => (),
+                    }
+                }
+            }
+            orch.store.EffectSettlement.Completed
+        },
+        orch.core.EffectKind.RuntimeRequestRespond => {
+            let payload = match (try std.json.decode<orch.core.RuntimeRequestRespondPayload>(entry.payload_json)) {
+                .Ok(p) => p,
+                .Err(_) => return orch.store.EffectSettlement.Failed {
+                    failure_class: "undecodable", code: "bad_respond_payload", message: "invalid runtime_request_respond payload",
+                },
+            }
+            let sess_handle = match entry.thread_id {
+                .Some(tid) => match active_sessions_lookup_thread(sessions, tid) {
+                    .Some(s) => s.session,
+                    .None => match (try orch.core.SessionHandleId.parse("sess_direct")) {
+                        .Ok(h) => h,
+                        .Err(_) => return orch.store.EffectSettlement.Completed,
+                    },
+                },
+                .None => match (try orch.core.SessionHandleId.parse("sess_direct")) {
+                    .Ok(h) => h,
+                    .Err(_) => return orch.store.EffectSettlement.Completed,
+                },
+            }
+            match (try ProviderAdapter.respond_request(sess_handle, payload.request_id, payload.answer_json)) {
+                .Ok(_) => orch.store.EffectSettlement.Completed,
+                .Err(e) => orch.store.EffectSettlement.Failed {
+                    failure_class: "provider_error",
+                    code: "respond_request_failed",
+                    message: "${e}",
+                },
+            }
+        },
+        _ => orch.store.EffectSettlement.Completed,
+    }
+}
+
+priv fn execute_lane_entry(
+    entry: orch.core.EffectOutboxEntry,
+    batch_ch: view std.sync.Channel<BatchCommitReq>,
+    run_exec_ch: view std.sync.Channel<RunExecJob>,
+    sessions: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
+    coalesce_bytes: u64,
+    idle_flush_ns: u64,
+) -> TurnEffectOutcome needs { orch.store.Port, ProviderAdapter, std.sys.Clock } {
+    match entry.kind {
+        orch.core.EffectKind.ProviderTurnStart
+        | orch.core.EffectKind.ProviderTurnRestart
+        | orch.core.EffectKind.ProviderRuntimeContinue => {
+            execute_turn_effect(
+                entry,
+                batch_ch,
+                run_exec_ch,
+                sessions,
+                shutdown_requested,
+                coalesce_bytes,
+                idle_flush_ns,
+            )
+        },
+        orch.core.EffectKind.ProviderTurnSteer => {
+            TurnEffectOutcome.Settle(execute_steer_effect(entry, batch_ch, sessions))
+        },
+        orch.core.EffectKind.ProviderTurnInterrupt
+        | orch.core.EffectKind.RuntimeRequestRespond
+        | orch.core.EffectKind.DelegatedTasksStop
+        | orch.core.EffectKind.ApplyModelSelection
+        | orch.core.EffectKind.ApplyThreadTitle
+        | orch.core.EffectKind.ProviderThreadDetach
+        | orch.core.EffectKind.ProviderThreadRollback
+        | orch.core.EffectKind.DelegatedTaskLaunch => {
+            TurnEffectOutcome.Settle(execute_control_effect(entry, sessions))
+        },
+        orch.core.EffectKind.Unknown(_) => {
+            TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
+                failure_class: "undecodable",
+                code: "undecodable_effect_row",
+                message: "unknown persisted effect kind",
+            })
+        },
+        _ => TurnEffectOutcome.Settle(orch.store.EffectSettlement.Completed),
+    }
+}
+
+priv fn claim_for_lane(
+    lcfg: LaneSlotConfig,
+    free_soft: u32,
+    free_hard: u32,
+    lease_prefix: str,
+    mut claim_seq: u64,
+    now_ms: orch.core.EpochMs,
+) -> Vec<orch.core.EffectOutboxEntry> needs { orch.store.Port } fails { orch.store.Error } {
+    let budget = if free_soft < free_hard { free_soft } else { free_hard }
+    if budget == 0u32 { return [] }
+
+    let out: Vec<orch.core.EffectOutboxEntry> = []
+    match lcfg.lane {
+        orch.core.EffectLane.Control => {
+            // 1. Interrupt reserve class FIRST up to all free slots.
+            claim_seq = claim_seq + 1u64
+            let c1 = store_claim_effects_full(
+                lcfg.lane, orch.core.AdmissionClass.Interrupt, false, budget, "${lease_prefix}_i_${claim_seq}", now_ms,
+            )?
+            for e in c1 { out.push(e.clone()) }
+            let rem_soft = if free_soft > out.len().to_u32() { free_soft - out.len().to_u32() } else { 0u32 }
+            let rem_hard = if free_hard > out.len().to_u32() { free_hard - out.len().to_u32() } else { 0u32 }
+            // 2. Other control effects ONLY above interrupt soft & hard reserves!
+            let other_soft = if rem_soft > lcfg.interrupt_soft_reserve { rem_soft - lcfg.interrupt_soft_reserve } else { 0u32 }
+            let other_hard = if rem_hard > lcfg.interrupt_hard_reserve { rem_hard - lcfg.interrupt_hard_reserve } else { 0u32 }
+            let other_lim = if other_soft < other_hard { other_soft } else { other_hard }
+            if other_lim > 0u32 {
+                claim_seq = claim_seq + 1u64
+                let c2 = store_claim_effects_full(
+                    lcfg.lane, orch.core.AdmissionClass.Other, false, other_lim, "${lease_prefix}_o_${claim_seq}", now_ms,
+                )?
+                for e in c2 { out.push(e.clone()) }
+            }
+        },
+        orch.core.EffectLane.Turns => {
+            // 1. Foreground threads FIRST.
+            claim_seq = claim_seq + 1u64
+            let c1 = store_claim_effects_full(
+                lcfg.lane, orch.core.AdmissionClass.Foreground, false, budget, "${lease_prefix}_f_${claim_seq}", now_ms,
+            )?
+            for e in c1 { out.push(e.clone()) }
+            let rem_soft = if free_soft > out.len().to_u32() { free_soft - out.len().to_u32() } else { 0u32 }
+            let rem_hard = if free_hard > out.len().to_u32() { free_hard - out.len().to_u32() } else { 0u32 }
+            // 2. Delegate threads ONLY when >= 2 hard slots remain (1 reserved for Foreground).
+            let del_hard = if rem_hard > lcfg.foreground_hard_reserve { rem_hard - lcfg.foreground_hard_reserve } else { 0u32 }
+            let del_lim = if rem_soft < del_hard { rem_soft } else { del_hard }
+            if del_lim > 0u32 {
+                claim_seq = claim_seq + 1u64
+                let c2 = store_claim_effects_full(
+                    lcfg.lane, orch.core.AdmissionClass.Delegate, false, del_lim, "${lease_prefix}_d_${claim_seq}", now_ms,
+                )?
+                for e in c2 { out.push(e.clone()) }
+            }
+        },
+        orch.core.EffectLane.Titles => {
+            claim_seq = claim_seq + 1u64
+            let c1 = store_claim_effects_full(
+                lcfg.lane, orch.core.AdmissionClass.Other, false, budget, "${lease_prefix}_t_${claim_seq}", now_ms,
+            )?
+            for e in c1 { out.push(e.clone()) }
+        },
+        orch.core.EffectLane.Housekeeping => {
+            // 1. Live housekeeping (deleted_thread_cleanup = false) strictly before bulk delete cleanup.
+            claim_seq = claim_seq + 1u64
+            let c1 = store_claim_effects_full(
+                lcfg.lane, orch.core.AdmissionClass.Other, false, budget, "${lease_prefix}_h0_${claim_seq}", now_ms,
+            )?
+            for e in c1 { out.push(e.clone()) }
+            let rem = if budget > out.len().to_u32() { budget - out.len().to_u32() } else { 0u32 }
+            if rem > 0u32 {
+                claim_seq = claim_seq + 1u64
+                let c2 = store_claim_effects_full(
+                    lcfg.lane, orch.core.AdmissionClass.Other, true, rem, "${lease_prefix}_h1_${claim_seq}", now_ms,
+                )?
+                for e in c2 { out.push(e.clone()) }
+            }
+        },
+    }
+    out
+}
+
+priv fn next_lane_due_at(lane: orch.core.EffectLane) -> Option<orch.core.EpochMs> needs { orch.store.Port } fails { orch.store.Error } {
+    let classes: Vec<(orch.core.AdmissionClass, bool)> = match lane {
+        orch.core.EffectLane.Control => [(orch.core.AdmissionClass.Interrupt, false), (orch.core.AdmissionClass.Other, false)],
+        orch.core.EffectLane.Turns => [(orch.core.AdmissionClass.Foreground, false), (orch.core.AdmissionClass.Delegate, false)],
+        orch.core.EffectLane.Titles => [(orch.core.AdmissionClass.Other, false)],
+        orch.core.EffectLane.Housekeeping => [(orch.core.AdmissionClass.Other, false), (orch.core.AdmissionClass.Other, true)],
+    }
+    let earliest: Option<orch.core.EpochMs> = .None
+    for pair in classes {
+        let (ac, del) = pair
+        match orch.store.Port.read(orch.store.ReadReq.NextRunnableAvailableAt {
+            lane, admission_class: ac, deleted_thread_cleanup: del,
+        })? {
+            orch.store.ReadResp.NextAvailableAt(.Some(t)) => {
+                earliest = match earliest {
+                    .Some(prev) => .Some(if t.ms < prev.ms { t } else { prev }),
+                    .None => .Some(t),
+                }
+            },
+            _ => (),
+        }
+    }
+    earliest
+}
+
+/// Runs one bounded outbox lane dispatcher inside Scope 2 (`Control`, `Turns`, `Titles`, or `Housekeeping`).
+priv fn run_lane_dispatcher(
+    lcfg: LaneSlotConfig,
+    lane_wake: view std.sync.Channel<()>,
+    control_wake: view std.sync.Channel<()>,
+    turns_wake: view std.sync.Channel<()>,
+    titles_wake: view std.sync.Channel<()>,
+    housekeeping_wake: view std.sync.Channel<()>,
+    batch_ch: view std.sync.Channel<BatchCommitReq>,
+    run_exec_ch: view std.sync.Channel<RunExecJob>,
+    sessions: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
+    coalesce_bytes: u64,
+    idle_flush_ns: u64,
+) needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    let lease_prefix = generate_worker_lease_prefix()
+    let claim_seq: u64 = 0u64
+    let next_job_id: u64 = 0u64
+    let cap_u64 = lcfg.hard_cap.to_u64()
+    let work_ch = std.sync.Channel.new<LaneJob>(if cap_u64 == 0u64 { 1u64 } else { cap_u64 })
+    let done_ch = std.sync.Channel.new<u64>(if cap_u64 == 0u64 { 1u64 } else { cap_u64 })
+    let slots = std.sync.Shared.new_mutex(LaneSlotState { active_soft: 0u32, active_hard: 0u32 })
+    defer {
+        std.sync.Channel.release(move work_ch)
+        std.sync.Channel.release(move done_ch)
+        std.sync.Shared.release_mutex(move slots)
+    }
+
+    scope {
+        let tasks: Vec<IndexedTask> = std.Vec.new_linear<IndexedTask>()
+        defer {
+            std.sync.Channel.close(work_ch)
+            std.Vec.drain_with(move tasks, |move it| -> () {
+                let IndexedTask { task, .. } = move it
+                std.tasks.Task.join_ok(move task)
+            })
+        }
+
+        loop {
+            reap_finished_tasks(mut tasks, done_ch)
+            let claim_err_backoff_ns: u64 = 0u64
+            let did_claim = false
+
+            loop {
+                reap_finished_tasks(mut tasks, done_ch)
+                let (free_soft, free_hard) = std.sync.Shared.with_mutex(slots) { mut st =>
+                    let fs = if lcfg.soft_slots > st.active_soft { lcfg.soft_slots - st.active_soft } else { 0u32 }
+                    let fh = if lcfg.hard_cap > st.active_hard { lcfg.hard_cap - st.active_hard } else { 0u32 }
+                    (fs, fh)
+                }
+                if free_soft == 0u32 || free_hard == 0u32 {
+                    break
+                }
+                let claim_res = try claim_for_lane(lcfg, free_soft, free_hard, lease_prefix, mut claim_seq, now_epoch_ms())
+                let entries = match claim_res {
+                    .Ok(es) => es,
+                    .Err(e) => {
+                        claim_err_backoff_ns = if is_transient_store_error(e) { 50_000_000u64 } else { 250_000_000u64 }
+                        break
+                    },
+                }
+                if entries.is_empty() { break }
+                did_claim = true
+
+                for entry in entries {
+                    next_job_id = next_job_id + 1u64
+                    let jid = next_job_id
+                    std.sync.Shared.with_mutex(slots) { mut st =>
+                        st.active_soft = st.active_soft + 1u32
+                        st.active_hard = st.active_hard + 1u32
+                    }
+                    let _ = std.sync.Channel.send(work_ch, LaneJob { job_id: jid, entry: entry.clone() })
+                    let t = fork {
+                        if (try std.sync.Channel.recv(work_ch)) is .Ok(job) {
+                            let outcome = execute_lane_entry(
+                                job.entry,
+                                batch_ch,
+                                run_exec_ch,
+                                sessions,
+                                shutdown_requested,
+                                coalesce_bytes,
+                                idle_flush_ns,
+                            )
+                            if outcome is TurnEffectOutcome.Settle(settlement) {
+                                if settle_effect_with_retry(job.entry.id, settlement, shutdown_requested) is .Some(
+                                    orch.store.SettleEffectResult.Settled { woken_lanes, .. }
+                                ) {
+                                    wake_lanes_ch(control_wake, turns_wake, titles_wake, housekeeping_wake, woken_lanes)
+                                }
+                            }
+                            std.sync.Shared.with_mutex(slots) { mut st =>
+                                if st.active_soft > 0u32 { st.active_soft = st.active_soft - 1u32 }
+                                if st.active_hard > 0u32 { st.active_hard = st.active_hard - 1u32 }
+                            }
+                            let _ = std.sync.Channel.try_send(done_ch, job.job_id)
+                            wake_lane_ch(control_wake, turns_wake, titles_wake, housekeeping_wake, lcfg.lane)
+                        }
+                    }
+                    tasks.push(IndexedTask { id: jid, task: move t })
+                }
+            }
+
+            if is_shutdown_requested(shutdown_requested) { break }
+            if claim_err_backoff_ns > 0u64 {
+                match std.sync.Channel.recv_timeout(lane_wake, claim_err_backoff_ns) {
+                    .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => continue,
+                    .Err(std.sync.RecvTimeoutError.Closed) => break,
+                }
+            }
+            if did_claim {
+                match std.sync.Channel.recv_timeout(lane_wake, 5_000_000u64) {
+                    .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => continue,
+                    .Err(std.sync.RecvTimeoutError.Closed) => break,
+                }
+            }
+            match (try next_lane_due_at(lcfg.lane)) {
+                .Ok(.Some(due_at)) => {
+                    let delta = due_at.ms - now_epoch_ms().ms
+                    let wait_ms = if delta < 1 { 1 } else if delta > 50 { 50 } else { delta }
+                    match std.sync.Channel.recv_timeout(lane_wake, wait_ms.to_u64() * 1_000_000u64) {
+                        .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => (),
+                        .Err(std.sync.RecvTimeoutError.Closed) => break,
+                    }
+                },
+                .Ok(.None) => {
+                    match (try std.sync.Channel.recv(lane_wake)) {
+                        .Ok(_) => (),
+                        .Err(_) => break,
+                    }
+                },
+                .Err(e) => {
+                    if is_transient_store_error(e) {
+                        match std.sync.Channel.recv_timeout(lane_wake, 50_000_000u64) {
+                            .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => (),
+                            .Err(std.sync.RecvTimeoutError.Closed) => break,
+                        }
+                    } else {
+                        match (try std.sync.Channel.recv(lane_wake)) {
+                            .Ok(_) => (),
+                            .Err(_) => break,
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Scope 2 supervisor: hosts `RunExecution` (outer) and all 4 bounded outbox lane pools (inner)
+/// so closing the 4 lane wake channels drains all 4 lane pools FIRST, then closes `run_exec_ch`
+/// and drains every in-flight streaming turn & `FinalizeRun` into Scope 1 `batch_ch`.
+priv fn run_scope2_supervisor(
+    config: OrchestratorConfig,
+    control_wake: view std.sync.Channel<()>,
+    turns_wake: view std.sync.Channel<()>,
+    titles_wake: view std.sync.Channel<()>,
+    housekeeping_wake: view std.sync.Channel<()>,
+    batch_ch: view std.sync.Channel<BatchCommitReq>,
+    run_exec_ch: view std.sync.Channel<RunExecJob>,
+    sessions: view std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    let coalesce = if config.delta_coalesce_bytes == 0u64 { DEFAULT_DELTA_COALESCE_BYTES } else { config.delta_coalesce_bytes }
+    let idle_ms = if config.idle_flush_ms == 0u64 { DEFAULT_IDLE_FLUSH_MS } else { config.idle_flush_ms }
+    let idle_flush_ns = idle_ms * 1_000_000u64
+
+    let ctrl_cfg = lane_slot_config_for(config, orch.core.EffectLane.Control)
+    let turns_cfg = lane_slot_config_for(config, orch.core.EffectLane.Turns)
+    let titles_cfg = lane_slot_config_for(config, orch.core.EffectLane.Titles)
+    let hk_cfg = lane_slot_config_for(config, orch.core.EffectLane.Housekeeping)
+
+    scope {
+        let run_exec_task = fork {
+            run_exec_supervisor_loop(run_exec_ch, batch_ch, sessions, shutdown_flag, coalesce, idle_flush_ns)
+        }
+        defer {
+            std.sync.Channel.close(run_exec_ch)
+            std.tasks.Task.join_ok(move run_exec_task)
+        }
+
+        scope {
+            let ctrl_task = fork {
+                run_lane_dispatcher(ctrl_cfg, control_wake, control_wake, turns_wake, titles_wake, housekeeping_wake, batch_ch, run_exec_ch, sessions, shutdown_flag, coalesce, idle_flush_ns)
+            }
+            let turns_task = fork {
+                run_lane_dispatcher(turns_cfg, turns_wake, control_wake, turns_wake, titles_wake, housekeeping_wake, batch_ch, run_exec_ch, sessions, shutdown_flag, coalesce, idle_flush_ns)
+            }
+            let titles_task = fork {
+                run_lane_dispatcher(titles_cfg, titles_wake, control_wake, turns_wake, titles_wake, housekeeping_wake, batch_ch, run_exec_ch, sessions, shutdown_flag, coalesce, idle_flush_ns)
+            }
+            let hk_task = fork {
+                run_lane_dispatcher(hk_cfg, housekeeping_wake, control_wake, turns_wake, titles_wake, housekeeping_wake, batch_ch, run_exec_ch, sessions, shutdown_flag, coalesce, idle_flush_ns)
+            }
+            std.tasks.Task.join_ok(move ctrl_task)
+            std.tasks.Task.join_ok(move turns_task)
+            std.tasks.Task.join_ok(move titles_task)
+            std.tasks.Task.join_ok(move hk_task)
+        }
+    }
+}

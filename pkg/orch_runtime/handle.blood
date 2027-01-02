@@ -27,6 +27,7 @@ priv fn first_failed_unit(results: Vec<orch.store.ProviderBatchUnitResult>) -> O
 priv fn store_commit_command(
     caller: orch.core.AuthContext,
     cmd: orch.core.Command,
+    supports_steer: bool,
     now_ms: orch.core.EpochMs,
 ) -> orch.store.CommitOutcome needs { orch.store.Port } fails { orch.store.Error } {
     let hash = orch.core.canonical_payload_hash(cmd)
@@ -36,6 +37,7 @@ priv fn store_commit_command(
         caller: caller.clone(),
         cmd: cmd.clone(),
         payload_hash: hash,
+        supports_steer,
         now_ms,
         reply: move sink,
     })
@@ -48,9 +50,10 @@ priv fn store_commit_command(
     res?
 }
 
-priv fn store_claim_effects(
+priv fn store_claim_effects_full(
     lane: orch.core.EffectLane,
     admission_class: orch.core.AdmissionClass,
+    deleted_thread_cleanup: bool,
     limit: u32,
     claim_token: str,
     now_ms: orch.core.EpochMs,
@@ -60,7 +63,7 @@ priv fn store_claim_effects(
     orch.store.Port.write(orch.store.WriteReq.ClaimEffects {
         lane,
         admission_class,
-        deleted_thread_cleanup: false,
+        deleted_thread_cleanup,
         limit,
         claim_token: claim_token.clone(),
         now_ms,
@@ -93,19 +96,6 @@ priv fn store_commit_batch(
     }
     std.sync.Channel.release(move ch)
     res?
-}
-
-priv fn store_commit_batch_checked(
-    units: Vec<orch.store.ProviderBatchUnit>,
-    now_ms: orch.core.EpochMs,
-) -> Result<(), str> needs { orch.store.Port } {
-    match (try store_commit_batch(units, now_ms)) {
-        .Err(e) => .Err("${e}"),
-        .Ok(urs) => match first_failed_unit(urs) {
-            .Some(msg) => .Err(msg),
-            .None => .Ok(()),
-        },
-    }
 }
 
 priv fn store_record_prompt_dispatched(
@@ -155,43 +145,184 @@ priv fn store_settle_effect(
     res?
 }
 
+priv fn store_enqueue_effect(
+    spec: orch.store.EnqueueEffectSpec,
+    now_ms: orch.core.EpochMs,
+) -> orch.store.EnqueueEffectResult needs { orch.store.Port } fails { orch.store.Error } {
+    let ch = std.sync.Channel.new<Result<orch.store.EnqueueEffectResult, orch.store.Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    orch.store.Port.write(orch.store.WriteReq.EnqueueEffect {
+        spec: spec.clone(),
+        now_ms,
+        reply: move sink,
+    })
+    let res = try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        _ => .Err(orch.store.Error.Io { message: "store writer closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res?
+}
+
+priv fn write_ch_run_maintenance(
+    write_ch: view std.sync.Channel<orch.store.WriteReq>,
+    op: orch.store.MaintenanceOp,
+    now_ms: orch.core.EpochMs,
+) -> Result<orch.store.MaintenanceResult, orch.store.Error> {
+    let ch = std.sync.Channel.new<Result<orch.store.MaintenanceResult, orch.store.Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    match std.sync.Channel.send(write_ch, orch.store.WriteReq.RunMaintenance { op, now_ms, reply: move sink }) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            orch.store.drop_write_req(move item)
+            std.sync.Channel.release(move ch)
+            return .Err(orch.store.Error.Io { message: "writer closed" })
+        },
+    }
+    let res = try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        _ => .Err(orch.store.Error.Io { message: "writer closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res
+}
 
 // ============================================================================
-// Handle & Scoped run_with_ports
+// Runtime Handle & Scoped Inside-Out Scope 0..3 Entrypoints (§5.1, §5.8)
 // ============================================================================
 
 pub struct Handle {
-    priv turns_wake: std.sync.Sink<()>,
+    priv wakes: orch.store.LaneWakeSinks,
+    priv due_wake: std.sync.Sink<()>,
+    priv scope3_cancel: std.tasks.CancelSource,
     priv shutdown_requested: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv shutdown_grace_ms: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn release_handle(move rt: Handle) {
+    let Handle { wakes, due_wake, scope3_cancel, shutdown_requested, shutdown_grace_ms } = move rt
+    orch.store.LaneWakeSinks.release(move wakes)
+    std.sync.Sink.release(move due_wake)
+    std.tasks.CancelSource.close(move scope3_cancel)
+    std.sync.Shared.release_atomic(move shutdown_requested)
+    std.sync.Shared.release_atomic(move shutdown_grace_ms)
+}
+
+priv fn ensure_not_draining(rt: view Handle) fails { orch.store.Error } {
+    if is_shutdown_requested(rt.shutdown_requested) {
+        fail orch.store.Error.InvalidState { message: "orchestrator is draining" }
+    }
+}
+
+priv fn thread_supports_steer(
+    thread_id: orch.core.ThreadId,
+) -> bool needs { orch.store.Port, ProviderAdapter } {
+    if (try orch.store.Port.read(orch.store.ReadReq.GetThreadSnapshot { thread_id: thread_id.clone(), max_items: 1u32 })) is .Ok(
+        orch.store.ReadResp.ThreadSnapshot { thread, .. }
+    ) {
+        if (try ProviderAdapter.capabilities(thread.model_selection.provider_instance_id)) is .Ok(caps) {
+            return caps.supports_steer
+        }
+    }
+    true
 }
 
 pub fn Handle.create_thread(
-    rt: Handle,
+    rt: view Handle,
     caller: orch.core.AuthContext,
     cmd: orch.core.Command,
 ) -> orch.store.CommitOutcome needs { orch.store.Port, std.sys.Clock } fails { orch.store.Error } {
-    let _ = rt
-    store_commit_command(caller, cmd, now_epoch_ms())?
+    ensure_not_draining(rt)?
+    store_commit_command(caller, cmd, true, now_epoch_ms())?
 }
 
 pub fn Handle.submit_message(
-    rt: Handle,
+    rt: view Handle,
     caller: orch.core.AuthContext,
     cmd: orch.core.Command,
-) -> orch.store.CommitOutcome needs { orch.store.Port, std.sys.Clock } fails { orch.store.Error } {
-    let out = store_commit_command(caller, cmd, now_epoch_ms())?
-    if out is orch.store.CommitOutcome.Committed { woken_lanes, .. } {
-        for l in woken_lanes {
-            if l == orch.core.EffectLane.Turns {
-                let _ = std.sync.Sink.try_send(rt.turns_wake, ())
-            }
+) -> orch.store.CommitOutcome needs { orch.store.Port, ProviderAdapter, std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt)?
+    let needs_steer_cap = match cmd {
+        orch.core.Command.SteerRun { .. } => true,
+        orch.core.Command.SubmitMessage { intent, .. } => {
+            intent == orch.core.FollowUpIntent.Steer || intent == orch.core.FollowUpIntent.SteerOrQueue
+        },
+        _ => false,
+    }
+    let supports_steer = if needs_steer_cap {
+        match orch.core.command_thread_id(cmd) {
+            .Some(tid) => thread_supports_steer(tid),
+            .None => true,
         }
+    } else {
+        true
+    }
+    let out = store_commit_command(caller, cmd, supports_steer, now_epoch_ms())?
+    if out is orch.store.CommitOutcome.Committed { woken_lanes, .. } {
+        orch.store.LaneWakeSinks.wake_lanes(rt.wakes, woken_lanes)
     }
     out
 }
 
+pub fn Handle.steer_run(
+    rt: view Handle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { orch.store.Port, ProviderAdapter, std.sys.Clock } fails { orch.store.Error } {
+    rt.submit_message(caller, cmd)?
+}
+
+pub fn Handle.interrupt_run(
+    rt: view Handle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { orch.store.Port, std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt)?
+    let out = store_commit_command(caller, cmd, true, now_epoch_ms())?
+    if out is orch.store.CommitOutcome.Committed { woken_lanes, .. } {
+        orch.store.LaneWakeSinks.wake_lanes(rt.wakes, woken_lanes)
+    }
+    out
+}
+
+pub fn Handle.move_queued_run(
+    rt: view Handle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { orch.store.Port, std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt)?
+    store_commit_command(caller, cmd, true, now_epoch_ms())?
+}
+
+pub fn Handle.hold_queue(
+    rt: view Handle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { orch.store.Port, std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt)?
+    let out = store_commit_command(caller, cmd, true, now_epoch_ms())?
+    if out is orch.store.CommitOutcome.Committed { woken_lanes, .. } {
+        orch.store.LaneWakeSinks.wake_lanes(rt.wakes, woken_lanes)
+    }
+    out
+}
+
+pub fn Handle.enqueue_effect(
+    rt: view Handle,
+    spec: orch.store.EnqueueEffectSpec,
+) -> orch.store.EnqueueEffectResult needs { orch.store.Port, std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt)?
+    let res = store_enqueue_effect(spec, now_epoch_ms())?
+    if !res.woken_lanes.is_empty() {
+        orch.store.LaneWakeSinks.wake_lanes(rt.wakes, res.woken_lanes)
+    }
+    res
+}
+
 pub fn Handle.get_thread_snapshot(
-    rt: Handle,
+    rt: view Handle,
     thread_id: orch.core.ThreadId,
     max_items: u32,
 ) -> orch.store.ReadResp needs { orch.store.Port } fails { orch.store.Error } {
@@ -200,7 +331,7 @@ pub fn Handle.get_thread_snapshot(
 }
 
 pub fn Handle.get_run(
-    rt: Handle,
+    rt: view Handle,
     run_id: orch.core.RunId,
 ) -> Option<orch.core.RunProjection> needs { orch.store.Port } fails { orch.store.Error } {
     let _ = rt
@@ -211,7 +342,7 @@ pub fn Handle.get_run(
 }
 
 pub fn Handle.wait_for_run_settled(
-    rt: Handle,
+    rt: view Handle,
     run_id: orch.core.RunId,
     max_iters: u32,
 ) -> Option<orch.core.RunProjection> needs { orch.store.Port, std.tasks.Tasks } fails { orch.store.Error } {
@@ -228,46 +359,225 @@ pub fn Handle.wait_for_run_settled(
     rt.get_run(run_id)?
 }
 
-pub fn Handle.shutdown(rt: Handle) {
+/// Signals shutdown ONLY (`§5.8`): transitions intake to Draining and cancels Scope 3 ONLY.
+/// Never joins inline — enclosing lexical scopes 3 -> 2 -> 1 -> 0 drain inside-out in `defer`.
+pub fn Handle.shutdown_with_grace(rt: view Handle, grace_ms: u64) {
+    std.sync.Shared.with(rt.shutdown_grace_ms, |a| -> () {
+        std.sync.Atomic.store(a, grace_ms, std.sync.Ordering.SeqCst)
+    })
     std.sync.Shared.with(rt.shutdown_requested, |a| -> () {
         std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst)
     })
-    std.sync.Sink.close(rt.turns_wake)
+    std.tasks.CancelSource.cancel(rt.scope3_cancel)
+    std.sync.Sink.close(rt.due_wake)
 }
 
-/// Scoped runtime entrypoint (`§5.1`) operating over any `orch.store.Port` (`Live` or `Model`)
-/// and `ProviderAdapter` (`ReplayFake` or real provider).
+/// Signals shutdown with the configured default grace window (`§5.8`).
+pub fn Handle.shutdown(rt: view Handle) {
+    let grace = std.sync.Shared.with(rt.shutdown_grace_ms, |a| -> u64 {
+        std.sync.Atomic.load(a, std.sync.Ordering.SeqCst)
+    })
+    rt.shutdown_with_grace(grace)
+}
+
+priv linear struct ScopePipes {
+    control_wake: std.sync.Channel<()>,
+    titles_wake: std.sync.Channel<()>,
+    housekeeping_wake: std.sync.Channel<()>,
+    wakes: orch.store.LaneWakeSinks,
+    shutdown_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    grace_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    sessions: std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    batch_ch: std.sync.Channel<BatchCommitReq>,
+    run_exec_ch: std.sync.Channel<RunExecJob>,
+    due_wake_ch: std.sync.Channel<()>,
+    scope3_cancel: std.tasks.CancelSource,
+    s3_ch: std.sync.Channel<std.tasks.CancelSource>,
+}
+
+priv fn new_scope_pipes(
+    config: OrchestratorConfig,
+    turns_wake: view std.sync.Channel<()>,
+) -> (ScopePipes, Handle) {
+    let grace_ms = if config.shutdown_grace_ms == 0u64 { DEFAULT_SHUTDOWN_GRACE_MS } else { config.shutdown_grace_ms }
+    let control_wake = std.sync.Channel.new<()>(1u64)
+    let titles_wake = std.sync.Channel.new<()>(1u64)
+    let housekeeping_wake = std.sync.Channel.new<()>(1u64)
+    let wakes = orch.store.LaneWakeSinks.new(
+        std.sync.Channel.sink(control_wake),
+        std.sync.Channel.sink(turns_wake),
+        std.sync.Channel.sink(titles_wake),
+        std.sync.Channel.sink(housekeeping_wake),
+    )
+    let shutdown_flag = std.sync.Shared.new_atomic<u64>(0u64)
+    let grace_atomic = std.sync.Shared.new_atomic<u64>(grace_ms)
+    let sessions = std.sync.Shared.new_mutex(new_active_session_table())
+    let batch_ch = std.sync.Channel.new<BatchCommitReq>(64u64)
+    let run_exec_ch = std.sync.Channel.new<RunExecJob>(64u64)
+    let due_wake_ch = std.sync.Channel.new<()>(1u64)
+    let scope3_cancel = std.tasks.CancelSource.new()
+    let s3_ch = std.sync.Channel.new<std.tasks.CancelSource>(1u64)
+    let s3_child = std.tasks.CancelSource.share(scope3_cancel)
+    match std.sync.Channel.send(s3_ch, move s3_child) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            std.tasks.CancelSource.close(move item)
+        },
+    }
+    let rt = Handle {
+        wakes: orch.store.LaneWakeSinks.share(wakes),
+        due_wake: std.sync.Channel.sink(due_wake_ch),
+        scope3_cancel: std.tasks.CancelSource.share(scope3_cancel),
+        shutdown_requested: std.sync.Shared.share(shutdown_flag),
+        shutdown_grace_ms: std.sync.Shared.share(grace_atomic),
+    }
+    let pipes = ScopePipes {
+        control_wake: move control_wake,
+        titles_wake: move titles_wake,
+        housekeeping_wake: move housekeeping_wake,
+        wakes: move wakes,
+        shutdown_flag: move shutdown_flag,
+        grace_atomic: move grace_atomic,
+        sessions: move sessions,
+        batch_ch: move batch_ch,
+        run_exec_ch: move run_exec_ch,
+        due_wake_ch: move due_wake_ch,
+        scope3_cancel: move scope3_cancel,
+        s3_ch: move s3_ch,
+    }
+    (move pipes, move rt)
+}
+
+priv fn close_scope_pipes_without_rt(
+    move control_wake: std.sync.Channel<()>,
+    move titles_wake: std.sync.Channel<()>,
+    move housekeeping_wake: std.sync.Channel<()>,
+    move wakes: orch.store.LaneWakeSinks,
+    move shutdown_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    move grace_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    move sessions: std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    move batch_ch: std.sync.Channel<BatchCommitReq>,
+    move run_exec_ch: std.sync.Channel<RunExecJob>,
+    move due_wake_ch: std.sync.Channel<()>,
+    move scope3_cancel: std.tasks.CancelSource,
+    move s3_ch: std.sync.Channel<std.tasks.CancelSource>,
+) {
+    std.sync.Channel.close_drain(move s3_ch, |move c| -> () { std.tasks.CancelSource.close(move c) })
+    std.tasks.CancelSource.close(move scope3_cancel)
+    std.sync.Channel.release(move due_wake_ch)
+    std.sync.Channel.close_drain(move run_exec_ch, |move j| -> () { drop_run_exec_job(move j) })
+    std.sync.Channel.close_drain(move batch_ch, |move r| -> () { drop_batch_req(move r) })
+    std.sync.Shared.release_mutex(move sessions)
+    std.sync.Shared.release_atomic(move grace_atomic)
+    std.sync.Shared.release_atomic(move shutdown_flag)
+    orch.store.LaneWakeSinks.release(move wakes)
+    std.sync.Channel.release(move control_wake)
+    std.sync.Channel.release(move titles_wake)
+    std.sync.Channel.release(move housekeeping_wake)
+}
+
+priv fn close_scope_pipes(
+    move control_wake: std.sync.Channel<()>,
+    move titles_wake: std.sync.Channel<()>,
+    move housekeeping_wake: std.sync.Channel<()>,
+    move wakes: orch.store.LaneWakeSinks,
+    move shutdown_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    move grace_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    move sessions: std.sync.Shared<std.sync.Mutex<ActiveSessionTable>>,
+    move batch_ch: std.sync.Channel<BatchCommitReq>,
+    move run_exec_ch: std.sync.Channel<RunExecJob>,
+    move due_wake_ch: std.sync.Channel<()>,
+    move scope3_cancel: std.tasks.CancelSource,
+    move s3_ch: std.sync.Channel<std.tasks.CancelSource>,
+    move rt: Handle,
+) {
+    release_handle(move rt)
+    close_scope_pipes_without_rt(
+        move control_wake, move titles_wake, move housekeeping_wake, move wakes,
+        move shutdown_flag, move grace_atomic, move sessions, move batch_ch,
+        move run_exec_ch, move due_wake_ch, move scope3_cancel, move s3_ch,
+    )
+}
+
+priv fn signal_scope2_drain(
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<u64>>,
+    control_wake: view std.sync.Channel<()>,
+    turns_wake: view std.sync.Channel<()>,
+    titles_wake: view std.sync.Channel<()>,
+    housekeeping_wake: view std.sync.Channel<()>,
+) {
+    std.sync.Shared.with(shutdown_flag, |a| -> () {
+        std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst)
+    })
+    std.sync.Channel.close(control_wake)
+    std.sync.Channel.close(turns_wake)
+    std.sync.Channel.close(titles_wake)
+    std.sync.Channel.close(housekeeping_wake)
+}
+
+priv fn signal_scope3_drain(
+    scope3_cancel: view std.tasks.CancelSource,
+    due_wake_ch: view std.sync.Channel<()>,
+) {
+    std.tasks.CancelSource.cancel(scope3_cancel)
+    std.sync.Channel.close(due_wake_ch)
+}
+
+priv fn run_scope3_from_ch(
+    s3_ch: view std.sync.Channel<std.tasks.CancelSource>,
+    due_wake_ch: view std.sync.Channel<()>,
+) needs { std.tasks.Tasks } {
+    if (try std.sync.Channel.recv(s3_ch)) is .Ok(c) {
+        run_scope3_poller(c, due_wake_ch)
+        std.tasks.CancelSource.close(move c)
+    }
+}
+
+/// Scoped runtime entrypoint hosting Scopes 1 -> 2 -> 3 over any `orch.store.Port` (`Live` or `Model`)
+/// and `ProviderAdapter` (`ReplayFake`, `ReplayFakeControlled`, or real provider).
 @inline
 pub fn run_with_ports<R>(
     config: OrchestratorConfig,
     turns_wake: view std.sync.Channel<()>,
     body: |Handle| -> R from { body } fails E,
 ) -> R needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails E {
-    let coalesce = if config.delta_coalesce_bytes == 0u64 { DEFAULT_DELTA_COALESCE_BYTES } else { config.delta_coalesce_bytes }
-    let idle_ms = if config.idle_flush_ms == 0u64 { DEFAULT_IDLE_FLUSH_MS } else { config.idle_flush_ms }
-    let idle_flush_ns = idle_ms * 1_000_000u64
-    let shutdown_flag = std.sync.Shared.new_atomic<u64>(0u64)
-    let rt = Handle {
-        turns_wake: std.sync.Channel.sink(turns_wake),
-        shutdown_requested: std.sync.Shared.share(shutdown_flag),
-    }
-    defer {
-        std.sync.Sink.close(rt.turns_wake)
-        std.sync.Sink.release(move rt.turns_wake)
-        std.sync.Shared.release_atomic(move rt.shutdown_requested)
-        std.sync.Shared.release_atomic(move shutdown_flag)
-    }
+    let (pipes, rt) = new_scope_pipes(config, turns_wake)
+    let ScopePipes {
+        control_wake, titles_wake, housekeeping_wake, wakes, shutdown_flag, grace_atomic,
+        sessions, batch_ch, run_exec_ch, due_wake_ch, scope3_cancel, s3_ch,
+    } = move pipes
+    defer close_scope_pipes(
+        move control_wake, move titles_wake, move housekeeping_wake, move wakes,
+        move shutdown_flag, move grace_atomic, move sessions, move batch_ch,
+        move run_exec_ch, move due_wake_ch, move scope3_cancel, move s3_ch, move rt,
+    )
+
+    // Scope 1: ProviderCommitBatch (closes strictly AFTER Scope 2 joins).
     scope {
-        let worker = fork {
-            run_turns_worker_loop(turns_wake, shutdown_flag, coalesce, idle_flush_ns)
+        let batch_task = fork {
+            run_provider_batcher_loop(batch_ch, control_wake, turns_wake, titles_wake, housekeeping_wake)
         }
-        defer {
-            std.sync.Shared.with(shutdown_flag, |a| -> () {
-                std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst)
-            })
-            std.sync.Channel.close(turns_wake)
-            worker.join()
+        defer { std.sync.Channel.close(batch_ch); std.tasks.Task.join_ok(move batch_task) }
+
+        // Scope 2: 4 bounded outbox lane pools + RunExecution (closes strictly AFTER Scope 3 joins).
+        scope {
+            let s2_task = fork {
+                run_scope2_supervisor(
+                    config, control_wake, turns_wake, titles_wake, housekeeping_wake,
+                    batch_ch, run_exec_ch, sessions, shutdown_flag,
+                )
+            }
+            defer {
+                signal_scope2_drain(shutdown_flag, control_wake, turns_wake, titles_wake, housekeeping_wake)
+                std.tasks.Task.join_ok(move s2_task)
+            }
+
+            // Scope 3: Innermost poller (ONLY scope cancelled on rt.shutdown).
+            scope {
+                let s3_task = fork { run_scope3_from_ch(s3_ch, due_wake_ch) }
+                defer { signal_scope3_drain(scope3_cancel, due_wake_ch); std.tasks.Task.join_ok(move s3_task) }
+                body(rt)?
+            }
         }
-        body(rt)?
     }
 }

@@ -167,3 +167,178 @@ priv fn check_can_bypass_zero_alloc(a: view EffectHead, b: view EffectHead) -> b
 priv fn check_mode_rank_zero_alloc(m: RuntimeMode) -> u8 {
     runtime_mode_rank(m)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_queue_lane_rank_zero_alloc(l: QueueLane) -> u8 {
+    queue_lane_rank(l)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_last_queue_position_zero_alloc(ord: i64) -> i64 {
+    last_queue_position(ord)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_steer_queue_position_zero_alloc(after_ord: i64, item_ord: i64) -> i64 {
+    steer_queue_position(after_ord, item_ord)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_move_queued_run_position_zero_alloc(lo: Option<i64>, hi: Option<i64>) -> Option<i64> {
+    move_queued_run_position(lo, hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_queued_run_is_ahead_zero_alloc(a: QueuedRunKey, b: QueuedRunKey) -> bool {
+    queued_run_is_ahead(a, b)
+}
+
+test "all 24 EffectKinds round-trip wire JSON and partition 7 process-bound vs 17 replay-safe" {
+    let process_bound: Vec<EffectKind> = [
+        EffectKind.ApplyModelSelection,
+        EffectKind.ApplyThreadTitle,
+        EffectKind.ProviderTurnStart,
+        EffectKind.ProviderTurnInterrupt,
+        EffectKind.ProviderTurnSteer,
+        EffectKind.ProviderTurnRestart,
+        EffectKind.RuntimeRequestRespond,
+    ]
+    let replay_safe: Vec<EffectKind> = [
+        EffectKind.ProviderRuntimeContinue,
+        EffectKind.ProviderThreadDetach,
+        EffectKind.ProviderThreadRollback,
+        EffectKind.CheckpointCapture,
+        EffectKind.DelegatedTasksStop,
+        EffectKind.ThreadTitleGenerate,
+        EffectKind.WorktreeCleanup,
+        EffectKind.CheckpointPrune,
+        EffectKind.ThreadArtifactsCleanup,
+        EffectKind.EventLogPrune,
+        EffectKind.DeletedThreadPurge,
+        EffectKind.IsolationPrepare,
+        EffectKind.ObligationUndo,
+        EffectKind.PendingSettleScript,
+        EffectKind.DelegatedTaskLaunch,
+        EffectKind.HostCheckRun,
+        EffectKind.Ext { name: "custom_hook" },
+    ]
+    assert process_bound.len() == 7u64
+    assert replay_safe.len() == 17u64
+    for k in process_bound {
+        assert effect_is_process_bound(k)
+        let enc = std.json.encode<EffectKind>(k)
+        let dec = std.json.decode<EffectKind>(enc)?
+        assert dec == k
+    }
+    for k in replay_safe {
+        assert !effect_is_process_bound(k)
+        let enc = std.json.encode<EffectKind>(k)
+        let dec = std.json.decode<EffectKind>(enc)?
+        assert dec == k
+    }
+    assert effect_kind_from_wire("ext:") == EffectKind.Unknown("ext:")
+    assert effect_default_lane(EffectKind.ProviderTurnInterrupt) == EffectLane.Control
+    assert effect_default_admission_class(EffectKind.ProviderTurnInterrupt, false) == AdmissionClass.Interrupt
+    assert effect_default_admission_class(EffectKind.RuntimeRequestRespond, false) == AdmissionClass.Interrupt
+    assert effect_default_admission_class(EffectKind.ProviderTurnSteer, false) == AdmissionClass.Foreground
+    assert effect_default_admission_class(EffectKind.ProviderTurnSteer, true) == AdmissionClass.Delegate
+    assert effect_default_lane(EffectKind.ThreadTitleGenerate) == EffectLane.Titles
+    assert effect_default_lane(EffectKind.CheckpointCapture) == EffectLane.Housekeeping
+}
+
+priv fn make_head(seq: i64, kind: EffectKind, status: EffectStatus, restore: bool) -> EffectHead {
+    EffectHead { seq_order: seq, kind: kind.clone(), status, restore_files: restore }
+}
+
+test "can_bypass implements all 4 documented bypasses, asymmetry, and zero-alloc hot path" {
+    // Bypass 1: ThreadTitleGenerate isolates to Titles only (never blocks or is blocked by non-title)
+    let title1 = make_head(1, EffectKind.ThreadTitleGenerate, EffectStatus.Running, true)
+    let title2 = make_head(2, EffectKind.ThreadTitleGenerate, EffectStatus.Pending, true)
+    let start = make_head(3, EffectKind.ProviderTurnStart, EffectStatus.Pending, true)
+    assert !check_can_bypass_zero_alloc(title2, title1)
+    assert check_can_bypass_zero_alloc(title2, start)
+    assert check_can_bypass_zero_alloc(start, title1)
+
+    // Bypass 2: Chat-only rollback (restore_files == false) bypasses CheckpointCapture; asymmetric
+    let ckpt = make_head(1, EffectKind.CheckpointCapture, EffectStatus.Running, true)
+    let rb_chat = make_head(2, EffectKind.ProviderThreadRollback, EffectStatus.Pending, false)
+    let rb_files = make_head(2, EffectKind.ProviderThreadRollback, EffectStatus.Pending, true)
+    assert check_can_bypass_zero_alloc(rb_chat, ckpt)
+    assert !check_can_bypass_zero_alloc(rb_files, ckpt)
+    assert !check_can_bypass_zero_alloc(ckpt, rb_chat)
+
+    // Bypass 3: ProviderTurnInterrupt bypasses queued/running ProviderTurnSteer; asymmetric
+    let steer_p = make_head(1, EffectKind.ProviderTurnSteer, EffectStatus.Pending, true)
+    let steer_r = make_head(1, EffectKind.ProviderTurnSteer, EffectStatus.Running, true)
+    let intr = make_head(2, EffectKind.ProviderTurnInterrupt, EffectStatus.Pending, true)
+    assert check_can_bypass_zero_alloc(intr, steer_p)
+    assert check_can_bypass_zero_alloc(intr, steer_r)
+    assert !check_can_bypass_zero_alloc(steer_p, intr)
+
+    // Bypass 4: RuntimeRequestRespond bypasses queued/running ProviderTurnSteer; asymmetric
+    let resp = make_head(2, EffectKind.RuntimeRequestRespond, EffectStatus.Pending, true)
+    assert check_can_bypass_zero_alloc(resp, steer_p)
+    assert check_can_bypass_zero_alloc(resp, steer_r)
+    assert !check_can_bypass_zero_alloc(steer_p, resp)
+
+    // Conservative on Unknown and Ext: never bypasses (even against ThreadTitleGenerate)
+    let unk = make_head(2, EffectKind.Unknown("future"), EffectStatus.Pending, false)
+    let ext = make_head(2, EffectKind.Ext { name: "x" }, EffectStatus.Pending, false)
+    assert !check_can_bypass_zero_alloc(unk, title1)
+    assert !check_can_bypass_zero_alloc(title2, unk)
+    assert !check_can_bypass_zero_alloc(ext, title1)
+    assert !check_can_bypass_zero_alloc(title2, ext)
+}
+
+test "QueuedRunOrder sparse arithmetic, lane priority, and zero-alloc wrappers" {
+    assert check_queue_lane_rank_zero_alloc(QueueLane.Completion) == 0u8
+    assert check_queue_lane_rank_zero_alloc(QueueLane.Notification) == 1u8
+    assert check_queue_lane_rank_zero_alloc(QueueLane.Message) == 2u8
+
+    assert check_last_queue_position_zero_alloc(1) == 2_000_000
+    assert check_last_queue_position_zero_alloc(3) == 6_000_000
+    assert check_steer_queue_position_zero_alloc(1, 5) == 3_000_005
+
+    // Midpoint, front, back, empty, and exhausted gap -> None (triggers single-TX re-space)
+    assert check_move_queued_run_position_zero_alloc(.Some(2_000_000), .Some(4_000_000)) == .Some(3_000_000)
+    assert check_move_queued_run_position_zero_alloc(.None, .Some(2_000_000)) == .Some(0)
+    assert check_move_queued_run_position_zero_alloc(.Some(4_000_000), .None) == .Some(6_000_000)
+    assert check_move_queued_run_position_zero_alloc(.None, .None) == .Some(2_000_000)
+    assert check_move_queued_run_position_zero_alloc(.Some(10), .Some(11)).is_none()
+    assert check_move_queued_run_position_zero_alloc(.Some(10), .Some(10)).is_none()
+    assert check_move_queued_run_position_zero_alloc(.Some(12), .Some(10)).is_none()
+
+    // Lane priority: completion > notification > message even with later requested_at
+    let k_comp = QueuedRunKey { lane: QueueLane.Completion, queue_position: 9_000_000, requested_at: 3000 }
+    let k_notif = QueuedRunKey { lane: QueueLane.Notification, queue_position: 4_000_000, requested_at: 2000 }
+    let k_msg = QueuedRunKey { lane: QueueLane.Message, queue_position: 1_000_000, requested_at: 1000 }
+    assert check_queued_run_is_ahead_zero_alloc(k_comp, k_notif)
+    assert check_queued_run_is_ahead_zero_alloc(k_notif, k_msg)
+    assert !check_queued_run_is_ahead_zero_alloc(k_msg, k_comp)
+
+    // Within same lane: queue_position ASC then requested_at ASC
+    let k_m1 = QueuedRunKey { lane: QueueLane.Message, queue_position: 2_000_000, requested_at: 5000 }
+    let k_m2 = QueuedRunKey { lane: QueueLane.Message, queue_position: 4_000_000, requested_at: 1000 }
+    assert check_queued_run_is_ahead_zero_alloc(k_m1, k_m2)
+}
+
+test "new #564 commands deny unknown fields and produce distinct semantic hashes" {
+    let tid = ThreadId.parse("thr_1")?
+    let rid = RunId.parse("run_1")?
+    let cid = CommandId.parse("cmd_1")?
+    let intr = Command.InterruptRun { command_id: cid.clone(), thread_id: tid.clone(), run_id: rid.clone(), reason: .Some("stop") }
+    let hold = Command.HoldQueue { command_id: cid.clone(), thread_id: tid.clone(), held: true }
+    let mv = Command.MoveQueuedRun { command_id: cid.clone(), thread_id: tid.clone(), run_id: rid.clone(), before_run_id: .None, after_run_id: .None }
+    let st = Command.SteerRun { command_id: cid, thread_id: tid, run_id: rid, expected_attempt_id: .None, message: "pivot" }
+
+    let h_intr = canonical_payload_hash(intr)
+    let h_hold = canonical_payload_hash(hold)
+    let h_mv = canonical_payload_hash(mv)
+    let h_st = canonical_payload_hash(st)
+    assert h_intr != h_hold && h_mv != h_st && h_intr != h_st
+
+    assert (try std.json.decode<Command>("{\"type\":\"hold_queue\",\"command_id\":\"c1\",\"thread_id\":\"t1\",\"held\":true,\"extra\":1}")).is_err()
+    assert (try std.json.decode<Command>("{\"type\":\"interrupt_run\",\"command_id\":\"c1\",\"thread_id\":\"t1\",\"run_id\":\"r1\",\"extra\":1}")).is_err()
+    assert (try std.json.decode<Command>("{\"type\":\"move_queued_run\",\"command_id\":\"c1\",\"thread_id\":\"t1\",\"run_id\":\"r1\",\"extra\":1}")).is_err()
+    assert (try std.json.decode<Command>("{\"type\":\"steer_run\",\"command_id\":\"c1\",\"thread_id\":\"t1\",\"run_id\":\"r1\",\"message\":\"hi\",\"extra\":1}")).is_err()
+}

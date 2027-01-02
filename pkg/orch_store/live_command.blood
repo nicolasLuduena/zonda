@@ -1,15 +1,29 @@
 namespace orch.store
 
-// Core Write Operations on LiveWriter
+// ============================================================================
+// Core Write Operations on LiveWriter (`CommitCommand`)
+// Ambiguous-COMMIT recovery runs STRICTLY on COMMIT faults.
 // ============================================================================
 
 /// Executes `CommitCommand` under `PRAGMA synchronous = FULL` in one atomic TX:
-/// receipt reservation + event append + authoritative projections + `ProviderTurnStart` outbox + runnable heads.
+/// receipt reservation + event append + authoritative projections + outbox + runnable heads.
 pub fn LiveWriter.commit_command(
     mut w: LiveWriter,
     caller: orch.core.AuthContext,
     cmd: orch.core.Command,
     payload_hash: str,
+    now_ms: orch.core.EpochMs,
+) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
+    w.commit_command_with_caps(caller, cmd, payload_hash, true, now_ms)?
+}
+
+/// Executes `CommitCommand` with explicit provider `supports_steer` capability.
+pub fn LiveWriter.commit_command_with_caps(
+    mut w: LiveWriter,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+    payload_hash: str,
+    supports_steer: bool,
     now_ms: orch.core.EpochMs,
 ) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
     ensure_healthy_writer(mut w)?
@@ -32,9 +46,8 @@ pub fn LiveWriter.commit_command(
             if validate_create_thread_gates(caller, project_id, kind, execution_modes, workspace_root) is .Some(rej) {
                 return rej
             }
-            let p_chk: Vec<bsqlite.OwnedVal> = [val_text(orch.core.ThreadId.as_str(thread_id))]
             let existing_t = try {
-                w.db.query_params("SELECT 1 FROM threads WHERE thread_id = ?1", p_chk.view_of())?
+                w.db.query_params("SELECT 1 FROM threads WHERE thread_id = ?1", [val_text(orch.core.ThreadId.as_str(thread_id))])?
             } catch {
                 e => fail map_bsqlite_error(e, w.db.is_poisoned()),
             }
@@ -45,12 +58,12 @@ pub fn LiveWriter.commit_command(
                 }
             }
         },
-        orch.core.Command.SubmitMessage { thread_id, run_id, prompt, requested_modes, .. } => {
-            let p_t: Vec<bsqlite.OwnedVal> = [val_text(orch.core.ThreadId.as_str(thread_id))]
+        orch.core.Command.SubmitMessage { thread_id, run_id, intent, prompt, requested_modes, .. } => {
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
             let t_rows = try {
                 w.db.query_params(
-                    "SELECT status, project_id, runtime_mode, interaction_mode FROM threads WHERE thread_id = ?1",
-                    p_t.view_of(),
+                    "SELECT status, project_id, runtime_mode, interaction_mode, active_run_id, queue_paused FROM threads WHERE thread_id = ?1",
+                    [val_text(tid_s)],
                 )?
             } catch {
                 e => fail map_bsqlite_error(e, w.db.is_poisoned()),
@@ -67,20 +80,74 @@ pub fn LiveWriter.commit_command(
                 runtime_mode: parse_runtime_mode(cell_str(t_rows, 0u64, 2u64)?)?,
                 interaction_mode: parse_interaction_mode(cell_str(t_rows, 0u64, 3u64)?)?,
             }
+            let active_opt = cell_opt_str(t_rows, 0u64, 4u64)?
+            let queue_paused = cell_bool(t_rows, 0u64, 5u64)?
             if validate_submit_message_gates(caller, prompt, requested_modes, t_status, t_proj, t_modes) is .Some(rej) {
                 return rej
             }
-            let p_r: Vec<bsqlite.OwnedVal> = [val_text(orch.core.RunId.as_str(run_id))]
-            let r_rows = try {
-                w.db.query_params("SELECT 1 FROM runs WHERE run_id = ?1", p_r.view_of())?
-            } catch {
-                e => fail map_bsqlite_error(e, w.db.is_poisoned()),
-            }
-            if !r_rows.is_empty() {
+            let has_active = active_opt.is_some()
+            if has_active && intent == orch.core.FollowUpIntent.Steer && !supports_steer {
                 return CommitOutcome.RejectedWithoutReceipt {
-                    code: "run_already_exists",
-                    message: "run_id already exists",
+                    code: "steer_unsupported",
+                    message: "provider does not support live steering",
                 }
+            }
+            let will_steer_live = has_active && supports_steer
+                && (intent == orch.core.FollowUpIntent.Steer || intent == orch.core.FollowUpIntent.SteerOrQueue)
+            if !will_steer_live {
+                let r_rows = try {
+                    w.db.query_params("SELECT 1 FROM runs WHERE run_id = ?1", [val_text(orch.core.RunId.as_str(run_id))])?
+                } catch {
+                    e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                }
+                if !r_rows.is_empty() {
+                    return CommitOutcome.RejectedWithoutReceipt {
+                        code: "run_already_exists",
+                        message: "run_id already exists",
+                    }
+                }
+                let will_queue = if !has_active {
+                    intent == orch.core.FollowUpIntent.Queue && queue_paused
+                } else if intent == orch.core.FollowUpIntent.InterruptNow {
+                    // Immediate pre-dispatch interrupt starts directly; live Running interrupt queues at front.
+                    match active_opt {
+                        .Some(ar_s) => {
+                            let ar_rows = try {
+                                w.db.query_params("SELECT status FROM runs WHERE run_id = ?1", [val_text(ar_s)])?
+                            } catch {
+                                e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                            }
+                            let disp_rows = try {
+                                w.db.query_params("SELECT 1 FROM provider_turn_attempts WHERE run_id = ?1 AND prompt_dispatched_at IS NOT NULL LIMIT 1", [val_text(ar_s)])?
+                            } catch {
+                                e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                            }
+                            ar_rows.is_empty() || cell_str(ar_rows, 0u64, 0u64)? != "starting" || !disp_rows.is_empty()
+                        },
+                        .None => false,
+                    }
+                } else {
+                    true
+                }
+                if will_queue {
+                    let cnt_rows = try {
+                        w.db.query_params("SELECT COUNT(*) FROM runs WHERE thread_id = ?1 AND status = 'queued'", [val_text(tid_s)])?
+                    } catch {
+                        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                    }
+                    let q_cnt = cell_i64(cnt_rows, 0u64, 0u64)?.to_u32()
+                    if q_cnt >= w.max_queued_runs_per_thread {
+                        return CommitOutcome.RejectedWithoutReceipt {
+                            code: "QueueFull",
+                            message: "thread queued run limit reached",
+                        }
+                    }
+                }
+            }
+        },
+        _ => {
+            if check_live_queue_cmd_gates(mut w.db, caller, cmd, supports_steer)? is .Some(rej) {
+                return rej
             }
         },
     }
@@ -91,350 +158,498 @@ pub fn LiveWriter.commit_command(
     let cmd_type = orch.core.command_type_name(cmd)
     let cmd_tid = orch.core.command_thread_id(cmd)
     let origin_host_id = w.origin_host_id.clone()
+    let cid_s = orch.core.CommandId.as_str(cid)
 
-    let tx_res = try {
-        run_tx_immediate(mut w.db, |mut tx| -> CommitOutcome {
-            let cid_s = orch.core.CommandId.as_str(cid)
-            let tid_param = match cmd_tid {
-                .Some(t) => val_text(orch.core.ThreadId.as_str(t)),
-                .None => bsqlite.OwnedVal.Null,
+    try { let _ = w.db.exec("BEGIN IMMEDIATE")? } catch { e => fail map_bsqlite_error(e, w.db.is_poisoned()) }
+    let committed = false
+    defer {
+        if !committed && w.db.is_in_transaction() {
+            let _ = try w.db.exec("ROLLBACK")
+        }
+    }
+
+    let tid_param = match cmd_tid {
+        .Some(t) => val_text(orch.core.ThreadId.as_str(t)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let p_rec: Vec<bsqlite.OwnedVal> = [
+        val_text(cid_s),
+        val_text(cmd_type),
+        tid_param,
+        val_text(actor_kind),
+        val_text(actor_id),
+        val_text(payload_hash),
+        bsqlite.OwnedVal.Int(now_ms.ms),
+    ]
+    let reserved = try {
+        w.db.returning_params(
+            "INSERT INTO command_receipts (command_id, command_type, thread_id, actor_kind, actor_id, payload_hash, status, result_sequence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'accepted', 0, ?7) ON CONFLICT(command_id) DO NOTHING RETURNING command_id",
+            p_rec.view_of(),
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+    }
+    if reserved.is_empty() {
+        if query_receipt_on(mut w.db, cid)? is .Some(existing) {
+            if existing.payload_hash == payload_hash {
+                return CommitOutcome.Duplicate { existing }
             }
-            let p_rec: Vec<bsqlite.OwnedVal> = [
-                val_text(cid_s),
-                val_text(cmd_type),
-                tid_param,
-                val_text(actor_kind),
-                val_text(actor_id),
-                val_text(payload_hash),
-                bsqlite.OwnedVal.Int(now_ms.ms),
-            ]
-            let reserved = try {
-                tx.returning_params(
-                    "INSERT INTO command_receipts (command_id, command_type, thread_id, actor_kind, actor_id, payload_hash, status, result_sequence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'accepted', 0, ?7) ON CONFLICT(command_id) DO NOTHING RETURNING command_id",
-                    p_rec.view_of(),
-                )?
-            } catch {
-                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            return CommitOutcome.Conflict {
+                command_id: cid,
+                reason: "command_id already committed with a different payload_hash",
             }
-            if reserved.is_empty() {
-                if query_receipt_on(mut tx, cid)? is .Some(existing) {
-                    if existing.payload_hash == payload_hash {
-                        return CommitOutcome.Duplicate { existing }
-                    }
-                    return CommitOutcome.Conflict {
-                        command_id: cid.clone(),
-                        reason: "command_id already committed with a different payload_hash",
-                    }
-                }
-                fail Error.InvalidState { message: "receipt reservation conflict without row" }
-            }
+        }
+        fail Error.InvalidState { message: "receipt reservation conflict without row" }
+    }
 
-            let events: Vec<orch.core.DomainEvent> = []
-            let woken_lanes: Vec<orch.core.EffectLane> = []
-            let result_json: str = "{}"
-            let last_seq = orch.core.Sequence { seq: 0 }
+    let events: Vec<orch.core.DomainEvent> = []
+    let woken_lanes: Vec<orch.core.EffectLane> = []
+    let result_json: str = "{}"
+    let last_seq = orch.core.Sequence { seq: 0 }
 
-            match cmd {
-                orch.core.Command.CreateThread {
-                    project_id, thread_id, kind, model_selection, execution_modes, workspace_root, title, ..
-                } => {
-                    let evt_id = derive_event_id("evt_ct", cid_s)?
-                    let res_dto = orch.core.CreateThreadResult { thread_id: thread_id.clone() }
-                    result_json = std.json.encode<orch.core.CreateThreadResult>(res_dto)
-                    let evt = append_event_tx(
-                        mut tx,
-                        evt_id,
-                        "thread.created",
-                        actor_kind,
-                        actor_id,
-                        .Some(thread_id.clone()),
-                        .Some(project_id.clone()),
-                        .None,
-                        .Some(cid.clone()),
-                        now_ms,
-                        result_json,
-                    )?
-                    last_seq = evt.sequence
-                    events.push(evt)
+    match cmd {
+        orch.core.Command.CreateThread {
+            project_id, thread_id, kind, model_selection, execution_modes, workspace_root, title, ..
+        } => {
+            let evt_id = derive_event_id("evt_ct", cid_s)?
+            let res_dto = orch.core.CreateThreadResult { thread_id: thread_id.clone() }
+            result_json = std.json.encode<orch.core.CreateThreadResult>(res_dto)
+            let evt = append_event_tx(
+                mut w.db,
+                evt_id,
+                "thread.created",
+                actor_kind,
+                actor_id,
+                .Some(thread_id.clone()),
+                .Some(project_id.clone()),
+                .None,
+                .Some(cid.clone()),
+                now_ms,
+                result_json,
+            )?
+            last_seq = evt.sequence
+            events.push(evt)
 
-                    let tid_s = orch.core.ThreadId.as_str(thread_id)
-                    let p_ins: Vec<bsqlite.OwnedVal> = [
-                        val_text(tid_s),
-                        val_text(orch.core.ProjectId.as_str(project_id)),
-                        val_text(thread_kind_str(kind)),
-                        val_text("active"),
-                        bsqlite.OwnedVal.Null,
-                        val_text(tid_s),
-                        bsqlite.OwnedVal.Int(0),
-                        bsqlite.OwnedVal.Null,
-                        bsqlite.OwnedVal.Null,
-                        val_text(orch.core.driver_kind_to_wire(model_selection.driver_kind)),
-                        val_text(orch.core.ProviderInstanceId.as_str(model_selection.provider_instance_id)),
-                        val_text(model_selection.model),
-                        val_text(runtime_mode_str(execution_modes.runtime_mode)),
-                        val_text(interaction_mode_str(execution_modes.interaction_mode)),
-                        val_text("none"),
-                        val_text("idle"),
-                        bsqlite.OwnedVal.Int(0),
-                        val_text(orch.core.EnvironmentId.as_str(origin_host_id)),
-                        bsqlite.OwnedVal.Int(last_seq.seq),
-                        bsqlite.OwnedVal.Int(now_ms.ms),
-                        bsqlite.OwnedVal.Int(now_ms.ms),
-                        val_opt_text(title.clone()),
-                        val_text(workspace_root),
-                        val_text(model_selection.options_json),
-                        val_text("{}"),
-                    ]
-                    let _ = try {
-                        tx.exec_params(
-                            "INSERT INTO threads (thread_id, project_id, kind, status, parent_thread_id, root_thread_id, delegation_depth, active_run_id, active_provider_thread_id, driver_kind, provider_instance_id, model, runtime_mode, interaction_mode, native_ref_strength, work_state, latest_turn_ordinal, origin_host_id, last_sequence, created_at, updated_at, title, workspace_root, model_options_json, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
-                            p_ins.view_of(),
-                        )?
-                    } catch {
-                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                    }
-                },
-                orch.core.Command.SubmitMessage {
-                    thread_id, run_id, queue_lane, prompt, attachments_json,
-                    requested_modes, requested_model, output_schema_json, ..
-                } => {
-                    let tid_s = orch.core.ThreadId.as_str(thread_id)
-                    let rid_s = orch.core.RunId.as_str(run_id)
-                    let p_t: Vec<bsqlite.OwnedVal> = [val_text(tid_s)]
-                    let t_rows = try {
-                        tx.query_params(
-                            "SELECT project_id, active_run_id, latest_turn_ordinal, provider_instance_id, model, runtime_mode, interaction_mode FROM threads WHERE thread_id = ?1",
-                            p_t.view_of(),
-                        )?
-                    } catch {
-                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                    }
-                    if t_rows.is_empty() {
-                        fail Error.NotFound { entity: "thread", id: tid_s }
-                    }
-                    let proj_id = parse_id_corrupt(try orch.core.ProjectId.parse(cell_str(t_rows, 0u64, 0u64)?))?
-                    let has_active = cell_opt_str(t_rows, 0u64, 1u64)?.is_some()
-                    let next_ordinal = cell_i64(t_rows, 0u64, 2u64)? + 1
-                    let eff_provider_id = match requested_model {
-                        .Some(m) => orch.core.ProviderInstanceId.as_str(m.provider_instance_id),
-                        .None => cell_str(t_rows, 0u64, 3u64)?,
-                    }
-                    let eff_model = match requested_model {
-                        .Some(m) => m.model.clone(),
-                        .None => cell_str(t_rows, 0u64, 4u64)?,
-                    }
-                    let eff_modes = match requested_modes {
-                        .Some(m) => m,
-                        .None => orch.core.ExecutionModes {
-                            runtime_mode: parse_runtime_mode(cell_str(t_rows, 0u64, 5u64)?)?,
-                            interaction_mode: parse_interaction_mode(cell_str(t_rows, 0u64, 6u64)?)?,
-                        },
-                    }
-
-                    let start_now = !has_active
-                    let run_status = if start_now { orch.core.RunStatus.Starting } else { orch.core.RunStatus.Queued }
-                    let disposition = if start_now { orch.core.Disposition.StartedNow } else { orch.core.Disposition.Queued }
-                    let effect_id_opt: Option<orch.core.EffectId> = if start_now {
-                        .Some(derive_effect_id("eff_start", rid_s)?)
-                    } else {
-                        .None
-                    }
-                    let res_dto = orch.core.SubmitMessageResult {
-                        thread_id: thread_id.clone(),
-                        run_id: run_id.clone(),
-                        disposition,
-                        effect_id: effect_id_opt.clone(),
-                    }
-                    result_json = std.json.encode<orch.core.SubmitMessageResult>(res_dto)
-
-                    let evt_id = derive_event_id("evt_sm", cid_s)?
-                    let evt_type = if start_now { "run.started" } else { "run.queued" }
-                    let evt = append_event_tx(
-                        mut tx,
-                        evt_id,
-                        evt_type,
-                        actor_kind,
-                        actor_id,
-                        .Some(thread_id.clone()),
-                        .Some(proj_id),
-                        .Some(run_id.clone()),
-                        .Some(cid.clone()),
-                        now_ms,
-                        result_json,
-                    )?
-                    last_seq = evt.sequence
-                    events.push(evt)
-
-                    let max_pos_rows = try {
-                        tx.query_params("SELECT COALESCE(MAX(queue_position), 0) FROM runs WHERE thread_id = ?1", p_t.view_of())?
-                    } catch {
-                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                    }
-                    let q_pos = cell_i64(max_pos_rows, 0u64, 0u64)? + orch.core.QUEUE_GAP
-                    let user_authored: i64 = if caller.principal() == orch.core.Principal.Human { 1 } else { 0 }
-                    let req_modes_json: Option<str> = match requested_modes {
-                        .Some(m) => .Some(std.json.encode<orch.core.ExecutionModes>(m)),
-                        .None => .None,
-                    }
-                    let req_model_json: Option<str> = match requested_model {
-                        .Some(m) => .Some(std.json.encode<orch.core.ModelSelection>(m)),
-                        .None => .None,
-                    }
-                    let started_modes_json: Option<str> = if start_now {
-                        .Some(std.json.encode<orch.core.ExecutionModes>(eff_modes))
-                    } else {
-                        .None
-                    }
-                    let p_run: Vec<bsqlite.OwnedVal> = [
-                        val_text(rid_s),
-                        val_text(tid_s),
-                        bsqlite.OwnedVal.Int(next_ordinal),
-                        val_text(run_status_str(run_status)),
-                        val_text(queue_lane_str(queue_lane)),
-                        bsqlite.OwnedVal.Int(q_pos),
-                        bsqlite.OwnedVal.Int(0),
-                        bsqlite.OwnedVal.Null,
-                        bsqlite.OwnedVal.Int(user_authored),
-                        bsqlite.OwnedVal.Int(now_ms.ms),
-                        val_opt_int(if start_now { .Some(now_ms.ms) } else { .None }),
-                        bsqlite.OwnedVal.Null,
-                        bsqlite.OwnedVal.Null,
-                        bsqlite.OwnedVal.Int(0),
-                        bsqlite.OwnedVal.Int(last_seq.seq),
-                        val_text(prompt),
-                        val_opt_text(attachments_json.clone()),
-                        val_opt_text(req_modes_json),
-                        val_opt_text(req_model_json),
-                        val_opt_text(output_schema_json.clone()),
-                        val_opt_text(started_modes_json),
-                        bsqlite.OwnedVal.Null,
-                        bsqlite.OwnedVal.Null,
-                        bsqlite.OwnedVal.Null,
-                        val_text("{}"),
-                    ]
-                    let _ = try {
-                        tx.exec_params(
-                            "INSERT INTO runs (run_id, thread_id, ordinal, status, queue_lane, queue_position, queue_held, hold_reason, user_authored, requested_at, started_at, ended_at, active_attempt_id, restart_resend_count, last_sequence, prompt, attachments_json, requested_modes_json, requested_model_json, output_schema_json, started_modes_json, stop_reason, failure_code, failure_message, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
-                            p_run.view_of(),
-                        )?
-                    } catch {
-                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                    }
-
-                    let ord_rows = try {
-                        tx.query_params("SELECT COALESCE(MAX(ordinal), 0) FROM turn_items WHERE thread_id = ?1", p_t.view_of())?
-                    } catch {
-                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                    }
-                    let next_item_ord = cell_i64(ord_rows, 0u64, 0u64)? + 1
-                    let user_item_id = derive_item_id("itm_user", rid_s)?
-                    let p_item: Vec<bsqlite.OwnedVal> = [
-                        val_text(orch.core.TurnItemId.as_str(user_item_id)),
-                        val_text(tid_s),
-                        val_text(rid_s),
-                        bsqlite.OwnedVal.Null,
-                        bsqlite.OwnedVal.Int(next_item_ord),
-                        val_text("user_message"),
-                        val_text("completed"),
-                        bsqlite.OwnedVal.Int(now_ms.ms),
-                        bsqlite.OwnedVal.Int(now_ms.ms),
-                        val_text(prompt),
-                        val_text("{}"),
-                    ]
-                    let _ = try {
-                        tx.exec_params(
-                            "INSERT INTO turn_items (item_id, thread_id, run_id, attempt_id, ordinal, kind, status, created_at, updated_at, text_body, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                            p_item.view_of(),
-                        )?
-                    } catch {
-                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                    }
-
-                    if start_now {
-                        let p_ut: Vec<bsqlite.OwnedVal> = [
-                            val_text(rid_s),
-                            bsqlite.OwnedVal.Int(next_ordinal),
-                            bsqlite.OwnedVal.Int(last_seq.seq),
-                            bsqlite.OwnedVal.Int(now_ms.ms),
-                            val_text(tid_s),
-                        ]
-                        let _ = try {
-                            tx.exec_params(
-                                "UPDATE threads SET active_run_id = ?1, work_state = 'working', latest_turn_ordinal = ?2, last_sequence = ?3, updated_at = ?4 WHERE thread_id = ?5",
-                                p_ut.view_of(),
-                            )?
-                        } catch {
-                            e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                        }
-
-                        if effect_id_opt is .Some(eff_id) {
-                            let seq_order = next_effect_seq_order(mut tx, now_ms)?
-                            let p_eff: Vec<bsqlite.OwnedVal> = [
-                                val_text(orch.core.EffectId.as_str(eff_id)),
-                                bsqlite.OwnedVal.Int(seq_order),
-                                val_text("turns"),
-                                val_text("foreground"),
-                                val_text("provider_turn_start"),
-                                val_text("pending"),
-                                val_text(tid_s),
-                                val_text(rid_s),
-                                bsqlite.OwnedVal.Null,
-                                val_text(eff_provider_id),
-                                val_text(eff_model),
-                                val_text("turn_start:${rid_s}"),
-                                bsqlite.OwnedVal.Int(now_ms.ms),
-                                bsqlite.OwnedVal.Int(now_ms.ms),
-                                val_text("{}"),
-                            ]
-                            let _ = try {
-                                tx.exec_params(
-                                    "INSERT INTO effect_outbox (effect_id, seq_order, lane, admission_class, kind, status, thread_id, run_id, attempt_id, provider_instance_id, model, restore_files, deleted_thread_cleanup, claim_token, dedupe_key, priority, attempt_count, max_attempts, failure_class, available_at, claimed_at, completed_at, created_at, last_error, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, NULL, ?12, 0, 0, 5, NULL, ?13, NULL, NULL, ?14, NULL, ?15) ON CONFLICT(dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running') DO NOTHING",
-                                    p_eff.view_of(),
-                                )?
-                            } catch {
-                                e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                            }
-                            recompute_runnable_heads_tx(mut tx, thread_id, mut woken_lanes)?
-                        }
-                    } else {
-                        let p_ut: Vec<bsqlite.OwnedVal> = [
-                            bsqlite.OwnedVal.Int(next_ordinal),
-                            bsqlite.OwnedVal.Int(last_seq.seq),
-                            bsqlite.OwnedVal.Int(now_ms.ms),
-                            val_text(tid_s),
-                        ]
-                        let _ = try {
-                            tx.exec_params(
-                                "UPDATE threads SET latest_turn_ordinal = ?1, last_sequence = ?2, updated_at = ?3 WHERE thread_id = ?4",
-                                p_ut.view_of(),
-                            )?
-                        } catch {
-                            e => fail map_bsqlite_error(e, tx.is_poisoned()),
-                        }
-                    }
-                },
-            }
-
-            let p_fin: Vec<bsqlite.OwnedVal> = [
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
+            let p_ins: Vec<bsqlite.OwnedVal> = [
+                val_text(tid_s),
+                val_text(orch.core.ProjectId.as_str(project_id)),
+                val_text(thread_kind_str(kind)),
+                val_text("active"),
+                bsqlite.OwnedVal.Null,
+                val_text(tid_s),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Null,
+                bsqlite.OwnedVal.Null,
+                val_text(orch.core.driver_kind_to_wire(model_selection.driver_kind)),
+                val_text(orch.core.ProviderInstanceId.as_str(model_selection.provider_instance_id)),
+                val_text(model_selection.model),
+                val_text(runtime_mode_str(execution_modes.runtime_mode)),
+                val_text(interaction_mode_str(execution_modes.interaction_mode)),
+                val_text("none"),
+                val_text("idle"),
+                bsqlite.OwnedVal.Int(0),
+                val_text(orch.core.EnvironmentId.as_str(origin_host_id)),
+                bsqlite.OwnedVal.Int(0),
                 bsqlite.OwnedVal.Int(last_seq.seq),
-                val_text(result_json),
-                val_text(cid_s),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+                val_opt_text(title),
+                val_text(workspace_root),
+                val_text(model_selection.options_json),
+                val_text("{}"),
             ]
             let _ = try {
-                tx.exec_params(
-                    "UPDATE command_receipts SET result_sequence = ?1, result_json = ?2 WHERE command_id = ?3",
-                    p_fin.view_of(),
+                w.db.exec_params(
+                    "INSERT INTO threads (thread_id, project_id, kind, status, parent_thread_id, root_thread_id, delegation_depth, active_run_id, active_provider_thread_id, driver_kind, provider_instance_id, model, runtime_mode, interaction_mode, native_ref_strength, work_state, latest_turn_ordinal, origin_host_id, queue_paused, last_sequence, created_at, updated_at, title, workspace_root, model_options_json, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                    p_ins.view_of(),
                 )?
             } catch {
-                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                e => fail map_bsqlite_error(e, w.db.is_poisoned()),
             }
+        },
+        orch.core.Command.SubmitMessage {
+            thread_id, run_id, queue_lane, intent, prompt, attachments_json,
+            requested_modes, requested_model, output_schema_json, ..
+        } => {
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
+            let rid_s = orch.core.RunId.as_str(run_id)
+            let t_rows = try {
+                w.db.query_params(
+                    "SELECT project_id, active_run_id, latest_turn_ordinal, provider_instance_id, model, runtime_mode, interaction_mode, queue_paused, kind FROM threads WHERE thread_id = ?1",
+                    [val_text(tid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+            }
+            if t_rows.is_empty() {
+                fail Error.NotFound { entity: "thread", id: tid_s }
+            }
+            let proj_id = parse_id_corrupt(try orch.core.ProjectId.parse(cell_str(t_rows, 0u64, 0u64)?))?
+            let active_opt = cell_opt_str(t_rows, 0u64, 1u64)?
+            let next_ordinal = cell_i64(t_rows, 0u64, 2u64)? + 1
+            let eff_provider_id = match requested_model {
+                .Some(m) => m.provider_instance_id.clone(),
+                .None => parse_id_corrupt(try orch.core.ProviderInstanceId.parse(cell_str(t_rows, 0u64, 3u64)?))?,
+            }
+            let eff_model = match requested_model {
+                .Some(m) => m.model.clone(),
+                .None => cell_str(t_rows, 0u64, 4u64)?,
+            }
+            let eff_modes = match requested_modes {
+                .Some(m) => m,
+                .None => orch.core.ExecutionModes {
+                    runtime_mode: parse_runtime_mode(cell_str(t_rows, 0u64, 5u64)?)?,
+                    interaction_mode: parse_interaction_mode(cell_str(t_rows, 0u64, 6u64)?)?,
+                },
+            }
+            let queue_paused = cell_bool(t_rows, 0u64, 7u64)?
+            let is_subagent = cell_str(t_rows, 0u64, 8u64)? == "subagent"
 
+            let will_steer_live = active_opt.is_some() && supports_steer
+                && (intent == orch.core.FollowUpIntent.Steer || intent == orch.core.FollowUpIntent.SteerOrQueue)
+
+            if will_steer_live {
+                let .Some(ar_s) = active_opt else {
+                    fail Error.InvalidState { message: "active_run_id missing on live steer" }
+                }
+                let active_rid = parse_id_corrupt(try orch.core.RunId.parse(ar_s))?
+                let (seq, _, eff_id) = apply_live_steer_tx(
+                    mut w.db,
+                    cid,
+                    actor_kind,
+                    actor_id,
+                    thread_id,
+                    active_rid,
+                    prompt,
+                    now_ms,
+                    mut events,
+                    mut woken_lanes,
+                )?
+                last_seq = seq
+                let res_dto = orch.core.SubmitMessageResult {
+                    thread_id: thread_id.clone(),
+                    run_id: active_rid,
+                    disposition: orch.core.Disposition.SteeredLive,
+                    effect_id: .Some(eff_id),
+                }
+                result_json = std.json.encode<orch.core.SubmitMessageResult>(res_dto)
+            } else {
+                let interrupt_now_triggered = false
+                let start_now = false
+                let front_queue = false
+                if active_opt.is_none() {
+                    start_now = !(intent == orch.core.FollowUpIntent.Queue && queue_paused)
+                } else if intent == orch.core.FollowUpIntent.InterruptNow {
+                    let .Some(ar_s) = active_opt else {
+                        fail Error.InvalidState { message: "active_run_id missing on interrupt_now" }
+                    }
+                    let active_rid = parse_id_corrupt(try orch.core.RunId.parse(ar_s))?
+                    let (_, immediate, _) = apply_live_interrupt_tx(
+                        mut w.db,
+                        cid,
+                        actor_kind,
+                        actor_id,
+                        thread_id,
+                        active_rid,
+                        .Some("interrupt_now"),
+                        false,
+                        now_ms,
+                        mut events,
+                        mut woken_lanes,
+                    )?
+                    interrupt_now_triggered = true
+                    if immediate {
+                        start_now = true
+                    } else {
+                        front_queue = true
+                    }
+                }
+
+                let run_status = if start_now { orch.core.RunStatus.Starting } else { orch.core.RunStatus.Queued }
+                let disposition = if interrupt_now_triggered {
+                    orch.core.Disposition.InterruptedAndStarted
+                } else if start_now {
+                    orch.core.Disposition.StartedNow
+                } else {
+                    orch.core.Disposition.Queued
+                }
+                let effect_id_opt: Option<orch.core.EffectId> = if start_now {
+                    .Some(derive_effect_id("eff_start", rid_s)?)
+                } else {
+                    .None
+                }
+                let res_dto = orch.core.SubmitMessageResult {
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                    disposition,
+                    effect_id: effect_id_opt.clone(),
+                }
+                result_json = std.json.encode<orch.core.SubmitMessageResult>(res_dto)
+
+                let evt_id = derive_event_id("evt_sm", cid_s)?
+                let evt_type = if start_now { "run.started" } else { "run.queued" }
+                let evt = append_event_tx(
+                    mut w.db,
+                    evt_id,
+                    evt_type,
+                    actor_kind,
+                    actor_id,
+                    .Some(thread_id.clone()),
+                    .Some(proj_id),
+                    .Some(run_id.clone()),
+                    .Some(cid.clone()),
+                    now_ms,
+                    result_json,
+                )?
+                last_seq = evt.sequence
+                events.push(evt)
+
+                let lane_s = queue_lane_str(queue_lane)
+                let q_pos = if front_queue {
+                    let min_rows = try {
+                        w.db.query_params(
+                            "SELECT MIN(queue_position) FROM runs WHERE thread_id = ?1 AND status = 'queued' AND queue_lane = ?2",
+                            [val_text(tid_s), val_text(lane_s)],
+                        )?
+                    } catch {
+                        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                    }
+                    match cell_opt_i64(min_rows, 0u64, 0u64)? {
+                        .Some(mn) => mn - orch.core.QUEUE_GAP,
+                        .None => orch.core.last_queue_position(1),
+                    }
+                } else {
+                    let max_rows = try {
+                        w.db.query_params(
+                            "SELECT MAX(queue_position) FROM runs WHERE thread_id = ?1 AND status = 'queued' AND queue_lane = ?2",
+                            [val_text(tid_s), val_text(lane_s)],
+                        )?
+                    } catch {
+                        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                    }
+                    match cell_opt_i64(max_rows, 0u64, 0u64)? {
+                        .Some(mx) => mx + orch.core.QUEUE_GAP,
+                        .None => orch.core.last_queue_position(next_ordinal),
+                    }
+                }
+
+                let user_authored: i64 = if caller.principal() == orch.core.Principal.Human { 1 } else { 0 }
+                let req_modes_json: Option<str> = match requested_modes {
+                    .Some(m) => .Some(std.json.encode<orch.core.ExecutionModes>(m)),
+                    .None => .None,
+                }
+                let req_model_json: Option<str> = match requested_model {
+                    .Some(m) => .Some(std.json.encode<orch.core.ModelSelection>(m)),
+                    .None => .None,
+                }
+                let started_modes_json: Option<str> = if start_now {
+                    .Some(std.json.encode<orch.core.ExecutionModes>(eff_modes))
+                } else {
+                    .None
+                }
+                let p_run: Vec<bsqlite.OwnedVal> = [
+                    val_text(rid_s),
+                    val_text(tid_s),
+                    bsqlite.OwnedVal.Int(next_ordinal),
+                    val_text(run_status_str(run_status)),
+                    val_text(lane_s),
+                    bsqlite.OwnedVal.Int(q_pos),
+                    bsqlite.OwnedVal.Int(0),
+                    bsqlite.OwnedVal.Null,
+                    bsqlite.OwnedVal.Int(user_authored),
+                    bsqlite.OwnedVal.Int(now_ms.ms),
+                    val_opt_int(if start_now { .Some(now_ms.ms) } else { .None }),
+                    bsqlite.OwnedVal.Null,
+                    bsqlite.OwnedVal.Null,
+                    bsqlite.OwnedVal.Int(0),
+                    bsqlite.OwnedVal.Int(last_seq.seq),
+                    val_text(prompt),
+                    val_opt_text(attachments_json),
+                    val_opt_text(req_modes_json),
+                    val_opt_text(req_model_json),
+                    val_opt_text(output_schema_json),
+                    val_opt_text(started_modes_json),
+                    bsqlite.OwnedVal.Null,
+                    bsqlite.OwnedVal.Null,
+                    bsqlite.OwnedVal.Null,
+                    val_text("{}"),
+                ]
+                let _ = try {
+                    w.db.exec_params(
+                        "INSERT INTO runs (run_id, thread_id, ordinal, status, queue_lane, queue_position, queue_held, hold_reason, user_authored, requested_at, started_at, ended_at, active_attempt_id, restart_resend_count, last_sequence, prompt, attachments_json, requested_modes_json, requested_model_json, output_schema_json, started_modes_json, stop_reason, failure_code, failure_message, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                        p_run.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                }
+
+                let user_item_id = derive_item_id("itm_user", rid_s)?
+                insert_turn_item_tx(
+                    mut w.db,
+                    user_item_id,
+                    thread_id,
+                    run_id,
+                    .None,
+                    orch.core.TurnItemKind.UserMessage,
+                    .Some(prompt.clone()),
+                    "{}",
+                    now_ms,
+                )?
+
+                if start_now {
+                    let _ = try {
+                        w.db.exec_params(
+                            "UPDATE threads SET active_run_id = ?1, work_state = 'working', latest_turn_ordinal = ?2, last_sequence = ?3, updated_at = ?4 WHERE thread_id = ?5",
+                            [
+                                val_text(rid_s),
+                                bsqlite.OwnedVal.Int(next_ordinal),
+                                bsqlite.OwnedVal.Int(last_seq.seq),
+                                bsqlite.OwnedVal.Int(now_ms.ms),
+                                val_text(tid_s),
+                            ],
+                        )?
+                    } catch {
+                        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                    }
+                    if effect_id_opt is .Some(eff_id) {
+                        let _ = enqueue_effect_tx(
+                            mut w.db,
+                            EnqueueEffectSpec {
+                                effect_id: eff_id,
+                                kind: orch.core.EffectKind.ProviderTurnStart,
+                                lane: orch.core.EffectLane.Turns,
+                                admission_class: if is_subagent { orch.core.AdmissionClass.Delegate } else { orch.core.AdmissionClass.Foreground },
+                                thread_id: .Some(thread_id.clone()),
+                                run_id: .Some(run_id.clone()),
+                                attempt_id: .None,
+                                provider_instance_id: .Some(eff_provider_id),
+                                model: .Some(eff_model),
+                                restore_files: true,
+                                deleted_thread_cleanup: false,
+                                dedupe_key: .Some("turn_start:${rid_s}"),
+                                priority: 0,
+                                max_attempts: 5u32,
+                                available_at: now_ms,
+                                payload_json: "{}",
+                            },
+                            now_ms,
+                            mut woken_lanes,
+                        )?
+                    }
+                } else {
+                    let _ = try {
+                        w.db.exec_params(
+                            "UPDATE threads SET work_state = 'working', latest_turn_ordinal = ?1, last_sequence = ?2, updated_at = ?3 WHERE thread_id = ?4",
+                            [
+                                bsqlite.OwnedVal.Int(next_ordinal),
+                                bsqlite.OwnedVal.Int(last_seq.seq),
+                                bsqlite.OwnedVal.Int(now_ms.ms),
+                                val_text(tid_s),
+                            ],
+                        )?
+                    } catch {
+                        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+                    }
+                }
+            }
+        },
+        orch.core.Command.SteerRun { thread_id, run_id, message, .. } => {
+            let (seq, steer_item_id, eff_id) = apply_live_steer_tx(
+                mut w.db,
+                cid,
+                actor_kind,
+                actor_id,
+                thread_id,
+                run_id,
+                message,
+                now_ms,
+                mut events,
+                mut woken_lanes,
+            )?
+            last_seq = seq
+            result_json = std.json.encode<orch.core.SteerRunResult>(orch.core.SteerRunResult {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                steer_item_id,
+                effect_id: eff_id,
+            })
+        },
+        orch.core.Command.InterruptRun { thread_id, run_id, reason, .. } => {
+            let (seq, immediate, eff_id) = apply_live_interrupt_tx(
+                mut w.db,
+                cid,
+                actor_kind,
+                actor_id,
+                thread_id,
+                run_id,
+                reason,
+                true,
+                now_ms,
+                mut events,
+                mut woken_lanes,
+            )?
+            last_seq = seq
+            result_json = std.json.encode<orch.core.InterruptRunResult>(orch.core.InterruptRunResult {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                immediate,
+                effect_id: eff_id,
+            })
+        },
+        orch.core.Command.MoveQueuedRun { thread_id, run_id, before_run_id, after_run_id, .. } => {
+            let (seq, rjson) = apply_live_move_queued_tx(
+                mut w.db,
+                cid,
+                actor_kind,
+                actor_id,
+                thread_id,
+                run_id,
+                before_run_id,
+                after_run_id,
+                now_ms,
+                mut events,
+            )?
+            last_seq = seq
+            result_json = rjson
+        },
+        orch.core.Command.HoldQueue { thread_id, held, .. } => {
+            let (seq, rjson) = apply_live_hold_queue_tx(
+                mut w.db,
+                cid,
+                actor_kind,
+                actor_id,
+                thread_id,
+                held,
+                now_ms,
+                mut events,
+                mut woken_lanes,
+            )?
+            last_seq = seq
+            result_json = rjson
+        },
+    }
+
+    let _ = try {
+        w.db.exec_params(
+            "UPDATE command_receipts SET result_sequence = ?1, result_json = ?2 WHERE command_id = ?3",
+            [bsqlite.OwnedVal.Int(last_seq.seq), val_text(result_json), val_text(cid_s)],
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+    }
+
+    // Ambiguous-COMMIT recovery runs STRICTLY on COMMIT faults!
+    match (try w.db.exec("COMMIT")) {
+        .Ok(_) => {
+            committed = true
+            maybe_checkpoint_wal(mut w)
             let receipt = orch.core.CommandReceipt {
-                command_id: cid.clone(),
-                command_type: cmd_type.clone(),
-                thread_id: cmd_tid.clone(),
-                actor_kind: actor_kind.clone(),
-                actor_id: actor_id.clone(),
+                command_id: cid,
+                command_type: cmd_type,
+                thread_id: cmd_tid,
+                actor_kind,
+                actor_id,
                 payload_hash: payload_hash.clone(),
                 status: orch.core.ReceiptStatus.Accepted,
                 result_sequence: last_seq,
@@ -443,25 +658,22 @@ pub fn LiveWriter.commit_command(
                 created_at: now_ms,
             }
             CommitOutcome.Committed { receipt, events, woken_lanes }
-        })?
-    }
-
-    match move tx_res {
-        .Ok(outcome) => {
-            maybe_checkpoint_wal(mut w)
-            outcome
         },
-        .Err(err) => {
-            let reopen_try = try reopen_writer_after_fault(mut w)
-            if reopen_try is .Ok(_) {
-                let recheck = try query_receipt_on(mut w.db, cid)
-                if recheck is .Ok(.Some(existing)) {
-                    if existing.payload_hash == payload_hash {
-                        return CommitOutcome.Duplicate { existing }
-                    }
-                    return CommitOutcome.Conflict {
-                        command_id: cid,
-                        reason: "command_id already committed with a different payload_hash",
+        .Err(raw_e) => {
+            let err = map_bsqlite_error(raw_e, w.db.is_poisoned())
+            if err is Error.Io { .. } || err is Error.Busy { .. } || err is Error.Poisoned { .. } {
+                let reopen_try = try reopen_writer_after_fault(mut w)
+                if reopen_try is .Ok(_) {
+                    let recheck = try query_receipt_on(mut w.db, cid)
+                    if recheck is .Ok(.Some(existing)) {
+                        committed = true
+                        if existing.payload_hash == payload_hash {
+                            return CommitOutcome.Duplicate { existing }
+                        }
+                        return CommitOutcome.Conflict {
+                            command_id: cid,
+                            reason: "command_id already committed with a different payload_hash",
+                        }
                     }
                 }
             }
