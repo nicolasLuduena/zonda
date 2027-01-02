@@ -433,35 +433,30 @@ pub fn execute_read_on(
                 ReadResp.Events { pruned_through, events }
             })?
         },
-        ReadReq.GetLogRuns => {
+        ReadReq.NextRunnableAvailableAt { lane, admission_class, deleted_thread_cleanup } => {
             run_tx_deferred(mut db, |mut rtx| -> ReadResp {
-                let pr_rows = try {
-                    rtx.query_params("SELECT COALESCE(value_int, 0) FROM orch_meta WHERE key = 'event_log_pruned_through'", [])?
-                } catch {
-                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
-                }
-                let pruned_through = if pr_rows.is_empty() { orch.core.Sequence { seq: 0 } }
-                    else { orch.core.Sequence { seq: cell_i64(pr_rows, 0u64, 0u64)? } }
-                let h_rows = try {
-                    rtx.query_params("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events", [])?
-                } catch {
-                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
-                }
-                let head = orch.core.Sequence { seq: cell_i64(h_rows, 0u64, 0u64)? }
+                let p: Vec<bsqlite.OwnedVal> = [
+                    val_text(effect_lane_str(lane)),
+                    val_text(admission_class_str(admission_class)),
+                    bsqlite.OwnedVal.Int(if deleted_thread_cleanup { 1 } else { 0 }),
+                ]
                 let rows = try {
-                    rtx.query_params("SELECT ordinal, log_run_id, started_after FROM event_log_runs ORDER BY ordinal ASC", [])?
+                    rtx.query_params(
+                        "SELECT MIN(available_at) FROM effect_runnable_heads WHERE lane = ?1 AND admission_class = ?2 AND deleted_thread_cleanup = ?3",
+                        p.view_of(),
+                    )?
                 } catch {
                     e => fail map_bsqlite_error(e, rtx.is_poisoned()),
                 }
-                let runs: Vec<orch.core.LogRun> = []
-                for i in 0u64..rows.len() {
-                    runs.push(orch.core.LogRun {
-                        ordinal: cell_i64(rows, i, 0u64)?,
-                        log_run_id: cell_str(rows, i, 1u64)?,
-                        started_after: orch.core.Sequence { seq: cell_i64(rows, i, 2u64)? },
-                    })
+                let next_at: Option<orch.core.EpochMs> = if rows.is_empty() {
+                    .None
+                } else {
+                    match cell_opt_i64(rows, 0u64, 0u64)? {
+                        .Some(ms) => .Some(orch.core.EpochMs { ms }),
+                        .None => .None,
+                    }
                 }
-                ReadResp.LogRuns { runs, head, pruned_through }
+                ReadResp.NextAvailableAt(next_at)
             })?
         },
     }
@@ -471,9 +466,21 @@ pub fn execute_read_on(
 // Bounded WAL ReaderPool (`-2048` KiB cache per reader) & Port.Live Layer
 // ============================================================================
 
+priv linear enum ReaderSlot {
+    Open { db: bsqlite.Database },
+    Empty,
+}
+
+priv fn close_reader_slot(move slot: ReaderSlot) needs { std.sys.Fs } {
+    match move slot {
+        ReaderSlot.Open { db } => bsqlite.Database.close(move db),
+        ReaderSlot.Empty => (),
+    }
+}
+
 pub struct ReaderPoolState {
-    priv ch: std.sync.Channel<bsqlite.Database>,
-    priv keep_open_sink: std.sync.Sink<bsqlite.Database>,
+    priv ch: std.sync.Channel<ReaderSlot>,
+    priv keep_open_sink: std.sync.Sink<ReaderSlot>,
     priv db_path: str,
     priv sip_key: std.crypto.SipKey,
 }
@@ -507,20 +514,20 @@ priv fn open_single_reader(
     move db
 }
 
-priv fn return_reader_to_channel(ch: view std.sync.Channel<bsqlite.Database>, move db: bsqlite.Database) needs { std.sys.Fs } {
-    match std.sync.Channel.send(ch, move db) {
+priv fn return_slot_to_channel(ch: view std.sync.Channel<ReaderSlot>, move slot: ReaderSlot) needs { std.sys.Fs } {
+    match std.sync.Channel.send(ch, move slot) {
         .Ok(_) => (),
         .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
-            bsqlite.Database.close(move item)
+            close_reader_slot(move item)
         },
     }
 }
 
-priv fn return_reader_to_sink(move sink: std.sync.Sink<bsqlite.Database>, move db: bsqlite.Database) needs { std.sys.Fs } {
-    match std.sync.Sink.send(sink, move db) {
+priv fn return_slot_to_sink(move sink: std.sync.Sink<ReaderSlot>, move slot: ReaderSlot) needs { std.sys.Fs } {
+    match std.sync.Sink.send(sink, move slot) {
         .Ok(_) => (),
         .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
-            bsqlite.Database.close(move item)
+            close_reader_slot(move item)
         },
     }
     std.sync.Sink.release(move sink)
@@ -530,34 +537,49 @@ pub fn read_from_shared_pool(
     inner: view std.sync.Shared<ReaderPoolState>,
     query: ReadReq,
 ) -> ReadResp needs { std.sys.Fs } fails { Error } {
-    let (db_res, ret_sink, path, key) = std.sync.Shared.with(inner, |st| -> (
-        Result<bsqlite.Database, Error>,
-        std.sync.Sink<bsqlite.Database>,
+    let (slot_res, ret_sink, path, key) = std.sync.Shared.with(inner, |st| -> (
+        Result<ReaderSlot, Error>,
+        std.sync.Sink<ReaderSlot>,
         str,
         std.crypto.SipKey,
     ) {
-        let got: Result<bsqlite.Database, Error> = match (try std.sync.Channel.recv(st.ch)) {
-            .Ok(d) => .Ok(move d),
+        let got: Result<ReaderSlot, Error> = match (try std.sync.Channel.recv(st.ch)) {
+            .Ok(s) => .Ok(move s),
             .Err(_) => .Err(Error.Io { message: "reader pool closed" }),
         }
         (move got, std.sync.Channel.sink(st.ch), st.db_path.clone(), st.sip_key)
     })
-    let db = match move db_res {
-        .Ok(d) => move d,
+    let slot = match move slot_res {
+        .Ok(s) => move s,
         .Err(e) => {
             std.sync.Sink.release(move ret_sink)
             fail e
         },
     }
+    let db = match move slot {
+        ReaderSlot.Open { db } => move db,
+        ReaderSlot.Empty => {
+            match move (try open_single_reader(path, key)) {
+                .Ok(fresh) => move fresh,
+                .Err(e) => {
+                    return_slot_to_sink(move ret_sink, ReaderSlot.Empty)
+                    fail e
+                },
+            }
+        },
+    }
     let res = try execute_read_on(mut db, query)
-    if db.is_poisoned() {
+    let needs_reopen = db.is_poisoned()
+        || res is .Err(Error.Io { .. })
+        || res is .Err(Error.Poisoned { .. })
+    if needs_reopen {
         bsqlite.Database.close(move db)
         match move (try open_single_reader(path, key)) {
-            .Ok(fresh) => return_reader_to_sink(move ret_sink, move fresh),
-            .Err(_) => std.sync.Sink.release(move ret_sink),
+            .Ok(fresh) => return_slot_to_sink(move ret_sink, ReaderSlot.Open { db: move fresh }),
+            .Err(_) => return_slot_to_sink(move ret_sink, ReaderSlot.Empty),
         }
     } else {
-        return_reader_to_sink(move ret_sink, move db)
+        return_slot_to_sink(move ret_sink, ReaderSlot.Open { db: move db })
     }
     res?
 }
@@ -566,8 +588,8 @@ pub fn close_shared_pool(move inner: std.sync.Shared<ReaderPoolState>) needs { s
     std.sync.Shared.release_with(move inner, |move st| -> () {
         let ReaderPoolState { ch, keep_open_sink, .. } = move st
         std.sync.Sink.release(move keep_open_sink)
-        std.sync.Channel.close_drain(move ch, |move db| -> () {
-            bsqlite.Database.close(move db)
+        std.sync.Channel.close_drain(move ch, |move slot| -> () {
+            close_reader_slot(move slot)
         })
     })
 }
@@ -578,13 +600,13 @@ pub fn ReaderPool.open(
     sip_key: std.crypto.SipKey,
 ) -> ReaderPool needs { std.sys.Fs } fails { Error } {
     let n: u32 = if pool_size == 0u32 { 1u32 } else { pool_size }
-    let ch = std.sync.Channel.new<bsqlite.Database>(n.to_u64())
+    let ch = std.sync.Channel.new<ReaderSlot>(n.to_u64())
     for _ in 0u32..n {
         match move (try open_single_reader(db_path, sip_key)) {
-            .Ok(db) => return_reader_to_channel(ch, move db),
+            .Ok(db) => return_slot_to_channel(ch, ReaderSlot.Open { db: move db }),
             .Err(e) => {
-                std.sync.Channel.close_drain(move ch, |move old_db| -> () {
-                    bsqlite.Database.close(move old_db)
+                std.sync.Channel.close_drain(move ch, |move old_slot| -> () {
+                    close_reader_slot(move old_slot)
                 })
                 fail e
             },

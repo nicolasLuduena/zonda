@@ -451,3 +451,134 @@ test "LiveWriter recovers from SimDisk write faults across commit_provider_batch
         assert out2 is CommitOutcome.Committed { .. }
     }
 }
+
+priv fn release_fault_disk(
+    move sim: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>>,
+    move fail_io: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    std.sync.Shared.release_mutex(move sim)
+    std.sync.Shared.release_atomic(move fail_io)
+}
+
+priv layer ReaderPoolFaultDisk(
+    move sim: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>>,
+    move fail_io: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sim.Disk {
+    defer release_fault_disk(move sim, move fail_io)
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let armed = std.sync.Shared.with(fail_io, |a| -> u64 {
+            std.sync.Atomic.load(a, std.sync.Ordering.SeqCst)
+        }) != 0u64
+        if armed {
+            match op {
+                std.sim.SimOp.Open { .. }
+                | std.sim.SimOp.Read { .. }
+                | std.sim.SimOp.ReadAt { .. }
+                | std.sim.SimOp.ReadSome { .. }
+                | std.sim.SimOp.ReadSomeMax { .. }
+                | std.sim.SimOp.Stat { .. }
+                | std.sim.SimOp.StatFd { .. }
+                | std.sim.SimOp.Lock { .. } => {
+                    fail sim_io_err("injected reader disk I/O failure")
+                },
+                _ => (),
+            }
+        }
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(sim_io_err("uninitialized"))
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            got = try std.sim.sim_fs_run(mut s, op)
+        })
+        match got {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            std.sim.sim_fs_crash(mut s, seed)
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            std.sim.sim_fs_crash_from(mut s, mut t)
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            s.faults = f
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            s.faults = f
+        })
+    }
+}
+
+test "ReaderPool preserves slots across pool_size+ reopen failures and recovers cleanly after disk returns" {
+    let sim = std.sync.Shared.new_mutex(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }))
+    let fail_io = std.sync.Shared.new_atomic<u64>(0u64)
+    let fail_io_disk = std.sync.Shared.share(fail_io)
+    defer std.sync.Shared.release_atomic(move fail_io)
+
+    provide { ReaderPoolFaultDisk(move sim, move fail_io_disk), std.sys.SimFs } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+
+        let cfg = LiveStoreConfig {
+            db_path: "/pool_rec.db",
+            origin_host_id: orch.core.EnvironmentId.parse("env_pool_rec")?,
+            log_run_id: "lr_pool_rec",
+            strict_durability: true,
+            reader_pool_size: 2u32,
+        }
+        let w = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move w)
+
+        let caller = test_human_caller()
+        let tid = orch.core.ThreadId.parse("thr_pr")?
+        let ct = make_create_thread_cmd("cmd_pr_ct", "thr_pr", .Some("Pool Recovery"))?
+        let _ = w.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        let sm1 = make_submit_msg_cmd("cmd_pr_sm1", "thr_pr", "run_pr1", "Before outage")?
+        let _ = w.commit_command(caller, sm1, orch.core.canonical_payload_hash(sm1), orch.core.EpochMs { ms: 1_002 })?
+
+        let pool = ReaderPool.open("/pool_rec.db", 2u32, test_sip_key())?
+        defer ReaderPool.close(move pool)
+        assert ReaderPool.idle_count(pool) == 2u64
+
+        // Warm read succeeds.
+        let ReadResp.ThreadSnapshot { items: before_items, .. } = ReaderPool.read(
+            pool,
+            ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 20u32 },
+        )? else { assert false; return () }
+        assert before_items.len() == 1u64
+
+        // Commit a second message so readers must read new WAL pages on the next query.
+        let sm2 = make_submit_msg_cmd("cmd_pr_sm2", "thr_pr", "run_pr2", "Committed before disk outage")?
+        let _ = w.commit_command(caller, sm2, orch.core.canonical_payload_hash(sm2), orch.core.EpochMs { ms: 1_003 })?
+
+        // Inject disk outage: fail pool_size + 4 (= 6) consecutive reads + reopens!
+        std.sync.Shared.with(fail_io, |a| -> () { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst) })
+        for _ in 0u32..6u32 {
+            let err_res = try ReaderPool.read(
+                pool,
+                ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 20u32 },
+            )
+            assert err_res.is_err()
+            // Every failed reopen MUST return an Empty slot so the pool never empties or hangs!
+            assert ReaderPool.idle_count(pool) == 2u64
+        }
+
+        // Disk recovers: subsequent reads lazily reopen readers and succeed, and deferred close never hangs!
+        std.sync.Shared.with(fail_io, |a| -> () { std.sync.Atomic.store(a, 0u64, std.sync.Ordering.SeqCst) })
+        for _ in 0u32..4u32 {
+            let ReadResp.ThreadSnapshot { items: after_items, .. } = ReaderPool.read(
+                pool,
+                ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 20u32 },
+            )? else { assert false; return () }
+            assert after_items.len() == 2u64
+        }
+        assert ReaderPool.idle_count(pool) == 2u64
+    }
+}

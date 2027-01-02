@@ -42,30 +42,49 @@ priv fn next_backoff_ms(cur_ms: i64) -> i64 {
     if doubled > 50 { 50 } else { doubled }
 }
 
+priv enum FinalizeCommitOutcome {
+    Committed,
+    InterruptedByShutdown,
+    PermanentFailure { message: str },
+}
+
+priv enum TurnEffectOutcome {
+    Settle(orch.store.EffectSettlement),
+    LeaveUnsettledForShutdown,
+}
+
 /// Retries a terminal batch commit (`FinalizeRun` / `RecordPromptRefused`) on transient store
 /// errors with bounded exponential backoff until accepted or shutdown is requested.
 priv fn commit_finalize_with_retry(
     unit: orch.store.ProviderBatchUnit,
     shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
-) -> Result<(), str> needs { orch.store.Port, std.tasks.Tasks, std.sys.Clock } {
+) -> FinalizeCommitOutcome needs { orch.store.Port, std.tasks.Tasks, std.sys.Clock } {
     let backoff_ms: i64 = 5
     loop {
         match (try store_commit_batch([unit.clone()], now_epoch_ms())) {
             .Ok(urs) => {
                 if urs.is_empty() {
-                    return .Err("finalize returned empty batch result")
+                    return FinalizeCommitOutcome.PermanentFailure {
+                        message: "finalize returned empty batch result",
+                    }
                 }
                 match first_failed_unit(urs) {
-                    .Some(msg) => return .Err(msg),
-                    .None => return .Ok(()),
+                    .Some(msg) => return FinalizeCommitOutcome.PermanentFailure { message: msg },
+                    .None => return FinalizeCommitOutcome.Committed,
                 }
             },
             .Err(e) => {
-                if !is_transient_store_error(e) || is_shutdown_requested(shutdown_requested) {
-                    return .Err("${e}")
+                if !is_transient_store_error(e) {
+                    return FinalizeCommitOutcome.PermanentFailure { message: "${e}" }
+                }
+                if is_shutdown_requested(shutdown_requested) {
+                    return FinalizeCommitOutcome.InterruptedByShutdown
                 }
                 if (try std.tasks.sleep(std.time.millis(backoff_ms))) is .Err(_) {
-                    return .Err("${e}")
+                    return FinalizeCommitOutcome.InterruptedByShutdown
+                }
+                if is_shutdown_requested(shutdown_requested) {
+                    return FinalizeCommitOutcome.InterruptedByShutdown
                 }
                 backoff_ms = next_backoff_ms(backoff_ms)
             },
@@ -85,13 +104,6 @@ priv fn generate_worker_lease_prefix() -> str needs { std.sys.Random, std.sys.Cl
     }
 }
 
-priv fn min_opt_ms(existing: Option<i64>, candidate: i64) -> Option<i64> {
-    match existing {
-        .Some(prev) => .Some(if candidate < prev { candidate } else { prev }),
-        .None => .Some(candidate),
-    }
-}
-
 // ============================================================================
 // Single-Turn Effect Execution (ClaimedRun -> BarrierReceipt -> StartTurnOutcome)
 // ============================================================================
@@ -101,20 +113,20 @@ priv fn execute_turn_effect(
     shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
     coalesce_bytes: u64,
     idle_flush_ns: u64,
-) -> orch.store.EffectSettlement needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock } {
+) -> TurnEffectOutcome needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock } {
     let .Some(tid) = entry.thread_id else {
-        return orch.store.EffectSettlement.Failed {
+        return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
             failure_class: "undecodable",
             code: "missing_thread_id",
             message: "turn effect missing thread_id",
-        }
+        })
     }
     let .Some(rid) = entry.run_id else {
-        return orch.store.EffectSettlement.Failed {
+        return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
             failure_class: "undecodable",
             code: "missing_run_id",
             message: "turn effect missing run_id",
-        }
+        })
     }
 
     // Load thread snapshot & durable attempt history via WAL reader pool / Port.read.
@@ -124,41 +136,41 @@ priv fn execute_turn_effect(
     })
     let (thread, runs, attempts) = match snap_res {
         .Ok(orch.store.ReadResp.ThreadSnapshot { thread, runs, attempts, .. }) => (thread, runs, attempts),
-        .Err(orch.store.Error.NotFound { .. }) => return orch.store.EffectSettlement.Failed {
+        .Err(orch.store.Error.NotFound { .. }) => return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
             failure_class: "refused",
             code: "thread_not_found",
             message: "target thread not found",
-        },
+        }),
         .Err(e) => {
             if is_transient_store_error(e) {
                 let now = now_epoch_ms()
-                return orch.store.EffectSettlement.Retry {
+                return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Retry {
                     next_at_ms: orch.core.EpochMs { ms: now.ms + 50 },
                     last_error: "transient snapshot read error: ${e}",
-                }
+                })
             }
-            return orch.store.EffectSettlement.Failed {
+            return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
                 failure_class: "store_error",
                 code: "snapshot_read_failed",
                 message: "${e}",
-            }
+            })
         },
-        _ => return orch.store.EffectSettlement.Failed {
+        _ => return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
             failure_class: "store_error",
             code: "unexpected_read_resp",
             message: "unexpected response to GetThreadSnapshot",
-        },
+        }),
     }
 
     let run_opt: Option<orch.core.RunProjection> = for r in runs {
         if r.id == rid { break .Some(r.clone()) }
     } else { .None }
     let .Some(run) = run_opt else {
-        return orch.store.EffectSettlement.Completed
+        return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Completed)
     }
-    // Stale turn-effect execution guard (B1): run must be Starting and unheld.
+    // Stale turn-effect execution guard: run must be Starting and unheld.
     if run.status != orch.core.RunStatus.Starting || run.queue_held {
-        return orch.store.EffectSettlement.Completed
+        return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Completed)
     }
 
     // Compute per-run durable attempt ordinal (never a process-global counter).
@@ -175,11 +187,11 @@ priv fn execute_turn_effect(
     let aid_raw = orch.core.derive_bounded_id_parts("att", [rid_s.clone(), "${next_att_ord}"])
     let aid = match (try orch.core.AttemptId.parse(aid_raw)) {
         .Ok(id) => id,
-        .Err(_) => return orch.store.EffectSettlement.Failed {
+        .Err(_) => return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
             failure_class: "undecodable",
             code: "invalid_attempt_id",
             message: "could not build attempt_id",
-        },
+        }),
     }
     let ptid = match thread.active_provider_thread_id {
         .Some(existing) => existing.clone(),
@@ -187,11 +199,11 @@ priv fn execute_turn_effect(
             let pt_raw = orch.core.derive_bounded_id("pt", tid_s)
             match (try orch.core.ProviderThreadId.parse(pt_raw)) {
                 .Ok(id) => id,
-                .Err(_) => return orch.store.EffectSettlement.Failed {
+                .Err(_) => return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
                     failure_class: "undecodable",
                     code: "invalid_provider_thread_id",
                     message: "could not build provider_thread_id",
-                },
+                }),
             }
         },
     }
@@ -210,50 +222,50 @@ priv fn execute_turn_effect(
     match alloc_res {
         .Ok(urs) => {
             if urs.is_empty() {
-                return orch.store.EffectSettlement.Failed {
+                return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
                     failure_class: "store_error",
                     code: "allocate_attempt_empty",
                     message: "AllocateAttempt returned empty result",
-                }
+                })
             }
             match urs[0] {
                 orch.store.ProviderBatchUnitResult.Applied { .. } => (),
                 orch.store.ProviderBatchUnitResult.StaleSkipped { .. } => {
-                    return orch.store.EffectSettlement.Completed
+                    return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Completed)
                 },
                 orch.store.ProviderBatchUnitResult.Failed { code, message } => {
-                    return orch.store.EffectSettlement.Failed {
+                    return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
                         failure_class: "store_error",
                         code: "allocate_attempt_failed",
                         message: "${code}: ${message}",
-                    }
+                    })
                 },
             }
         },
         .Err(e) => {
             if is_transient_store_error(e) {
                 let now = now_epoch_ms()
-                return orch.store.EffectSettlement.Retry {
+                return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Retry {
                     next_at_ms: orch.core.EpochMs { ms: now.ms + 50 },
                     last_error: "transient AllocateAttempt error: ${e}",
-                }
+                })
             }
-            return orch.store.EffectSettlement.Failed {
+            return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
                 failure_class: "store_error",
                 code: "allocate_attempt_failed",
                 message: "${e}",
-            }
+            })
         },
     }
 
     // 2. Construct pre-barrier linear flow token `ClaimedRun`.
     let claimed_res = try orch.store.ClaimedRun.for_attempt(entry, aid)
     let .Ok(claimed) = move claimed_res else {
-        return orch.store.EffectSettlement.Failed {
+        return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
             failure_class: "undecodable",
             code: "invalid_claimed_run",
             message: "could not mint ClaimedRun",
-        }
+        })
     }
 
     // 3. Open provider session before crossing prompt-dispatch barrier.
@@ -272,11 +284,11 @@ priv fn execute_turn_effect(
         .Ok(s) => s,
         .Err(e) => {
             let _ = orch.store.ClaimedRun.abandon(move claimed)
-            return orch.store.EffectSettlement.Failed {
+            return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
                 failure_class: "refused",
                 code: "open_session_failed",
                 message: "${e}",
-            }
+            })
         },
     }
     defer {
@@ -287,11 +299,11 @@ priv fn execute_turn_effect(
     let barrier_res = try store_record_prompt_dispatched(move claimed, now_epoch_ms())
     let barrier = match move barrier_res {
         .Ok(b) => move b,
-        .Err(e) => return orch.store.EffectSettlement.Failed {
+        .Err(e) => return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
             failure_class: "store_error",
             code: "barrier_commit_failed",
             message: "${e}",
-        },
+        }),
     }
 
     // 5. Concurrent post-barrier streaming over bounded 64-slot channel with idle coalescer flush
@@ -434,11 +446,11 @@ priv fn execute_turn_effect(
     }
 
     let .Some(outcome) = move outcome_opt else {
-        return orch.store.EffectSettlement.Failed {
+        return TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
             failure_class: "store_error",
             code: "missing_start_outcome",
             message: "provider start_turn task exited without returning StartTurnOutcome",
-        }
+        })
     }
 
     match move outcome {
@@ -489,14 +501,17 @@ priv fn execute_turn_effect(
                 failure_message: fail_msg,
                 hold_for_review: hold_unknown,
             }
-            if commit_finalize_with_retry(fin_unit, shutdown_requested) is .Err(msg) {
-                return orch.store.EffectSettlement.Failed {
-                    failure_class: "store_error",
-                    code: "finalize_batch_failed",
-                    message: msg,
-                }
+            match commit_finalize_with_retry(fin_unit, shutdown_requested) {
+                FinalizeCommitOutcome.Committed => TurnEffectOutcome.Settle(orch.store.EffectSettlement.Completed),
+                FinalizeCommitOutcome.InterruptedByShutdown => TurnEffectOutcome.LeaveUnsettledForShutdown,
+                FinalizeCommitOutcome.PermanentFailure { message } => {
+                    TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
+                        failure_class: "store_error",
+                        code: "finalize_batch_failed",
+                        message,
+                    })
+                },
             }
-            orch.store.EffectSettlement.Completed
         },
         StartTurnOutcome.NotSent { refused, retryable, code, message } => {
             let _ = orch.store.RefusedRun.settle_refused(move refused)
@@ -516,14 +531,17 @@ priv fn execute_turn_effect(
                     failure_message: .Some("adapter emitted events before returning NotSent (${code}: ${message})"),
                     hold_for_review: true,
                 }
-                if commit_finalize_with_retry(hold_unit, shutdown_requested) is .Err(msg) {
-                    return orch.store.EffectSettlement.Failed {
-                        failure_class: "store_error",
-                        code: "contradictory_not_sent_hold_failed",
-                        message: msg,
-                    }
+                return match commit_finalize_with_retry(hold_unit, shutdown_requested) {
+                    FinalizeCommitOutcome.Committed => TurnEffectOutcome.Settle(orch.store.EffectSettlement.Completed),
+                    FinalizeCommitOutcome.InterruptedByShutdown => TurnEffectOutcome.LeaveUnsettledForShutdown,
+                    FinalizeCommitOutcome.PermanentFailure { message: msg } => {
+                        TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
+                            failure_class: "store_error",
+                            code: "contradictory_not_sent_hold_failed",
+                            message: msg,
+                        })
+                    },
                 }
-                return orch.store.EffectSettlement.Completed
             }
             let ref_unit = orch.store.ProviderBatchUnit.RecordPromptRefused {
                 thread_id: tid.clone(),
@@ -533,14 +551,17 @@ priv fn execute_turn_effect(
                 code,
                 message,
             }
-            if commit_finalize_with_retry(ref_unit, shutdown_requested) is .Err(msg) {
-                return orch.store.EffectSettlement.Failed {
-                    failure_class: "store_error",
-                    code: "record_refused_failed",
-                    message: msg,
-                }
+            match commit_finalize_with_retry(ref_unit, shutdown_requested) {
+                FinalizeCommitOutcome.Committed => TurnEffectOutcome.Settle(orch.store.EffectSettlement.Completed),
+                FinalizeCommitOutcome.InterruptedByShutdown => TurnEffectOutcome.LeaveUnsettledForShutdown,
+                FinalizeCommitOutcome.PermanentFailure { message: msg } => {
+                    TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
+                        failure_class: "store_error",
+                        code: "record_refused_failed",
+                        message: msg,
+                    })
+                },
             }
-            orch.store.EffectSettlement.Completed
         },
         StartTurnOutcome.OutcomeUnknown { dispatched, code, message } => {
             // Flush any buffered deltas emitted prior to OutcomeUnknown so partial output is preserved.
@@ -558,14 +579,17 @@ priv fn execute_turn_effect(
                 failure_message: .Some(message),
                 hold_for_review: true,
             }
-            if commit_finalize_with_retry(hold_unit, shutdown_requested) is .Err(msg) {
-                return orch.store.EffectSettlement.Failed {
-                    failure_class: "store_error",
-                    code: "hold_unknown_failed",
-                    message: msg,
-                }
+            match commit_finalize_with_retry(hold_unit, shutdown_requested) {
+                FinalizeCommitOutcome.Committed => TurnEffectOutcome.Settle(orch.store.EffectSettlement.Completed),
+                FinalizeCommitOutcome.InterruptedByShutdown => TurnEffectOutcome.LeaveUnsettledForShutdown,
+                FinalizeCommitOutcome.PermanentFailure { message: msg } => {
+                    TurnEffectOutcome.Settle(orch.store.EffectSettlement.Failed {
+                        failure_class: "store_error",
+                        code: "hold_unknown_failed",
+                        message: msg,
+                    })
+                },
             }
-            orch.store.EffectSettlement.Completed
         },
     }
 }
@@ -595,7 +619,8 @@ priv fn settle_effect_with_retry(
 }
 
 /// Runs the `Turns` lane worker loop until `turns_wake` is closed during inside-out shutdown.
-/// Tracks the earliest due delayed-retry deadline across claims so intervening work never drops a retry wakeup.
+/// Derives delayed retry wake times directly from the store's earliest pending `available_at`
+/// after a successful empty claim, never clearing retry wakeups on failed claims.
 priv fn run_turns_worker_loop(
     turns_wake: view std.sync.Channel<()>,
     shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
@@ -604,11 +629,9 @@ priv fn run_turns_worker_loop(
 ) needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
     let lease_prefix = generate_worker_lease_prefix()
     let claim_seq: u64 = 0u64
-    let earliest_retry_ms: Option<i64> = .None
 
     loop {
-        let did_work = false
-        let last_empty_now: Option<i64> = .None
+        let claim_failed_transient = false
         loop {
             claim_seq = claim_seq + 1u64
             let claim_now = now_epoch_ms()
@@ -622,55 +645,81 @@ priv fn run_turns_worker_loop(
                 .Ok(entries) => entries,
                 .Err(e) => {
                     if is_transient_store_error(e) {
-                        earliest_retry_ms = min_opt_ms(earliest_retry_ms, claim_now.ms + 50)
+                        claim_failed_transient = true
                     }
                     break
                 },
             }
             if claimed.is_empty() {
-                last_empty_now = .Some(claim_now.ms)
                 break
             }
-            did_work = true
             let entry = claimed[0]
-            let settlement = execute_turn_effect(entry, shutdown_requested, coalesce_bytes, idle_flush_ns)
-            if settlement is orch.store.EffectSettlement.Retry { next_at_ms, .. } {
-                earliest_retry_ms = min_opt_ms(earliest_retry_ms, next_at_ms.ms)
-            }
-            if settle_effect_with_retry(entry.id, settlement, shutdown_requested) is .Some(
-                orch.store.SettleEffectResult.Settled { woken_lanes, .. }
-            ) {
-                for l in woken_lanes {
-                    if l == orch.core.EffectLane.Turns {
-                        let _ = std.sync.Channel.try_send(turns_wake, ())
+            match execute_turn_effect(entry, shutdown_requested, coalesce_bytes, idle_flush_ns) {
+                TurnEffectOutcome.Settle(settlement) => {
+                    if settle_effect_with_retry(entry.id, settlement, shutdown_requested) is .Some(
+                        orch.store.SettleEffectResult.Settled { woken_lanes, .. }
+                    ) {
+                        for l in woken_lanes {
+                            if l == orch.core.EffectLane.Turns {
+                                let _ = std.sync.Channel.try_send(turns_wake, ())
+                            }
+                        }
                     }
-                }
+                },
+                TurnEffectOutcome.LeaveUnsettledForShutdown => {
+                    return
+                },
             }
         }
-        if !did_work {
-            if earliest_retry_ms is .Some(due_ms) {
-                let probe_ms = last_empty_now ?? now_epoch_ms().ms
-                if probe_ms >= due_ms {
-                    // Already polled at/after the earliest retry deadline and found nothing runnable.
-                    earliest_retry_ms = .None
-                    match (try std.sync.Channel.recv(turns_wake)) {
-                        .Ok(_) => (),
-                        .Err(_) => break,
-                    }
-                } else {
-                    let delta = due_ms - probe_ms
-                    let wait_ms = if delta < 1 { 1 } else if delta > 50 { 50 } else { delta }
-                    match std.sync.Channel.recv_timeout(turns_wake, wait_ms.to_u64() * 1_000_000u64) {
-                        .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => (),
-                        .Err(std.sync.RecvTimeoutError.Closed) => break,
-                    }
+        if is_shutdown_requested(shutdown_requested) {
+            break
+        }
+        if claim_failed_transient {
+            // Claim failed transiently: never enter unbounded sleep; wait briefly and retry.
+            match std.sync.Channel.recv_timeout(turns_wake, 50_000_000u64) {
+                .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => continue,
+                .Err(std.sync.RecvTimeoutError.Closed) => break,
+            }
+        }
+        // Claim succeeded and returned empty: consult store for earliest pending `available_at`.
+        match (try orch.store.Port.read(orch.store.ReadReq.NextRunnableAvailableAt {
+            lane: orch.core.EffectLane.Turns,
+            admission_class: orch.core.AdmissionClass.Foreground,
+            deleted_thread_cleanup: false,
+        })) {
+            .Ok(orch.store.ReadResp.NextAvailableAt(.Some(due_at))) => {
+                let delta = due_at.ms - now_epoch_ms().ms
+                let wait_ms = if delta < 1 { 1 } else if delta > 50 { 50 } else { delta }
+                match std.sync.Channel.recv_timeout(turns_wake, wait_ms.to_u64() * 1_000_000u64) {
+                    .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => (),
+                    .Err(std.sync.RecvTimeoutError.Closed) => break,
                 }
-            } else {
+            },
+            .Ok(orch.store.ReadResp.NextAvailableAt(.None)) => {
                 match (try std.sync.Channel.recv(turns_wake)) {
                     .Ok(_) => (),
                     .Err(_) => break,
                 }
-            }
+            },
+            .Err(e) => {
+                if is_transient_store_error(e) {
+                    match std.sync.Channel.recv_timeout(turns_wake, 50_000_000u64) {
+                        .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => (),
+                        .Err(std.sync.RecvTimeoutError.Closed) => break,
+                    }
+                } else {
+                    match (try std.sync.Channel.recv(turns_wake)) {
+                        .Ok(_) => (),
+                        .Err(_) => break,
+                    }
+                }
+            },
+            _ => {
+                match (try std.sync.Channel.recv(turns_wake)) {
+                    .Ok(_) => (),
+                    .Err(_) => break,
+                }
+            },
         }
     }
 }

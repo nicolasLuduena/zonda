@@ -5,25 +5,31 @@ namespace orch.runtime
 // ============================================================================
 
 priv struct RecoveryFaultState {
+    fail_claim_busy: u32,
     fail_finalize_busy: u32,
     fail_finalize_unit: bool,
     fail_settle_busy: u32,
     fail_delta_unit: bool,
     fail_snapshot_busy_for_thr: Option<orch.core.ThreadId>,
+    fail_snapshot_busy_count: u32,
     finalize_calls: u64,
     settle_calls: u64,
+    claim_calls: u64,
     claim_tokens: Vec<str>,
 }
 
-priv fn RecoveryFaultState.new() -> RecoveryFaultState {
+priv fn new_recovery_fault_state() -> RecoveryFaultState {
     RecoveryFaultState {
+        fail_claim_busy: 0u32,
         fail_finalize_busy: 0u32,
         fail_finalize_unit: false,
         fail_settle_busy: 0u32,
         fail_delta_unit: false,
         fail_snapshot_busy_for_thr: .None,
+        fail_snapshot_busy_count: 0u32,
         finalize_calls: 0u64,
         settle_calls: 0u64,
+        claim_calls: 0u64,
         claim_tokens: [],
     }
 }
@@ -51,10 +57,22 @@ priv layer RecoveryFaultPort(
     fn write(move req: orch.store.WriteReq) {
         match move req {
             orch.store.WriteReq.ClaimEffects { lane, admission_class, deleted_thread_cleanup, limit, claim_token, now_ms, reply } => {
-                std.sync.Shared.with_mutex(faults) { mut f =>
+                let inject_claim_busy = std.sync.Shared.with_mutex(faults) { mut f =>
+                    f.claim_calls = f.claim_calls + 1u64
                     f.claim_tokens.push(claim_token.clone())
+                    if f.fail_claim_busy > 0u32 {
+                        f.fail_claim_busy = f.fail_claim_busy - 1u32
+                        true
+                    } else {
+                        false
+                    }
                 }
                 let _ = std.sync.Sink.try_send(notify_sink, ())
+                if inject_claim_busy {
+                    let _ = std.sync.Sink.send(reply, .Err(orch.store.Error.Busy { message: "injected claim busy" }))
+                    std.sync.Sink.release(move reply)
+                    return
+                }
                 let woken = std.sync.Shared.with_mutex(model) { mut m =>
                     m.dispatch(orch.store.WriteReq.ClaimEffects {
                         lane,
@@ -115,6 +133,7 @@ priv layer RecoveryFaultPort(
                         }
                     }
                     if inject_busy {
+                        let _ = std.sync.Sink.try_send(notify_sink, ())
                         let _ = std.sync.Sink.send(reply, .Err(orch.store.Error.Busy { message: "injected finalize busy" }))
                         std.sync.Sink.release(move reply)
                         return
@@ -160,8 +179,11 @@ priv layer RecoveryFaultPort(
     fn read(query: orch.store.ReadReq) -> orch.store.ReadResp fails { orch.store.Error } {
         if query is orch.store.ReadReq.GetThreadSnapshot { thread_id, .. } {
             let inject_busy = std.sync.Shared.with_mutex(faults) { mut f =>
-                if f.fail_snapshot_busy_for_thr == .Some(thread_id.clone()) {
-                    f.fail_snapshot_busy_for_thr = .None
+                if f.fail_snapshot_busy_for_thr == .Some(thread_id.clone()) && f.fail_snapshot_busy_count > 0u32 {
+                    f.fail_snapshot_busy_count = f.fail_snapshot_busy_count - 1u32
+                    if f.fail_snapshot_busy_count == 0u32 {
+                        f.fail_snapshot_busy_for_thr = .None
+                    }
                     true
                 } else {
                     false
@@ -200,7 +222,7 @@ test "FinalizeRun and SettleEffect retry past old limits and permanent FinalizeR
         ]
         let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
         let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_fin"))
-        let fstate = RecoveryFaultState.new()
+        let fstate = new_recovery_fault_state()
         fstate.fail_finalize_busy = 6u32
         fstate.fail_settle_busy = 10u32
         let faults = std.sync.Shared.new_mutex(fstate)
@@ -321,18 +343,20 @@ test "failed delta plus TransportClosed preserves OutcomeUnknown hold and Transp
                     ProviderEvent.TurnFailed { error: ProviderError.TransportClosed { message: "drop before prompt accepted" } },
                 ],
             },
-            // Turn 3: StartTurnOutcome.OutcomeUnknown with buffered text delta -> flushes partial text before holding!
+            // Turn 3: StartTurnOutcome.OutcomeUnknown with a buffered chunk SMALLER than
+            // `delta_coalesce_bytes` (5 < 8) and long idle flush so ONLY the OutcomeUnknown
+            // arm's final `coalescer.flush()` persists the partial assistant text!
             ReplayAttemptScript {
                 start_behavior: ReplayStartBehavior.OutcomeUnknown { code: "unknown_after_delta", message: "ambiguous end" },
                 events: [
                     ProviderEvent.PromptAccepted { provider_turn_id: orch.core.ProviderTurnId.parse("pt_p3")?, native_turn_ref: .None },
-                    ProviderEvent.TextDelta { item_id: orch.core.TurnItemId.parse("itm_p3")?, kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "Partial before unknown" },
+                    ProviderEvent.TextDelta { item_id: orch.core.TurnItemId.parse("itm_p3")?, kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "short" },
                 ],
             },
         ]
         let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
         let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_prec"))
-        let fstate = RecoveryFaultState.new()
+        let fstate = new_recovery_fault_state()
         fstate.fail_delta_unit = true
         let faults = std.sync.Shared.new_mutex(fstate)
         let turns_wake = std.sync.Channel.new<()>(1u64)
@@ -344,8 +368,9 @@ test "failed delta plus TransportClosed preserves OutcomeUnknown hold and Transp
             std.sync.Channel.release(move notify_ch)
         }
 
-        // Use tiny coalesce threshold (8 bytes) so Turn 1 flushes its delta during the stream before TransportClosed.
-        let cfg = OrchestratorConfig { delta_coalesce_bytes: 8u64, idle_flush_ms: 50u64 }
+        // 8-byte threshold flushes Turn 1's 25-byte chunk mid-stream while buffering Turn 3's 5-byte
+        // chunk until OutcomeUnknown's explicit `coalescer.flush()` (idle_flush_ms = 500ms won't fire).
+        let cfg = OrchestratorConfig { delta_coalesce_bytes: 8u64, idle_flush_ms: 500u64 }
         provide {
             RecoveryFaultPort(move model, move wake_sink, move faults, move notify_sink),
             ProviderAdapter.ReplayFake(move fake_state),
@@ -387,7 +412,7 @@ test "failed delta plus TransportClosed preserves OutcomeUnknown hold and Transp
                             return ()
                         }
                         assert items.len() == 2u64
-                        assert items[1].text == .Some("Partial before unknown")
+                        assert items[1].text == .Some("short")
                     }
                 }
                 rt.shutdown()
@@ -422,9 +447,10 @@ test "delayed retry deadline is preserved across an intervening effect and worke
 
         let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
         let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_delay"))
-        let fstate = RecoveryFaultState.new()
+        let fstate = new_recovery_fault_state()
         // Thread 1 hits transient snapshot Busy -> delayed Retry (+50ms), while Thread 2 runs immediately.
         fstate.fail_snapshot_busy_for_thr = .Some(tid1.clone())
+        fstate.fail_snapshot_busy_count = 1u32
         let faults = std.sync.Shared.new_mutex(fstate)
         let faults_inspect = std.sync.Shared.share(faults)
         defer std.sync.Shared.release_mutex(move faults_inspect)
@@ -495,7 +521,7 @@ test "delayed retry deadline is preserved across an intervening effect and worke
 
         // Boot a second worker instance and verify its lease token differs from worker 1's!
         let model2 = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_delay_2"))
-        let faults2 = std.sync.Shared.new_mutex(RecoveryFaultState.new())
+        let faults2 = std.sync.Shared.new_mutex(new_recovery_fault_state())
         let faults2_inspect = std.sync.Shared.share(faults2)
         defer std.sync.Shared.release_mutex(move faults2_inspect)
         let fake2 = std.sync.Shared.new_mutex(ReplayFakeState.new([]))

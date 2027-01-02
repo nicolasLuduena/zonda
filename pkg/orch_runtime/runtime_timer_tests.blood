@@ -1,0 +1,327 @@
+namespace orch.runtime
+
+// ============================================================================
+// Worker Retry-Timer & Shutdown-Interrupt Regression Tests
+// ============================================================================
+
+test "consecutive transient snapshot failures wake repeatedly and retry or exhaust cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_snap_retry")?
+        let scripts: Vec<ReplayAttemptScript> = [
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.PromptAccepted {
+                        provider_turn_id: orch.core.ProviderTurnId.parse("pt_sr1")?,
+                        native_turn_ref: .None,
+                    },
+                    ProviderEvent.TextDelta {
+                        item_id: orch.core.TurnItemId.parse("itm_sr1")?,
+                        kind: orch.core.TurnItemKind.AssistantMessage,
+                        utf8_chunk: "recovered after two snapshot faults",
+                    },
+                    ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+                ],
+            },
+        ]
+        let tid1 = orch.core.ThreadId.parse("thr_sr1")?
+        let rid1 = orch.core.RunId.parse("run_sr1")?
+        let tid2 = orch.core.ThreadId.parse("thr_sr2")?
+        let rid2 = orch.core.RunId.parse("run_sr2")?
+
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_sr"))
+        let fstate = new_recovery_fault_state()
+        // Thread 1 hits TWO consecutive snapshot Busy failures before recovering -> must wake both times!
+        fstate.fail_snapshot_busy_for_thr = .Some(tid1.clone())
+        fstate.fail_snapshot_busy_count = 2u32
+        let faults = std.sync.Shared.new_mutex(fstate)
+        let faults_inspect = std.sync.Shared.share(faults)
+        defer std.sync.Shared.release_mutex(move faults_inspect)
+
+        let turns_wake = std.sync.Channel.new<()>(2u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        let notify_ch = std.sync.Channel.new<()>(16u64)
+        let notify_sink = std.sync.Channel.sink(notify_ch)
+        defer {
+            std.sync.Channel.release(move turns_wake)
+            std.sync.Channel.release(move notify_ch)
+        }
+
+        provide {
+            RecoveryFaultPort(move model, move wake_sink, move faults, move notify_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(default_test_config(), turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_sr1")?,
+                    project_id: orch.core.ProjectId.parse("proj_sr")?,
+                    thread_id: tid1.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/sr",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_sr1")?,
+                    thread_id: tid1.clone(),
+                    run_id: rid1.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Recover after 2 snapshot faults",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let .Some(r1) = rt.wait_for_run_settled(rid1, 1000u32)? else { assert false; return () }
+                assert r1.status == orch.core.RunStatus.Completed
+
+                // Thread 2 hits 5 consecutive snapshot Busy failures (`max_attempts == 5`) -> exhausts to transient_exhausted!
+                std.sync.Shared.with_mutex(faults_inspect) { mut f =>
+                    f.fail_snapshot_busy_for_thr = .Some(tid2.clone())
+                    f.fail_snapshot_busy_count = 5u32
+                }
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_sr2")?,
+                    project_id: orch.core.ProjectId.parse("proj_sr")?,
+                    thread_id: tid2.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/sr",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_sr2")?,
+                    thread_id: tid2,
+                    run_id: rid2.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Exhaust all 5 snapshot retries",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let .Some(r2) = rt.wait_for_run_settled(rid2, 1000u32)? else { assert false; return () }
+                assert r2.status == orch.core.RunStatus.Failed
+                assert r2.failure_code == .Some("transient_exhausted")
+                rt.shutdown()
+            })
+        }
+    }
+}
+
+test "consecutive transient claim_effects failures recover and drain queued work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_claim_retry")?
+        let scripts: Vec<ReplayAttemptScript> = [
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.PromptAccepted {
+                        provider_turn_id: orch.core.ProviderTurnId.parse("pt_cr1")?,
+                        native_turn_ref: .None,
+                    },
+                    ProviderEvent.TextDelta {
+                        item_id: orch.core.TurnItemId.parse("itm_cr1")?,
+                        kind: orch.core.TurnItemKind.AssistantMessage,
+                        utf8_chunk: "drained after claim faults",
+                    },
+                    ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+                ],
+            },
+        ]
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_cr"))
+        let fstate = new_recovery_fault_state()
+        // Fail 3 consecutive claim_effects calls with transient Busy before recovering.
+        fstate.fail_claim_busy = 3u32
+        let faults = std.sync.Shared.new_mutex(fstate)
+        let faults_inspect = std.sync.Shared.share(faults)
+        defer std.sync.Shared.release_mutex(move faults_inspect)
+
+        let turns_wake = std.sync.Channel.new<()>(2u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        let notify_ch = std.sync.Channel.new<()>(16u64)
+        let notify_sink = std.sync.Channel.sink(notify_ch)
+        defer {
+            std.sync.Channel.release(move turns_wake)
+            std.sync.Channel.release(move notify_ch)
+        }
+
+        provide {
+            RecoveryFaultPort(move model, move wake_sink, move faults, move notify_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(default_test_config(), turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_cr1")?
+                let rid = orch.core.RunId.parse("run_cr1")?
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_cr1")?,
+                    project_id: orch.core.ProjectId.parse("proj_cr")?,
+                    thread_id: tid.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/cr",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_cr1")?,
+                    thread_id: tid,
+                    run_id: rid.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Drain after claim_effects failures",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let .Some(run) = rt.wait_for_run_settled(rid, 1000u32)? else { assert false; return () }
+                assert run.status == orch.core.RunStatus.Completed
+                rt.shutdown()
+            })
+        }
+
+        let (remaining, calls) = std.sync.Shared.with_mutex(faults_inspect) { mut f =>
+            (f.fail_claim_busy, f.claim_calls)
+        }
+        assert remaining == 0u32
+        assert calls >= 4u64
+    }
+}
+
+test "shutdown interrupting FinalizeRun retry leaves effect unsettled without marking completed or unknown run failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Exercise both a Completed turn (case 0) and an OutcomeUnknown turn (case 1).
+        for case_idx in 0u32..2u32 {
+            let env_id = orch.core.EnvironmentId.parse("env_sd_${case_idx}")?
+            let script = if case_idx == 0u32 {
+                ReplayAttemptScript {
+                    start_behavior: ReplayStartBehavior.Started,
+                    events: [
+                        ProviderEvent.PromptAccepted {
+                            provider_turn_id: orch.core.ProviderTurnId.parse("pt_sd_0")?,
+                            native_turn_ref: .None,
+                        },
+                        ProviderEvent.TextDelta {
+                            item_id: orch.core.TurnItemId.parse("itm_sd_0")?,
+                            kind: orch.core.TurnItemKind.AssistantMessage,
+                            utf8_chunk: "completed output preserved",
+                        },
+                        ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+                    ],
+                }
+            } else {
+                ReplayAttemptScript {
+                    start_behavior: ReplayStartBehavior.OutcomeUnknown {
+                        code: "ambiguous_drop",
+                        message: "transport dropped before confirm",
+                    },
+                    events: [
+                        ProviderEvent.PromptAccepted {
+                            provider_turn_id: orch.core.ProviderTurnId.parse("pt_sd_1")?,
+                            native_turn_ref: .None,
+                        },
+                        ProviderEvent.TextDelta {
+                            item_id: orch.core.TurnItemId.parse("itm_sd_1")?,
+                            kind: orch.core.TurnItemKind.AssistantMessage,
+                            utf8_chunk: "partial unknown output",
+                        },
+                    ],
+                }
+            }
+            let tid = orch.core.ThreadId.parse("thr_sd_${case_idx}")?
+            let rid = orch.core.RunId.parse("run_sd_${case_idx}")?
+            let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new([script]))
+            let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_sd"))
+            let model_inspect = std.sync.Shared.share(model)
+            defer std.sync.Shared.release_mutex(move model_inspect)
+
+            let fstate = new_recovery_fault_state()
+            // Keep FinalizeRun returning transient Busy while SettleEffect is healthy!
+            // If shutdown mistakenly fell through to SettleEffect(Failed), SettleEffect would
+            // succeed and overwrite the run as Failed.
+            fstate.fail_finalize_busy = 100u32
+            let faults = std.sync.Shared.new_mutex(fstate)
+            let faults_inspect = std.sync.Shared.share(faults)
+            defer std.sync.Shared.release_mutex(move faults_inspect)
+
+            let turns_wake = std.sync.Channel.new<()>(2u64)
+            let wake_sink = std.sync.Channel.sink(turns_wake)
+            let notify_ch = std.sync.Channel.new<()>(32u64)
+            let notify_sink = std.sync.Channel.sink(notify_ch)
+            defer {
+                std.sync.Channel.release(move turns_wake)
+                std.sync.Channel.release(move notify_ch)
+            }
+
+            provide {
+                RecoveryFaultPort(move model, move wake_sink, move faults, move notify_sink),
+                ProviderAdapter.ReplayFake(move fake_state),
+            } {
+                run_with_ports(default_test_config(), turns_wake, |rt| -> () {
+                    let caller = test_human_caller()
+                    let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                        command_id: orch.core.CommandId.parse("cmd_ct_sd_${case_idx}")?,
+                        project_id: orch.core.ProjectId.parse("proj_sd")?,
+                        thread_id: tid.clone(),
+                        kind: orch.core.ThreadKind.Root,
+                        model_selection: test_model_selection()?,
+                        execution_modes: test_exec_modes(),
+                        workspace_root: "/workspace/sd",
+                        title: .None,
+                    })?
+                    let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                        command_id: orch.core.CommandId.parse("cmd_sm_sd_${case_idx}")?,
+                        thread_id: tid.clone(),
+                        run_id: rid.clone(),
+                        queue_lane: orch.core.QueueLane.Message,
+                        intent: orch.core.FollowUpIntent.Queue,
+                        prompt: "Shutdown during finalize retry",
+                        attachments_json: .None,
+                        requested_modes: .None,
+                        requested_model: .None,
+                        output_schema_json: .None,
+                    })?
+                    // Wait deterministically until worker is actively retrying FinalizeRun.
+                    loop {
+                        let fc = std.sync.Shared.with_mutex(faults_inspect) { mut f => f.finalize_calls }
+                        if fc >= 1u64 { break }
+                        if std.sync.Channel.recv_timeout(notify_ch, 5_000_000_000u64) is .Err(_) { break }
+                    }
+                    // Interrupt finalize retry via graceful shutdown!
+                    rt.shutdown()
+                })
+            }
+
+            let (fin_calls, set_calls) = std.sync.Shared.with_mutex(faults_inspect) { mut f =>
+                (f.finalize_calls, f.settle_calls)
+            }
+            assert fin_calls >= 1u64
+            // Effect MUST be left unsettled (never settled as Failed on shutdown)!
+            assert set_calls == 0u64
+
+            let snap = std.sync.Shared.with_mutex(model_inspect) { mut m =>
+                try m.read(orch.store.ReadReq.GetThreadSnapshot { thread_id: tid, max_items: 20u32 })
+            }?
+            let orch.store.ReadResp.ThreadSnapshot { runs, items, .. } = snap else {
+                assert false
+                return ()
+            }
+            assert runs.len() == 1u64
+            assert runs[0].id == rid
+            // Run MUST NOT be overwritten to Failed; it stays Running for startup recovery!
+            assert runs[0].status == orch.core.RunStatus.Running
+            assert runs[0].failure_code.is_none()
+            // Streamed assistant text persisted prior to FinalizeRun remains intact.
+            assert items.len() == 2u64
+        }
+    }
+}
