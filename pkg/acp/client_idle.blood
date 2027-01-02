@@ -1,39 +1,134 @@
-// Idle session draining, title/usage updates, and prompt usage enrichment for `AcpSession`.
+// Idle session draining, title/usage updates, post-turn notifications, and prompt usage
+// enrichment for `AcpSession`.
 namespace zonda.acp
 
-/// Takes the last title the agent sent for the session since the last call, in a turn or not.
+/// Takes the last title the agent sent for the primary session since the last call, in a turn or not.
 /// `Some("")` takes back what it sent before.
-pub fn AcpSession.take_sent_title(mut s: AcpSession) -> Option<str> { std.mem.replace(mut s.sent_title, .None) }
+pub fn AcpSession.take_sent_title(mut s: AcpSession) -> Option<str> {
+    s.take_sent_title_for(s.session_id.clone())
+}
 
-/// The latest context window usage reported by the agent for this session, if any.
-pub fn AcpSession.latest_usage(s: AcpSession) -> Option<ContextUsage> { s.latest_usage.clone() }
+/// Takes the last title the agent sent for `session_id` since the last call.
+pub fn AcpSession.take_sent_title_for(mut s: AcpSession, session_id: str) -> Option<str> {
+    let .Some(idx) = s.slot_index(session_id) else { return .None }
+    std.mem.replace(mut s.sessions[idx].sent_title, .None)
+}
 
-/// Takes the last context usage the agent sent while idle (for example right after `session/resume`)
-/// since the last call.
-pub fn AcpSession.take_sent_usage(mut s: AcpSession) -> Option<ContextUsage> { std.mem.replace(mut s.sent_usage, .None) }
+/// The latest context window usage reported by the agent for the primary session, if any.
+pub fn AcpSession.latest_usage(s: AcpSession) -> Option<ContextUsage> {
+    s.latest_usage_for(s.session_id)
+}
+
+/// The latest context window usage reported by the agent for `session_id`, if any.
+pub fn AcpSession.latest_usage_for(s: AcpSession, session_id: str) -> Option<ContextUsage> {
+    let .Some(idx) = s.slot_index(session_id) else { return .None }
+    s.sessions[idx].latest_usage.clone()
+}
+
+/// Takes the last context usage the agent sent while idle on the primary session (for example
+/// right after `session/resume`) since the last call.
+pub fn AcpSession.take_sent_usage(mut s: AcpSession) -> Option<ContextUsage> {
+    s.take_sent_usage_for(s.session_id.clone())
+}
+
+/// Takes the last context usage the agent sent while idle on `session_id` since the last call.
+pub fn AcpSession.take_sent_usage_for(mut s: AcpSession, session_id: str) -> Option<ContextUsage> {
+    let .Some(idx) = s.slot_index(session_id) else { return .None }
+    std.mem.replace(mut s.sessions[idx].sent_usage, .None)
+}
+
+/// Drains buffered post-turn `session/update` notifications that arrived on the primary session
+/// while no turn was active.
+pub fn AcpSession.drain_post_turn_events(mut s: AcpSession) -> Vec<AgentEvent> {
+    s.drain_post_turn_events_for(s.session_id.clone())
+}
+
+/// Drains buffered post-turn `session/update` notifications that arrived on `session_id` while
+/// no turn was active.
+pub fn AcpSession.drain_post_turn_events_for(mut s: AcpSession, session_id: str) -> Vec<AgentEvent> {
+    let .Some(idx) = s.slot_index(session_id) else { return [] }
+    let head = s.sessions[idx].post_turn_head
+    let len = s.sessions[idx].post_turn_events.len()
+    if head >= len {
+        s.sessions[idx].post_turn_events.clear()
+        s.sessions[idx].post_turn_head = 0
+        s.sessions[idx].post_turn_bytes = 0
+        return []
+    }
+    let out: Vec<AgentEvent> = Vec.with_capacity(len - head)
+    for i in head..len {
+        let ev = std.Vec.replace(mut s.sessions[idx].post_turn_events, i, .MessageChunk { text: "" })
+            ?? .MessageChunk { text: "" }
+        out.push(move ev)
+    }
+    s.sessions[idx].post_turn_events.clear()
+    s.sessions[idx].post_turn_head = 0
+    s.sessions[idx].post_turn_bytes = 0
+    out
+}
 
 /// Reads what the agent has sent while no turn runs, without waiting for more. An agent that has
 /// gone leaves the session closed.
 pub fn AcpSession.read_idle(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
-    if s.closed || s.active_turn.is_some() { return () }
+    if s.closed || s.has_any_active_turn() { return () }
     s.ensure_alive_idle() ?? ()
 }
 
-/// Records an incoming `usage_update` event, surfacing it via `take_sent_usage` when idle.
-fn AcpSession.record_usage_update(mut s: AcpSession, usage: ContextUsage) {
-    s.latest_usage = .Some(usage.clone())
-    if s.active_turn.is_none() {
-        s.sent_usage = .Some(usage.clone())
+/// Polls inbound frames from the subprocess for up to `timeout_ns`, dispatching each strictly by
+/// `params.sessionId` (into active turn queues or per-session post-turn notification queues).
+/// Returns the number of non-empty frames processed.
+pub fn AcpSession.poll_idle_within(
+    mut s: AcpSession,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if s.closed { fail AcpError.SessionClosed }
+    let deadline = if timeout_ns == 0u64 { 0u64 } else { sat_add_u64(std.sys.Clock.now(), timeout_ns) }
+    let processed: u64 = 0
+    while processed < IDLE_DRAIN_MAX_LINES {
+        if deadline != 0u64 && processed > 0u64 && std.sys.Clock.now() >= deadline { break }
+        let wait_dl = if processed == 0u64 { deadline } else { 0u64 }
+        let read_res = try s.read_bounded_line_until(wait_dl)
+        match move read_res {
+            .Ok(.TimedOut) => break,
+            .Ok(.Eof) => {
+                s.closed = true
+                s.fail_active_turn(.SessionClosed)
+                fail AcpError.SessionClosed
+            },
+            .Ok(.Line(line)) => {
+                if line.is_empty() { continue }
+                processed += 1
+                let value = s.parse_incoming_frame(line)?
+                let _ = s.handle_incoming_json(value, .None)
+                s.fail_if_ended()?
+            },
+            .Err(err) => {
+                s.closed = true
+                s.fail_active_turn(err.clone())
+                fail err
+            },
+        }
+    }
+    processed
+}
+
+/// Records an incoming `usage_update` event on `s.sessions[idx]`, surfacing it via `take_sent_usage`
+/// when idle.
+fn AcpSession.record_usage_update_at(mut s: AcpSession, idx: u64, usage: ContextUsage) {
+    s.sessions[idx].latest_usage = .Some(usage.clone())
+    if s.sessions[idx].active_turn.is_none() {
+        s.sessions[idx].sent_usage = .Some(usage.clone())
     }
 }
 
 /// Merges optional cumulative token breakdown fields from a `session/prompt` response into the
-/// current `latest_usage` occupancy (when known) and queues an updated event before `TurnCompleted`.
-fn AcpSession.enrich_prompt_usage(mut s: AcpSession, result: std.json.Value) {
-    if s.latest_usage is .Some(base) {
+/// session's current `latest_usage` occupancy (when known) and queues an updated event before
+/// `TurnCompleted`.
+fn AcpSession.enrich_prompt_usage_at(mut s: AcpSession, idx: u64, result: std.json.Value) {
+    if s.sessions[idx].latest_usage is .Some(base) {
         if merge_prompt_usage_breakdown(result, base) is .Some(enriched) {
-            s.latest_usage = .Some(enriched.clone())
-            s.push_queued_control(.Item(.Event(.UsageUpdated { usage: move enriched })))
+            s.sessions[idx].latest_usage = .Some(enriched.clone())
+            s.push_queued_control_at(idx, .Item(.Event(.UsageUpdated { usage: move enriched })))
         }
     }
 }

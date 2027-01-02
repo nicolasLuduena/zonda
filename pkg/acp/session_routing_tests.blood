@@ -1,0 +1,161 @@
+namespace zonda.acp
+
+// Unit tests for strict inbound `params.sessionId` routing, multi-session isolation,
+// post-turn notification buffering, and disabled client-hosted `fs/*` capabilities.
+
+test "inbound session/update and permission prompts with foreign or missing sessionId are never delivered to active session" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-sid-filter")?
+        defer tmp.close_quiet()
+        let perm_reply_file = tmp.join("perm_reply.txt")?
+        let script = """
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-primary"}}'
+read -r _
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-foreign","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LEAKED-FOREIGN"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-foreign","update":{"sessionUpdate":"usage_update","used":99999,"size":100000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-foreign","update":{"sessionUpdate":"session_info_update","title":"FOREIGN-TITLE"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LEAKED-MISSING-SID"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":"foreign-perm-1","method":"session/request_permission","params":{"sessionId":"s-foreign","toolCall":{"toolCallId":"tc-foreign","title":"Foreign edit","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+read -r perm_reply
+printf '%s\n' "$$perm_reply" > '${perm_reply_file}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-primary","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"PRIMARY-ONLY"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-primary","update":{"sessionUpdate":"usage_update","used":1200,"size":10000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+read -r _
+"""
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("isolation check")?
+        let text = ""
+        let saw_perm = false
+        let stop: Option<StopReason> = .None
+        loop {
+            match session.next_item_within(5_000_000_000u64)? {
+                .Item(.Event(.MessageChunk { text: chunk })) => text.push(chunk),
+                .Item(.Event(.TurnCompleted { stop_reason })) => stop = .Some(stop_reason),
+                .Item(.Event(_)) => (),
+                .Item(.Permission(_)) => saw_perm = true,
+                .Done => break,
+                .TimedOut => { assert false; break },
+            }
+        }
+        assert stop == .Some(.EndTurn)
+        assert text == "PRIMARY-ONLY"
+        assert !saw_perm
+        assert session.latest_usage() == .Some(ContextUsage { used_tokens: 1200, size_tokens: 10000 })
+        assert session.take_sent_title().is_none()
+
+        let reply_line = std.sys.Fs.read_text(perm_reply_file)?
+        assert reply_line.contains("\"foreign-perm-1\"")
+        assert reply_line.contains("\"cancelled\"")
+    }
+}
+
+test "initialize omits client-hosted fs/* capabilities and client rejects fs/* callbacks with -32601" {
+    let init_val = std.json.Value.parse(initialize_params_json())?
+    let .Some(caps) = init_val.get_view("clientCapabilities") else {
+        assert false
+        return ()
+    }
+    assert caps.get_view("fs").is_none()
+    assert caps.get_view("readTextFile").is_none()
+    assert caps.get_view("writeTextFile").is_none()
+
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-fs-disabled")?
+        defer tmp.close_quiet()
+        let probe_file = tmp.join("should_not_exist.txt")?
+        let log_file = tmp.join("fs_replies.txt")?
+        let script = """
+read -r init_line
+printf '%s\n' "$$init_line" > '${log_file}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-fs"}}'
+read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":"fs-r1","method":"fs/read_text_file","params":{"sessionId":"s-fs","path":"/etc/hosts"}}'
+read -r r1
+printf '%s\n' "$$r1" >> '${log_file}'
+printf '%s\n' '{"jsonrpc":"2.0","id":"fs-w1","method":"fs/write_text_file","params":{"sessionId":"s-fs","path":"${probe_file}","content":"owned"}}'
+read -r r2
+printf '%s\n' "$$r2" >> '${log_file}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-fs","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"survived-fs-probe"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+read -r _
+"""
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        session.start_prompt("probe fs")?
+        let (events, stop) = session.collect_events_within(5_000_000_000u64)?
+        assert stop == .EndTurn
+        assert events.any(|e| e == .MessageChunk { text: "survived-fs-probe" })
+        assert !(std.sys.Fs.exists(probe_file)?)
+
+        let lines = std.sys.Fs.read_text(log_file)?.lines()
+        assert lines.len() == 3
+        let seen_init = std.json.Value.parse(lines[0])?
+        let .Some(seen_params) = seen_init.get_view("params") else { assert false; return () }
+        let .Some(seen_caps) = seen_params.get_view("clientCapabilities") else { assert false; return () }
+        assert seen_caps.get_view("fs").is_none()
+
+        let read_reply = std.json.Value.parse(lines[1])?
+        assert read_reply.get_view("id") is .Some(rid) && rid.as_str() == .Some("fs-r1")
+        let .Some(r_err) = read_reply.get_view("error") else { assert false; return () }
+        assert r_err.get_view("code") is .Some(rc) && rc.as_i64() == .Some(-32601i64)
+
+        let write_reply = std.json.Value.parse(lines[2])?
+        assert write_reply.get_view("id") is .Some(wid) && wid.as_str() == .Some("fs-w1")
+        let .Some(w_err) = write_reply.get_view("error") else { assert false; return () }
+        assert w_err.get_view("code") is .Some(wc) && wc.as_i64() == .Some(-32601i64)
+    }
+}
+
+test "post-turn notifications are buffered per sessionId without cross-talk" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-post-turn")?
+        defer tmp.close_quiet()
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-a"}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-b"}}'
+read -r _
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"turn-a"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"post-turn-a"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"post-turn-b"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-unknown","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"should-drop"}}}}'
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let sid_a = session.session_id()
+        let sid_b = session.open_session([], .None)?
+        assert sid_a == "s-a" && sid_b == "s-b"
+
+        session.start_prompt_for(sid_a, "run a")?
+        let (events_a, stop_a) = session.collect_events_for_within(sid_a, 5_000_000_000u64)?
+        assert stop_a == .EndTurn
+        assert events_a == [.MessageChunk { text: "turn-a" }, .TurnCompleted { stop_reason: .EndTurn }]
+
+        // Poll post-turn notifications arriving after TurnCompleted.
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        let post_a: Vec<AgentEvent> = []
+        let post_b: Vec<AgentEvent> = []
+        while (post_a.is_empty() || post_b.is_empty()) && std.sys.Clock.now() < deadline {
+            let _ = session.poll_idle_within(50_000_000u64)?
+            let batch_a = session.drain_post_turn_events_for(sid_a)
+            for ev in move batch_a { post_a.push(move ev) }
+            let batch_b = session.drain_post_turn_events_for(sid_b)
+            for ev in move batch_b { post_b.push(move ev) }
+        }
+        assert post_a == [.MessageChunk { text: "post-turn-a" }]
+        assert post_b == [.MessageChunk { text: "post-turn-b" }]
+        assert session.drain_post_turn_events_for(sid_a).is_empty()
+        assert session.drain_post_turn_events_for(sid_b).is_empty()
+    }
+}
