@@ -1,20 +1,37 @@
-/// Turns that work on the project through the MCP server which Zonda passes in `session/new`.
+/// Turns that work on the project through the MCP server which Zonda passes in `session/new`
+/// (either loopback HTTP or a stdio MCP bridge such as `AcpMcpStdioBridge`).
 namespace mock_acp
 
 /// The largest reply taken from the MCP server.
 const MAX_MCP_REPLY_BYTES: u64 = 4 * 1024 * 1024
 /// Tools may render or convert before they answer.
 const MCP_TIMEOUTS: zonda.client.ClientTimeouts = zonda.client.ClientTimeouts { connect_ms: 2_000, headers_ms: 30_000, read_ms: 30_000, total_ms: 60_000 }
+/// Per-call timeout when reading from a stdio MCP bridge subprocess.
+const STDIO_MCP_TIMEOUT_NS: u64 = 30_000_000_000
 
 /// Why a turn that uses the MCP server went wrong.
 struct McpFailure { message: str }
 
-/// Zonda's own MCP server: loopback only, with a bearer token.
-struct McpServer {
-    address: zonda.client.LoopbackEndpoint
-    route: str
-    token: str
+/// Transport backing `McpServer`: direct loopback HTTP or a spawned stdio MCP bridge.
+enum McpTransportKind {
+    Http {
+        address: zonda.client.LoopbackEndpoint
+        route: str
+        token: str
+    }
+    Stdio {
+        command: str
+        args: Vec<str>
+        env: Map<str, str>
+    }
+}
+
+/// Zonda's own MCP server: loopback HTTP with bearer token, or stdio bridge subprocess.
+linear struct McpServer {
+    transport: McpTransportKind
     calls: u64 = 0
+    stdio_child: Option<std.sys.IoChild> = .None
+    stdio_buf: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// Finds it among the `mcpServers` of `session/new`, or says why there's none to use.
@@ -23,38 +40,195 @@ fn McpServer.find(servers: std.json.Value) -> McpServer fails { McpFailure } {
         let .Some(server) = servers.at_view(i) else { break }
         let config = zonda.acp.McpServerConfig.from_json_value(server) ?? continue
         if config.name != zonda.acp.ZONDA_MCP_SERVER_NAME { continue }
-        let .Http { url, headers } = config.transport else { continue }
-        let rest = std.text.strip_prefix(url, "http://") ?? fail unusable("its URL is not http")
-        let slash = rest.find("/") ?? rest.len()
-        let address = zonda.client.validate_loopback_endpoint("${rest[..slash]}") ?? fail unusable("its URL is not a loopback address with a port")
-        let token = std.text.strip_prefix(headers.lookup("Authorization") ?? "", "Bearer ") ?? fail unusable("it has no bearer token")
-        return McpServer { address, route: if slash < rest.len() { "${rest[slash..]}" } else { "/" }, token }
+        match config.transport {
+            .Http { url, headers } => {
+                let rest = std.text.strip_prefix(url, "http://") ?? fail unusable("its URL is not http")
+                let slash = rest.find("/") ?? rest.len()
+                let address = zonda.client.validate_loopback_endpoint("${rest[..slash]}") ?? fail unusable("its URL is not a loopback address with a port")
+                let token = std.text.strip_prefix(headers.lookup("Authorization") ?? "", "Bearer ") ?? fail unusable("it has no bearer token")
+                return McpServer {
+                    transport: .Http { address, route: if slash < rest.len() { "${rest[slash..]}" } else { "/" }, token },
+                }
+            },
+            .Stdio { command, args, env } => {
+                return McpServer {
+                    transport: .Stdio { command, args, env },
+                }
+            },
+        }
     }
-    fail McpFailure { message: "no Zonda HTTP MCP server provided in session/new mcpServers" }
+    fail McpFailure { message: "no Zonda HTTP or stdio MCP server provided in session/new mcpServers" }
+}
+
+fn McpServer.close(move s: McpServer) needs { std.sys.Process, std.sys.Stdio } {
+    let McpServer { stdio_child, .. } = move s
+    if move stdio_child is .Some(c) {
+        c.close_stdin()
+        match (try c.wait_within(250_000_000u64)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let err_buf = std.bytes.Bytes.new()
+        match (try c.read_stderr_within(mut err_buf, 50_000_000u64)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        if !err_buf.is_empty() {
+            std.sys.Stdio.write_err_bytes(err_buf.view_of()) ?? ()
+        }
+        c.abort()
+    }
 }
 
 priv fn unusable(why: str) -> McpFailure { McpFailure { message: "cannot use the Zonda MCP server of session/new: $why" } }
 
+priv fn McpServer.ensure_stdio_child(mut s: McpServer) needs { std.sys.Env, std.sys.Process } fails { McpFailure } {
+    if s.stdio_child.is_some() { return () }
+    let .Stdio { command, args, env } = s.transport else { return () }
+    let cmd = std.sys.command(command)
+    cmd.args = args.clone()
+    if env.len() > 0 {
+        let merged: Vec<str> = []
+        for raw in std.sys.Env.vars_bytes() {
+            let k_res = try std.text.from_utf8_slice(raw.key.view_of())
+            let v_res = try std.text.from_utf8_slice(raw.value.view_of())
+            if k_res is .Ok(k) && v_res is .Ok(v) && !env.contains(k) {
+                merged.push("$k=$v")
+            }
+        }
+        for k in env.keys_view() {
+            let v = env.lookup(k) ?? ""
+            merged.push("$k=$v")
+        }
+        cmd.env = .Some(move merged)
+    }
+    let spawned = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch {
+        err => fail McpFailure { message: "failed spawning stdio MCP bridge: ${err.kind.message()}" },
+    }
+    let prev = std.mem.replace(mut s.stdio_child, .Some(move spawned))
+    if move prev is .Some(old) { old.abort() }
+}
+
+priv fn McpServer.ask_stdio(mut s: McpServer, body: str) -> std.json.Value needs {
+    std.sys.Clock, std.sys.Env, std.sys.Process
+} fails { McpFailure } {
+    s.ensure_stdio_child()?
+    let wire = body.replace("\n", "")
+    wire.push("\n")
+    let deadline = std.sys.Clock.now() + STDIO_MCP_TIMEOUT_NS
+
+    let child_opt = std.mem.replace(mut s.stdio_child, .None)
+    let .Some(c) = move child_opt else {
+        fail McpFailure { message: "stdio MCP bridge child not running" }
+    }
+    let written_res: Result<(), std.sys.IoError> = try {
+        let bytes = std.bytes.of_str(wire)
+        let at: u64 = 0
+        while at < bytes.len() {
+            let step: Result<u64, std.sys.IoError> = try {
+                .Ok(c.write_some(bytes.view_of()[at..])?)
+            } catch {
+                e => .Err(e),
+            }
+            match step {
+                .Ok(0) => fail std.sys.IoError { kind: .BrokenPipe, path: "<stdio-mcp-stdin>" },
+                .Ok(n) => at += n,
+                .Err(e) if e.kind == .WouldBlock => {
+                    if std.sys.Clock.now() >= deadline {
+                        fail std.sys.IoError { kind: .TimedOut, path: "<stdio-mcp-stdin>" }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                },
+                .Err(e) => fail e,
+            }
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if written_res is .Err(err) {
+        c.abort()
+        fail McpFailure { message: "failed writing to stdio MCP bridge: ${err.kind.message()}" }
+    }
+
+    let line_res: Result<Vec<u8>, McpFailure> = try {
+        loop {
+            let view = s.stdio_buf.view_of()
+            if std.bytes.find_byte_opt(view, '\n') is .Some(nl) {
+                let end = if nl > 0u64 && view[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+                let out = view[0u64..end].to_vec()
+                s.stdio_buf.consume(nl + 1u64)
+                break .Ok(move out)
+            }
+            if s.stdio_buf.len() > MAX_MCP_REPLY_BYTES {
+                fail McpFailure { message: "stdio MCP bridge reply exceeded maximum size" }
+            }
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                fail McpFailure { message: "timed out waiting for stdio MCP bridge response" }
+            }
+            let rem = deadline - now
+            let slice = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+            let n_res: Result<u64, std.sys.IoError> = try {
+                .Ok(c.read_stdout_within(mut s.stdio_buf, slice)?)
+            } catch {
+                e => .Err(e),
+            }
+            match n_res {
+                .Ok(0) => fail McpFailure { message: "stdio MCP bridge closed stdout before answering" },
+                .Ok(_) => continue,
+                .Err(e) if e.kind == .TimedOut => continue,
+                .Err(e) => fail McpFailure { message: "failed reading stdio MCP bridge stdout: ${e.kind.message()}" },
+            }
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    let prev = std.mem.replace(mut s.stdio_child, .Some(move c))
+    if move prev is .Some(old) { old.abort() }
+
+    let line = match move line_res {
+        .Ok(bytes) => move bytes,
+        .Err(err) => fail err,
+    }
+    parse(line.view_of()) ?? fail McpFailure { message: "invalid JSON from stdio MCP bridge" }
+}
+
 /// Sends one request and answers the whole reply.
 fn McpServer.ask(mut s: McpServer, method: str, params: str) -> std.json.Value needs {
-    std.sys.Clock, std.sys.Net, std.sys.Poll
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process
 } fails { McpFailure } {
     s.calls += 1
     let body = """
         {"jsonrpc":"2.0","id":${s.calls},"method":${quote(method)},"params":$params}
         """
-    let reply = try {
-        zonda.client.http_exchange(.Some(s.address), s.address.port, s.token, .Post, s.route, .Some(body), MCP_TIMEOUTS, MAX_MCP_REPLY_BYTES, || true)?
-    } catch { e => fail McpFailure { message: "MCP `$method` failed: ${e.message()}" } }
-    if reply.status != 200 {
-        fail McpFailure { message: "MCP server returned HTTP ${reply.status}: ${std.text.from_utf8_lossy(reply.body)}" }
+    match s.transport {
+        .Http { address, route, token } => {
+            let reply = try {
+                zonda.client.http_exchange(.Some(address), address.port, token, .Post, route, .Some(body), MCP_TIMEOUTS, MAX_MCP_REPLY_BYTES, || true)?
+            } catch { e => fail McpFailure { message: "MCP `$method` failed: ${e.message()}" } }
+            if reply.status != 200 {
+                fail McpFailure { message: "MCP server returned HTTP ${reply.status}: ${std.text.from_utf8_lossy(reply.body)}" }
+            }
+            parse(reply.body) ?? fail McpFailure { message: "invalid JSON from MCP server" }
+        },
+        .Stdio { .. } => s.ask_stdio(body)?,
     }
-    parse(reply.body) ?? fail McpFailure { message: "invalid JSON from MCP server" }
 }
 
 /// Calls a tool and answers its result.
 fn McpServer.call(mut s: McpServer, tool: str, arguments: str) -> std.json.Value needs {
-    std.sys.Clock, std.sys.Net, std.sys.Poll
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process
 } fails { McpFailure } {
     let reply = s.ask("tools/call", """
         {"name":${quote(tool)},"arguments":$arguments}
@@ -68,7 +242,9 @@ fn McpServer.call(mut s: McpServer, tool: str, arguments: str) -> std.json.Value
 }
 
 /// Shakes hands and answers how many tools there are. Every tool Zonda promises must be there.
-fn McpServer.greet(mut s: McpServer) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { McpFailure } {
+fn McpServer.greet(mut s: McpServer) -> u64 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process
+} fails { McpFailure } {
     let _ = s.ask("initialize", """
         {"protocolVersion":"2025-03-26","clientInfo":{"name":"zonda-mock-acp","version":${quote(zonda.acp.ACP_CLIENT_VERSION)}},"capabilities":{}}
         """)?
@@ -103,13 +279,16 @@ fn Work.asked_for(prompt: str) -> Option<Work> {
 }
 
 fn Agent.play_work(a: Agent, id: std.json.Value, session: str, work: Work) needs {
-    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
-    let server = try { McpServer.find(a.session.mcp_servers)? } catch { McpFailure { message } => return refuse(id, -32000, message)? }
+    let idx = a.slot_idx_for(session)
+    let servers = a.session_slots[idx].mcp_servers.clone()
+    let server = try { McpServer.find(servers)? } catch { McpFailure { message } => return refuse(id, -32000, message)? }
+    defer server.close()
     let call = "tc-${a.turns}-discover"
     start_tool(session, call, "Discover Zonda MCP tools", "read")?
     try {
-        let summary = a.do_work(mut server, session, work)?
+        let summary = a.do_work(mut server, session, idx, work)?
         end_tool(session, call, "completed", "{\"summary\":${quote(summary)}}")?
         say(session, summary)?
         end_turn(id)?
@@ -123,11 +302,11 @@ fn Agent.play_work(a: Agent, id: std.json.Value, session: str, work: Work) needs
 }
 
 /// Answers what the turn did, in a sentence.
-priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work) -> str needs {
-    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio
+priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, idx: u64, work: Work) -> str needs {
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError, McpFailure } {
     let tools = server.greet()?
-    let folder = "{\"project_dir\":${quote(a.session.cwd)}}"
+    let folder = "{\"project_dir\":${quote(a.session_slots[idx].cwd)}}"
     let inspected = server.call("inspect_project", folder)?
     let project = at(inspected, ["structuredContent", "project"]) ?? .Null
     let title = text_at(project, ["title"]) ?? "unknown"
@@ -136,7 +315,7 @@ priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work)
     let _ = server.call("inspect_copy_docs", folder)?
     let call = "tc-${a.turns}-edit"
     start_tool(session, call, "Dispatch Zonda Transaction via MCP", "edit")?
-    let revision = a.commit(mut server, "AI MCP multi-edit (Composition + Copy Docs)", [
+    let revision = a.commit(mut server, idx, "AI MCP multi-edit (Composition + Copy Docs)", [
         rename_page("AI Updated Slide 1"),
         write_doc("docs/caption.md", "# Launch Caption\n\nUpdated by mock ACP agent via Zonda MCP.\n"),
         write_doc("docs/notes.md", "# AI Turn Notes\n\nCreated during MCP edit turn.\n"),
@@ -146,11 +325,11 @@ priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work)
 }
 
 /// Commits `commands` as one Transaction and answers the revision it made.
-priv fn Agent.commit(a: Agent, mut server: McpServer, label: str, commands: Vec<str>) -> u64 needs {
-    std.sys.Clock, std.sys.Net, std.sys.Poll
+priv fn Agent.commit(a: Agent, mut server: McpServer, idx: u64, label: str, commands: Vec<str>) -> u64 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process
 } fails { McpFailure } {
     let result = server.call("dispatch_transaction", """
-        {"project_dir":${quote(a.session.cwd)},"transaction":{"label":${quote(label)},"commands":[${std.text.join(commands, ",")}]}}
+        {"project_dir":${quote(a.session_slots[idx].cwd)},"transaction":{"label":${quote(label)},"commands":[${std.text.join(commands, ",")}]}}
         """)?
     match at(result, ["structuredContent", "revision"]) { .Some(revision) => revision.as_u64() ?? 0, .None => 0 }
 }

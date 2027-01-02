@@ -1,4 +1,5 @@
-/// The agent: its session, and how it plays each prompt.
+/// The agent: its sessions (single canonical store per `sessionId`), and how it plays each prompt
+/// (including concurrent multi-session turns).
 namespace mock_acp
 
 /// How long a `[slow]` turn takes.
@@ -18,43 +19,212 @@ struct Session {
     session_turns: u64 = 0
 }
 
+@derive(Copy, Eq)
+priv enum ConcurrentStage {
+    Start
+    AwaitPermission
+    AwaitCancel
+    Finish
+    Done
+}
+
+priv struct ConcurrentTurn {
+    rpc_id: std.json.Value
+    session_id: str
+    prompt_text: str
+    tool_call_id: str
+    wants_permission: bool
+    waits_for_cancel: bool = false
+    permission_question_id: str
+    permission_decision: Option<str> = .None
+    usage: Option<(u64, u64)> = .None
+    post_turn_text: Option<str> = .None
+    cancelled: bool = false
+    stage: ConcurrentStage = .Start
+}
+
 pub struct Agent {
     priv options: Options
     priv inbox: Inbox
     priv sessions: u64 = 0
     priv turns: u64 = 0
-    priv session: Session
+    /// Canonical session store: index 0 is the default fallback before `session/new`.
+    priv session_slots: Vec<Session>
+    priv session_index: Map<str, u64> = Map.new()
+    priv last_session_idx: u64 = 0
+    priv client_capabilities: std.json.Value = .Null
+    priv in_flight: Vec<ConcurrentTurn> = []
 }
 
 pub fn Agent.new(move options: Options) -> Agent {
     let config = Config.new(options.config)
-    Agent { options, inbox: Inbox.new(), session: Session { config } }
+    Agent {
+        options,
+        inbox: Inbox.new(),
+        session_slots: [Session { config }],
+    }
+}
+
+/// Resolves the canonical `session_slots` index for `sid`, falling back to the most recently
+/// opened session when a test sends a shorthand `sessionId`.
+fn Agent.slot_idx_for(a: Agent, sid: str) -> u64 {
+    match a.session_index.lookup(sid) {
+        .Some(idx) => idx,
+        .None => a.last_session_idx,
+    }
 }
 
 /// Answers messages until stdin closes or a turn ends the agent. Fails when stdout is gone or a
 /// line is too long.
 pub fn Agent.run(mut a: Agent) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
-    while a.inbox.next(.None)? is .Message { value } {
-        let .Some(method) = text_at(value, ["method"]) else { continue }
-        // A notification gets no answer, and outside a turn there's nothing to cancel.
-        let .Some(id) = at(value, ["id"]) else { continue }
-        match method {
-            "initialize" => a.initialize(id)?,
-            "session/new" => a.open_session(id, value)?,
-            "session/resume" if a.options.resume => if !a.reopen_session(id, value, 0)? { return },
-            "session/load" if a.options.load => if !a.reopen_session(id, value, a.options.replay)? { return },
-            "session/set_config_option" => a.set_option(id, value)?,
-            "session/set_model" => a.set_legacy_model(id, value)?,
-            "session/set_mode" => a.set_legacy_mode(id, value)?,
-            "session/prompt" => if !a.play(id, value)? { return },
-            _ => refuse(id, -32601, "unknown method `$method`")?,
+    loop {
+        let wait_until: Option<u64> = if a.in_flight.is_empty() {
+            .None
+        } else {
+            .Some(std.sys.Clock.now() + 5_000_000u64)
+        }
+        match a.inbox.next(wait_until)? {
+            .Closed => return (),
+            .Quiet => {
+                a.step_in_flight()?
+                continue
+            },
+            .Message { value } => {
+                let method_opt = text_at(value, ["method"])
+                if method_opt is .Some(method) {
+                    if method == "session/cancel" {
+                        if text_at(value, ["params", "sessionId"]) is .Some(cancel_sid) {
+                            for i in 0..a.in_flight.len() {
+                                if a.in_flight[i].session_id == cancel_sid {
+                                    a.in_flight[i].cancelled = true
+                                    if a.in_flight[i].stage == .AwaitCancel {
+                                        a.in_flight[i].stage = .Finish
+                                    }
+                                }
+                            }
+                        }
+                        a.step_in_flight()?
+                        continue
+                    }
+                    // A notification gets no answer, and outside a turn there's nothing to cancel.
+                    let .Some(id) = at(value, ["id"]) else {
+                        a.step_in_flight()?
+                        continue
+                    }
+                    match method {
+                        "initialize" => a.initialize(id, value)?,
+                        "session/new" => a.open_session(id, value)?,
+                        "session/resume" if a.options.resume => if !a.reopen_session(id, value, 0)? { return },
+                        "session/load" if a.options.load => if !a.reopen_session(id, value, a.options.replay)? { return },
+                        "session/set_config_option" => a.set_option(id, value)?,
+                        "session/set_model" => a.set_legacy_model(id, value)?,
+                        "session/set_mode" => a.set_legacy_mode(id, value)?,
+                        "session/prompt" => if !a.play(id, value)? { return },
+                        _ => refuse(id, -32601, "unknown method `$method`")?,
+                    }
+                } else {
+                    // Inbound JSON-RPC response from the client (e.g. permission answer for an in-flight turn).
+                    a.handle_in_flight_response(value)
+                }
+                a.step_in_flight()?
+            },
         }
     }
 }
 
-priv fn Agent.initialize(a: Agent, id: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn Agent.handle_in_flight_response(mut a: Agent, value: std.json.Value) {
+    let .Some(resp_id) = text_at(value, ["id"]) else { return () }
+    for i in 0..a.in_flight.len() {
+        if a.in_flight[i].stage == .AwaitPermission && a.in_flight[i].permission_question_id == resp_id {
+            let chosen: Option<str> = if text_at(value, ["result", "outcome", "outcome"]) == .Some("selected") {
+                text_at(value, ["result", "outcome", "optionId"])
+            } else {
+                .None
+            }
+            a.in_flight[i].permission_decision = chosen
+            a.in_flight[i].stage = .Finish
+            return ()
+        }
+    }
+}
+
+priv fn Agent.step_in_flight(mut a: Agent) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if a.in_flight.is_empty() { return () }
+    for i in 0..a.in_flight.len() {
+        match a.in_flight[i].stage {
+            .Start => {
+                let sid = a.in_flight[i].session_id.clone()
+                let call = a.in_flight[i].tool_call_id.clone()
+                let prompt = a.in_flight[i].prompt_text.clone()
+                start_tool(sid, call, "Concurrent step", "read", "in_progress", "{\"session\":${quote(sid)}}")?
+                say(sid, "start:$sid:$prompt|")?
+                if a.in_flight[i].wants_permission {
+                    let question = a.in_flight[i].permission_question_id.clone()
+                    send("""
+                        {"jsonrpc":"2.0","id":${quote(question)},"method":"session/request_permission","params":{"sessionId":${quote(sid)},
+                        "toolCall":{"toolCallId":${quote(call)},"title":"Edit for $sid","kind":"edit"},"options":[
+                        {"optionId":"allow","name":"Allow","kind":"allow_once"},
+                        {"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
+                        """)?
+                    a.in_flight[i].stage = .AwaitPermission
+                } else if a.in_flight[i].waits_for_cancel {
+                    a.in_flight[i].stage = if a.in_flight[i].cancelled { .Finish } else { .AwaitCancel }
+                } else {
+                    a.in_flight[i].stage = .Finish
+                }
+            },
+            .AwaitPermission | .AwaitCancel => (),
+            .Finish => {
+                let sid = a.in_flight[i].session_id.clone()
+                let call = a.in_flight[i].tool_call_id.clone()
+                let prompt = a.in_flight[i].prompt_text.clone()
+                if a.in_flight[i].wants_permission {
+                    let decision_label = match a.in_flight[i].permission_decision.clone() {
+                        .Some(opt) => opt,
+                        .None => "cancelled",
+                    }
+                    say(sid, "perm:$decision_label|")?
+                }
+                say(sid, "end:$sid:$prompt")?
+                let tool_status = if a.in_flight[i].cancelled {
+                    "cancelled"
+                } else if a.in_flight[i].wants_permission {
+                    match a.in_flight[i].permission_decision.clone() {
+                        .Some(opt) if opt.starts_with("allow") => "completed",
+                        .Some(_) => "failed",
+                        .None => "cancelled",
+                    }
+                } else {
+                    "completed"
+                }
+                end_tool(sid, call, tool_status, "{\"session\":${quote(sid)}}")?
+                if a.in_flight[i].usage is .Some((used, size)) {
+                    report_usage(sid, used, size)?
+                }
+                let reason = if a.in_flight[i].cancelled { "cancelled" } else { "end_turn" }
+                end_turn(a.in_flight[i].rpc_id, reason)?
+                if a.in_flight[i].post_turn_text is .Some(post_text) {
+                    say(sid, post_text)?
+                }
+                a.in_flight[i].stage = .Done
+            },
+            .Done => (),
+        }
+    }
+    let still: Vec<ConcurrentTurn> = []
+    let old = std.mem.replace(mut a.in_flight, [])
+    for turn in move old {
+        if turn.stage != .Done {
+            still.push(move turn)
+        }
+    }
+    a.in_flight = move still
+}
+
+priv fn Agent.initialize(mut a: Agent, id: std.json.Value, message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    a.client_capabilities = at(message, ["params", "clientCapabilities"]) ?? .Null
     let offers: Vec<str> = []
     if a.options.mcp_http { offers.push("\"mcpCapabilities\":{\"http\":true}") }
     if a.options.load { offers.push("\"loadSession\":true") }
@@ -66,9 +236,9 @@ priv fn Agent.initialize(a: Agent, id: std.json.Value) needs { std.sys.Stdio } f
         """)?
 }
 
-priv fn Agent.init_session(mut a: Agent, session_id: str, message: std.json.Value) {
+priv fn Agent.init_session(mut a: Agent, session_id: str, message: std.json.Value) -> u64 {
     let context = at(message, ["params", "_meta", "zondaContext"])
-    a.session = Session {
+    let s = Session {
         id: session_id.clone(),
         cwd: text_at(message, ["params", "cwd"]) ?? "",
         mcp_servers: at(message, ["params", "mcpServers"]) ?? .Null,
@@ -76,13 +246,25 @@ priv fn Agent.init_session(mut a: Agent, session_id: str, message: std.json.Valu
         initial_context: context.clone(),
         context,
     }
+    let idx = if a.session_index.lookup(session_id) is .Some(existing_idx) {
+        a.session_slots[existing_idx] = move s
+        existing_idx
+    } else {
+        let new_idx = a.session_slots.len()
+        a.session_slots.push(move s)
+        a.session_index.insert(session_id.clone(), new_idx)
+        new_idx
+    }
+    a.last_session_idx = idx
+    idx
 }
 
 priv fn Agent.open_session(mut a: Agent, id: std.json.Value, message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
     a.sessions += 1
-    a.init_session("mock-session-${a.sessions}", message)
+    let sid = "mock-session-${a.sessions}"
+    let idx = a.init_session(sid, message)
     respond(id, """
-        {"sessionId":${quote(a.session.id)}${a.session.config.session_fields()}}
+        {"sessionId":${quote(sid)}${a.session_slots[idx].config.session_fields()}}
         """)?
 }
 
@@ -106,12 +288,12 @@ priv fn Agent.reopen_session(mut a: Agent, id: std.json.Value, message: std.json
         .Ends => return false,
         .Oversized => say(name, "x".repeat(2 * zonda.acp.DEFAULT_MAX_ACP_MESSAGE_BYTES))?,
     }
-    a.init_session(name, message)
+    let idx = a.init_session(name, message)
     if a.options.config == .Full {
         // Told before the answer, which leaves the settings out.
-        a.session.config.model = "opus-4"
+        a.session_slots[idx].config.model = "opus-4"
         notify(name, """
-            {"sessionUpdate":"config_option_update","configOptions":${a.session.config.options()}}
+            {"sessionUpdate":"config_option_update","configOptions":${a.session_slots[idx].config.options()}}
             """)?
     }
     // ACP has no `sessionId` in this answer.
@@ -125,10 +307,12 @@ priv fn Agent.reopen_session(mut a: Agent, id: std.json.Value, message: std.json
 priv fn Agent.set_option(mut a: Agent, id: std.json.Value, message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let option = text_at(message, ["params", "configId"])
     let value = text_at(message, ["params", "value"])
+    let sid = text_at(message, ["params", "sessionId"]) ?? a.session_slots[a.last_session_idx].id.clone()
+    let idx = a.slot_idx_for(sid)
     if a.options.config == .Full && option is .Some(option) && value is .Some(value) {
-        if a.session.config.set(option, value) is .Some(reason) { return refuse(id, -32602, reason)? }
-        let options = a.session.config.options()
-        notify(a.session.id, """
+        if a.session_slots[idx].config.set(option, value) is .Some(reason) { return refuse(id, -32602, reason)? }
+        let options = a.session_slots[idx].config.options()
+        notify(sid, """
             {"sessionUpdate":"config_option_update","configOptions":$options}
             """)?
         return respond(id, """
@@ -142,9 +326,11 @@ priv fn Agent.set_legacy_model(mut a: Agent, id: std.json.Value, message: std.js
     if a.options.config != .Legacy { return refuse(id, -32602, "session/set_model not supported in this config mode")? }
     let model = text_at(message, ["params", "modelId"]) ?? ""
     if model != "sonnet-4" && model != "opus-4" { return refuse(id, -32602, "unknown legacy model")? }
-    a.session.config.model = model
+    let sid = text_at(message, ["params", "sessionId"]) ?? a.session_slots[a.last_session_idx].id.clone()
+    let idx = a.slot_idx_for(sid)
+    a.session_slots[idx].config.model = model
     respond(id, """
-        {"models":${legacy_models(a.session.config.model)}}
+        {"models":${legacy_models(a.session_slots[idx].config.model)}}
         """)?
 }
 
@@ -152,12 +338,14 @@ priv fn Agent.set_legacy_mode(mut a: Agent, id: std.json.Value, message: std.jso
     if a.options.config != .Legacy { return refuse(id, -32602, "session/set_mode not supported in this config mode")? }
     let mode = text_at(message, ["params", "modeId"]) ?? ""
     if mode != "code" && mode != "plan" { return refuse(id, -32602, "unknown legacy mode")? }
-    a.session.config.mode = mode
-    notify(a.session.id, """
-        {"sessionUpdate":"current_mode_update","currentModeId":${quote(a.session.config.mode)}}
+    let sid = text_at(message, ["params", "sessionId"]) ?? a.session_slots[a.last_session_idx].id.clone()
+    let idx = a.slot_idx_for(sid)
+    a.session_slots[idx].config.mode = mode
+    notify(sid, """
+        {"sessionUpdate":"current_mode_update","currentModeId":${quote(a.session_slots[idx].config.mode)}}
         """)?
     respond(id, """
-        {"modes":${legacy_modes(a.session.config.mode)}}
+        {"modes":${legacy_modes(a.session_slots[idx].config.mode)}}
         """)?
 }
 
@@ -205,25 +393,52 @@ priv fn prompt_usage_marker(text: str) -> Option<(u64, u64)> {
 
 /// Plays one turn as the marker in its prompt says. False when the agent should end.
 ///
-/// Context usage & overflow markers (in addition to `--usage`, `--usage-step`, `--overflow-after`):
-/// - `[usage:USED/SIZE]`: emits `usage_update` with `used` and `size` before turn completion.
-/// - `[usage-breakdown]`: attaches cumulative token breakdown `usage` on the `session/prompt` response.
-/// - `[prompt-usage-only]`: omits `usage_update` and attaches cumulative `usage` only on the prompt response.
-/// - `[max-tokens]`: completes the turn with `stopReason: "max_tokens"`.
-/// - `[overflow]`: fails with JSON-RPC `-32603` `"Prompt is too long"` unless a `chat_recap` block is present.
-/// - `[overflow-codex]`: fails with JSON-RPC `-32603` `"Your input exceeds the context window of this model (context_length_exceeded)"` unless a `chat_recap` block is present.
-/// - `[overflow-always]`: always fails with JSON-RPC `-32603` `"Prompt is too long"`.
+/// Additional multi-session & capability markers:
+/// - `[concurrent]`: runs interleaved in `Agent.in_flight` without blocking other sessions.
+/// - `[concurrent-permission]`: same as `[concurrent]` plus emits `session/request_permission`
+///   tagged with `params.sessionId` and waits non-blockingly for its matching answer.
+/// - `[concurrent-slow]`: stays open in `Agent.in_flight` until `session/cancel` for its sessionId.
+/// - `[post-turn-update]`: emits an async `session/update` right after `end_turn` completes.
+/// - `[acp-echo-client-caps]`: echoes `clientCapabilities` captured from `initialize`.
+/// - `[fs-probe]`: sends `fs/read_text_file` & `fs/write_text_file` and echoes the returned codes.
 priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) -> bool needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
     a.turns += 1
-    let session = text_at(message, ["params", "sessionId"]) ?? a.session.id.clone()
+    let session = text_at(message, ["params", "sessionId"]) ?? a.session_slots[a.last_session_idx].id.clone()
+    let idx = a.slot_idx_for(session)
     let prompt = Prompt.of(message)
+
+    // Non-blocking concurrent turns run inside `Agent.in_flight` so 2+ sessions interleave on one process.
+    if prompt.text.contains("[concurrent-permission]")
+        || prompt.text.contains("[concurrent-slow]")
+        || prompt.text.contains("[concurrent]") {
+        let wants_permission = prompt.text.contains("[concurrent-permission]")
+        let waits_for_cancel = prompt.text.contains("[concurrent-slow]")
+        let post_turn_text: Option<str> = if prompt.text.contains("[post-turn-update]") {
+            .Some("post-turn:$session:${a.turns}")
+        } else {
+            .None
+        }
+        a.in_flight.push(ConcurrentTurn {
+            rpc_id: id.clone(),
+            session_id: session.clone(),
+            prompt_text: prompt.text.clone(),
+            tool_call_id: "tc-${a.turns}-$session",
+            wants_permission,
+            waits_for_cancel,
+            permission_question_id: "mock-conc-perm-${a.turns}-$session",
+            usage: prompt_usage_marker(prompt.text),
+            post_turn_text,
+        })
+        return true
+    }
+
     let context = at(message, ["params", "_meta", "zondaContext"])
     let has_context = context.is_some() || prompt.context_text.is_some()
-    if has_context { a.session.context_updates += 1 }
-    if context.is_some() { a.session.context = context }
-    if prompt.context_text.is_some() { a.session.context_text = prompt.context_text.clone() }
+    if has_context { a.session_slots[idx].context_updates += 1 }
+    if context.is_some() { a.session_slots[idx].context = context }
+    if prompt.context_text.is_some() { a.session_slots[idx].context_text = prompt.context_text.clone() }
 
     if prompt.text.contains("[overflow-always]") {
         refuse(id, -32603, "Prompt is too long")?
@@ -237,23 +452,29 @@ priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) ->
         refuse(id, -32603, "Your input exceeds the context window of this model (context_length_exceeded)")?
         return true
     }
-    if a.options.overflow_after is .Some(limit) && a.session.session_turns >= limit {
+    if a.options.overflow_after is .Some(limit) && a.session_slots[idx].session_turns >= limit {
         refuse(id, -32603, "Prompt is too long")?
         return true
     }
 
-    if prompt.text.contains("[acp-echo-context]") {
+    if prompt.text.contains("[acp-echo-client-caps]") {
+        say(session, json(a.client_capabilities))?
+        end_turn(id)?
+    } else if prompt.text.contains("[fs-probe]") {
+        return a.play_fs_probe(id, session)?
+    } else if prompt.text.contains("[acp-echo-context]") {
+        let s = a.session_slots[idx]
         say(session, """
-            {"turn":${a.turns},"session_id":${quote(session)},"initial_context":${json_or_null(a.session.initial_context)},"latest_context":${json_or_null(a.session.context)},
+            {"turn":${a.turns},"session_id":${quote(session)},"initial_context":${json_or_null(s.initial_context)},"latest_context":${json_or_null(s.context)},
             "recap":${std.json.encode(prompt.recap)},"turn_context_received":$has_context,"turn_context_text":${std.json.encode(prompt.context_text)},"turn_workspace_text":${std.json.encode(prompt.workspace_text)},
-            "latest_context_text":${std.json.encode(a.session.context_text)},"context_updates_received":${a.session.context_updates}}
+            "latest_context_text":${std.json.encode(s.context_text)},"context_updates_received":${s.context_updates}}
             """)?
         end_turn(id)?
     } else if prompt.text.contains("[acp-echo-config]") {
-        say(session, a.session.config.describe())?
+        say(session, a.session_slots[idx].config.describe())?
         end_turn(id)?
     } else if prompt.text.contains("[config-partial-legacy-models]") {
-        if a.options.config == .Legacy { a.session.config.model = "opus-4" }
+        if a.options.config == .Legacy { a.session_slots[idx].config.model = "opus-4" }
         notify(session, """
             {"sessionUpdate":"config_option_update","models":${legacy_models("opus-4")}}
             """)?
@@ -264,7 +485,8 @@ priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) ->
             """)?
         end_turn(id)?
     } else if prompt.text.contains("[mcp-echo-servers]") {
-        say(session, if a.session.mcp_servers.is_array() { json(a.session.mcp_servers) } else { "[]" })?
+        let servers = a.session_slots[idx].mcp_servers.clone()
+        say(session, if servers.is_array() { json(servers) } else { "[]" })?
         end_turn(id)?
     } else if prompt.text.contains("[mcp-script]") {
         a.play_script(id, session)?
@@ -294,14 +516,42 @@ priv fn Agent.play(mut a: Agent, id: std.json.Value, message: std.json.Value) ->
     } else if prompt.text.contains("[permission]") {
         return a.ask_permission(id, session, [ALLOW, ALLOW_ALWAYS, REJECT])?
     } else {
-        return a.play_plainly(id, session, prompt)?
+        return a.play_plainly(id, session, idx, prompt)?
     }
+    true
+}
+
+/// Sends client-bound `fs/read_text_file` and `fs/write_text_file` requests and reports the
+/// client's JSON-RPC error codes.
+priv fn Agent.play_fs_probe(mut a: Agent, id: std.json.Value, session: str) -> bool needs {
+    std.sys.Clock, std.sys.Poll, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let read_id = "mock-fs-read-${a.turns}"
+    let write_id = "mock-fs-write-${a.turns}"
+    send("""
+        {"jsonrpc":"2.0","id":${quote(read_id)},"method":"fs/read_text_file","params":{"sessionId":${quote(session)},"path":"/etc/hosts"}}
+        """)?
+    let read_reply = loop {
+        let .Message { value } = a.inbox.next(.None)? else { return false }
+        if (text_at(value, ["id"]) ?? "") == read_id { break value }
+    }
+    send("""
+        {"jsonrpc":"2.0","id":${quote(write_id)},"method":"fs/write_text_file","params":{"sessionId":${quote(session)},"path":"should_not_be_created.txt","content":"blocked"}}
+        """)?
+    let write_reply = loop {
+        let .Message { value } = a.inbox.next(.None)? else { return false }
+        if (text_at(value, ["id"]) ?? "") == write_id { break value }
+    }
+    let read_code: i64 = match at(read_reply, ["error", "code"]) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+    let write_code: i64 = match at(write_reply, ["error", "code"]) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+    say(session, "{\"read_code\":$read_code,\"write_code\":$write_code}")?
+    end_turn(id)?
     true
 }
 
 /// A turn that inspects the project and repeats the prompt. `[slow]` stretches it,
 /// `session/cancel` cuts the wait short, and `[exit-after-turn]` ends the agent afterwards.
-priv fn Agent.play_plainly(mut a: Agent, id: std.json.Value, session: str, prompt: Prompt) -> bool needs {
+priv fn Agent.play_plainly(mut a: Agent, id: std.json.Value, session: str, idx: u64, prompt: Prompt) -> bool needs {
     std.sys.Clock, std.sys.Poll, std.sys.Stdio
 } fails { std.sys.IoError } {
     let call = "tc-${a.turns}-1"
@@ -332,7 +582,7 @@ priv fn Agent.play_plainly(mut a: Agent, id: std.json.Value, session: str, promp
     } else if prompt_usage_marker(prompt.text) is .Some(pair) {
         .Some(pair)
     } else if a.options.usage is .Some((base_used, size)) {
-        .Some((base_used + a.session.session_turns * a.options.usage_step, size))
+        .Some((base_used + a.session_slots[idx].session_turns * a.options.usage_step, size))
     } else {
         .None
     }
@@ -345,7 +595,7 @@ priv fn Agent.play_plainly(mut a: Agent, id: std.json.Value, session: str, promp
         ""
     }
     let reason = if prompt.text.contains("[max-tokens]") { "max_tokens" } else { "end_turn" }
-    a.session.session_turns += 1
+    a.session_slots[idx].session_turns += 1
     end_turn(id, reason, response_usage)?
     !prompt.text.contains("[exit-after-turn]")
 }

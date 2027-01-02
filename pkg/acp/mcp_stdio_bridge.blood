@@ -1,0 +1,154 @@
+// Pure ACP `.Stdio` MCP bridge configuration and capability-based transport selection for ACP
+// harnesses that do not advertise `agentCapabilities.mcpCapabilities.http: true`.
+//
+// Security invariants:
+// - Session bearer token is passed strictly via `ZONDA_MCP_SESSION_TOKEN` env var (never CLI argv)
+//   and held in memory as `std.Redacted<str>`.
+// - Target endpoint is strictly loopback (`127.0.0.1`, `[::1]`, or `localhost` with explicit port).
+// - Zero credential leakage to `Show` formatting or validated CLI args.
+// - Live HTTP forwarding lives in the canonical loopback HTTP client (`zonda.client.AcpMcpStdioBridge`).
+namespace zonda.acp
+
+/// Environment variable carrying the run-scoped MCP session bearer token into the stdio bridge.
+pub const ZONDA_MCP_SESSION_TOKEN_ENV: str = "ZONDA_MCP_SESSION_TOKEN"
+
+/// Environment variable carrying the validated loopback HTTP MCP endpoint URL into the stdio bridge.
+pub const ZONDA_MCP_ENDPOINT_ENV: str = "ZONDA_MCP_ENDPOINT"
+
+/// Configuration describing how an ACP harness spawns `AcpMcpStdioBridge` as a `.Stdio` MCP server
+/// when `supports_mcp_http == false`.
+pub struct McpStdioBridgeConfig {
+    pub server_name: str = ZONDA_MCP_SERVER_NAME
+    pub endpoint_url: str
+    pub session_token: std.Redacted<str>
+    pub bridge_command: str
+    pub bridge_args: Vec<str> = []
+}
+
+impl std.Show for McpStdioBridgeConfig {
+    fn show(bridge: McpStdioBridgeConfig, mut s: str) {
+        s.push("McpStdioBridgeConfig { server_name: ")
+        s.push(std.json.encode(bridge.server_name))
+        s.push(", endpoint_url: ")
+        s.push(std.json.encode(bridge.endpoint_url))
+        s.push(", bridge_command: ")
+        s.push(std.json.encode(bridge.bridge_command))
+        s.push(", bridge_args: [")
+        for i in 0..bridge.bridge_args.len() {
+            if i > 0 { s.push(", ") }
+            s.push(std.json.encode(bridge.bridge_args[i]))
+        }
+        s.push("], session_token: ")
+        s.push(REDACTED_VALUE)
+        s.push(" }")
+    }
+}
+
+/// Returns `true` when `token` is a valid non-empty printable ASCII bearer token without
+/// whitespace or control characters (safe for `Authorization: Bearer` headers and env vars).
+pub fn is_valid_bearer_token(token: str) -> bool {
+    if token.is_empty() { return false }
+    for i in 0u64..token.len() {
+        let b = token.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+    }
+    true
+}
+
+priv fn validate_bridge_token(token: str) fails { AcpError } {
+    if !is_valid_bearer_token(token) {
+        fail .InvalidProfile {
+            field: "mcp_bridge.session_token",
+            reason: "session token must be non-empty without whitespace or control characters",
+        }
+    }
+}
+
+/// Validates an [`McpStdioBridgeConfig`], ensuring the endpoint is strictly loopback, the
+/// command is not a shell interpreter, and the session token never appears in `bridge_args`.
+pub fn McpStdioBridgeConfig.validate(bridge: McpStdioBridgeConfig) fails { AcpError } {
+    if trim_whitespace(bridge.server_name).is_empty() || contains_rust_control(bridge.server_name) {
+        fail .InvalidProfile {
+            field: "mcp_bridge.server_name",
+            reason: "MCP server name must be non-empty without control characters",
+        }
+    }
+    if validate_loopback_http_url_str(bridge.endpoint_url) is .Some(reason) {
+        fail .InvalidProfile { field: "mcp_bridge.endpoint_url", reason }
+    }
+    let token = bridge.session_token.expose()
+    validate_bridge_token(token)?
+    if trim_whitespace(bridge.bridge_command).is_empty() || bridge.bridge_command.contains("\0") || contains_rust_control(bridge.bridge_command) {
+        fail .InvalidProfile {
+            field: "mcp_bridge.bridge_command",
+            reason: "bridge command cannot be empty or contain control/NUL characters",
+        }
+    }
+    validate_stdio_command_no_traversal(bridge.bridge_command)?
+    if is_shell_interpreter(bridge.bridge_command) {
+        fail .InvalidProfile {
+            field: "mcp_bridge.bridge_command",
+            reason: "shell interpreters and command wrappers are forbidden for stdio MCP bridges",
+        }
+    }
+    for arg in bridge.bridge_args {
+        if arg.contains("\0") {
+            fail .InvalidProfile {
+                field: "mcp_bridge.bridge_args",
+                reason: "bridge args cannot contain NUL bytes",
+            }
+        }
+        if arg.contains(token) {
+            fail .InvalidProfile {
+                field: "mcp_bridge.bridge_args",
+                reason: "session token must be passed strictly via $ZONDA_MCP_SESSION_TOKEN_ENV env var, never CLI argv",
+            }
+        }
+    }
+}
+
+/// Builds a validated ACP wire `.Stdio` [`McpServerConfig`] that launches the bridge with
+/// `ZONDA_MCP_ENDPOINT` and `ZONDA_MCP_SESSION_TOKEN` in its environment (never in CLI args).
+pub fn McpStdioBridgeConfig.to_mcp_server_config(
+    bridge: McpStdioBridgeConfig,
+) -> McpServerConfig fails { AcpError } {
+    bridge.validate()?
+    let env: Map<str, str> = Map.new()
+    env.insert(ZONDA_MCP_ENDPOINT_ENV.clone(), bridge.endpoint_url.clone())
+    env.insert(ZONDA_MCP_SESSION_TOKEN_ENV.clone(), bridge.session_token.expose().to_owned())
+    let mcp_cfg = McpServerConfig {
+        name: bridge.server_name.clone(),
+        transport: .Stdio {
+            command: bridge.bridge_command.clone(),
+            args: bridge.bridge_args.clone(),
+            env,
+        },
+    }
+    validate_mcp_server_config(mcp_cfg)?
+    mcp_cfg
+}
+
+/// Selects the canonical Zonda MCP server config based on the ACP agent's advertised
+/// `supports_mcp_http` capability:
+/// - `true`: direct loopback `.Http` MCP server (`Authorization: Bearer <token>`)
+/// - `false`: `.Stdio` [`McpStdioBridgeConfig`] passing the token strictly via
+///   `ZONDA_MCP_SESSION_TOKEN` env var (never argv)
+pub fn select_zonda_mcp_server_config(
+    supports_mcp_http: bool,
+    endpoint_url: str,
+    move session_token: std.Redacted<str>,
+    bridge_command: str,
+    bridge_args: Vec<str>,
+) -> McpServerConfig fails { AcpError } {
+    if supports_mcp_http {
+        return build_zonda_mcp_server_config(endpoint_url, session_token.expose())?
+    }
+    let bridge = McpStdioBridgeConfig {
+        server_name: ZONDA_MCP_SERVER_NAME.clone(),
+        endpoint_url: endpoint_url.clone(),
+        session_token: move session_token,
+        bridge_command: bridge_command.clone(),
+        bridge_args: bridge_args.clone(),
+    }
+    bridge.to_mcp_server_config()?
+}
