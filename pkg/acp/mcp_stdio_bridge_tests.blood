@@ -1,0 +1,172 @@
+namespace zonda.acp
+
+const TEST_BRIDGE_TOKEN: str = "zonda-run-tok-9f8e7d6c5b4a3210-supersecret"
+
+priv struct CapturedHttpReq {
+    raw: str
+    body: str
+}
+
+/// Shared loopback HTTP test server helper used by live `acceptance_client_tests.blood`.
+fn serve_loopback_mcp(
+    listener: std.os.Fd,
+    responses: Vec<(u16, str, bool)>,
+) -> Vec<CapturedHttpReq> needs { std.sys.Net } {
+    let seen: Vec<CapturedHttpReq> = []
+    loop {
+        let conn = std.sys.Net.accept(listener) ?? break
+        defer { std.sys.Net.close(move conn) ?? () }
+        let raw_buf = std.bytes.Bytes.new()
+        loop {
+            let text = raw_buf.to_str() ?? ""
+            if is_complete_http_request(text) { break }
+            let n = std.sys.Net.recv_upto(conn, mut raw_buf, 65_536u64) ?? 0u64
+            if n == 0u64 { break }
+        }
+        let raw = raw_buf.to_str() ?? ""
+        if raw.is_empty() { break }
+        let body = extract_http_body(raw)
+        let idx = seen.len()
+        seen.push(CapturedHttpReq { raw, body })
+        let (status, resp_body, chunked) = if idx < responses.len() {
+            responses[idx].clone()
+        } else {
+            (200u16, "{}", false)
+        }
+        let status_text = match status {
+            200u16 => "OK",
+            202u16 => "Accepted",
+            401u16 => "Unauthorized",
+            500u16 => "Internal Server Error",
+            _ => "OK",
+        }
+        let wire = if chunked {
+            let hex = to_hex_lower(resp_body.len())
+            "HTTP/1.1 $status $status_text\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n$hex\r\n$resp_body\r\n0\r\n\r\n"
+        } else {
+            "HTTP/1.1 $status $status_text\r\nContent-Type: application/json\r\nContent-Length: ${resp_body.len()}\r\nConnection: close\r\n\r\n$resp_body"
+        }
+        std.sys.Net.send(conn, std.bytes.of_str(wire)) ?? ()
+    }
+    seen
+}
+
+priv fn to_hex_lower(n: u64) -> str {
+    if n == 0u64 { return "0" }
+    let digits = "0123456789abcdef"
+    let rev: Vec<u8> = []
+    let v = n
+    while v > 0u64 {
+        let d = (v % 16u64)
+        rev.push(digits.byte(d))
+        v = v / 16u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_complete_http_request(raw: str) -> bool {
+    let .Ok(sep) = try raw.find("\r\n\r\n") else { return false }
+    let head = "${raw[..sep]}"
+    let body_len = raw.len() - (sep + 4u64)
+    for line in head.split("\r\n") {
+        let lower = ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let len_str = "${line[15..]}".trim()
+            let parsed_want: Option<u64> = try std.num.parse_u64(len_str)
+            if parsed_want is .Some(want) {
+                return body_len >= want
+            }
+        }
+    }
+    true
+}
+
+priv fn extract_http_body(raw: str) -> str {
+    let .Ok(sep) = try raw.find("\r\n\r\n") else { return "" }
+    "${raw[sep + 4u64..]}"
+}
+
+fn wake_listener(port: u16) needs { std.sys.Net } {
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
+        std.sys.Net.close(move fd) ?? ()
+    }
+}
+
+test "McpStdioBridgeConfig selects Http vs Stdio, passes token strictly via env, and redacts Show" {
+    let http_cfg = select_zonda_mcp_server_config(
+        true,
+        "http://127.0.0.1:43210/v1/mcp",
+        std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
+        "/usr/local/bin/zondad",
+        ["--mcp-stdio-bridge"],
+    )?
+    assert http_cfg.name == ZONDA_MCP_SERVER_NAME
+    assert http_cfg.transport is .Http { url: "http://127.0.0.1:43210/v1/mcp", .. }
+    assert !std.text.show(http_cfg).contains(TEST_BRIDGE_TOKEN)
+
+    let stdio_cfg = select_zonda_mcp_server_config(
+        false,
+        "http://127.0.0.1:43210/v1/mcp",
+        std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
+        "/usr/local/bin/zondad",
+        ["--mcp-stdio-bridge"],
+    )?
+    assert stdio_cfg.name == ZONDA_MCP_SERVER_NAME
+    let .Stdio { command, args, env } = stdio_cfg.transport else {
+        assert false
+        return ()
+    }
+    assert command == "/usr/local/bin/zondad"
+    assert args == ["--mcp-stdio-bridge"]
+    for arg in args {
+        assert !arg.contains(TEST_BRIDGE_TOKEN)
+    }
+    assert env.lookup(ZONDA_MCP_SESSION_TOKEN_ENV) == .Some(TEST_BRIDGE_TOKEN)
+    assert env.lookup(ZONDA_MCP_ENDPOINT_ENV) == .Some("http://127.0.0.1:43210/v1/mcp")
+
+    let shown_mcp = std.text.show(stdio_cfg)
+    assert !shown_mcp.contains(TEST_BRIDGE_TOKEN)
+    assert shown_mcp.contains(REDACTED_VALUE)
+
+    let bridge_cfg = McpStdioBridgeConfig {
+        endpoint_url: "http://127.0.0.1:43210/v1/mcp",
+        session_token: std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
+        bridge_command: "/usr/local/bin/zondad",
+        bridge_args: ["--mcp-stdio-bridge"],
+    }
+    let shown_cfg = std.text.show(bridge_cfg)
+    assert !shown_cfg.contains(TEST_BRIDGE_TOKEN)
+    assert shown_cfg.contains(REDACTED_VALUE)
+}
+
+test "McpStdioBridgeConfig rejects token in argv, non-loopback URLs, and shell interpreters" {
+    let token_in_argv = McpStdioBridgeConfig {
+        endpoint_url: "http://127.0.0.1:43210/v1/mcp",
+        session_token: std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
+        bridge_command: "/usr/local/bin/zondad",
+        bridge_args: ["--token", TEST_BRIDGE_TOKEN.clone()],
+    }
+    assert (try token_in_argv.to_mcp_server_config()).is_err()
+
+    let non_loopback = McpStdioBridgeConfig {
+        endpoint_url: "http://example.com:43210/v1/mcp",
+        session_token: std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
+        bridge_command: "/usr/local/bin/zondad",
+        bridge_args: ["--mcp-stdio-bridge"],
+    }
+    assert (try non_loopback.to_mcp_server_config()).is_err()
+
+    let shell_cmd = McpStdioBridgeConfig {
+        endpoint_url: "http://127.0.0.1:43210/v1/mcp",
+        session_token: std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
+        bridge_command: "/bin/sh",
+        bridge_args: ["-c", "echo hi"],
+    }
+    assert (try shell_cmd.to_mcp_server_config()).is_err()
+}

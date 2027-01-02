@@ -1,0 +1,433 @@
+// Authenticated stdio-to-loopback-HTTP MCP JSON-RPC 2.0 bridge (`AcpMcpStdioBridge`) built on
+// `zonda.client`'s canonical loopback HTTP/1.1 transport (`http_exchange_bearer`,
+// `validate_loopback_endpoint`, `validate_route`, `redact_token`, `MAX_RESPONSE_BYTES`).
+//
+// Security & reliability invariants:
+// - Session bearer token is read strictly from `ZONDA_MCP_SESSION_TOKEN` env var (never CLI argv)
+//   and held in memory as `std.Redacted<str>`.
+// - Reuses `zonda.client.http_exchange_bearer`: strictly loopback, 4-interim 1xx cap, 8 MiB
+//   response ceiling (`MAX_RESPONSE_BYTES`), in-memory wipe of the `Authorization` request buffer,
+//   and zero foreign `Origin` header.
+// - Default timeouts (`headers_ms: 60_000`, `read_ms: 60_000`, `total_ms: 65_000`) exceed
+//   `zondad`'s 50 s `JOB_WAIT_MS` and 45 s `PAID_WAIT_MS` so long-running MCP calls are never cut off.
+// - Bounded 8-worker concurrent pool (`BRIDGE_WORKERS = 8`) allows up to 8 in-flight MCP HTTP
+//   requests concurrently (so a slow call does not stall independent calls up to the worker cap)
+//   while serializing whole-line stdout writes and failing fast if stdout breaks.
+namespace zonda.client
+
+/// Maximum inbound JSON-RPC request frame bytes accepted by `AcpMcpStdioBridge` on stdin.
+pub const MAX_BRIDGE_REQUEST_BYTES: u64 = zonda.acp.DEFAULT_MAX_ACP_MESSAGE_BYTES
+
+/// Default timeouts for `AcpMcpStdioBridge` HTTP forwarding: exceeds `zondad`'s 50 s `JOB_WAIT_MS`
+/// and 45 s `PAID_WAIT_MS` so long-running media/approval MCP calls complete cleanly.
+pub const DEFAULT_BRIDGE_TIMEOUTS: ClientTimeouts = ClientTimeouts {
+    connect_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+    headers_ms: 60_000u64,
+    read_ms: 60_000u64,
+    total_ms: 65_000u64,
+}
+
+/// Bounded number of concurrent in-flight MCP HTTP requests handled by `AcpMcpStdioBridge.run`.
+pub const BRIDGE_WORKERS: u64 = 8u64
+
+/// Bounded work queue capacity feeding `BRIDGE_WORKERS`.
+const BRIDGE_QUEUE_CAPACITY: u64 = 32u64
+
+/// Live stdio JSON-RPC 2.0 relay that forwards authenticated MCP requests from stdin/stdout to a
+/// local loopback HTTP MCP endpoint with zero credential leakage to logs, argv, or disk.
+pub struct AcpMcpStdioBridge {
+    priv endpoint_url: str
+    priv endpoint: LoopbackEndpoint
+    priv route: str
+    priv session_token: std.Redacted<str>
+    priv max_request_bytes: u64 = MAX_BRIDGE_REQUEST_BYTES
+    priv max_response_bytes: u64 = MAX_RESPONSE_BYTES
+    priv max_json_depth: u64 = zonda.acp.DEFAULT_MAX_ACP_JSON_DEPTH
+    priv timeouts: ClientTimeouts = DEFAULT_BRIDGE_TIMEOUTS
+}
+
+impl std.Show for AcpMcpStdioBridge {
+    fn show(b: AcpMcpStdioBridge, mut s: str) {
+        s.push("AcpMcpStdioBridge { endpoint_url: ")
+        s.push(std.json.encode(b.endpoint_url))
+        s.push(", session_token: ")
+        s.push(zonda.acp.REDACTED_VALUE)
+        s.push(" }")
+    }
+}
+
+priv fn split_loopback_http_url(url: str) -> (LoopbackEndpoint, str) fails { zonda.acp.AcpError } {
+    if zonda.acp.validate_loopback_http_url_str(url) is .Some(reason) {
+        fail zonda.acp.AcpError.InvalidProfile { field: "mcp_bridge.endpoint_url", reason }
+    }
+    let rest = "${url[7u64..]}"
+    let slash_pos: Option<u64> = .None
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            slash_pos = .Some(i)
+            break
+        }
+    }
+    let (authority, raw_route) = match slash_pos {
+        .Some(at) => ("${rest[..at]}", "${rest[at..]}"),
+        .None => (rest, "/"),
+    }
+    let route = if raw_route.starts_with("/") { raw_route } else { "/$raw_route" }
+    let ep = try { validate_loopback_endpoint("http://$authority")? } catch {
+        err => fail zonda.acp.AcpError.InvalidProfile {
+            field: "mcp_bridge.endpoint_url",
+            reason: err.message(),
+        },
+    }
+    try { validate_route(route)? } catch {
+        err => fail zonda.acp.AcpError.InvalidProfile {
+            field: "mcp_bridge.endpoint_url",
+            reason: err.message(),
+        },
+    }
+    (ep, route)
+}
+
+priv fn validate_bridge_session_token(token: str) fails { zonda.acp.AcpError } {
+    if !zonda.acp.is_valid_bearer_token(token) {
+        fail zonda.acp.AcpError.InvalidProfile {
+            field: "mcp_bridge.session_token",
+            reason: "session token must be non-empty without whitespace or control characters",
+        }
+    }
+}
+
+/// Creates a validated [`AcpMcpStdioBridge`] bound to a strictly loopback HTTP endpoint and a
+/// redacted run-scoped bearer token.
+pub fn AcpMcpStdioBridge.new(
+    endpoint_url: str,
+    move session_token: std.Redacted<str>,
+) -> AcpMcpStdioBridge fails { zonda.acp.AcpError } {
+    validate_bridge_session_token(session_token.expose())?
+    let (endpoint, route) = split_loopback_http_url(endpoint_url)?
+    AcpMcpStdioBridge {
+        endpoint_url: endpoint_url.clone(),
+        endpoint,
+        route,
+        session_token: move session_token,
+    }
+}
+
+/// Creates a validated [`AcpMcpStdioBridge`] strictly from environment variables
+/// (`ZONDA_MCP_ENDPOINT` and `ZONDA_MCP_SESSION_TOKEN`), never reading credentials from CLI argv.
+pub fn AcpMcpStdioBridge.from_env() -> AcpMcpStdioBridge needs { std.sys.Env } fails { zonda.acp.AcpError } {
+    let .Some(endpoint_url) = std.sys.Env.var(zonda.acp.ZONDA_MCP_ENDPOINT_ENV) else {
+        fail zonda.acp.AcpError.InvalidProfile {
+            field: "mcp_bridge.endpoint_url",
+            reason: "missing required environment variable `${zonda.acp.ZONDA_MCP_ENDPOINT_ENV}`",
+        }
+    }
+    let .Some(raw_token) = std.sys.Env.var(zonda.acp.ZONDA_MCP_SESSION_TOKEN_ENV) else {
+        fail zonda.acp.AcpError.InvalidProfile {
+            field: "mcp_bridge.session_token",
+            reason: "missing required environment variable `${zonda.acp.ZONDA_MCP_SESSION_TOKEN_ENV}`",
+        }
+    }
+    AcpMcpStdioBridge.new(endpoint_url, std.Redacted.new(move raw_token))?
+}
+
+/// Overrides loopback HTTP timeouts (`ClientTimeouts`).
+pub fn AcpMcpStdioBridge.with_timeouts(
+    move b: AcpMcpStdioBridge,
+    timeouts: ClientTimeouts,
+) -> AcpMcpStdioBridge {
+    let out = move b
+    out.timeouts = timeouts
+    out
+}
+
+/// Overrides bounded request/response byte limits and JSON nesting depth.
+pub fn AcpMcpStdioBridge.with_limits(
+    move b: AcpMcpStdioBridge,
+    max_request_bytes: u64,
+    max_response_bytes: u64,
+    max_json_depth: u64,
+) -> AcpMcpStdioBridge {
+    let out = move b
+    out.max_request_bytes = if max_request_bytes == 0u64 { 1u64 } else { max_request_bytes }
+    out.max_response_bytes = if max_response_bytes == 0u64 { 1u64 } else { max_response_bytes }
+    out.max_json_depth = if max_json_depth == 0u64 { 1u64 } else { max_json_depth }
+    out
+}
+
+/// Returns the configured loopback HTTP timeouts.
+pub fn AcpMcpStdioBridge.timeouts(b: AcpMcpStdioBridge) -> ClientTimeouts { b.timeouts }
+
+/// Returns the configured maximum response payload size in bytes.
+pub fn AcpMcpStdioBridge.max_response_bytes(b: AcpMcpStdioBridge) -> u64 { b.max_response_bytes }
+
+/// Runs the newline-delimited JSON-RPC 2.0 stdio proxy loop until stdin hits EOF (or stdout
+/// fails), dispatching inbound frames concurrently across a bounded worker pool (`BRIDGE_WORKERS`)
+/// and writing whole response lines atomically to stdout. Writes nothing to disk.
+pub fn AcpMcpStdioBridge.run(
+    b: AcpMcpStdioBridge,
+) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { zonda.acp.AcpError } {
+    let work_ch = std.sync.Channel.new<Vec<u8>>(BRIDGE_QUEUE_CAPACITY)
+    defer { std.sync.Channel.release(move work_ch) }
+    let reply_ch = std.sync.Channel.new<str>(BRIDGE_QUEUE_CAPACITY)
+    defer { std.sync.Channel.release(move reply_ch) }
+
+    let (read_err, write_err) = scope {
+        let writer = fork {
+            let err_opt: Option<zonda.acp.AcpError> = .None
+            while (try reply_ch.recv()) is .Ok(reply) {
+                if (try write_bridge_stdout_line(reply)) is .Err(e) {
+                    err_opt = .Some(e)
+                    // Fail fast: close both channels so stdin reading stops and in-flight HTTP
+                    // workers abort promptly instead of draining queued requests into a broken pipe.
+                    std.sync.Channel.close(work_ch)
+                    std.sync.Channel.close(reply_ch)
+                    break
+                }
+            }
+            err_opt
+        }
+
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(BRIDGE_WORKERS)
+        for _ in 0u64..BRIDGE_WORKERS {
+            workers.push(fork {
+                while (try work_ch.recv()) is .Ok(line) {
+                    if reply_ch.is_closed() { break }
+                    if b.forward_json_line_while(line.view_of(), || !reply_ch.is_closed()) is .Some(reply) {
+                        if reply_ch.send(move reply) is .Err(_) { break }
+                    }
+                }
+            })
+        }
+
+        let r_err: Option<zonda.acp.AcpError> = read_stdin_into_bridge(b.max_request_bytes, work_ch, reply_ch)
+        std.sync.Channel.close(work_ch)
+        std.Vec.drain_with(move workers, |move w| { std.tasks.Task.join_ok(move w) })
+        std.sync.Channel.close(reply_ch)
+        let w_err = std.tasks.Task.join_ok(move writer)
+        (r_err, w_err)
+    }
+
+    if write_err is .Some(e) { fail e }
+    if read_err is .Some(e) { fail e }
+}
+
+priv fn read_stdin_into_bridge(
+    max_request_bytes: u64,
+    work_ch: std.sync.Channel<Vec<u8>>,
+    reply_ch: std.sync.Channel<str>,
+) -> Option<zonda.acp.AcpError> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let ended = false
+
+    loop {
+        if work_ch.is_closed() || reply_ch.is_closed() { return .None }
+        while take_bridge_line(mut buf, mut scanned, ended, max_request_bytes) is .Some(line_res) {
+            match move line_res {
+                .Ok(line) => {
+                    if is_ascii_blank_bytes(line.view_of()) { continue }
+                    if work_ch.send(move line) is .Err(_) { return .None }
+                },
+                .Err(oversize_reply) => {
+                    if reply_ch.send(move oversize_reply) is .Err(_) { return .None }
+                },
+            }
+        }
+        if ended || work_ch.is_closed() || reply_ch.is_closed() { return .None }
+
+        if buf.len() > max_request_bytes {
+            drain_until_newline_or_eof(mut buf, mut ended)
+            scanned = 0
+            if reply_ch.send(bridge_rpc_error_json("null", -32600, "MCP bridge request exceeds maximum frame size")) is .Err(_) {
+                return .None
+            }
+            continue
+        }
+
+        let got_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in(mut buf)?)
+        } catch {
+            err => .Err(err),
+        }
+        match got_res {
+            .Ok(0) => ended = true,
+            .Ok(_) => (),
+            .Err(io_err) => return .Some(zonda.acp.acp_io_error("<mcp-bridge-stdin>", io_err)),
+        }
+    }
+}
+
+priv fn write_bridge_stdout_line(line: str) needs { std.sys.Stdio } fails { zonda.acp.AcpError } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte('\n')
+    try { std.sys.Stdio.write_out(out.view_of())? } catch {
+        io_err => fail zonda.acp.acp_io_error("<mcp-bridge-stdout>", io_err),
+    }
+}
+
+priv fn drain_until_newline_or_eof(mut buf: std.bytes.Bytes, mut ended: bool) needs { std.sys.Stdio } {
+    loop {
+        if std.bytes.find_byte_opt(buf.view_of(), '\n') is .Some(pos) {
+            buf.consume(pos + 1u64)
+            return ()
+        }
+        buf.clear()
+        let got = std.sys.Stdio.read_in(mut buf) ?? 0u64
+        if got == 0u64 {
+            ended = true
+            return ()
+        }
+    }
+}
+
+priv fn take_bridge_line(
+    mut buf: std.bytes.Bytes,
+    mut scanned: u64,
+    ended: bool,
+    max_bytes: u64,
+) -> Option<Result<Vec<u8>, str>> {
+    let len = buf.len()
+    let end_opt: Option<(u64, bool)> = match std.bytes.find_byte_opt(buf.view_range(scanned, len), '\n') {
+        .Some(at) => .Some((scanned + at, true)),
+        .None => {
+            scanned = len
+            if !ended || len == 0u64 { .None } else { .Some((len, false)) }
+        },
+    }
+    let .Some((end, has_nl)) = end_opt else { return .None }
+    let consume_len = if has_nl { end + 1u64 } else { end }
+    if end > max_bytes {
+        buf.consume(consume_len)
+        scanned = 0
+        return .Some(.Err(bridge_rpc_error_json("null", -32600, "MCP bridge request exceeds maximum frame size")))
+    }
+    let trimmed_end = if end > 0u64 && buf.view_of()[end - 1u64] == '\r' { end - 1u64 } else { end }
+    let line = buf.view_range(0u64, trimmed_end).to_vec()
+    buf.consume(consume_len)
+    scanned = 0
+    .Some(.Ok(move line))
+}
+
+priv fn is_ascii_blank_bytes(bytes: [u8]) -> bool {
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and forwards a single newline-delimited JSON-RPC 2.0 frame to the loopback MCP
+/// endpoint via `zonda.client.http_exchange_bearer`. Returns `.Some(reply_json)` for requests
+/// (frames with an `"id"`) or parse errors, and `.None` for JSON-RPC notifications.
+pub fn AcpMcpStdioBridge.forward_json_line(
+    b: AcpMcpStdioBridge,
+    line: [u8],
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    b.forward_json_line_while(line, || true)
+}
+
+priv fn AcpMcpStdioBridge.forward_json_line_while(
+    b: AcpMcpStdioBridge,
+    line: [u8],
+    wanted: || -> bool,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if line.len > b.max_request_bytes {
+        return .Some(bridge_rpc_error_json("null", -32600, "MCP bridge request exceeds maximum frame size"))
+    }
+    if (try zonda.acp.validate_json_shape(line, b.max_json_depth, zonda.acp.MAX_ACP_JSON_VALUES)) is .Err(_) {
+        return .Some(bridge_rpc_error_json("null", -32700, "invalid JSON-RPC frame (depth or value limit exceeded)"))
+    }
+    let text = match (try std.text.from_utf8_slice(line)) {
+        .Ok(t) => t,
+        .Err(_) => return .Some(bridge_rpc_error_json("null", -32700, "invalid UTF-8 in JSON-RPC frame")),
+    }
+    let parsed = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return .Some(bridge_rpc_error_json("null", -32700, "malformed JSON-RPC frame")),
+    }
+    if !parsed.is_object() {
+        return .Some(bridge_rpc_error_json("null", -32600, "JSON-RPC frame must be an object"))
+    }
+
+    let id_json_opt: Option<str> = match parsed.get_view("id") {
+        .Some(id_val) => .Some(id_val.encode()),
+        .None => .None,
+    }
+
+    let token = b.session_token.expose()
+    let exchange_res: Result<HttpResponse, ClientError> = try {
+        .Ok(http_exchange_bearer(
+            .Some(b.endpoint),
+            b.endpoint.port,
+            token,
+            .Post,
+            b.route,
+            .Some(text),
+            b.timeouts,
+            b.max_response_bytes,
+            wanted,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+
+    match move exchange_res {
+        .Ok(resp) => {
+            let .Some(id_json) = id_json_opt else {
+                // JSON-RPC notifications never emit a stdout response line.
+                return .None
+            }
+            if resp.status == 401u16 || resp.status == 403u16 {
+                return .Some(bridge_rpc_error_json(id_json, -32000, "MCP bridge unauthorized (HTTP ${resp.status})"))
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                return .Some(bridge_rpc_error_json(id_json, -32603, "MCP upstream returned HTTP ${resp.status}"))
+            }
+            if is_ascii_blank_bytes(resp.body.view_of()) {
+                return .Some(bridge_rpc_error_json(id_json, -32603, "MCP upstream returned empty body for request"))
+            }
+            if (try zonda.acp.validate_json_shape(resp.body.view_of(), b.max_json_depth, zonda.acp.MAX_ACP_JSON_VALUES)) is .Err(_) {
+                return .Some(bridge_rpc_error_json(id_json, -32603, "MCP upstream returned invalid JSON response"))
+            }
+            let body_text = match (try std.text.from_utf8_slice(resp.body.view_of())) {
+                .Ok(t) => t,
+                .Err(_) => return .Some(bridge_rpc_error_json(id_json, -32603, "MCP upstream returned non-UTF-8 response")),
+            }
+            let resp_val = match (try std.json.Value.parse(body_text)) {
+                .Ok(v) => v,
+                .Err(_) => return .Some(bridge_rpc_error_json(id_json, -32603, "MCP upstream returned malformed JSON response")),
+            }
+            // Compact single-line JSON encoding with zero raw line breaks, scrubbed of raw and
+            // JSON-escaped forms of the session token.
+            .Some(redact_bridge_token(resp_val.encode(), token))
+        },
+        .Err(err) => {
+            if !wanted() { return .None }
+            let .Some(id_json) = id_json_opt else { return .None }
+            let safe_reason = redact_bridge_token(err.message(), token)
+            .Some(bridge_rpc_error_json(id_json, -32603, safe_reason))
+        },
+    }
+}
+
+/// Redacts JSON-string-escaped forms of `token` first (so a trailing `\` token cannot corrupt
+/// surrounding JSON quotes) and then the raw token.
+priv fn redact_bridge_token(text: str, token: str) -> str {
+    let encoded = std.json.encode(token)
+    let after_escaped = if encoded.len() > 2u64 {
+        let escaped = "${encoded[1u64..encoded.len() - 1u64]}"
+        if escaped != token { redact_token(text, escaped) } else { text }
+    } else {
+        text
+    }
+    redact_token(after_escaped, token)
+}
+
+priv fn bridge_rpc_error_json(id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
