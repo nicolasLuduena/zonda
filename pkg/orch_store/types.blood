@@ -1,8 +1,8 @@
 namespace orch.store
 
-/// Typed persistence errors returned across `StoreWriter`, `StoreReaderPool`, and `StorePort`.
+/// Typed persistence errors returned across `LiveWriter`, `ReaderPool`, and `Port`.
 @derive(Eq, Show)
-pub enum StoreError {
+pub enum Error {
     Busy { message: str },
     Full { message: str },
     Io { message: str },
@@ -72,13 +72,13 @@ pub linear struct RefusedRun {
 pub fn ClaimedRun.for_attempt(
     entry: orch.core.EffectOutboxEntry,
     attempt_id: orch.core.AttemptId,
-) -> ClaimedRun fails { StoreError } {
+) -> ClaimedRun fails { Error } {
     let .Some(run_id) = entry.run_id else {
-        fail StoreError.InvalidState { message: "ClaimedRun requires an effect with run_id" }
+        fail Error.InvalidState { message: "ClaimedRun requires an effect with run_id" }
     }
     if entry.attempt_id is .Some(expected) {
         if expected != attempt_id {
-            fail StoreError.InvalidState { message: "ClaimedRun attempt_id does not match effect entry" }
+            fail Error.InvalidState { message: "ClaimedRun attempt_id does not match effect entry" }
         }
     }
     let valid_kind = match entry.kind {
@@ -88,7 +88,7 @@ pub fn ClaimedRun.for_attempt(
         _ => false,
     }
     if !valid_kind {
-        fail StoreError.InvalidState { message: "ClaimedRun requires a turn-dispatch EffectKind" }
+        fail Error.InvalidState { message: "ClaimedRun requires a turn-dispatch EffectKind" }
     }
     ClaimedRun {
         run_id: run_id.clone(),
@@ -230,7 +230,7 @@ pub enum SettleEffectResult {
 }
 
 @derive(Eq, Show)
-pub enum StoreReadReq {
+pub enum ReadReq {
     GetThreadSnapshot {
         thread_id: orch.core.ThreadId,
         max_items: u32,
@@ -249,7 +249,7 @@ pub enum StoreReadReq {
 }
 
 @derive(Eq, Show)
-pub enum StoreReadResp {
+pub enum ReadResp {
     ThreadSnapshot {
         snapshot_sequence: orch.core.Sequence,
         thread: orch.core.ThreadProjection,
@@ -270,24 +270,24 @@ pub enum StoreReadResp {
     },
 }
 
-/// Closed request union for the single-owner `StoreWriter` task (zero capturing closures).
+/// Closed request union for the single-owner writer task (zero capturing closures).
 pub enum WriteReq {
     CommitCommand {
         caller: orch.core.AuthContext,
         cmd: orch.core.Command,
         payload_hash: str,
         now_ms: orch.core.EpochMs,
-        reply: std.sync.Sink<Result<CommitOutcome, StoreError>>,
+        reply: std.sync.Sink<Result<CommitOutcome, Error>>,
     },
     RecordPromptDispatched {
         claimed: ClaimedRun,
         now_ms: orch.core.EpochMs,
-        reply: std.sync.Sink<Result<BarrierReceipt, StoreError>>,
+        reply: std.sync.Sink<Result<BarrierReceipt, Error>>,
     },
     CommitProviderBatch {
         units: Vec<ProviderBatchUnit>,
         now_ms: orch.core.EpochMs,
-        reply: std.sync.Sink<Result<Vec<ProviderBatchUnitResult>, StoreError>>,
+        reply: std.sync.Sink<Result<Vec<ProviderBatchUnitResult>, Error>>,
     },
     ClaimEffects {
         lane: orch.core.EffectLane,
@@ -296,60 +296,43 @@ pub enum WriteReq {
         limit: u32,
         claim_token: str,
         now_ms: orch.core.EpochMs,
-        reply: std.sync.Sink<Result<Vec<orch.core.EffectOutboxEntry>, StoreError>>,
+        reply: std.sync.Sink<Result<Vec<orch.core.EffectOutboxEntry>, Error>>,
     },
     SettleEffect {
         effect_id: orch.core.EffectId,
         outcome: EffectSettlement,
         now_ms: orch.core.EpochMs,
-        reply: std.sync.Sink<Result<SettleEffectResult, StoreError>>,
-    },
-    ReadOnWriter {
-        query: StoreReadReq,
-        reply: std.sync.Sink<Result<StoreReadResp, StoreError>>,
+        reply: std.sync.Sink<Result<SettleEffectResult, Error>>,
     },
 }
 
-/// Narrow `StorePort` service enabling both L2 VM `StorePort.Model` and native `StorePort.Live`.
-pub shareable service StorePort {
+/// Narrow `Port` service enabling both L2 VM `Port.Model` and native `Port.Live`.
+pub shareable service Port {
     fn write(move req: WriteReq)
-    fn read(query: StoreReadReq) -> StoreReadResp fails { StoreError }
+    fn read(query: ReadReq) -> ReadResp fails { Error }
 }
 
 /// Helper: drops any unsent linear `WriteReq` safely when a channel is closed during teardown.
 pub fn drop_write_req(move req: WriteReq) {
     match move req {
         WriteReq.CommitCommand { reply, .. } => {
-            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            let _ = std.sync.Sink.send(reply, .Err(Error.Io { message: "writer closed" }))
             std.sync.Sink.release(move reply)
         },
         WriteReq.RecordPromptDispatched { claimed, reply, .. } => {
             let _ = ClaimedRun.abandon(move claimed)
-            match std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" })) {
-                .Ok(_) => (),
-                .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
-                    if move item is .Ok(bar) {
-                        let d = BarrierReceipt.into_dispatched(move bar)
-                        let _ = DispatchedRun.finalize_run(move d)
-                    }
-                },
-            }
-            std.sync.Sink.release(move reply)
+            send_barrier_reply(move reply, .Err(Error.Io { message: "writer closed" }))
         },
         WriteReq.CommitProviderBatch { reply, .. } => {
-            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            let _ = std.sync.Sink.send(reply, .Err(Error.Io { message: "writer closed" }))
             std.sync.Sink.release(move reply)
         },
         WriteReq.ClaimEffects { reply, .. } => {
-            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            let _ = std.sync.Sink.send(reply, .Err(Error.Io { message: "writer closed" }))
             std.sync.Sink.release(move reply)
         },
         WriteReq.SettleEffect { reply, .. } => {
-            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
-            std.sync.Sink.release(move reply)
-        },
-        WriteReq.ReadOnWriter { reply, .. } => {
-            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            let _ = std.sync.Sink.send(reply, .Err(Error.Io { message: "writer closed" }))
             std.sync.Sink.release(move reply)
         },
     }

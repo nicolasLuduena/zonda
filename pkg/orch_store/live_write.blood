@@ -1,0 +1,353 @@
+namespace orch.store
+
+// ============================================================================
+// LiveWriter: Single-Writer bsqlite Actor with Fault Recovery & WAL Checkpointing
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct LiveStoreConfig {
+    pub db_path: str,
+    pub origin_host_id: orch.core.EnvironmentId,
+    pub log_run_id: str,
+    pub strict_durability: bool,
+    pub reader_pool_size: u32,
+}
+
+pub linear struct LiveWriter {
+    priv db: bsqlite.Database,
+    priv db_path: str,
+    priv sip_key: std.crypto.SipKey,
+    priv origin_host_id: orch.core.EnvironmentId,
+    priv log_run_id: str,
+    priv strict_durability: bool,
+    priv commits_since_checkpoint: u32,
+    priv checkpoint_count: u64,
+}
+
+pub fn LiveWriter.open(
+    config: LiveStoreConfig,
+    sip_key: std.crypto.SipKey,
+    now_ms: orch.core.EpochMs,
+) -> LiveWriter needs { std.sys.Fs } fails { Error } {
+    let db = open_and_bootstrap_writer(config.db_path, config.log_run_id, sip_key, now_ms)?
+    LiveWriter {
+        db: move db,
+        db_path: config.db_path.clone(),
+        sip_key,
+        origin_host_id: config.origin_host_id.clone(),
+        log_run_id: config.log_run_id.clone(),
+        strict_durability: config.strict_durability,
+        commits_since_checkpoint: 0u32,
+        checkpoint_count: 0u64,
+    }
+}
+
+/// Opens an already-migrated WAL database without re-running DDL or writing `event_log_runs`.
+pub fn LiveWriter.open_existing(
+    config: LiveStoreConfig,
+    sip_key: std.crypto.SipKey,
+) -> LiveWriter needs { std.sys.Fs } fails { Error } {
+    let db = try {
+        bsqlite.Database.open_rw_with_key(config.db_path, sip_key)?
+    } catch {
+        e => fail map_bsqlite_error(e, false),
+    }
+    let cfg_res = try {
+        let _ = db.exec("PRAGMA foreign_keys = ON;")?
+        let _ = db.exec("PRAGMA synchronous = FULL;")?
+        let _ = db.exec("PRAGMA wal_autocheckpoint = 0;")?
+        let _ = db.exec("PRAGMA busy_timeout = 5000;")?
+        let _ = db.exec("PRAGMA cache_size = -4096;")?
+    }
+    match cfg_res {
+        .Ok(_) => LiveWriter {
+            db: move db,
+            db_path: config.db_path.clone(),
+            sip_key,
+            origin_host_id: config.origin_host_id.clone(),
+            log_run_id: config.log_run_id.clone(),
+            strict_durability: config.strict_durability,
+            commits_since_checkpoint: 0u32,
+            checkpoint_count: 0u64,
+        },
+        .Err(e) => {
+            let p = db.is_poisoned()
+            bsqlite.Database.close(move db)
+            fail map_bsqlite_error(e, p)
+        },
+    }
+}
+
+pub fn LiveWriter.checkpoint_count(w: view LiveWriter) -> u64 {
+    w.checkpoint_count
+}
+
+pub fn LiveWriter.close(move w: LiveWriter) needs { std.sys.Fs } {
+    let LiveWriter { db, .. } = move w
+    bsqlite.Database.close(move db)
+}
+
+priv fn open_and_bootstrap_writer(
+    db_path: str,
+    log_run_id: str,
+    sip_key: std.crypto.SipKey,
+    now_ms: orch.core.EpochMs,
+) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    let db = try {
+        bsqlite.Database.open_rw_with_key(db_path, sip_key)?
+    } catch {
+        e => fail map_bsqlite_error(e, false),
+    }
+    let init_res = try {
+        configure_writer_pragmas(mut db)?
+        apply_migration_v1(mut db, log_run_id, now_ms)?
+    }
+    match init_res {
+        .Ok(_) => db,
+        .Err(e) => {
+            let poisoned = db.is_poisoned()
+            bsqlite.Database.close(move db)
+            fail map_bsqlite_error(e, poisoned)
+        },
+    }
+}
+
+/// Closes a poisoned or ambiguous writer handle and opens a fresh RW connection.
+priv fn reopen_writer_after_fault(mut w: LiveWriter) needs { std.sys.Fs } fails { Error } {
+    let fresh = try {
+        bsqlite.Database.open_rw_with_key(w.db_path, w.sip_key)?
+    } catch {
+        e => fail map_bsqlite_error(e, false),
+    }
+    let cfg_res = try {
+        configure_writer_pragmas(mut fresh)?
+    }
+    if cfg_res is .Err(e) {
+        let p = fresh.is_poisoned()
+        bsqlite.Database.close(move fresh)
+        fail map_bsqlite_error(e, p)
+    }
+    let old = std.mem.replace(mut w.db, move fresh)
+    bsqlite.Database.close(move old)
+}
+
+/// Reopens the writer connection proactively if a previous write left the pager poisoned.
+priv fn ensure_healthy_writer(mut w: LiveWriter) needs { std.sys.Fs } fails { Error } {
+    if w.db.is_poisoned() {
+        reopen_writer_after_fault(mut w)?
+    }
+}
+
+/// Triggers a passive WAL checkpoint every `WAL_CHECKPOINT_COMMIT_INTERVAL` (256) durable commits
+/// so `bsqlite` never hits the 262,144-frame WAL ceiling.
+priv fn maybe_checkpoint_wal(mut w: LiveWriter) needs { std.sys.Fs } {
+    w.commits_since_checkpoint = w.commits_since_checkpoint + 1u32
+    if w.commits_since_checkpoint >= WAL_CHECKPOINT_COMMIT_INTERVAL {
+        w.commits_since_checkpoint = 0u32
+        if (try w.db.exec("PRAGMA wal_checkpoint(PASSIVE);")).is_ok() {
+            w.checkpoint_count = w.checkpoint_count + 1u64
+        }
+    }
+}
+
+// ============================================================================
+// Internal SQL Mutation Helpers (executed inside BEGIN IMMEDIATE)
+// ============================================================================
+
+/// Runs `body` inside `BEGIN IMMEDIATE` and normalizes `bsqlite.Error` into `Error`.
+@inline
+priv fn run_tx_immediate<T>(
+    mut db: bsqlite.Database,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { Error, E } {
+    try { let _ = db.exec("BEGIN IMMEDIATE")? } catch { e => fail map_bsqlite_error(e, db.is_poisoned()) }
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            let _ = try db.exec("ROLLBACK")
+        }
+    }
+    let val = body(mut db)?
+    try { let _ = db.exec("COMMIT")? } catch { e => fail map_bsqlite_error(e, db.is_poisoned()) }
+    committed = true
+    val
+}
+
+priv fn next_effect_seq_order(mut tx: bsqlite.Database, now_ms: orch.core.EpochMs) -> i64 needs { std.sys.Fs } fails { Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now_ms.ms)]
+    let rows = try {
+        tx.returning_params(
+            "UPDATE orch_meta SET value_int = value_int + 1, updated_at = ?1 WHERE key = 'next_effect_seq_order' RETURNING value_int - 1",
+            p.view_of(),
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    if rows.is_empty() {
+        fail Error.Corrupt { message: "missing orch_meta.next_effect_seq_order" }
+    }
+    cell_i64(rows, 0u64, 0u64)?
+}
+
+priv fn append_event_tx(
+    mut tx: bsqlite.Database,
+    event_id: orch.core.EventId,
+    event_type: str,
+    actor_kind: str,
+    actor_id: str,
+    thread_id: Option<orch.core.ThreadId>,
+    project_id: Option<orch.core.ProjectId>,
+    run_id: Option<orch.core.RunId>,
+    command_id: Option<orch.core.CommandId>,
+    occurred_at: orch.core.EpochMs,
+    payload_json: str,
+) -> orch.core.DomainEvent needs { std.sys.Fs } fails { Error } {
+    let tid_val = match thread_id {
+        .Some(v) => val_text(orch.core.ThreadId.as_str(v)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let pid_val = match project_id {
+        .Some(v) => val_text(orch.core.ProjectId.as_str(v)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let rid_val = match run_id {
+        .Some(v) => val_text(orch.core.RunId.as_str(v)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let cid_val = match command_id {
+        .Some(v) => val_text(orch.core.CommandId.as_str(v)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let p: Vec<bsqlite.OwnedVal> = [
+        val_text(orch.core.EventId.as_str(event_id)),
+        val_text(event_type),
+        val_text(actor_kind),
+        val_text(actor_id),
+        tid_val,
+        pid_val,
+        rid_val,
+        cid_val,
+        bsqlite.OwnedVal.Int(occurred_at.ms),
+        val_text(payload_json),
+    ]
+    let rows = try {
+        tx.returning_params(
+            "INSERT INTO orchestration_events (event_id, event_type, schema_v, actor_kind, actor_id, cause_event_id, thread_id, project_id, run_id, command_id, occurred_at, payload_json) VALUES (?1, ?2, 1, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING sequence",
+            p.view_of(),
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    let seq = orch.core.Sequence { seq: cell_i64(rows, 0u64, 0u64)? }
+    orch.core.DomainEvent {
+        sequence: seq,
+        event_id: event_id.clone(),
+        event_type: event_type.clone(),
+        schema_v: 1u32,
+        actor_kind: actor_kind.clone(),
+        actor_id: actor_id.clone(),
+        cause_event_id: .None,
+        thread_id: thread_id.clone(),
+        project_id: project_id.clone(),
+        run_id: run_id.clone(),
+        command_id: command_id.clone(),
+        occurred_at,
+        payload_json: payload_json.clone(),
+    }
+}
+
+priv fn recompute_runnable_heads_tx(
+    mut tx: bsqlite.Database,
+    thread_id: orch.core.ThreadId,
+    mut woken_lanes: Vec<orch.core.EffectLane>,
+) needs { std.sys.Fs } fails { Error } {
+    let tid_s = orch.core.ThreadId.as_str(thread_id)
+    let p_tid: Vec<bsqlite.OwnedVal> = [val_text(tid_s)]
+
+    let old_rows = try {
+        tx.query_params("SELECT effect_id FROM effect_runnable_heads WHERE thread_id = ?1", p_tid.view_of())?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    let old_ids: Vec<str> = []
+    for i in 0u64..old_rows.len() {
+        old_ids.push(cell_str(old_rows, i, 0u64)?)
+    }
+
+    let _ = try {
+        tx.exec_params("DELETE FROM effect_runnable_heads WHERE thread_id = ?1", p_tid.view_of())?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+
+    let rows = try {
+        tx.query_params(
+            "SELECT effect_id, seq_order, lane, admission_class, kind, status, restore_files, deleted_thread_cleanup, available_at, priority, provider_instance_id, model FROM effect_outbox INDEXED BY idx_effect_outbox_thread_unsettled WHERE thread_id IS NOT NULL AND thread_id = ?1 AND status IN ('pending', 'running') ORDER BY seq_order ASC",
+            p_tid.view_of(),
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    let heads: Vec<orch.core.EffectHead> = []
+    for i in 0u64..rows.len() {
+        heads.push(orch.core.EffectHead {
+            seq_order: cell_i64(rows, i, 1u64)?,
+            kind: orch.core.effect_kind_from_wire(cell_str(rows, i, 4u64)?),
+            status: parse_effect_status(cell_str(rows, i, 5u64)?)?,
+            restore_files: cell_bool(rows, i, 6u64)?,
+        })
+    }
+
+    for i in 0u64..rows.len() {
+        if heads[i].status != orch.core.EffectStatus.Pending { continue }
+        let blocked = for j in 0u64..rows.len() {
+            if j == i { continue }
+            let is_blocker = heads[j].status == orch.core.EffectStatus.Running
+                || (heads[j].status == orch.core.EffectStatus.Pending && heads[j].seq_order < heads[i].seq_order)
+            if is_blocker && !orch.core.can_bypass(heads[i], heads[j]) {
+                break true
+            }
+        } else { false }
+        if blocked { continue }
+        let eid_s = cell_str(rows, i, 0u64)?
+        let lane_s = cell_str(rows, i, 2u64)?
+        let lane = parse_effect_lane(lane_s)?
+        let p_ins: Vec<bsqlite.OwnedVal> = [
+            val_text(eid_s),
+            val_text(lane_s),
+            val_text(cell_str(rows, i, 3u64)?),
+            bsqlite.OwnedVal.Int(if cell_bool(rows, i, 7u64)? { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(cell_i64(rows, i, 8u64)?),
+            bsqlite.OwnedVal.Int(cell_i64(rows, i, 9u64)?),
+            bsqlite.OwnedVal.Int(heads[i].seq_order),
+            val_text(tid_s),
+            val_opt_text(cell_opt_str(rows, i, 10u64)?),
+            val_opt_text(cell_opt_str(rows, i, 11u64)?),
+        ]
+        let _ = try {
+            tx.exec_params(
+                "INSERT INTO effect_runnable_heads (effect_id, lane, admission_class, deleted_thread_cleanup, available_at, priority, seq_order, thread_id, provider_instance_id, model) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                p_ins.view_of(),
+            )?
+        } catch {
+            e => fail map_bsqlite_error(e, tx.is_poisoned()),
+        }
+        if !old_ids.contains(eid_s) {
+            push_unique_lane(mut woken_lanes, lane)
+        }
+    }
+}
+
+priv fn next_work_state_after_terminal_tx(
+    mut tx: bsqlite.Database,
+    tid_s: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    let q_rows = try {
+        tx.query_params("SELECT 1 FROM runs WHERE thread_id = ?1 AND status = 'queued' LIMIT 1", [val_text(tid_s)])?
+    } catch {
+        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+    }
+    if !q_rows.is_empty() { "working" } else { "result_available" }
+}
+
+// ============================================================================

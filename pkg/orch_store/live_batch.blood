@@ -1,0 +1,679 @@
+namespace orch.store
+
+// ============================================================================
+// LiveWriter Provider Batch Commits (rolling SAVEPOINT batch_unit)
+// ============================================================================
+
+priv fn batch_is_pure_text_deltas(units: Vec<ProviderBatchUnit>) -> bool {
+    if units.is_empty() { return false }
+    for u in units {
+        if !(u is ProviderBatchUnit.AppendTextDelta { .. }) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_opt_model_selection(raw: Option<str>) -> Option<orch.core.ModelSelection> fails { Error } {
+    match raw {
+        .Some(s) => try {
+            .Some(std.json.decode<orch.core.ModelSelection>(s)?)
+        } catch {
+            _ => fail Error.Corrupt { message: "corrupt requested_model_json" },
+        },
+        .None => .None,
+    }
+}
+
+priv fn apply_batch_unit_tx(
+    mut tx: bsqlite.Database,
+    move unit: ProviderBatchUnit,
+    now_ms: orch.core.EpochMs,
+) -> ProviderBatchUnitResult needs { std.sys.Fs } fails { Error } {
+    match move unit {
+        ProviderBatchUnit.AllocateAttempt { thread_id, run_id, attempt_id, attempt_ordinal, provider_thread_id } => {
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
+            let rid_s = orch.core.RunId.as_str(run_id)
+            let aid_s = orch.core.AttemptId.as_str(attempt_id)
+            let ptid_s = orch.core.ProviderThreadId.as_str(provider_thread_id)
+
+            let p_r: Vec<bsqlite.OwnedVal> = [val_text(rid_s), val_text(tid_s)]
+            let r_rows = try {
+                tx.query_params(
+                    "SELECT status, queue_held, last_sequence, requested_model_json FROM runs WHERE run_id = ?1 AND thread_id = ?2",
+                    p_r.view_of(),
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if r_rows.is_empty() {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "run not found" }
+            }
+            let r_status = cell_str(r_rows, 0u64, 0u64)?
+            let r_held = cell_bool(r_rows, 0u64, 1u64)?
+            let r_seq = orch.core.Sequence { seq: cell_i64(r_rows, 0u64, 2u64)? }
+            let req_model = decode_opt_model_selection(cell_opt_str(r_rows, 0u64, 3u64)?)?
+            if r_status != "starting" || r_held {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "run is not starting/unheld" }
+            }
+
+            let p_t: Vec<bsqlite.OwnedVal> = [val_text(tid_s)]
+            let t_rows = try {
+                tx.query_params(
+                    "SELECT driver_kind, provider_instance_id, model FROM threads WHERE thread_id = ?1",
+                    p_t.view_of(),
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if t_rows.is_empty() {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "thread not found" }
+            }
+            let (driver_s, pinst_s, model_s) = match req_model {
+                .Some(rm) => (
+                    orch.core.driver_kind_to_wire(rm.driver_kind),
+                    orch.core.ProviderInstanceId.as_str(rm.provider_instance_id),
+                    rm.model,
+                ),
+                .None => (
+                    cell_str(t_rows, 0u64, 0u64)?,
+                    cell_str(t_rows, 0u64, 1u64)?,
+                    cell_str(t_rows, 0u64, 2u64)?,
+                ),
+            }
+
+            // Compute durable per-run attempt ordinal when caller passes <= 0.
+            let eff_ordinal = if attempt_ordinal > 0 {
+                attempt_ordinal
+            } else {
+                let ord_rows = try {
+                    tx.query_params(
+                        "SELECT COALESCE(MAX(attempt_ordinal), 0) FROM provider_turn_attempts WHERE run_id = ?1",
+                        [val_text(rid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                cell_i64(ord_rows, 0u64, 0u64)? + 1
+            }
+
+            // Ensure provider_threads active owner row exists.
+            let p_pt_chk: Vec<bsqlite.OwnedVal> = [val_text(ptid_s)]
+            let pt_exists = try {
+                tx.query_params("SELECT 1 FROM provider_threads WHERE provider_thread_id = ?1", p_pt_chk.view_of())?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if pt_exists.is_empty() {
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE provider_threads SET is_active_owner = 0, updated_at = ?1 WHERE thread_id = ?2 AND is_active_owner = 1",
+                        [bsqlite.OwnedVal.Int(now_ms.ms), val_text(tid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let p_pt: Vec<bsqlite.OwnedVal> = [
+                    val_text(ptid_s),
+                    val_text(tid_s),
+                    val_text(driver_s),
+                    val_text(pinst_s),
+                    bsqlite.OwnedVal.Null,
+                    val_text("none"),
+                    bsqlite.OwnedVal.Int(1),
+                    bsqlite.OwnedVal.Int(1),
+                    bsqlite.OwnedVal.Int(now_ms.ms),
+                    bsqlite.OwnedVal.Int(now_ms.ms),
+                    bsqlite.OwnedVal.Null,
+                    val_text("{}"),
+                ]
+                let _ = try {
+                    tx.exec_params(
+                        "INSERT INTO provider_threads (provider_thread_id, thread_id, driver_kind, provider_instance_id, native_thread_ref, native_ref_strength, is_active_owner, generation, created_at, updated_at, closed_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        p_pt.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE threads SET active_provider_thread_id = ?1, updated_at = ?2 WHERE thread_id = ?3",
+                        [val_text(ptid_s), bsqlite.OwnedVal.Int(now_ms.ms), val_text(tid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+            }
+
+            let p_att: Vec<bsqlite.OwnedVal> = [
+                val_text(aid_s),
+                val_text(rid_s),
+                val_text(tid_s),
+                bsqlite.OwnedVal.Int(eff_ordinal),
+                val_text(ptid_s),
+                val_text(pinst_s),
+                val_text(model_s),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+                val_text("{}"),
+            ]
+            let _ = try {
+                tx.exec_params(
+                    "INSERT INTO provider_turn_attempts (attempt_id, run_id, thread_id, attempt_ordinal, provider_thread_id, provider_instance_id, model, provider_turn_id, status, liveness, prompt_dispatched_at, prompt_accepted, started_at, ended_at, native_turn_ref, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'starting', 'live', NULL, 0, ?8, NULL, NULL, ?9)",
+                    p_att.view_of(),
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE runs SET active_attempt_id = ?1 WHERE run_id = ?2",
+                    [val_text(aid_s), val_text(rid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            ProviderBatchUnitResult.Applied { last_sequence: r_seq, events: [], woken_lanes: [] }
+        },
+        ProviderBatchUnit.RecordPromptAccepted { thread_id, run_id, attempt_id, provider_turn_id, native_turn_ref } => {
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
+            let rid_s = orch.core.RunId.as_str(run_id)
+            let aid_s = orch.core.AttemptId.as_str(attempt_id)
+            let pt_s = orch.core.ProviderTurnId.as_str(provider_turn_id)
+
+            // Guard against both duplicate acceptance and late acceptance on finalized/non-starting runs.
+            let chk = try {
+                tx.query_params(
+                    "SELECT r.status, a.prompt_dispatched_at, a.prompt_accepted FROM runs r JOIN provider_turn_attempts a ON a.attempt_id = r.active_attempt_id WHERE r.run_id = ?1 AND r.active_attempt_id = ?2",
+                    [val_text(rid_s), val_text(aid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if chk.is_empty() {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "run/attempt not current" }
+            }
+            let r_status = cell_str(chk, 0u64, 0u64)?
+            let disp_opt = cell_opt_i64(chk, 0u64, 1u64)?
+            let already_acc = cell_bool(chk, 0u64, 2u64)?
+            if r_status != "starting" || disp_opt.is_none() || already_acc {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "run not starting or attempt already accepted" }
+            }
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE provider_turn_attempts SET prompt_accepted = 1, provider_turn_id = ?1, native_turn_ref = ?2, status = 'running' WHERE attempt_id = ?3",
+                    [val_text(pt_s), val_opt_text(native_turn_ref), val_text(aid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            let evt_id = derive_event_id("evt_acc", aid_s)?
+            let evt = append_event_tx(
+                mut tx,
+                evt_id,
+                "run.prompt_accepted",
+                "system",
+                "system",
+                .Some(thread_id),
+                .None,
+                .Some(run_id),
+                .None,
+                now_ms,
+                "{\"attempt_id\":\"${aid_s}\",\"provider_turn_id\":\"${pt_s}\"}",
+            )?
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE runs SET status = 'running', last_sequence = ?1 WHERE run_id = ?2",
+                    [bsqlite.OwnedVal.Int(evt.sequence.seq), val_text(rid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE threads SET last_sequence = ?1, updated_at = ?2 WHERE thread_id = ?3",
+                    [bsqlite.OwnedVal.Int(evt.sequence.seq), bsqlite.OwnedVal.Int(now_ms.ms), val_text(tid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes: [] }
+        },
+        ProviderBatchUnit.RecordPromptRefused { thread_id, run_id, attempt_id, retryable, code, message } => {
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
+            let rid_s = orch.core.RunId.as_str(run_id)
+            let aid_s = orch.core.AttemptId.as_str(attempt_id)
+
+            let chk = try {
+                tx.query_params(
+                    "SELECT r.status, r.restart_resend_count, r.requested_model_json, a.prompt_dispatched_at, a.prompt_accepted, t.provider_instance_id, t.model FROM runs r JOIN provider_turn_attempts a ON a.attempt_id = r.active_attempt_id JOIN threads t ON t.thread_id = r.thread_id WHERE r.run_id = ?1 AND r.active_attempt_id = ?2",
+                    [val_text(rid_s), val_text(aid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if chk.is_empty() {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "run/attempt not current" }
+            }
+            let r_status = cell_str(chk, 0u64, 0u64)?
+            let disp = cell_opt_i64(chk, 0u64, 3u64)?
+            let acc = cell_bool(chk, 0u64, 4u64)?
+            if r_status != "starting" || disp.is_none() || acc {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "attempt already accepted or not dispatched" }
+            }
+            let resends = cell_i64(chk, 0u64, 1u64)?.to_u32()
+            let req_model = decode_opt_model_selection(cell_opt_str(chk, 0u64, 2u64)?)?
+            let (pinst_s, model_s) = match req_model {
+                .Some(rm) => (orch.core.ProviderInstanceId.as_str(rm.provider_instance_id), rm.model),
+                .None => (cell_str(chk, 0u64, 5u64)?, cell_str(chk, 0u64, 6u64)?),
+            }
+
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE provider_turn_attempts SET status = 'refused', liveness = 'exited', ended_at = ?1 WHERE attempt_id = ?2",
+                    [bsqlite.OwnedVal.Int(now_ms.ms), val_text(aid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+
+            let woken_lanes: Vec<orch.core.EffectLane> = []
+            let evt_id = derive_event_id("evt_ref", aid_s)?
+            if retryable && resends < MAX_REFUSED_RESENDS {
+                let next_resends = resends + 1u32
+                let evt = append_event_tx(
+                    mut tx,
+                    evt_id,
+                    "run.started",
+                    "system",
+                    "system",
+                    .Some(thread_id.clone()),
+                    .None,
+                    .Some(run_id),
+                    .None,
+                    now_ms,
+                    "{\"refused_retry\":true,\"resend\":${next_resends}}",
+                )?
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE runs SET active_attempt_id = NULL, restart_resend_count = ?1, last_sequence = ?2 WHERE run_id = ?3",
+                        [bsqlite.OwnedVal.Int(next_resends.to_i64()), bsqlite.OwnedVal.Int(evt.sequence.seq), val_text(rid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE effect_outbox SET status = 'cancelled', completed_at = ?1, last_error = 'refused_retry' WHERE run_id = ?2 AND lane = 'turns' AND status IN ('pending', 'running')",
+                        [bsqlite.OwnedVal.Int(now_ms.ms), val_text(rid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let seq_order = next_effect_seq_order(mut tx, now_ms)?
+                let eff_id = derive_effect_id("eff_restart", "${rid_s}_${next_resends}")?
+                let p_eff: Vec<bsqlite.OwnedVal> = [
+                    val_text(orch.core.EffectId.as_str(eff_id)),
+                    bsqlite.OwnedVal.Int(seq_order),
+                    val_text("turns"),
+                    val_text("foreground"),
+                    val_text("provider_turn_restart"),
+                    val_text("pending"),
+                    val_text(tid_s),
+                    val_text(rid_s),
+                    val_text(pinst_s),
+                    val_text(model_s),
+                    val_text("restart:${rid_s}"),
+                    bsqlite.OwnedVal.Int(now_ms.ms),
+                    bsqlite.OwnedVal.Int(now_ms.ms),
+                    val_text("{}"),
+                ]
+                let _ = try {
+                    tx.exec_params(
+                        "INSERT INTO effect_outbox (effect_id, seq_order, lane, admission_class, kind, status, thread_id, run_id, attempt_id, provider_instance_id, model, restore_files, deleted_thread_cleanup, claim_token, dedupe_key, priority, attempt_count, max_attempts, failure_class, available_at, claimed_at, completed_at, created_at, last_error, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, 1, 0, NULL, ?11, 0, 0, 5, NULL, ?12, NULL, NULL, ?13, NULL, ?14) ON CONFLICT(dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running') DO NOTHING",
+                        p_eff.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                recompute_runnable_heads_tx(mut tx, thread_id, mut woken_lanes)?
+                ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes }
+            } else {
+                let evt = append_event_tx(
+                    mut tx,
+                    evt_id,
+                    "run.failed",
+                    "system",
+                    "system",
+                    .Some(thread_id),
+                    .None,
+                    .Some(run_id),
+                    .None,
+                    now_ms,
+                    "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}",
+                )?
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE runs SET status = 'failed', ended_at = ?1, failure_code = ?2, failure_message = ?3, last_sequence = ?4 WHERE run_id = ?5",
+                        [bsqlite.OwnedVal.Int(now_ms.ms), val_text(code), val_text(message), bsqlite.OwnedVal.Int(evt.sequence.seq), val_text(rid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let next_ws = next_work_state_after_terminal_tx(mut tx, tid_s)?
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE threads SET active_run_id = NULL, work_state = ?1, last_sequence = ?2, updated_at = ?3 WHERE thread_id = ?4",
+                        [val_text(next_ws), bsqlite.OwnedVal.Int(evt.sequence.seq), bsqlite.OwnedVal.Int(now_ms.ms), val_text(tid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes }
+            }
+        },
+        ProviderBatchUnit.AppendTextDelta { thread_id, run_id, attempt_id, item_id, kind, text_chunk } => {
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
+            let rid_s = orch.core.RunId.as_str(run_id)
+            let aid_s = orch.core.AttemptId.as_str(attempt_id)
+            let iid_s = orch.core.TurnItemId.as_str(item_id)
+
+            let chk = try {
+                tx.query_params(
+                    "SELECT last_sequence FROM runs WHERE run_id = ?1 AND active_attempt_id = ?2 AND status IN ('starting', 'running')",
+                    [val_text(rid_s), val_text(aid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if chk.is_empty() {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "run/attempt not active" }
+            }
+            let r_seq = orch.core.Sequence { seq: cell_i64(chk, 0u64, 0u64)? }
+
+            let i_exists = try {
+                tx.query_params("SELECT thread_id, run_id, status FROM turn_items WHERE item_id = ?1", [val_text(iid_s)])?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if i_exists.is_empty() {
+                let ord_rows = try {
+                    tx.query_params("SELECT COALESCE(MAX(ordinal), 0) FROM turn_items WHERE thread_id = ?1", [val_text(tid_s)])?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let next_ord = cell_i64(ord_rows, 0u64, 0u64)? + 1
+                let _ = try {
+                    tx.exec_params(
+                        "INSERT INTO turn_items (item_id, thread_id, run_id, attempt_id, ordinal, kind, status, created_at, updated_at, text_body, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'streaming', ?7, ?8, NULL, '{}')",
+                        [
+                            val_text(iid_s),
+                            val_text(tid_s),
+                            val_text(rid_s),
+                            val_text(aid_s),
+                            bsqlite.OwnedVal.Int(next_ord),
+                            val_text(orch.core.turn_item_kind_to_wire(kind)),
+                            bsqlite.OwnedVal.Int(now_ms.ms),
+                            bsqlite.OwnedVal.Int(now_ms.ms),
+                        ],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+            } else {
+                // Reject cross-run or non-streaming item_id reuse instead of corrupting an earlier turn's item.
+                let ex_tid = cell_str(i_exists, 0u64, 0u64)?
+                let ex_rid = cell_str(i_exists, 0u64, 1u64)?
+                let ex_status = cell_str(i_exists, 0u64, 2u64)?
+                if ex_tid != tid_s || ex_rid != rid_s || ex_status != "streaming" {
+                    fail Error.Constraint {
+                        code: "item_id_collision",
+                        message: "item_id belongs to another run or non-streaming item",
+                    }
+                }
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE turn_items SET updated_at = ?1 WHERE item_id = ?2",
+                        [bsqlite.OwnedVal.Int(now_ms.ms), val_text(iid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+            }
+
+            let c_ord_rows = try {
+                tx.query_params(
+                    "SELECT COALESCE(MAX(chunk_ordinal), 0) FROM turn_item_chunks WHERE item_id = ?1",
+                    [val_text(iid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            let next_chunk_ord = cell_i64(c_ord_rows, 0u64, 0u64)? + 1
+            let _ = try {
+                tx.exec_params(
+                    "INSERT INTO turn_item_chunks (item_id, chunk_ordinal, text_chunk) VALUES (?1, ?2, ?3)",
+                    [val_text(iid_s), bsqlite.OwnedVal.Int(next_chunk_ord), val_text(text_chunk)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            ProviderBatchUnitResult.Applied { last_sequence: r_seq, events: [], woken_lanes: [] }
+        },
+        ProviderBatchUnit.FinalizeRun {
+            thread_id, run_id, attempt_id, terminal_status, stop_reason, failure_code, failure_message, hold_for_review,
+        } => {
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
+            let rid_s = orch.core.RunId.as_str(run_id)
+            let aid_s = orch.core.AttemptId.as_str(attempt_id)
+
+            let chk = try {
+                tx.query_params(
+                    "SELECT status FROM runs WHERE run_id = ?1 AND active_attempt_id = ?2 AND status IN ('starting', 'running')",
+                    [val_text(rid_s), val_text(aid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if chk.is_empty() {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "run already finalized or attempt superseded" }
+            }
+
+            let item_rows = try {
+                tx.query_params(
+                    "SELECT item_id FROM turn_items WHERE run_id = ?1 AND status = 'streaming' ORDER BY ordinal ASC",
+                    [val_text(rid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            let final_item_status = if terminal_status == orch.core.RunStatus.Completed { "completed" }
+                else if terminal_status == orch.core.RunStatus.Interrupted { "interrupted" }
+                else { "failed" }
+            for i in 0u64..item_rows.len() {
+                let iid_s = cell_str(item_rows, i, 0u64)?
+                let c_rows = try {
+                    tx.query_params(
+                        "SELECT text_chunk FROM turn_item_chunks WHERE item_id = ?1 ORDER BY chunk_ordinal ASC",
+                        [val_text(iid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let buf: str = ""
+                for j in 0u64..c_rows.len() {
+                    buf.push(cell_str(c_rows, j, 0u64)?)
+                }
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE turn_items SET text_body = ?1, status = ?2, updated_at = ?3 WHERE item_id = ?4",
+                        [val_text(buf), val_text(final_item_status), bsqlite.OwnedVal.Int(now_ms.ms), val_text(iid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+            }
+
+            let evt_id = derive_event_id("evt_fin", aid_s)?
+            if hold_for_review {
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE provider_turn_attempts SET status = 'abandoned', liveness = 'unverifiable', ended_at = ?1 WHERE attempt_id = ?2",
+                        [bsqlite.OwnedVal.Int(now_ms.ms), val_text(aid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let evt = append_event_tx(
+                    mut tx,
+                    evt_id,
+                    "run.held",
+                    "system",
+                    "system",
+                    .Some(thread_id),
+                    .None,
+                    .Some(run_id),
+                    .None,
+                    now_ms,
+                    "{\"hold_reason\":\"outcome_unknown\"}",
+                )?
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE runs SET status = 'queued', queue_held = 1, hold_reason = 'outcome_unknown', active_attempt_id = NULL, failure_code = ?1, failure_message = ?2, last_sequence = ?3 WHERE run_id = ?4",
+                        [val_opt_text(failure_code), val_opt_text(failure_message), bsqlite.OwnedVal.Int(evt.sequence.seq), val_text(rid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE threads SET active_run_id = NULL, work_state = 'working', last_sequence = ?1, updated_at = ?2 WHERE thread_id = ?3",
+                        [bsqlite.OwnedVal.Int(evt.sequence.seq), bsqlite.OwnedVal.Int(now_ms.ms), val_text(tid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                return ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes: [] }
+            }
+
+            let att_status = match terminal_status {
+                orch.core.RunStatus.Completed => "completed",
+                orch.core.RunStatus.Interrupted => "interrupted",
+                _ => "failed",
+            }
+            let evt_type = match terminal_status {
+                orch.core.RunStatus.Completed => "run.completed",
+                orch.core.RunStatus.Interrupted => "run.interrupted",
+                orch.core.RunStatus.Cancelled => "run.cancelled",
+                _ => "run.failed",
+            }
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE provider_turn_attempts SET status = ?1, liveness = 'exited', ended_at = ?2 WHERE attempt_id = ?3",
+                    [val_text(att_status), bsqlite.OwnedVal.Int(now_ms.ms), val_text(aid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            let evt = append_event_tx(
+                mut tx,
+                evt_id,
+                evt_type,
+                "system",
+                "system",
+                .Some(thread_id),
+                .None,
+                .Some(run_id),
+                .None,
+                now_ms,
+                "{}",
+            )?
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE runs SET status = ?1, ended_at = ?2, stop_reason = ?3, failure_code = ?4, failure_message = ?5, last_sequence = ?6 WHERE run_id = ?7",
+                    [
+                        val_text(run_status_str(terminal_status)),
+                        bsqlite.OwnedVal.Int(now_ms.ms),
+                        val_opt_text(stop_reason),
+                        val_opt_text(failure_code),
+                        val_opt_text(failure_message),
+                        bsqlite.OwnedVal.Int(evt.sequence.seq),
+                        val_text(rid_s),
+                    ],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            let next_ws = next_work_state_after_terminal_tx(mut tx, tid_s)?
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE threads SET active_run_id = NULL, work_state = ?1, last_sequence = ?2, updated_at = ?3 WHERE thread_id = ?4",
+                    [val_text(next_ws), bsqlite.OwnedVal.Int(evt.sequence.seq), bsqlite.OwnedVal.Int(now_ms.ms), val_text(tid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes: [] }
+        },
+    }
+}
+
+/// Executes a coalesced batch of provider units in one transaction with a rolling `SAVEPOINT batch_unit`.
+/// Uses `PRAGMA synchronous = NORMAL` strictly for pure `AppendTextDelta`-only batches when `!strict_durability`,
+/// keeping `PRAGMA synchronous = FULL` for all attempt/accept/refuse/finalize batches.
+pub fn LiveWriter.commit_provider_batch(
+    mut w: LiveWriter,
+    units: Vec<ProviderBatchUnit>,
+    now_ms: orch.core.EpochMs,
+) -> Vec<ProviderBatchUnitResult> needs { std.sys.Fs } fails { Error } {
+    ensure_healthy_writer(mut w)?
+    let use_normal = !w.strict_durability && batch_is_pure_text_deltas(units)
+    if use_normal {
+        let _ = try { w.db.exec("PRAGMA synchronous = NORMAL;")? } catch { e => fail map_bsqlite_error(e, w.db.is_poisoned()) }
+    }
+    defer {
+        if use_normal && !w.db.is_poisoned() {
+            let _ = try w.db.exec("PRAGMA synchronous = FULL;")
+        }
+    }
+
+    let tx_res = try {
+        run_tx_immediate(mut w.db, |mut tx| -> Vec<ProviderBatchUnitResult> {
+            let out: Vec<ProviderBatchUnitResult> = []
+            for u in units {
+                let _ = try { tx.exec("SAVEPOINT batch_unit;")? } catch { e => fail map_bsqlite_error(e, tx.is_poisoned()) }
+                let res = try apply_batch_unit_tx(mut tx, u.clone(), now_ms)
+                match res {
+                    .Ok(r) => {
+                        let _ = try { tx.exec("RELEASE batch_unit;")? } catch { e => fail map_bsqlite_error(e, tx.is_poisoned()) }
+                        out.push(r)
+                    },
+                    .Err(e) => {
+                        let _ = try { tx.exec("ROLLBACK TO batch_unit;")? } catch { rb_e => fail map_bsqlite_error(rb_e, tx.is_poisoned()) }
+                        let _ = try { tx.exec("RELEASE batch_unit;")? } catch { rl_e => fail map_bsqlite_error(rl_e, tx.is_poisoned()) }
+                        let code = match e {
+                            Error.Constraint { code: c, .. } => c.clone(),
+                            _ => "unit_failed",
+                        }
+                        out.push(ProviderBatchUnitResult.Failed { code, message: "${e}" })
+                    },
+                }
+            }
+            out
+        })?
+    }
+    match tx_res {
+        .Ok(results) => {
+            maybe_checkpoint_wal(mut w)
+            results
+        },
+        .Err(err) => {
+            if w.db.is_poisoned() || err is Error.Io { .. } || err is Error.Busy { .. } || err is Error.Poisoned { .. } {
+                let reopen_res = try reopen_writer_after_fault(mut w)
+                if reopen_res is .Err(_) {
+                    fail err
+                }
+            }
+            fail err
+        },
+    }
+}

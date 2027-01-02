@@ -37,6 +37,16 @@ Zonda enforces a strict acyclic downward dependency graph via Cargo workspace de
 
 *(Note: `zonda-proto` is a pure command/diff schema crate depending only on `zonda-doc` and `zonda-time`, so `zonda-engine -> zonda-proto` remains strictly acyclic beneath L2–L6.)*
 
+#### Standalone Blood Orchestrator Sub-DAG (`pkg/orch_*`, `#563`)
+
+The pure-Blood standalone orchestrator lives under `pkg/` with its own strict downward sub-DAG below `zondad` and zero dependencies on Zonda document/engine/UI packages or C FFI:
+
+| Package | Namespace | Allowed Internal Dependencies | Hard Prohibitions |
+| --- | --- | --- | --- |
+| `pkg/orch_core` | `orch.core` | *(none; stdlib only, zero `needs`)* | No `bsqlite`, no `Fs`/`Net`/`Clock`, no Zonda packages, no UI/FFI |
+| `pkg/orch_store` | `orch.store` | `orch.core`, `bsqlite` (test: `verify`) | No `orch.runtime`, no Zonda packages, no UI/FFI |
+| `pkg/orch_runtime` | `orch.runtime` | `orch.core`, `orch.store` | No `bsqlite` directly, no Zonda packages, no UI/FFI |
+
 ### 2. Pure `eval(doc, t)` in `zonda-doc`
 
 Scene evaluation `eval(doc, t)` lives as a pure, deterministic function in `zonda-doc` (using `zonda-time`), producing an evaluated scene description consumed by `zonda-render`, `zonda-media`, and `zonda-ui`. Neither rendering nor media decoding depends on `zonda-engine` or SQLite.

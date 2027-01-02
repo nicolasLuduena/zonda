@@ -9,6 +9,9 @@ pub const READER_CACHE_SIZE_KIB: i64 = -2048
 /// Schema version bootstrapped by migration v1.
 pub const SCHEMA_VERSION: i64 = 1
 
+/// Passive WAL checkpoint cadence in durable writer commits (spec §4.1).
+pub const WAL_CHECKPOINT_COMMIT_INTERVAL: u32 = 256u32
+
 /// Minimal migration v1 DDL for the single-turn tracer bullet (`#563`):
 /// exactly 12 tables (`orch_meta`, `event_log_runs`, `command_receipts`,
 /// `orchestration_events`, `threads`, `runs`, `provider_threads`,
@@ -136,8 +139,10 @@ CREATE TABLE IF NOT EXISTS runs (
     restart_resend_count  INTEGER NOT NULL DEFAULT 0,
     last_sequence         INTEGER NOT NULL,
     prompt                TEXT NOT NULL,
+    attachments_json      TEXT,
     requested_modes_json  TEXT,
     requested_model_json  TEXT,
+    output_schema_json    TEXT,
     started_modes_json    TEXT,
     stop_reason           TEXT,
     failure_code          TEXT,
@@ -317,53 +322,71 @@ pub fn configure_reader_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } f
     let _ = db.exec("PRAGMA cache_size = -2048;")?
 }
 
-/// Applies migration v1 if not already present, bootstraps `orch_meta` keys, and records this process start in `event_log_runs`.
+/// Applies migration v1 atomically inside a single `BEGIN IMMEDIATE` transaction,
+/// stamping `orch_meta.schema_version = 1` last so any power cut during first open
+/// rolls back cleanly and never leaves a half-migrated database.
 pub fn apply_migration_v1(
     mut db: bsqlite.Database,
     log_run_id: str,
     now_ms: orch.core.EpochMs,
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let existing = db.query_params("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orch_meta'", [])?
-    if existing.is_empty() {
-        let _ = db.exec(MIGRATION_V1_SQL)?
-    }
     db.transaction_immediate(|mut tx| -> () {
-        let p_sv: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Text(std.bytes.of_str("schema_version")),
-            bsqlite.OwnedVal.Int(SCHEMA_VERSION),
-            bsqlite.OwnedVal.Int(now_ms.ms),
-        ]
-        let _ = tx.exec_params(
-            "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
-            p_sv.view_of(),
+        let has_meta = tx.query_params(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orch_meta'",
+            [],
         )?
-        let p_mr: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Text(std.bytes.of_str("min_reader_version")),
-            bsqlite.OwnedVal.Int(SCHEMA_VERSION),
-            bsqlite.OwnedVal.Int(now_ms.ms),
-        ]
-        let _ = tx.exec_params(
-            "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
-            p_mr.view_of(),
-        )?
-        let p_pr: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Text(std.bytes.of_str("event_log_pruned_through")),
-            bsqlite.OwnedVal.Int(0),
-            bsqlite.OwnedVal.Int(now_ms.ms),
-        ]
-        let _ = tx.exec_params(
-            "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
-            p_pr.view_of(),
-        )?
-        let p_ns: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.Text(std.bytes.of_str("next_effect_seq_order")),
-            bsqlite.OwnedVal.Int(1),
-            bsqlite.OwnedVal.Int(now_ms.ms),
-        ]
-        let _ = tx.exec_params(
-            "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
-            p_ns.view_of(),
-        )?
+        let migrated = if has_meta.is_empty() {
+            false
+        } else {
+            let sv = tx.query_params(
+                "SELECT value_int FROM orch_meta WHERE key = 'schema_version'",
+                [],
+            )?
+            match sv.cell(0u64, 0u64) {
+                .Some(bsqlite.OwnedVal.Int(v)) => v >= SCHEMA_VERSION,
+                _ => false,
+            }
+        }
+        if !migrated {
+            let _ = tx.exec(MIGRATION_V1_SQL)?
+            let p_mr: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("min_reader_version")),
+                bsqlite.OwnedVal.Int(SCHEMA_VERSION),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+            ]
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                p_mr.view_of(),
+            )?
+            let p_pr: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("event_log_pruned_through")),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+            ]
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                p_pr.view_of(),
+            )?
+            let p_ns: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("next_effect_seq_order")),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+            ]
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                p_ns.view_of(),
+            )?
+            // Stamp schema_version LAST inside the atomic migration transaction.
+            let p_sv: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("schema_version")),
+                bsqlite.OwnedVal.Int(SCHEMA_VERSION),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+            ]
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                p_sv.view_of(),
+            )?
+        }
         let head_rows = tx.query_params("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events", [])?
         let head_seq: i64 = match head_rows.cell(0u64, 0u64) {
             .Some(bsqlite.OwnedVal.Int(v)) => v,

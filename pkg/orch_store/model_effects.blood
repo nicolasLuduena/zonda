@@ -1,0 +1,302 @@
+namespace orch.store
+
+pub fn ModelStore.claim_effects(
+    mut m: ModelStore,
+    lane: orch.core.EffectLane,
+    admission_class: orch.core.AdmissionClass,
+    deleted_thread_cleanup: bool,
+    limit: u32,
+    claim_token: str,
+    now_ms: orch.core.EpochMs,
+) -> Vec<orch.core.EffectOutboxEntry> {
+    let _ = claim_token
+    if limit == 0u32 { return [] }
+    let matching: Vec<ModelRunnableHead> = []
+    for h in m.heads {
+        if h.lane == lane
+            && h.admission_class == admission_class
+            && h.deleted_thread_cleanup == deleted_thread_cleanup
+            && h.available_at.ms <= now_ms.ms
+        {
+            matching.push(h.clone())
+        }
+    }
+    matching.sort_by(|a, b| -> std.Ordering {
+        if a.available_at.ms < b.available_at.ms { return .Less }
+        if a.available_at.ms > b.available_at.ms { return .Greater }
+        if a.priority > b.priority { return .Less }
+        if a.priority < b.priority { return .Greater }
+        if a.seq_order < b.seq_order { .Less }
+        else if a.seq_order > b.seq_order { .Greater }
+        else { .Equal }
+    })
+
+    let claimed: Vec<orch.core.EffectOutboxEntry> = []
+    let dummy_woken: Vec<orch.core.EffectLane> = []
+    let take_n = std.num.min<u64>(matching.len(), limit.to_u64())
+    for k in 0u64..take_n {
+        let eid = matching[k].effect_id
+        for i in 0u64..m.effects.len() {
+            if m.effects[i].id == eid && m.effects[i].status == orch.core.EffectStatus.Pending {
+                m.effects[i].status = orch.core.EffectStatus.Running
+                m.effects[i].attempt_count = m.effects[i].attempt_count + 1u32
+                m.effects[i].claimed_at = .Some(now_ms)
+                let entry = m.effects[i].clone()
+                if entry.thread_id is .Some(tid) {
+                    model_recompute_heads(mut m, tid, mut dummy_woken)
+                }
+                claimed.push(entry)
+                break
+            }
+        }
+    }
+    claimed
+}
+
+pub fn ModelStore.settle_effect(
+    mut m: ModelStore,
+    effect_id: orch.core.EffectId,
+    outcome: EffectSettlement,
+    now_ms: orch.core.EpochMs,
+) -> SettleEffectResult fails { Error } {
+    let found: Option<u64> = for i in 0u64..m.effects.len() {
+        if m.effects[i].id == effect_id { break .Some(i) }
+    } else { .None }
+    let .Some(idx) = found else {
+        fail Error.NotFound { entity: "effect", id: orch.core.EffectId.as_str(effect_id) }
+    }
+    if m.effects[idx].status == orch.core.EffectStatus.Cancelled {
+        return SettleEffectResult.AlreadyCancelled
+    }
+    if m.effects[idx].status != orch.core.EffectStatus.Running {
+        return SettleEffectResult.AlreadySettled
+    }
+    let events: Vec<orch.core.DomainEvent> = []
+    let woken_lanes: Vec<orch.core.EffectLane> = []
+    let tid_opt = m.effects[idx].thread_id.clone()
+    let rid_opt = m.effects[idx].run_id.clone()
+    let eid_s = orch.core.EffectId.as_str(effect_id)
+
+    match outcome {
+        EffectSettlement.Completed => {
+            m.effects[idx].status = orch.core.EffectStatus.Completed
+            m.effects[idx].completed_at = .Some(now_ms)
+        },
+        EffectSettlement.Retry { next_at_ms, last_error } => {
+            m.effects[idx].status = orch.core.EffectStatus.Pending
+            m.effects[idx].available_at = next_at_ms
+            m.effects[idx].last_error = .Some(last_error.clone())
+        },
+        EffectSettlement.Failed { failure_class, code, message } => {
+            m.effects[idx].status = orch.core.EffectStatus.Failed
+            m.effects[idx].failure_class = .Some(failure_class.clone())
+            m.effects[idx].completed_at = .Some(now_ms)
+            m.effects[idx].last_error = .Some("${code}: ${message}")
+            if rid_opt is .Some(rid) && tid_opt is .Some(tid) {
+                if model_find_run_idx(m, rid) is .Some(r_idx) {
+                    if m.runs[r_idx].status == orch.core.RunStatus.Starting {
+                        for a_idx in 0u64..m.attempts.len() {
+                            if m.attempts[a_idx].run_id == rid
+                                && (m.attempts[a_idx].status == orch.core.AttemptStatus.Starting
+                                    || m.attempts[a_idx].status == orch.core.AttemptStatus.Running)
+                            {
+                                m.attempts[a_idx].status = orch.core.AttemptStatus.Failed
+                                m.attempts[a_idx].liveness = orch.core.ResourceLiveness.Exited
+                                m.attempts[a_idx].ended_at = .Some(now_ms)
+                            }
+                        }
+                        let evt_id = derive_event_id("evt_fail", eid_s)?
+                        let evt = model_append_event(
+                            mut m,
+                            evt_id,
+                            "run.failed",
+                            "system",
+                            "system",
+                            .Some(tid.clone()),
+                            .None,
+                            .Some(rid.clone()),
+                            .None,
+                            now_ms,
+                            "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}",
+                        )
+                        m.runs[r_idx].status = orch.core.RunStatus.Failed
+                        m.runs[r_idx].ended_at = .Some(now_ms)
+                        m.runs[r_idx].failure_code = .Some(code.clone())
+                        m.runs[r_idx].failure_message = .Some(message.clone())
+                        m.runs[r_idx].last_sequence = evt.sequence
+                        let has_queued = model_has_queued_runs(m, tid)
+                        if model_find_thread_idx(m, tid) is .Some(t_idx) {
+                            m.threads[t_idx].active_run_id = .None
+                            m.threads[t_idx].work_state = if has_queued {
+                                orch.core.WorkState.Working
+                            } else {
+                                orch.core.WorkState.ResultAvailable
+                            }
+                            m.threads[t_idx].last_sequence = evt.sequence
+                            m.threads[t_idx].updated_at = now_ms
+                        }
+                        events.push(evt)
+                    }
+                }
+            }
+        },
+    }
+    if tid_opt is .Some(tid) {
+        model_recompute_heads(mut m, tid, mut woken_lanes)
+    }
+    SettleEffectResult.Settled { events, woken_lanes }
+}
+
+pub fn ModelStore.read(m: ModelStore, query: ReadReq) -> ReadResp fails { Error } {
+    match query {
+        ReadReq.GetReceipt { command_id } => ReadResp.Receipt(model_find_receipt(m, command_id)),
+        ReadReq.GetRun { run_id } => {
+            match model_find_run_idx(m, run_id) {
+                .Some(i) => ReadResp.Run(.Some(m.runs[i].clone())),
+                .None => ReadResp.Run(.None),
+            }
+        },
+        ReadReq.GetThreadSnapshot { thread_id, max_items } => {
+            let .Some(t_idx) = model_find_thread_idx(m, thread_id) else {
+                fail Error.NotFound { entity: "thread", id: orch.core.ThreadId.as_str(thread_id) }
+            }
+            let head_seq = if m.next_sequence > 1 { m.next_sequence - 1 } else { 0 }
+            let runs: Vec<orch.core.RunProjection> = []
+            for r in m.runs {
+                if r.thread_id == thread_id { runs.push(r.clone()) }
+            }
+            let attempts: Vec<orch.core.ProviderTurnAttempt> = []
+            for a in m.attempts {
+                if a.thread_id == thread_id { attempts.push(a.clone()) }
+            }
+            // Collect matching items in ascending ordinal order, then take the newest `max_items`.
+            let all_items: Vec<orch.core.TurnItem> = []
+            for it in m.items {
+                if it.thread_id == thread_id {
+                    let copy = it.clone()
+                    if copy.text.is_none() {
+                        let buf: str = ""
+                        let has_c = false
+                        for c in m.chunks {
+                            if c.item_id == copy.id {
+                                buf.push(c.text_chunk)
+                                has_c = true
+                            }
+                        }
+                        if has_c { copy.text = .Some(buf) }
+                    }
+                    all_items.push(copy)
+                }
+            }
+            let lim: u64 = if max_items == 0u32 { 1000u64 } else { max_items.to_u64() }
+            let start = if all_items.len() > lim { all_items.len() - lim } else { 0u64 }
+            let items: Vec<orch.core.TurnItem> = []
+            for idx in start..all_items.len() {
+                items.push(all_items[idx].clone())
+            }
+            ReadResp.ThreadSnapshot {
+                snapshot_sequence: orch.core.Sequence { seq: head_seq },
+                thread: m.threads[t_idx].clone(),
+                runs,
+                attempts,
+                items,
+            }
+        },
+        ReadReq.EventsSince { after_sequence, limit } => {
+            let lim: u64 = if limit == 0u32 { 1000u64 } else { limit.to_u64() }
+            let evts: Vec<orch.core.DomainEvent> = []
+            for e in m.events {
+                if e.sequence.seq > after_sequence.seq && evts.len() < lim {
+                    evts.push(e.clone())
+                }
+            }
+            ReadResp.Events {
+                pruned_through: orch.core.Sequence { seq: m.pruned_through },
+                events: evts,
+            }
+        },
+        ReadReq.GetLogRuns => {
+            let head_seq = if m.next_sequence > 1 { m.next_sequence - 1 } else { 0 }
+            ReadResp.LogRuns {
+                runs: m.log_runs.clone(),
+                head: orch.core.Sequence { seq: head_seq },
+                pruned_through: orch.core.Sequence { seq: m.pruned_through },
+            }
+        },
+    }
+}
+
+pub fn ModelStore.dispatch(mut m: ModelStore, move req: WriteReq) -> Vec<orch.core.EffectLane> {
+    let woken: Vec<orch.core.EffectLane> = []
+    match move req {
+        WriteReq.CommitCommand { caller, cmd, payload_hash, now_ms, reply } => {
+            let res = try m.commit_command(caller, cmd, payload_hash, now_ms)
+            if res is .Ok(CommitOutcome.Committed { woken_lanes, .. }) {
+                for l in woken_lanes { push_unique_lane(mut woken, l) }
+            }
+            let _ = std.sync.Sink.send(reply, move res)
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.RecordPromptDispatched { claimed, now_ms, reply } => {
+            let res = try m.record_prompt_dispatched(move claimed, now_ms)
+            send_barrier_reply(move reply, move res)
+        },
+        WriteReq.CommitProviderBatch { units, now_ms, reply } => {
+            let res = try m.commit_provider_batch(units, now_ms)
+            if res is .Ok(urs) {
+                for ur in urs {
+                    if ur is ProviderBatchUnitResult.Applied { woken_lanes, .. } {
+                        for l in woken_lanes { push_unique_lane(mut woken, l) }
+                    }
+                }
+            }
+            let _ = std.sync.Sink.send(reply, move res)
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.ClaimEffects { lane, admission_class, deleted_thread_cleanup, limit, claim_token, now_ms, reply } => {
+            let claimed = m.claim_effects(lane, admission_class, deleted_thread_cleanup, limit, claim_token, now_ms)
+            let _ = std.sync.Sink.send(reply, .Ok(claimed))
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.SettleEffect { effect_id, outcome, now_ms, reply } => {
+            let res = try m.settle_effect(effect_id, outcome, now_ms)
+            if res is .Ok(SettleEffectResult.Settled { woken_lanes, .. }) {
+                for l in woken_lanes { push_unique_lane(mut woken, l) }
+            }
+            let _ = std.sync.Sink.send(reply, move res)
+            std.sync.Sink.release(move reply)
+        },
+    }
+    woken
+}
+
+priv fn release_model_port(
+    move state: std.sync.Shared<std.sync.Mutex<ModelStore>>,
+    move turns_wake: std.sync.Sink<()>,
+) {
+    std.sync.Sink.release(move turns_wake)
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Pure in-memory `Port.Model` layer (zero `bsqlite`, zero `.Fs`, safe in `--engine vm`).
+pub layer Port.Model(
+    move state: std.sync.Shared<std.sync.Mutex<ModelStore>>,
+    move turns_wake: std.sync.Sink<()>,
+): Port {
+    defer release_model_port(move state, move turns_wake)
+    fn write(move req: WriteReq) {
+        let woken = std.sync.Shared.with_mutex(state) { mut m =>
+            m.dispatch(move req)
+        }
+        for l in woken {
+            if l == orch.core.EffectLane.Turns {
+                let _ = std.sync.Sink.try_send(turns_wake, ())
+            }
+        }
+    }
+    fn read(query: ReadReq) -> ReadResp fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut m =>
+            m.read(query)?
+        }
+    }
+}

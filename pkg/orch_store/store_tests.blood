@@ -62,1087 +62,21 @@ priv fn close_tmp(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
     let _ = try tmp.close()
 }
 
-/// Checks that every `CHECK` occurrence in a CREATE TABLE statement is preceded by `CONSTRAINT ck_`.
 priv fn all_checks_are_named_ck(ddl: str) -> bool {
     let pos: u64 = 0u64
     let needle = "CHECK ("
     loop {
-        let found = try ddl.find_from(needle, pos)
-        match found {
+        match (try ddl.find_from(needle, pos)) {
             .Err(_) => return true,
             .Ok(idx) => {
                 let lookback_start = if idx > 48u64 { idx - 48u64 } else { 0u64 }
                 let prefix = "${ddl[lookback_start..idx]}"
-                if !prefix.contains("CONSTRAINT ck_") {
-                    return false
-                }
+                if !prefix.contains("CONSTRAINT ck_") { return false }
                 pos = idx + needle.len()
             },
         }
     }
 }
-
-test "migration v1 creates exact 12 tables with 100% named CONSTRAINT ck_*, 0 triggers, 0 expression indexes, and -4096/-2048 pragmas" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("orch-schema-")?
-        defer close_tmp(move tmp)
-        let db_path = std.path.join(tmp.path(), "orch.db")
-
-        let cfg = LiveStoreConfig {
-            db_path: db_path.clone(),
-            origin_host_id: orch.core.EnvironmentId.parse("env_local")?,
-            log_run_id: "lr_01",
-            strict_durability: true,
-            reader_pool_size: 4u32,
-        }
-        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
-        defer LiveWriter.close(move writer)
-
-        // Check writer pragmas directly on the RW handle.
-        let jm = writer.db.query_params("PRAGMA journal_mode;", [])?
-        assert cell_str(jm, 0u64, 0u64)? == "wal"
-        let sync_r = writer.db.query_params("PRAGMA synchronous;", [])?
-        assert cell_i64(sync_r, 0u64, 0u64)? == 2
-        let fk_r = writer.db.query_params("PRAGMA foreign_keys;", [])?
-        assert cell_i64(fk_r, 0u64, 0u64)? == 1
-        let wcache = writer.db.query_params("PRAGMA cache_size;", [])?
-        assert cell_i64(wcache, 0u64, 0u64)? == WRITER_CACHE_SIZE_KIB
-
-        // Verify exact 12 user tables (excluding sqlite_sequence).
-        let tbls = writer.db.query_params(
-            "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
-            [],
-        )?
-        let names: Vec<str> = []
-        for i in 0u64..tbls.len() {
-            let name = cell_str(tbls, i, 0u64)?
-            let ddl = cell_str(tbls, i, 1u64)?
-            assert all_checks_are_named_ck(ddl)
-            names.push(name)
-        }
-        let expected: Vec<str> = [
-            "command_receipts",
-            "effect_outbox",
-            "effect_runnable_heads",
-            "event_log_runs",
-            "orch_meta",
-            "orchestration_events",
-            "provider_threads",
-            "provider_turn_attempts",
-            "runs",
-            "threads",
-            "turn_item_chunks",
-            "turn_items",
-        ]
-        assert names == expected
-
-        // Verify 0 triggers.
-        let trigs = writer.db.query_params("SELECT name FROM sqlite_schema WHERE type = 'trigger'", [])?
-        assert trigs.is_empty()
-
-        // Verify 0 expression indexes (no function calls like json_extract/lower in index definitions).
-        let idxs = writer.db.query_params(
-            "SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL",
-            [],
-        )?
-        assert !idxs.is_empty()
-        for i in 0u64..idxs.len() {
-            let isql = cell_str(idxs, i, 1u64)?
-            assert !isql.contains("json_extract(")
-            assert !isql.contains("lower(")
-            assert !isql.contains("coalesce(")
-        }
-
-        // Verify reader pragma cache_size = -2048.
-        let rdb = bsqlite.Database.open_with_key(db_path, test_sip_key())?
-        defer bsqlite.Database.close(move rdb)
-        configure_reader_pragmas(mut rdb)?
-        let rcache = rdb.query_params("PRAGMA cache_size;", [])?
-        assert cell_i64(rcache, 0u64, 0u64)? == READER_CACHE_SIZE_KIB
-
-        let ic = writer.db.query_params("PRAGMA integrity_check;", [])?
-        assert cell_str(ic, 0u64, 0u64)? == "ok"
-        let fkc = writer.db.query_params("PRAGMA foreign_key_check;", [])?
-        assert fkc.is_empty()
-    }
-}
-
-test "CommitCommand atomically commits receipt, event, projections, and outbox with idempotency and conflict guard" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("orch-commit-")?
-        defer close_tmp(move tmp)
-        let db_path = std.path.join(tmp.path(), "orch.db")
-
-        let cfg = LiveStoreConfig {
-            db_path: db_path.clone(),
-            origin_host_id: orch.core.EnvironmentId.parse("env_local")?,
-            log_run_id: "lr_01",
-            strict_durability: true,
-            reader_pool_size: 2u32,
-        }
-        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
-        defer LiveWriter.close(move writer)
-
-        let caller = test_human_caller()
-        let ct = make_create_thread_cmd("cmd_ct_1", "thr_1", .Some("First Thread"))?
-        let ct_hash = orch.core.canonical_payload_hash(ct)
-        let out_ct = writer.commit_command(caller, ct, ct_hash, orch.core.EpochMs { ms: 1_001 })?
-        let CommitOutcome.Committed { receipt: ct_rec, events: ct_evts, woken_lanes: ct_lanes } = out_ct else {
-            assert false
-            return ()
-        }
-        assert ct_evts.len() == 1u64
-        assert ct_evts[0].event_type == "thread.created"
-        assert ct_lanes.is_empty()
-
-        // Submit message -> commits receipt, event, run, user_message item, ProviderTurnStart outbox + runnable head.
-        let sm = make_submit_msg_cmd("cmd_sm_1", "thr_1", "run_1", "Hello tracer bullet")?
-        let sm_hash = orch.core.canonical_payload_hash(sm)
-        let out_sm = writer.commit_command(caller, sm, sm_hash, orch.core.EpochMs { ms: 1_002 })?
-        let CommitOutcome.Committed { receipt: sm_rec, events: sm_evts, woken_lanes: sm_lanes } = out_sm else {
-            assert false
-            return ()
-        }
-        assert sm_evts.len() == 1u64
-        assert sm_evts[0].event_type == "run.started"
-        assert sm_lanes == [orch.core.EffectLane.Turns]
-
-        // Duplicate command_id with fresh generated run_id and matching semantic payload hash -> Duplicate with exact prior result!
-        let sm_dup = make_submit_msg_cmd("cmd_sm_1", "thr_1", "run_999_retry", "Hello tracer bullet")?
-        let sm_dup_hash = orch.core.canonical_payload_hash(sm_dup)
-        assert sm_dup_hash == sm_hash
-        let out_dup = writer.commit_command(caller, sm_dup, sm_dup_hash, orch.core.EpochMs { ms: 1_003 })?
-        let CommitOutcome.Duplicate { existing } = out_dup else {
-            assert false
-            return ()
-        }
-        assert existing == sm_rec
-
-        // Duplicate command_id with mismatched payload_hash -> Conflict!
-        let sm_conflict = make_submit_msg_cmd("cmd_sm_1", "thr_1", "run_1", "Tampered prompt")?
-        let sm_conflict_hash = orch.core.canonical_payload_hash(sm_conflict)
-        assert sm_conflict_hash != sm_hash
-        let out_conf = writer.commit_command(caller, sm_conflict, sm_conflict_hash, orch.core.EpochMs { ms: 1_004 })?
-        assert out_conf is CommitOutcome.Conflict { .. }
-
-        // WAL reader pool reads committed thread snapshot & receipt cleanly.
-        let pool = StoreReaderPool.open(db_path, 2u32, test_sip_key())?
-        defer StoreReaderPool.close(move pool)
-        let snap = StoreReaderPool.read(pool, StoreReadReq.GetThreadSnapshot {
-            thread_id: orch.core.ThreadId.parse("thr_1")?,
-            max_items: 50u32,
-        })?
-        let StoreReadResp.ThreadSnapshot { thread, runs, items, .. } = snap else {
-            assert false
-            return ()
-        }
-        assert thread.work_state == orch.core.WorkState.Working
-        assert runs.len() == 1u64
-        assert runs[0].id == orch.core.RunId.parse("run_1")?
-        assert items.len() == 1u64
-        assert items[0].text == .Some("Hello tracer bullet")
-
-        let rec_resp = StoreReaderPool.read(pool, StoreReadReq.GetReceipt {
-            command_id: orch.core.CommandId.parse("cmd_ct_1")?,
-        })?
-        assert rec_resp == StoreReadResp.Receipt(.Some(ct_rec))
-    }
-}
-
-test "RecordPromptDispatched enforces Clause 1 single-receipt-per-attempt precondition" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("orch-barrier-")?
-        defer close_tmp(move tmp)
-        let db_path = std.path.join(tmp.path(), "orch.db")
-
-        let cfg = LiveStoreConfig {
-            db_path,
-            origin_host_id: orch.core.EnvironmentId.parse("env_local")?,
-            log_run_id: "lr_01",
-            strict_durability: true,
-            reader_pool_size: 1u32,
-        }
-        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
-        defer LiveWriter.close(move writer)
-
-        let caller = test_human_caller()
-        let ct = make_create_thread_cmd("cmd_1", "thr_1", .None)?
-        let _ = writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
-        let sm = make_submit_msg_cmd("cmd_2", "thr_1", "run_1", "Ping")?
-        let _ = writer.commit_command(caller, sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_002 })?
-
-        let claimed_effects = writer.claim_effects(
-            orch.core.EffectLane.Turns,
-            orch.core.AdmissionClass.Foreground,
-            false,
-            1u32,
-            "tok_1",
-            orch.core.EpochMs { ms: 1_003 },
-        )?
-        assert claimed_effects.len() == 1u64
-        let entry = claimed_effects[0]
-
-        let aid = orch.core.AttemptId.parse("att_1")?
-        let alloc = writer.commit_provider_batch(
-            [ProviderBatchUnit.AllocateAttempt {
-                thread_id: orch.core.ThreadId.parse("thr_1")?,
-                run_id: orch.core.RunId.parse("run_1")?,
-                attempt_id: aid.clone(),
-                attempt_ordinal: 1,
-                provider_thread_id: orch.core.ProviderThreadId.parse("pt_1")?,
-            }],
-            orch.core.EpochMs { ms: 1_004 },
-        )?
-        assert alloc[0] is ProviderBatchUnitResult.Applied { .. }
-
-        // First barrier commit succeeds and mints linear BarrierReceipt.
-        let c1 = ClaimedRun.for_attempt(entry, aid)?
-        let receipt = writer.record_prompt_dispatched(move c1, orch.core.EpochMs { ms: 1_005 })?
-        assert BarrierReceipt.attempt_key(receipt).attempt_id == aid
-        let dispatched = BarrierReceipt.into_dispatched(move receipt)
-        let key = DispatchedRun.finalize_run(move dispatched)
-        assert key.attempt_id == aid
-
-        // Second barrier attempt on the same attempt_id MUST fail (Clause 1: at most ONE BarrierReceipt per attempt).
-        let c2 = ClaimedRun.for_attempt(entry, aid)?
-        let second = try writer.record_prompt_dispatched(move c2, orch.core.EpochMs { ms: 1_006 })
-        match move second {
-            .Ok(bar) => {
-                let d = BarrierReceipt.into_dispatched(move bar)
-                let _ = DispatchedRun.finalize_run(move d)
-                assert false
-            },
-            .Err(_) => (),
-        }
-    }
-}
-
-// ============================================================================
-// Differential Equivalence Test: StorePort.Model vs StorePort.Live (`verify.compare`)
-// ============================================================================
-
-@derive(Copy, Eq, Show)
-priv enum TraceOp {
-    CreateThread { cmd_idx: u8, thr_idx: u8 },
-    SubmitMessage { cmd_idx: u8, thr_idx: u8, run_idx: u8, prompt_idx: u8 },
-    ClaimAndDispatch { att_idx: u8, mode: u8 }, // mode: 0 = Complete with deltas, 1 = Refused(retryable), 2 = OutcomeUnknown
-    ReadSnapshot { thr_idx: u8 },
-}
-
-priv fn gen_trace(mut t: std.Tape) -> Vec<TraceOp> {
-    t.vec<TraceOp>(6u64, |mut inner: std.Tape| -> TraceOp {
-        let tag = inner.uint_span(0u64, 3u64)
-        if tag == 0u64 {
-            TraceOp.CreateThread {
-                cmd_idx: inner.uint_span(0u64, 3u64).to_u8(),
-                thr_idx: inner.uint_span(0u64, 1u64).to_u8(),
-            }
-        } else if tag == 1u64 {
-            TraceOp.SubmitMessage {
-                cmd_idx: inner.uint_span(0u64, 5u64).to_u8(),
-                thr_idx: inner.uint_span(0u64, 1u64).to_u8(),
-                run_idx: inner.uint_span(0u64, 4u64).to_u8(),
-                prompt_idx: inner.uint_span(0u64, 2u64).to_u8(),
-            }
-        } else if tag == 2u64 {
-            TraceOp.ClaimAndDispatch {
-                att_idx: inner.uint_span(0u64, 4u64).to_u8(),
-                mode: inner.uint_span(0u64, 2u64).to_u8(),
-            }
-        } else {
-            TraceOp.ReadSnapshot {
-                thr_idx: inner.uint_span(0u64, 1u64).to_u8(),
-            }
-        }
-    })
-}
-
-priv fn prompt_for(idx: u8) -> str {
-    if idx == 0u8 { "alpha prompt" }
-    else if idx == 1u8 { "beta prompt" }
-    else { "" }
-}
-
-/// Runs a trace against any `StorePort` (Model or Live) and returns exact observable outcomes.
-priv fn run_trace_on_port(ops: Vec<TraceOp>) -> Vec<str> needs { StorePort } fails { orch.core.InvalidId } {
-    let out: Vec<str> = []
-    let caller = test_human_caller()
-    let now: i64 = 10_000
-    let step_idx: i64 = 0
-
-    for op in ops {
-        now = now + 10
-        step_idx = step_idx + 1
-        match op {
-            TraceOp.CreateThread { cmd_idx, thr_idx } => {
-                let cmd = make_create_thread_cmd("cmd_${cmd_idx}", "thr_${thr_idx}", .Some("T${thr_idx}"))?
-                let hash = orch.core.canonical_payload_hash(cmd)
-                let ch = std.sync.Channel.new<Result<CommitOutcome, StoreError>>(1u64)
-                let sink = std.sync.Channel.sink(ch)
-                StorePort.write(WriteReq.CommitCommand {
-                    caller: caller.clone(),
-                    cmd,
-                    payload_hash: hash,
-                    now_ms: orch.core.EpochMs { ms: now },
-                    reply: move sink,
-                })
-                let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                std.sync.Channel.release(move ch)
-                out.push("ct:${res}")
-            },
-            TraceOp.SubmitMessage { cmd_idx, thr_idx, run_idx, prompt_idx } => {
-                let cmd = make_submit_msg_cmd("cmd_${cmd_idx}", "thr_${thr_idx}", "run_${run_idx}", prompt_for(prompt_idx))?
-                let hash = orch.core.canonical_payload_hash(cmd)
-                let ch = std.sync.Channel.new<Result<CommitOutcome, StoreError>>(1u64)
-                let sink = std.sync.Channel.sink(ch)
-                StorePort.write(WriteReq.CommitCommand {
-                    caller: caller.clone(),
-                    cmd,
-                    payload_hash: hash,
-                    now_ms: orch.core.EpochMs { ms: now },
-                    reply: move sink,
-                })
-                let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                std.sync.Channel.release(move ch)
-                out.push("sm:${res}")
-            },
-            TraceOp.ClaimAndDispatch { att_idx, mode } => {
-                let ch_cl = std.sync.Channel.new<Result<Vec<orch.core.EffectOutboxEntry>, StoreError>>(1u64)
-                let s_cl = std.sync.Channel.sink(ch_cl)
-                StorePort.write(WriteReq.ClaimEffects {
-                    lane: orch.core.EffectLane.Turns,
-                    admission_class: orch.core.AdmissionClass.Foreground,
-                    deleted_thread_cleanup: false,
-                    limit: 1u32,
-                    claim_token: "tok_${step_idx}",
-                    now_ms: orch.core.EpochMs { ms: now },
-                    reply: move s_cl,
-                })
-                let cl_res = try { std.sync.Channel.recv(ch_cl)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                std.sync.Channel.release(move ch_cl)
-                match cl_res {
-                    .Err(e) => out.push("cl_err:${e}"),
-                    .Ok(entries) => {
-                        if entries.is_empty() {
-                            out.push("cl:empty")
-                        } else {
-                            let entry = entries[0].clone()
-                            let .Some(tid_v) = entry.thread_id else { continue }
-                            let .Some(rid_v) = entry.run_id else { continue }
-                            let tid = tid_v.clone()
-                            let rid = rid_v.clone()
-                            let eid = entry.id.clone()
-                            let aid = orch.core.AttemptId.parse("att_${step_idx}_${att_idx}")?
-                            let ptid = orch.core.ProviderThreadId.parse("pt_${orch.core.ThreadId.as_str(tid)}")?
-
-                            // AllocateAttempt
-                            let ch_b1 = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, StoreError>>(1u64)
-                            let s_b1 = std.sync.Channel.sink(ch_b1)
-                            StorePort.write(WriteReq.CommitProviderBatch {
-                                units: [ProviderBatchUnit.AllocateAttempt {
-                                    thread_id: tid.clone(),
-                                    run_id: rid.clone(),
-                                    attempt_id: aid.clone(),
-                                    attempt_ordinal: step_idx,
-                                    provider_thread_id: ptid,
-                                }],
-                                now_ms: orch.core.EpochMs { ms: now },
-                                reply: move s_b1,
-                            })
-                            let b1 = try { std.sync.Channel.recv(ch_b1)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                            std.sync.Channel.release(move ch_b1)
-                            out.push("alloc:${b1}")
-
-                            let pt_turn = orch.core.ProviderTurnId.parse("pturn_${step_idx}")?
-                            let item_id = orch.core.TurnItemId.parse("itm_asst_${step_idx}")?
-                            let claimed_try = try ClaimedRun.for_attempt(entry, aid)
-                            let .Ok(claimed_tok) = move claimed_try else { continue }
-
-                            // RecordPromptDispatched barrier
-                            let ch_bar = std.sync.Channel.new<Result<BarrierReceipt, StoreError>>(1u64)
-                            let s_bar = std.sync.Channel.sink(ch_bar)
-                            StorePort.write(WriteReq.RecordPromptDispatched {
-                                claimed: move claimed_tok,
-                                now_ms: orch.core.EpochMs { ms: now },
-                                reply: move s_bar,
-                            })
-                            let bar_res = try { std.sync.Channel.recv(ch_bar)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                            std.sync.Channel.close_drain(move ch_bar, |move item| -> () {
-                                if move item is .Ok(bar) {
-                                    let d = BarrierReceipt.into_dispatched(move bar)
-                                    let _ = DispatchedRun.finalize_run(move d)
-                                }
-                            })
-                            match move bar_res {
-                                .Err(e) => out.push("bar_err:${e}"),
-                                .Ok(barrier) => {
-                                    if mode == 0u8 {
-                                        let disp = BarrierReceipt.into_dispatched(move barrier)
-                                        let units: Vec<ProviderBatchUnit> = [
-                                            ProviderBatchUnit.RecordPromptAccepted {
-                                                thread_id: tid.clone(),
-                                                run_id: rid.clone(),
-                                                attempt_id: aid.clone(),
-                                                provider_turn_id: pt_turn,
-                                                native_turn_ref: .None,
-                                            },
-                                            ProviderBatchUnit.AppendTextDelta {
-                                                thread_id: tid.clone(),
-                                                run_id: rid.clone(),
-                                                attempt_id: aid.clone(),
-                                                item_id: item_id.clone(),
-                                                kind: orch.core.TurnItemKind.AssistantMessage,
-                                                text_chunk: "hello ",
-                                            },
-                                            ProviderBatchUnit.AppendTextDelta {
-                                                thread_id: tid.clone(),
-                                                run_id: rid.clone(),
-                                                attempt_id: aid.clone(),
-                                                item_id,
-                                                kind: orch.core.TurnItemKind.AssistantMessage,
-                                                text_chunk: "world",
-                                            },
-                                            ProviderBatchUnit.FinalizeRun {
-                                                thread_id: tid,
-                                                run_id: rid,
-                                                attempt_id: aid,
-                                                terminal_status: orch.core.RunStatus.Completed,
-                                                stop_reason: .Some("end_turn"),
-                                                failure_code: .None,
-                                                failure_message: .None,
-                                                hold_for_review: false,
-                                            },
-                                        ]
-                                        let _ = DispatchedRun.finalize_run(move disp)
-                                        let ch_b2 = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, StoreError>>(1u64)
-                                        let s_b2 = std.sync.Channel.sink(ch_b2)
-                                        StorePort.write(WriteReq.CommitProviderBatch {
-                                            units,
-                                            now_ms: orch.core.EpochMs { ms: now },
-                                            reply: move s_b2,
-                                        })
-                                        let b2 = try { std.sync.Channel.recv(ch_b2)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                                        std.sync.Channel.release(move ch_b2)
-                                        out.push("run_ok:${b2}")
-                                    } else if mode == 1u8 {
-                                        let ref_tok = BarrierReceipt.into_refused(move barrier)
-                                        let _ = RefusedRun.settle_refused(move ref_tok)
-                                        let ch_b2 = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, StoreError>>(1u64)
-                                        let s_b2 = std.sync.Channel.sink(ch_b2)
-                                        StorePort.write(WriteReq.CommitProviderBatch {
-                                            units: [ProviderBatchUnit.RecordPromptRefused {
-                                                thread_id: tid,
-                                                run_id: rid,
-                                                attempt_id: aid,
-                                                retryable: true,
-                                                code: "busy",
-                                                message: "try again",
-                                            }],
-                                            now_ms: orch.core.EpochMs { ms: now },
-                                            reply: move s_b2,
-                                        })
-                                        let b2 = try { std.sync.Channel.recv(ch_b2)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                                        std.sync.Channel.release(move ch_b2)
-                                        out.push("run_ref:${b2}")
-                                    } else {
-                                        let disp = BarrierReceipt.into_dispatched(move barrier)
-                                        let _ = DispatchedRun.hold_unknown_outcome(move disp)
-                                        let ch_b2 = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, StoreError>>(1u64)
-                                        let s_b2 = std.sync.Channel.sink(ch_b2)
-                                        StorePort.write(WriteReq.CommitProviderBatch {
-                                            units: [ProviderBatchUnit.FinalizeRun {
-                                                thread_id: tid,
-                                                run_id: rid,
-                                                attempt_id: aid,
-                                                terminal_status: orch.core.RunStatus.Failed,
-                                                stop_reason: .None,
-                                                failure_code: .Some("outcome_unknown"),
-                                                failure_message: .Some("eof"),
-                                                hold_for_review: true,
-                                            }],
-                                            now_ms: orch.core.EpochMs { ms: now },
-                                            reply: move s_b2,
-                                        })
-                                        let b2 = try { std.sync.Channel.recv(ch_b2)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                                        std.sync.Channel.release(move ch_b2)
-                                        out.push("run_unk:${b2}")
-                                    }
-
-                                    let ch_st = std.sync.Channel.new<Result<SettleEffectResult, StoreError>>(1u64)
-                                    let s_st = std.sync.Channel.sink(ch_st)
-                                    StorePort.write(WriteReq.SettleEffect {
-                                        effect_id: eid,
-                                        outcome: EffectSettlement.Completed,
-                                        now_ms: orch.core.EpochMs { ms: now },
-                                        reply: move s_st,
-                                    })
-                                    let st = try { std.sync.Channel.recv(ch_st)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                                    std.sync.Channel.release(move ch_st)
-                                    out.push("settle:${st}")
-                                },
-                            }
-                        }
-                    },
-                }
-            },
-            TraceOp.ReadSnapshot { thr_idx } => {
-                let tid = orch.core.ThreadId.parse("thr_${thr_idx}")?
-                let resp = try StorePort.read(StoreReadReq.GetThreadSnapshot { thread_id: tid, max_items: 100u32 })
-                out.push("snap:${resp}")
-            },
-        }
-    }
-    let evts = try StorePort.read(StoreReadReq.EventsSince { after_sequence: orch.core.Sequence { seq: 0 }, limit: 200u32 })
-    out.push("evts:${evts}")
-    out
-}
-
-/// Dispatches a `TraceOp` sequence through `LiveWriter.dispatch` + WAL `StoreReaderPool.read`
-/// (the exact implementation of `StorePort.Live`) on a fresh `SimDisk` database for `verify.compare`.
-priv fn run_trace_on_live_direct(
-    ops: Vec<TraceOp>,
-    mut writer: LiveWriter,
-    pool: view StoreReaderPool,
-) -> Vec<str> needs { std.sys.Fs } fails { orch.core.InvalidId } {
-    let out: Vec<str> = []
-    let caller = test_human_caller()
-    let now: i64 = 10_000
-    let step_idx: i64 = 0
-
-    for op in ops {
-        now = now + 10
-        step_idx = step_idx + 1
-        match op {
-            TraceOp.CreateThread { cmd_idx, thr_idx } => {
-                let cmd = make_create_thread_cmd("cmd_${cmd_idx}", "thr_${thr_idx}", .Some("T${thr_idx}"))?
-                let hash = orch.core.canonical_payload_hash(cmd)
-                let ch = std.sync.Channel.new<Result<CommitOutcome, StoreError>>(1u64)
-                let sink = std.sync.Channel.sink(ch)
-                let _ = writer.dispatch(WriteReq.CommitCommand {
-                    caller: caller.clone(),
-                    cmd,
-                    payload_hash: hash,
-                    now_ms: orch.core.EpochMs { ms: now },
-                    reply: move sink,
-                })
-                let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                std.sync.Channel.release(move ch)
-                out.push("ct:${res}")
-            },
-            TraceOp.SubmitMessage { cmd_idx, thr_idx, run_idx, prompt_idx } => {
-                let cmd = make_submit_msg_cmd("cmd_${cmd_idx}", "thr_${thr_idx}", "run_${run_idx}", prompt_for(prompt_idx))?
-                let hash = orch.core.canonical_payload_hash(cmd)
-                let ch = std.sync.Channel.new<Result<CommitOutcome, StoreError>>(1u64)
-                let sink = std.sync.Channel.sink(ch)
-                let _ = writer.dispatch(WriteReq.CommitCommand {
-                    caller: caller.clone(),
-                    cmd,
-                    payload_hash: hash,
-                    now_ms: orch.core.EpochMs { ms: now },
-                    reply: move sink,
-                })
-                let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                std.sync.Channel.release(move ch)
-                out.push("sm:${res}")
-            },
-            TraceOp.ClaimAndDispatch { att_idx, mode } => {
-                let ch_cl = std.sync.Channel.new<Result<Vec<orch.core.EffectOutboxEntry>, StoreError>>(1u64)
-                let s_cl = std.sync.Channel.sink(ch_cl)
-                let _ = writer.dispatch(WriteReq.ClaimEffects {
-                    lane: orch.core.EffectLane.Turns,
-                    admission_class: orch.core.AdmissionClass.Foreground,
-                    deleted_thread_cleanup: false,
-                    limit: 1u32,
-                    claim_token: "tok_${step_idx}",
-                    now_ms: orch.core.EpochMs { ms: now },
-                    reply: move s_cl,
-                })
-                let cl_res = try { std.sync.Channel.recv(ch_cl)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                std.sync.Channel.release(move ch_cl)
-                match cl_res {
-                    .Err(e) => out.push("cl_err:${e}"),
-                    .Ok(entries) => {
-                        if entries.is_empty() {
-                            out.push("cl:empty")
-                        } else {
-                            let entry = entries[0].clone()
-                            let .Some(tid_v) = entry.thread_id else { continue }
-                            let .Some(rid_v) = entry.run_id else { continue }
-                            let tid = tid_v.clone()
-                            let rid = rid_v.clone()
-                            let eid = entry.id.clone()
-                            let aid = orch.core.AttemptId.parse("att_${step_idx}_${att_idx}")?
-                            let ptid = orch.core.ProviderThreadId.parse("pt_${orch.core.ThreadId.as_str(tid)}")?
-
-                            let ch_b1 = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, StoreError>>(1u64)
-                            let s_b1 = std.sync.Channel.sink(ch_b1)
-                            let _ = writer.dispatch(WriteReq.CommitProviderBatch {
-                                units: [ProviderBatchUnit.AllocateAttempt {
-                                    thread_id: tid.clone(),
-                                    run_id: rid.clone(),
-                                    attempt_id: aid.clone(),
-                                    attempt_ordinal: step_idx,
-                                    provider_thread_id: ptid,
-                                }],
-                                now_ms: orch.core.EpochMs { ms: now },
-                                reply: move s_b1,
-                            })
-                            let b1 = try { std.sync.Channel.recv(ch_b1)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                            std.sync.Channel.release(move ch_b1)
-                            out.push("alloc:${b1}")
-
-                            let pt_turn = orch.core.ProviderTurnId.parse("pturn_${step_idx}")?
-                            let item_id = orch.core.TurnItemId.parse("itm_asst_${step_idx}")?
-                            let claimed_try = try ClaimedRun.for_attempt(entry, aid)
-                            let .Ok(claimed_tok) = move claimed_try else { continue }
-
-                            let ch_bar = std.sync.Channel.new<Result<BarrierReceipt, StoreError>>(1u64)
-                            let s_bar = std.sync.Channel.sink(ch_bar)
-                            let _ = writer.dispatch(WriteReq.RecordPromptDispatched {
-                                claimed: move claimed_tok,
-                                now_ms: orch.core.EpochMs { ms: now },
-                                reply: move s_bar,
-                            })
-                            let bar_res = try { std.sync.Channel.recv(ch_bar)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                            std.sync.Channel.close_drain(move ch_bar, |move item| -> () {
-                                if move item is .Ok(bar) {
-                                    let d = BarrierReceipt.into_dispatched(move bar)
-                                    let _ = DispatchedRun.finalize_run(move d)
-                                }
-                            })
-                            match move bar_res {
-                                .Err(e) => out.push("bar_err:${e}"),
-                                .Ok(barrier) => {
-                                    if mode == 0u8 {
-                                        let disp = BarrierReceipt.into_dispatched(move barrier)
-                                        let units: Vec<ProviderBatchUnit> = [
-                                            ProviderBatchUnit.RecordPromptAccepted {
-                                                thread_id: tid.clone(),
-                                                run_id: rid.clone(),
-                                                attempt_id: aid.clone(),
-                                                provider_turn_id: pt_turn,
-                                                native_turn_ref: .None,
-                                            },
-                                            ProviderBatchUnit.AppendTextDelta {
-                                                thread_id: tid.clone(),
-                                                run_id: rid.clone(),
-                                                attempt_id: aid.clone(),
-                                                item_id: item_id.clone(),
-                                                kind: orch.core.TurnItemKind.AssistantMessage,
-                                                text_chunk: "hello ",
-                                            },
-                                            ProviderBatchUnit.AppendTextDelta {
-                                                thread_id: tid.clone(),
-                                                run_id: rid.clone(),
-                                                attempt_id: aid.clone(),
-                                                item_id,
-                                                kind: orch.core.TurnItemKind.AssistantMessage,
-                                                text_chunk: "world",
-                                            },
-                                            ProviderBatchUnit.FinalizeRun {
-                                                thread_id: tid,
-                                                run_id: rid,
-                                                attempt_id: aid,
-                                                terminal_status: orch.core.RunStatus.Completed,
-                                                stop_reason: .Some("end_turn"),
-                                                failure_code: .None,
-                                                failure_message: .None,
-                                                hold_for_review: false,
-                                            },
-                                        ]
-                                        let _ = DispatchedRun.finalize_run(move disp)
-                                        let ch_b2 = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, StoreError>>(1u64)
-                                        let s_b2 = std.sync.Channel.sink(ch_b2)
-                                        let _ = writer.dispatch(WriteReq.CommitProviderBatch {
-                                            units,
-                                            now_ms: orch.core.EpochMs { ms: now },
-                                            reply: move s_b2,
-                                        })
-                                        let b2 = try { std.sync.Channel.recv(ch_b2)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                                        std.sync.Channel.release(move ch_b2)
-                                        out.push("run_ok:${b2}")
-                                    } else if mode == 1u8 {
-                                        let ref_tok = BarrierReceipt.into_refused(move barrier)
-                                        let _ = RefusedRun.settle_refused(move ref_tok)
-                                        let ch_b2 = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, StoreError>>(1u64)
-                                        let s_b2 = std.sync.Channel.sink(ch_b2)
-                                        let _ = writer.dispatch(WriteReq.CommitProviderBatch {
-                                            units: [ProviderBatchUnit.RecordPromptRefused {
-                                                thread_id: tid,
-                                                run_id: rid,
-                                                attempt_id: aid,
-                                                retryable: true,
-                                                code: "busy",
-                                                message: "try again",
-                                            }],
-                                            now_ms: orch.core.EpochMs { ms: now },
-                                            reply: move s_b2,
-                                        })
-                                        let b2 = try { std.sync.Channel.recv(ch_b2)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                                        std.sync.Channel.release(move ch_b2)
-                                        out.push("run_ref:${b2}")
-                                    } else {
-                                        let disp = BarrierReceipt.into_dispatched(move barrier)
-                                        let _ = DispatchedRun.hold_unknown_outcome(move disp)
-                                        let ch_b2 = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, StoreError>>(1u64)
-                                        let s_b2 = std.sync.Channel.sink(ch_b2)
-                                        let _ = writer.dispatch(WriteReq.CommitProviderBatch {
-                                            units: [ProviderBatchUnit.FinalizeRun {
-                                                thread_id: tid,
-                                                run_id: rid,
-                                                attempt_id: aid,
-                                                terminal_status: orch.core.RunStatus.Failed,
-                                                stop_reason: .None,
-                                                failure_code: .Some("outcome_unknown"),
-                                                failure_message: .Some("eof"),
-                                                hold_for_review: true,
-                                            }],
-                                            now_ms: orch.core.EpochMs { ms: now },
-                                            reply: move s_b2,
-                                        })
-                                        let b2 = try { std.sync.Channel.recv(ch_b2)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                                        std.sync.Channel.release(move ch_b2)
-                                        out.push("run_unk:${b2}")
-                                    }
-
-                                    let ch_st = std.sync.Channel.new<Result<SettleEffectResult, StoreError>>(1u64)
-                                    let s_st = std.sync.Channel.sink(ch_st)
-                                    let _ = writer.dispatch(WriteReq.SettleEffect {
-                                        effect_id: eid,
-                                        outcome: EffectSettlement.Completed,
-                                        now_ms: orch.core.EpochMs { ms: now },
-                                        reply: move s_st,
-                                    })
-                                    let st = try { std.sync.Channel.recv(ch_st)? } catch { _ => .Err(StoreError.Io { message: "closed" }) }
-                                    std.sync.Channel.release(move ch_st)
-                                    out.push("settle:${st}")
-                                },
-                            }
-                        }
-                    },
-                }
-            },
-            TraceOp.ReadSnapshot { thr_idx } => {
-                let tid = orch.core.ThreadId.parse("thr_${thr_idx}")?
-                let resp = try StoreReaderPool.read(pool, StoreReadReq.GetThreadSnapshot { thread_id: tid, max_items: 100u32 })
-                out.push("snap:${resp}")
-            },
-        }
-    }
-    let evts = try StoreReaderPool.read(pool, StoreReadReq.EventsSince { after_sequence: orch.core.Sequence { seq: 0 }, limit: 200u32 })
-    out.push("evts:${evts}")
-    out
-}
-
-test "StorePort.Model vs StorePort.Live equivalence passes via verify.compare" {
-    verify.compare<Vec<TraceOp>, Vec<str>>(
-        .{ name: "store_port_model_vs_live", seed: 7u64, trials: 48u64, shrink_replays: 128u64 },
-        |mut t: std.Tape| -> Vec<TraceOp> { gen_trace(mut t) },
-        |ops: Vec<TraceOp>| -> Vec<str> {
-            let env = match (try orch.core.EnvironmentId.parse("env_cmp")) {
-                .Ok(e) => e,
-                .Err(_) => return ["err:env"],
-            }
-            let model = std.sync.Shared.new_mutex(ModelStore.new(env, "lr_cmp"))
-            let wake = std.sync.Channel.new<()>(1u64)
-            let wake_sink = std.sync.Channel.sink(wake)
-            defer std.sync.Channel.release(move wake)
-            provide { StorePort.Model(move model, move wake_sink) } {
-                match (try run_trace_on_port(ops)) {
-                    .Ok(v) => v,
-                    .Err(e) => ["err:${e}"],
-                }
-            }
-        },
-        |ops: Vec<TraceOp>| -> Vec<str> {
-            provide { std.sim.SimDisk, std.sys.SimFs } {
-                let env = match (try orch.core.EnvironmentId.parse("env_cmp")) {
-                    .Ok(e) => e,
-                    .Err(_) => return ["err:env"],
-                }
-                let cfg = LiveStoreConfig {
-                    db_path: "/cmp.db",
-                    origin_host_id: env,
-                    log_run_id: "lr_cmp",
-                    strict_durability: true,
-                    reader_pool_size: 2u32,
-                }
-                let writer = match (try LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })) {
-                    .Ok(w) => move w,
-                    .Err(e) => return ["err:open_live:${e}"],
-                }
-                let pool = match (try StoreReaderPool.open("/cmp.db", 2u32, test_sip_key())) {
-                    .Ok(p) => move p,
-                    .Err(e) => {
-                        LiveWriter.close(move writer)
-                        return ["err:open_pool:${e}"]
-                    },
-                }
-                let res = match (try run_trace_on_live_direct(ops, mut writer, pool)) {
-                    .Ok(v) => v,
-                    .Err(e) => ["err:${e}"],
-                }
-                StoreReaderPool.close(move pool)
-                LiveWriter.close(move writer)
-                res
-            }
-        },
-    )
-}
-
-// ============================================================================
-// L3 std.sim.SimDisk Power-Cut Sweeps (CommitCommand & RecordPromptDispatched)
-// ============================================================================
-
-priv fn verify_sqlite_integrity(db_path: str) -> bool needs { std.sys.Fs } {
-    let db = match (try bsqlite.Database.open_rw_with_key(db_path, test_sip_key())) {
-        .Ok(d) => move d,
-        .Err(_) => return false,
-    }
-    defer bsqlite.Database.close(move db)
-    let ok: Option<bool> = try {
-        configure_writer_pragmas(mut db)?
-        let ic = db.query_params("PRAGMA integrity_check;", [])?
-        let ic_s = match ic.cell(0u64, 0u64) {
-            .Some(bsqlite.OwnedVal.Text(b)) => std.text.from_utf8_slice(b.view_of())?,
-            _ => "",
-        }
-        if ic_s != "ok" { return false }
-        let fkc = db.query_params("PRAGMA foreign_key_check;", [])?
-        fkc.is_empty()
-    }
-    ok ?? false
-}
-
-priv fn sim_io_err(msg: str) -> std.sys.IoError {
-    std.sys.io(std.sys.IoKind.Invalid, msg)
-}
-
-priv fn build_commit_cmd_base_image() -> Vec<u8> needs { std.sys.Fs } fails { StoreError, std.sys.IoError, orch.core.InvalidId } {
-    {
-        let cfg = LiveStoreConfig {
-            db_path: "/seed_cmd.db",
-            origin_host_id: orch.core.EnvironmentId.parse("env_cut")?,
-            log_run_id: "lr_cut",
-            strict_durability: true,
-            reader_pool_size: 1u32,
-        }
-        let w = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
-        defer LiveWriter.close(move w)
-        let ct = make_create_thread_cmd("cmd_setup_ct", "thr_cut", .Some("Cut Test"))?
-        let _ = w.commit_command(test_human_caller(), ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
-    }
-    std.sys.Fs.read("/seed_cmd.db")?
-}
-
-priv fn build_barrier_base_image() -> Vec<u8> needs { std.sys.Fs } fails { StoreError, std.sys.IoError, orch.core.InvalidId } {
-    {
-        let cfg = LiveStoreConfig {
-            db_path: "/seed_bar.db",
-            origin_host_id: orch.core.EnvironmentId.parse("env_cut")?,
-            log_run_id: "lr_bar",
-            strict_durability: true,
-            reader_pool_size: 1u32,
-        }
-        let w = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
-        defer LiveWriter.close(move w)
-        let ct = make_create_thread_cmd("cmd_b_ct", "thr_b", .None)?
-        let _ = w.commit_command(test_human_caller(), ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
-        let sm = make_submit_msg_cmd("cmd_b_sm", "thr_b", "run_b", "Barrier cut test")?
-        let _ = w.commit_command(test_human_caller(), sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_002 })?
-        let _ = w.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_b", orch.core.EpochMs { ms: 1_003 })?
-        let _ = w.commit_provider_batch(
-            [ProviderBatchUnit.AllocateAttempt {
-                thread_id: orch.core.ThreadId.parse("thr_b")?,
-                run_id: orch.core.RunId.parse("run_b")?,
-                attempt_id: orch.core.AttemptId.parse("att_b")?,
-                attempt_ordinal: 1,
-                provider_thread_id: orch.core.ProviderThreadId.parse("pt_b")?,
-            }],
-            orch.core.EpochMs { ms: 1_004 },
-        )?
-    }
-    std.sys.Fs.read("/seed_bar.db")?
-}
-
-priv layer CommitCommandCutTarget(
-    committed_flag: view std.sync.Shared<std.sync.Atomic<u64>>,
-    base_image: view Vec<u8>,
-): std.sim.CutSweepTarget needs { std.sys.Fs } {
-    fn setup() fails { std.sys.IoError } {
-        std.sync.Shared.with(committed_flag, |a| -> () {
-            std.sync.Atomic.store(a, 0u64, std.sync.Ordering.SeqCst)
-        })
-        std.sys.Fs.write_durable("/cut_cmd.db", base_image.view_of(), std.os.SyncMode.Stable)?
-    }
-    fn run() fails { std.sys.IoError } {
-        let env = try { orch.core.EnvironmentId.parse("env_cut")? } catch { _ => fail sim_io_err("env") }
-        let cfg = LiveStoreConfig {
-            db_path: "/cut_cmd.db",
-            origin_host_id: env,
-            log_run_id: "lr_cut_2",
-            strict_durability: true,
-            reader_pool_size: 1u32,
-        }
-        let w = try { LiveWriter.open_existing(cfg, test_sip_key())? } catch { _ => fail sim_io_err("open") }
-        let sm = try { make_submit_msg_cmd("cmd_cut_sm", "thr_cut", "run_cut", "Durable prompt under power cut")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("cmd") } }
-        let res = try w.commit_command(test_human_caller(), sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 2_001 })
-        LiveWriter.close(move w)
-        match res {
-            .Ok(CommitOutcome.Committed { .. }) => {
-                std.sync.Shared.with(committed_flag, |a| -> () {
-                    std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst)
-                })
-            },
-            _ => fail sim_io_err("cut"),
-        }
-    }
-    fn verify() -> bool fails { std.sys.IoError } {
-        if !verify_sqlite_integrity("/cut_cmd.db") { return false }
-        let was_committed = std.sync.Shared.with(committed_flag, |a| -> u64 {
-            std.sync.Atomic.load(a, std.sync.Ordering.SeqCst)
-        }) != 0u64
-        let db = match (try bsqlite.Database.open_rw_with_key("/cut_cmd.db", test_sip_key())) {
-            .Ok(d) => move d,
-            .Err(_) => return false,
-        }
-        defer bsqlite.Database.close(move db)
-        let ok: Option<bool> = try {
-            let rec = db.query_params("SELECT COUNT(*) FROM command_receipts WHERE command_id = 'cmd_cut_sm'", [])?
-            let runs = db.query_params("SELECT COUNT(*) FROM runs WHERE run_id = 'run_cut'", [])?
-            let effs = db.query_params("SELECT COUNT(*) FROM effect_outbox WHERE effect_id = 'eff_start_run_cut'", [])?
-            let heads = db.query_params("SELECT COUNT(*) FROM effect_runnable_heads WHERE effect_id = 'eff_start_run_cut'", [])?
-            let r_n = cell_i64(rec, 0u64, 0u64)?
-            let run_n = cell_i64(runs, 0u64, 0u64)?
-            let eff_n = cell_i64(effs, 0u64, 0u64)?
-            let head_n = cell_i64(heads, 0u64, 0u64)?
-            // All-or-nothing atomicity across all 4 artifacts!
-            let atomic_all_present = r_n == 1 && run_n == 1 && eff_n == 1 && head_n == 1
-            let atomic_all_absent = r_n == 0 && run_n == 0 && eff_n == 0 && head_n == 0
-            if was_committed { atomic_all_present } else { atomic_all_present || atomic_all_absent }
-        }
-        ok ?? false
-    }
-}
-
-test "L3 SimDisk power-cut sweep loses 0 committed writes across CommitCommand (synchronous = FULL)" {
-    let base_image: Vec<u8> = provide { std.sim.SimDisk, std.sys.SimFs } {
-        build_commit_cmd_base_image()?
-    }
-    let committed_flag = std.sync.Shared.new_atomic<u64>(0u64)
-    defer std.sync.Shared.release_atomic(move committed_flag)
-    provide { std.sim.SimDisk, std.sys.SimFs, CommitCommandCutTarget(committed_flag, base_image) } {
-        let sweep = std.sim.sim_fs_cut_sweep()?
-        assert sweep.baseline()
-        assert sweep.edges() > 0u64
-        assert sweep.checks() > 0u64
-        assert sweep.passed()
-    }
-}
-
-priv layer BarrierCutTarget(
-    committed_flag: view std.sync.Shared<std.sync.Atomic<u64>>,
-    base_image: view Vec<u8>,
-): std.sim.CutSweepTarget needs { std.sys.Fs } {
-    fn setup() fails { std.sys.IoError } {
-        std.sync.Shared.with(committed_flag, |a| -> () {
-            std.sync.Atomic.store(a, 0u64, std.sync.Ordering.SeqCst)
-        })
-        std.sys.Fs.write_durable("/cut_bar.db", base_image.view_of(), std.os.SyncMode.Stable)?
-    }
-    fn run() fails { std.sys.IoError } {
-        let env = try { orch.core.EnvironmentId.parse("env_cut")? } catch { _ => fail sim_io_err("env") }
-        let cfg = LiveStoreConfig {
-            db_path: "/cut_bar.db",
-            origin_host_id: env,
-            log_run_id: "lr_bar_2",
-            strict_durability: true,
-            reader_pool_size: 1u32,
-        }
-        let w = try { LiveWriter.open_existing(cfg, test_sip_key())? } catch { _ => fail sim_io_err("open") }
-        let eid = try { orch.core.EffectId.parse("eff_start_run_b")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("eid") } }
-        let tid = try { orch.core.ThreadId.parse("thr_b")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("tid") } }
-        let rid = try { orch.core.RunId.parse("run_b")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("rid") } }
-        let aid = try { orch.core.AttemptId.parse("att_b")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("aid") } }
-        let entry = orch.core.EffectOutboxEntry {
-            id: eid,
-            seq_order: 1,
-            lane: orch.core.EffectLane.Turns,
-            admission_class: orch.core.AdmissionClass.Foreground,
-            kind: orch.core.EffectKind.ProviderTurnStart,
-            status: orch.core.EffectStatus.Running,
-            thread_id: .Some(tid),
-            run_id: .Some(rid),
-            attempt_id: .None,
-            provider_instance_id: .None,
-            model: .None,
-            restore_files: true,
-            deleted_thread_cleanup: false,
-            dedupe_key: .None,
-            priority: 0,
-            attempt_count: 1u32,
-            max_attempts: 5u32,
-            failure_class: .None,
-            available_at: orch.core.EpochMs { ms: 1_002 },
-            claimed_at: .Some(orch.core.EpochMs { ms: 1_003 }),
-            completed_at: .None,
-            payload_json: "{}",
-            last_error: .None,
-            created_at: orch.core.EpochMs { ms: 1_002 },
-        }
-        let claimed = try { ClaimedRun.for_attempt(entry, aid)? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("claimed") } }
-        let res = try w.record_prompt_dispatched(move claimed, orch.core.EpochMs { ms: 2_001 })
-        LiveWriter.close(move w)
-        match move res {
-            .Ok(bar) => {
-                let d = BarrierReceipt.into_dispatched(move bar)
-                let _ = DispatchedRun.finalize_run(move d)
-                std.sync.Shared.with(committed_flag, |a| -> () {
-                    std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst)
-                })
-            },
-            .Err(_) => fail sim_io_err("cut"),
-        }
-    }
-    fn verify() -> bool fails { std.sys.IoError } {
-        if !verify_sqlite_integrity("/cut_bar.db") { return false }
-        let was_committed = std.sync.Shared.with(committed_flag, |a| -> u64 {
-            std.sync.Atomic.load(a, std.sync.Ordering.SeqCst)
-        }) != 0u64
-        let db = match (try bsqlite.Database.open_rw_with_key("/cut_bar.db", test_sip_key())) {
-            .Ok(d) => move d,
-            .Err(_) => return false,
-        }
-        defer bsqlite.Database.close(move db)
-        let ok: Option<bool> = try {
-            let rows = db.query_params("SELECT prompt_dispatched_at FROM provider_turn_attempts WHERE attempt_id = 'att_b'", [])?
-            let evts = db.query_params("SELECT COUNT(*) FROM orchestration_events WHERE event_id = 'evt_disp_att_b'", [])?
-            let has_disp = cell_opt_i64(rows, 0u64, 0u64)?.is_some()
-            let has_evt = cell_i64(evts, 0u64, 0u64)? == 1
-            if was_committed { has_disp && has_evt } else { has_disp == has_evt }
-        }
-        ok ?? false
-    }
-}
-
-test "L3 SimDisk power-cut sweep loses 0 committed writes across RecordPromptDispatched (synchronous = FULL)" {
-    let base_image: Vec<u8> = provide { std.sim.SimDisk, std.sys.SimFs } {
-        build_barrier_base_image()?
-    }
-    let committed_flag = std.sync.Shared.new_atomic<u64>(0u64)
-    defer std.sync.Shared.release_atomic(move committed_flag)
-    provide { std.sim.SimDisk, std.sys.SimFs, BarrierCutTarget(committed_flag, base_image) } {
-        let sweep = std.sim.sim_fs_cut_sweep()?
-        assert sweep.baseline()
-        assert sweep.edges() > 0u64
-        assert sweep.checks() > 0u64
-        assert sweep.passed()
-    }
-}
-
-// ============================================================================
-// Resident Memory Gate (< 50 MB RSS with 1 RW -4096 + 4 RO -2048 bsqlite pool)
-// ============================================================================
 
 priv fn read_linux_vm_rss_kib() -> Option<u64> needs { std.sys.Fs } {
     if !(std.os.target() is .Linux) { return .None }
@@ -1161,8 +95,549 @@ priv fn read_linux_vm_rss_kib() -> Option<u64> needs { std.sys.Fs } {
     .None
 }
 
-test "1 RW (-4096) + 4 RO (-2048) bsqlite pool stays strictly under 50 MB RSS" {
+test "migration v1 creates exact 12 tables with 100% named CONSTRAINT ck_*, 0 triggers, 0 expression indexes, and -4096/-2048 pragmas" {
     provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-schema-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let cfg = LiveStoreConfig {
+            db_path: db_path.clone(),
+            origin_host_id: orch.core.EnvironmentId.parse("env_local")?,
+            log_run_id: "lr_01",
+            strict_durability: true,
+            reader_pool_size: 4u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+
+        let jm = writer.db.query_params("PRAGMA journal_mode;", [])?
+        assert cell_str(jm, 0u64, 0u64)? == "wal"
+        let sync_r = writer.db.query_params("PRAGMA synchronous;", [])?
+        assert cell_i64(sync_r, 0u64, 0u64)? == 2
+        let fk_r = writer.db.query_params("PRAGMA foreign_keys;", [])?
+        assert cell_i64(fk_r, 0u64, 0u64)? == 1
+        let wcache = writer.db.query_params("PRAGMA cache_size;", [])?
+        assert cell_i64(wcache, 0u64, 0u64)? == WRITER_CACHE_SIZE_KIB
+
+        let tbls = writer.db.query_params(
+            "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+            [],
+        )?
+        let names: Vec<str> = []
+        for i in 0u64..tbls.len() {
+            assert all_checks_are_named_ck(cell_str(tbls, i, 1u64)?)
+            names.push(cell_str(tbls, i, 0u64)?)
+        }
+        let expected: Vec<str> = [
+            "command_receipts", "effect_outbox", "effect_runnable_heads", "event_log_runs",
+            "orch_meta", "orchestration_events", "provider_threads", "provider_turn_attempts",
+            "runs", "threads", "turn_item_chunks", "turn_items",
+        ]
+        assert names == expected
+        assert writer.db.query_params("SELECT name FROM sqlite_schema WHERE type = 'trigger'", [])?.is_empty()
+
+        let idxs = writer.db.query_params("SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL", [])?
+        assert !idxs.is_empty()
+        for i in 0u64..idxs.len() {
+            let isql = cell_str(idxs, i, 1u64)?
+            assert !isql.contains("json_extract(") && !isql.contains("lower(") && !isql.contains("coalesce(")
+        }
+
+        let rdb = bsqlite.Database.open_with_key(db_path, test_sip_key())?
+        defer bsqlite.Database.close(move rdb)
+        configure_reader_pragmas(mut rdb)?
+        assert cell_i64(rdb.query_params("PRAGMA cache_size;", [])?, 0u64, 0u64)? == READER_CACHE_SIZE_KIB
+        assert cell_str(writer.db.query_params("PRAGMA integrity_check;", [])?, 0u64, 0u64)? == "ok"
+        assert writer.db.query_params("PRAGMA foreign_key_check;", [])?.is_empty()
+    }
+}
+
+test "CommitCommand enforces idempotency, conflict, persists attachments/output_schema, and rejects unsupported Subagent kind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-commit-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let cfg = LiveStoreConfig {
+            db_path: db_path.clone(),
+            origin_host_id: orch.core.EnvironmentId.parse("env_local")?,
+            log_run_id: "lr_01",
+            strict_durability: true,
+            reader_pool_size: 2u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+
+        let caller = test_human_caller()
+        // Unsupported ThreadKind.Subagent rejected cleanly without writing a receipt (#16).
+        let sub_ct = orch.core.Command.CreateThread {
+            command_id: orch.core.CommandId.parse("cmd_sub_rej")?,
+            project_id: orch.core.ProjectId.parse("proj_1")?,
+            thread_id: orch.core.ThreadId.parse("thr_sub")?,
+            kind: orch.core.ThreadKind.Subagent,
+            model_selection: test_model_selection()?,
+            execution_modes: test_exec_modes(),
+            workspace_root: "/workspace/demo",
+            title: .None,
+        }
+        let sub_out = writer.commit_command(caller, sub_ct, orch.core.canonical_payload_hash(sub_ct), orch.core.EpochMs { ms: 1_000 })?
+        assert sub_out is CommitOutcome.RejectedWithoutReceipt { code: "unsupported_thread_kind", .. }
+        assert writer.read(ReadReq.GetReceipt { command_id: orch.core.CommandId.parse("cmd_sub_rej")? })? == ReadResp.Receipt(.None)
+
+        let ct = make_create_thread_cmd("cmd_ct_1", "thr_1", .Some("First Thread"))?
+        let out_ct = writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        assert out_ct is CommitOutcome.Committed { .. }
+
+        let sm = orch.core.Command.SubmitMessage {
+            command_id: orch.core.CommandId.parse("cmd_sm_1")?,
+            thread_id: orch.core.ThreadId.parse("thr_1")?,
+            run_id: orch.core.RunId.parse("run_1")?,
+            queue_lane: orch.core.QueueLane.Message,
+            intent: orch.core.FollowUpIntent.Queue,
+            prompt: "Hello tracer bullet",
+            attachments_json: .Some("[{\"path\":\"a.txt\"}]"),
+            requested_modes: .None,
+            requested_model: .None,
+            output_schema_json: .Some("{\"type\":\"object\"}"),
+        }
+        let sm_hash = orch.core.canonical_payload_hash(sm)
+        let out_sm = writer.commit_command(caller, sm, sm_hash, orch.core.EpochMs { ms: 1_002 })?
+        let CommitOutcome.Committed { receipt: sm_rec, .. } = out_sm else { assert false; return () }
+
+        // Duplicate with fresh run_id replays prior receipt; tampered prompt conflicts.
+        let sm_dup = orch.core.Command.SubmitMessage {
+            command_id: orch.core.CommandId.parse("cmd_sm_1")?,
+            thread_id: orch.core.ThreadId.parse("thr_1")?,
+            run_id: orch.core.RunId.parse("run_999_retry")?,
+            queue_lane: orch.core.QueueLane.Message,
+            intent: orch.core.FollowUpIntent.Queue,
+            prompt: "Hello tracer bullet",
+            attachments_json: .Some("[{\"path\":\"a.txt\"}]"),
+            requested_modes: .None,
+            requested_model: .None,
+            output_schema_json: .Some("{\"type\":\"object\"}"),
+        }
+        assert writer.commit_command(caller, sm_dup, orch.core.canonical_payload_hash(sm_dup), orch.core.EpochMs { ms: 1_003 })?
+            == CommitOutcome.Duplicate { existing: sm_rec }
+
+        let sm_conf = make_submit_msg_cmd("cmd_sm_1", "thr_1", "run_1", "Tampered")?
+        assert writer.commit_command(caller, sm_conf, orch.core.canonical_payload_hash(sm_conf), orch.core.EpochMs { ms: 1_004 })?
+            is CommitOutcome.Conflict { .. }
+
+        let pool = ReaderPool.open(db_path, 2u32, test_sip_key())?
+        defer ReaderPool.close(move pool)
+        let ReadResp.ThreadSnapshot { runs, .. } = ReaderPool.read(pool, ReadReq.GetThreadSnapshot {
+            thread_id: orch.core.ThreadId.parse("thr_1")?,
+            max_items: 50u32,
+        })? else { assert false; return () }
+        assert runs[0].attachments_json == .Some("[{\"path\":\"a.txt\"}]")
+        assert runs[0].output_schema_json == .Some("{\"type\":\"object\"}")
+    }
+}
+
+test "SubmitMessage enforces mode ceiling on inherited thread modes when requested_modes is None on Live and Model" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-ceil-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let env_id = orch.core.EnvironmentId.parse("env_ceil")?
+        let cfg = LiveStoreConfig {
+            db_path,
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_ceil",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+        let model = ModelStore.new(env_id, "lr_ceil")
+
+        // FullAccess caller creates a FullAccess thread.
+        let full_caller = test_human_caller()
+        let ct = orch.core.Command.CreateThread {
+            command_id: orch.core.CommandId.parse("cmd_ct_fa")?,
+            project_id: orch.core.ProjectId.parse("proj_1")?,
+            thread_id: orch.core.ThreadId.parse("thr_fa")?,
+            kind: orch.core.ThreadKind.Root,
+            model_selection: test_model_selection()?,
+            execution_modes: orch.core.ExecutionModes {
+                runtime_mode: orch.core.RuntimeMode.FullAccess,
+                interaction_mode: orch.core.InteractionMode.Default,
+            },
+            workspace_root: "/workspace/fa",
+            title: .None,
+        }
+        let ct_h = orch.core.canonical_payload_hash(ct)
+        assert writer.commit_command(full_caller, ct, ct_h, orch.core.EpochMs { ms: 1_001 })? is CommitOutcome.Committed { .. }
+        assert model.commit_command(full_caller, ct, ct_h, orch.core.EpochMs { ms: 1_001 })? is CommitOutcome.Committed { .. }
+
+        // ApprovalRequired caller submits with requested_modes = None -> MUST be rejected (cannot inherit FullAccess)!
+        let restricted = orch.core.AuthContext.for_human(
+            orch.core.RuntimeMode.ApprovalRequired,
+            orch.core.InteractionMode.Default,
+            .None,
+            .None,
+            0u32,
+        )
+        let sm = make_submit_msg_cmd("cmd_sm_esc", "thr_fa", "run_esc", "Escalate privilege")?
+        let sm_h = orch.core.canonical_payload_hash(sm)
+        let live_rej = writer.commit_command(restricted, sm, sm_h, orch.core.EpochMs { ms: 1_002 })?
+        let model_rej = model.commit_command(restricted, sm, sm_h, orch.core.EpochMs { ms: 1_002 })?
+        assert live_rej is CommitOutcome.RejectedWithoutReceipt { code: "mode_ceiling_exceeded", .. }
+        assert model_rej == live_rej
+    }
+}
+
+test "RecordPromptDispatched enforces exact InvalidState on duplicate and never double-mints after pre-COMMIT fault" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-bar2-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let cfg = LiveStoreConfig {
+            db_path: db_path.clone(),
+            origin_host_id: orch.core.EnvironmentId.parse("env_local")?,
+            log_run_id: "lr_01",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+
+        let caller = test_human_caller()
+        let ct = make_create_thread_cmd("cmd_1", "thr_1", .None)?
+        let _ = writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        let sm = make_submit_msg_cmd("cmd_2", "thr_1", "run_1", "Ping")?
+        let _ = writer.commit_command(caller, sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_002 })?
+        let claimed = writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_1", orch.core.EpochMs { ms: 1_003 })?
+        let entry = claimed[0]
+        let aid = orch.core.AttemptId.parse("att_1")?
+        let _ = writer.commit_provider_batch(
+            [ProviderBatchUnit.AllocateAttempt {
+                thread_id: orch.core.ThreadId.parse("thr_1")?,
+                run_id: orch.core.RunId.parse("run_1")?,
+                attempt_id: aid.clone(),
+                attempt_ordinal: 1,
+                provider_thread_id: orch.core.ProviderThreadId.parse("pt_1")?,
+            }],
+            orch.core.EpochMs { ms: 1_004 },
+        )?
+
+        let c1 = ClaimedRun.for_attempt(entry, aid)?
+        let r1 = writer.record_prompt_dispatched(move c1, orch.core.EpochMs { ms: 1_005 })?
+        let d1 = BarrierReceipt.into_dispatched(move r1)
+        let _ = DispatchedRun.finalize_run(move d1)
+
+        // Exact Error.InvalidState on second barrier call (#24).
+        let c2 = ClaimedRun.for_attempt(entry, aid)?
+        match move (try writer.record_prompt_dispatched(move c2, orch.core.EpochMs { ms: 1_006 })) {
+            .Ok(bar) => {
+                let d = BarrierReceipt.into_dispatched(move bar)
+                let _ = DispatchedRun.finalize_run(move d)
+                assert false
+            },
+            .Err(Error.InvalidState { .. }) => (),
+            .Err(_) => assert false,
+        }
+
+        // Hold an external IMMEDIATE lock so BEGIN IMMEDIATE hits Busy BEFORE the IS NULL guard (#11):
+        // MUST fail with Busy and NEVER recover the earlier barrier timestamp into a 2nd BarrierReceipt!
+        let locker = bsqlite.Database.open_rw_with_key(db_path, test_sip_key())?
+        defer bsqlite.Database.close(move locker)
+        let _ = locker.exec("BEGIN IMMEDIATE")?
+        let _ = writer.db.exec("PRAGMA busy_timeout = 10;")?
+        let c3 = ClaimedRun.for_attempt(entry, aid)?
+        let res3 = try writer.record_prompt_dispatched(move c3, orch.core.EpochMs { ms: 1_007 })
+        let saw_busy = match move res3 {
+            .Ok(bar) => {
+                let d = BarrierReceipt.into_dispatched(move bar)
+                let _ = DispatchedRun.finalize_run(move d)
+                false
+            },
+            .Err(Error.Busy { .. }) => true,
+            .Err(_) => false,
+        }
+        let _ = locker.exec("ROLLBACK")?
+        assert saw_busy
+    }
+}
+
+test "GetThreadSnapshot returns newest max_items in ascending chronological order on Live and Model" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-snap-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let env_id = orch.core.EnvironmentId.parse("env_snap")?
+        let cfg = LiveStoreConfig {
+            db_path: db_path.clone(),
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_snap",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+        let model = ModelStore.new(env_id, "lr_snap")
+
+        let caller = test_human_caller()
+        let ct = make_create_thread_cmd("cmd_ct", "thr_s", .None)?
+        let _ = writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        let _ = model.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+
+        // Submit 4 messages -> creates 4 user_message items with ordinals 1..=4.
+        for i in 1i64..5i64 {
+            let sm = make_submit_msg_cmd("cmd_sm_${i}", "thr_s", "run_${i}", "msg_${i}")?
+            let h = orch.core.canonical_payload_hash(sm)
+            let _ = writer.commit_command(caller, sm, h, orch.core.EpochMs { ms: 1_001 + i })?
+            let _ = model.commit_command(caller, sm, h, orch.core.EpochMs { ms: 1_001 + i })?
+        }
+
+        let pool = ReaderPool.open(db_path, 1u32, test_sip_key())?
+        defer ReaderPool.close(move pool)
+        let q = ReadReq.GetThreadSnapshot { thread_id: orch.core.ThreadId.parse("thr_s")?, max_items: 2u32 }
+        let live_snap = ReaderPool.read(pool, q)?
+        let model_snap = model.read(q)?
+        assert live_snap == model_snap
+
+        let ReadResp.ThreadSnapshot { items, .. } = live_snap else { assert false; return () }
+        assert items.len() == 2u64
+        assert items[0].ordinal == 3
+        assert items[0].text == .Some("msg_3")
+        assert items[1].ordinal == 4
+        assert items[1].text == .Some("msg_4")
+    }
+}
+
+test "128-byte IDs, requested_model on attempts, cross-run item_id collision, late RecordPromptAccepted, and SettleEffect Failed consistency" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-edge-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let cfg = LiveStoreConfig {
+            db_path,
+            origin_host_id: orch.core.EnvironmentId.parse("env_edge")?,
+            log_run_id: "lr_edge",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+
+        let caller = test_human_caller()
+        // 128-byte valid IDs (#20).
+        let long_thr: str = "t"
+        let long_run1: str = "r"
+        let long_cmd1: str = "c"
+        let long_cmd2: str = "d"
+        for _ in 0u64..127u64 {
+            long_thr.push("a")
+            long_run1.push("b")
+            long_cmd1.push("1")
+            long_cmd2.push("2")
+        }
+        assert long_thr.len() == 128u64 && long_run1.len() == 128u64
+
+        let tid = orch.core.ThreadId.parse(long_thr)?
+        let rid1 = orch.core.RunId.parse(long_run1)?
+        let ct = make_create_thread_cmd(long_cmd1, long_thr, .None)?
+        assert writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+            is CommitOutcome.Committed { .. }
+
+        // Submit run 1 with custom requested_model (#15).
+        let custom_model = orch.core.ModelSelection {
+            provider_instance_id: orch.core.ProviderInstanceId.parse("prov_custom")?,
+            driver_kind: orch.core.DriverKind.ReplayFake,
+            model: "custom-model-v2",
+            options_json: "{}",
+        }
+        let sm1 = orch.core.Command.SubmitMessage {
+            command_id: orch.core.CommandId.parse(long_cmd2)?,
+            thread_id: tid.clone(),
+            run_id: rid1.clone(),
+            queue_lane: orch.core.QueueLane.Message,
+            intent: orch.core.FollowUpIntent.Queue,
+            prompt: "Run 1",
+            attachments_json: .None,
+            requested_modes: .None,
+            requested_model: .Some(custom_model),
+            output_schema_json: .None,
+        }
+        assert writer.commit_command(caller, sm1, orch.core.canonical_payload_hash(sm1), orch.core.EpochMs { ms: 1_002 })?
+            is CommitOutcome.Committed { .. }
+
+        let claimed1 = writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_e1", orch.core.EpochMs { ms: 1_003 })?
+        assert claimed1.len() == 1u64
+        let aid1 = orch.core.AttemptId.parse(orch.core.derive_bounded_id("att", "${long_run1}_1"))?
+        let ptid = orch.core.ProviderThreadId.parse(orch.core.derive_bounded_id("pt", long_thr))?
+        let alloc1 = writer.commit_provider_batch(
+            [ProviderBatchUnit.AllocateAttempt {
+                thread_id: tid.clone(),
+                run_id: rid1.clone(),
+                attempt_id: aid1.clone(),
+                attempt_ordinal: 1,
+                provider_thread_id: ptid.clone(),
+            }],
+            orch.core.EpochMs { ms: 1_004 },
+        )?
+        assert alloc1[0] is ProviderBatchUnitResult.Applied { .. }
+
+        let c1 = ClaimedRun.for_attempt(claimed1[0], aid1)?
+        let b1 = writer.record_prompt_dispatched(move c1, orch.core.EpochMs { ms: 1_005 })?
+        let d1 = BarrierReceipt.into_dispatched(move b1)
+        let _ = DispatchedRun.finalize_run(move d1)
+
+        // Duplicate RecordPromptAccepted returns StaleSkipped (#14), and after FinalizeRun late acceptance returns StaleSkipped (#17).
+        let shared_iid = orch.core.TurnItemId.parse("itm_shared_asst")?
+        let pt_turn = orch.core.ProviderTurnId.parse("pturn_e1")?
+        let b_res = writer.commit_provider_batch(
+            [
+                ProviderBatchUnit.RecordPromptAccepted {
+                    thread_id: tid.clone(),
+                    run_id: rid1.clone(),
+                    attempt_id: aid1.clone(),
+                    provider_turn_id: pt_turn.clone(),
+                    native_turn_ref: .None,
+                },
+                ProviderBatchUnit.RecordPromptAccepted {
+                    thread_id: tid.clone(),
+                    run_id: rid1.clone(),
+                    attempt_id: aid1.clone(),
+                    provider_turn_id: pt_turn.clone(),
+                    native_turn_ref: .None,
+                },
+                ProviderBatchUnit.AppendTextDelta {
+                    thread_id: tid.clone(),
+                    run_id: rid1.clone(),
+                    attempt_id: aid1.clone(),
+                    item_id: shared_iid.clone(),
+                    kind: orch.core.TurnItemKind.AssistantMessage,
+                    text_chunk: "Turn 1 output",
+                },
+                ProviderBatchUnit.FinalizeRun {
+                    thread_id: tid.clone(),
+                    run_id: rid1.clone(),
+                    attempt_id: aid1.clone(),
+                    terminal_status: orch.core.RunStatus.Completed,
+                    stop_reason: .Some("end_turn"),
+                    failure_code: .None,
+                    failure_message: .None,
+                    hold_for_review: false,
+                },
+                ProviderBatchUnit.RecordPromptAccepted {
+                    thread_id: tid.clone(),
+                    run_id: rid1.clone(),
+                    attempt_id: aid1.clone(),
+                    provider_turn_id: pt_turn,
+                    native_turn_ref: .None,
+                },
+            ],
+            orch.core.EpochMs { ms: 1_006 },
+        )?
+        assert b_res[0] is ProviderBatchUnitResult.Applied { .. }
+        assert b_res[1] is ProviderBatchUnitResult.StaleSkipped { .. }
+        assert b_res[2] is ProviderBatchUnitResult.Applied { .. }
+        assert b_res[3] is ProviderBatchUnitResult.Applied { .. }
+        assert b_res[4] is ProviderBatchUnitResult.StaleSkipped { .. }
+        let _ = writer.settle_effect(claimed1[0].id, EffectSettlement.Completed, orch.core.EpochMs { ms: 1_007 })?
+
+        // Verify attempt 1 recorded custom requested_model (#15) and run 1 stayed Completed (#17).
+        let ReadResp.ThreadSnapshot { attempts: atts1, runs: runs1, .. } = writer.read(ReadReq.GetThreadSnapshot {
+            thread_id: tid.clone(),
+            max_items: 20u32,
+        })? else { assert false; return () }
+        assert atts1[0].provider_instance_id == orch.core.ProviderInstanceId.parse("prov_custom")?
+        assert atts1[0].model == "custom-model-v2"
+        assert runs1[0].status == orch.core.RunStatus.Completed
+
+        // Run 2 starts; Run 3 queues behind it. Reusing `shared_iid` in Run 2 fails cleanly (#23).
+        let rid2 = orch.core.RunId.parse("run_2")?
+        let sm2 = make_submit_msg_cmd("cmd_sm_2", long_thr, "run_2", "Run 2")?
+        let _ = writer.commit_command(caller, sm2, orch.core.canonical_payload_hash(sm2), orch.core.EpochMs { ms: 1_008 })?
+        let sm3 = make_submit_msg_cmd("cmd_sm_3", long_thr, "run_3", "Run 3 queued")?
+        let _ = writer.commit_command(caller, sm3, orch.core.canonical_payload_hash(sm3), orch.core.EpochMs { ms: 1_009 })?
+
+        let claimed2 = writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_e2", orch.core.EpochMs { ms: 1_010 })?
+        let aid2 = orch.core.AttemptId.parse("att_run_2_1")?
+        let _ = writer.commit_provider_batch(
+            [ProviderBatchUnit.AllocateAttempt {
+                thread_id: tid.clone(),
+                run_id: rid2.clone(),
+                attempt_id: aid2.clone(),
+                attempt_ordinal: 1,
+                provider_thread_id: ptid,
+            }],
+            orch.core.EpochMs { ms: 1_011 },
+        )?
+        let coll = writer.commit_provider_batch(
+            [ProviderBatchUnit.AppendTextDelta {
+                thread_id: tid.clone(),
+                run_id: rid2.clone(),
+                attempt_id: aid2.clone(),
+                item_id: shared_iid,
+                kind: orch.core.TurnItemKind.AssistantMessage,
+                text_chunk: "Overwrite attempt",
+            }],
+            orch.core.EpochMs { ms: 1_012 },
+        )?
+        assert coll[0] is ProviderBatchUnitResult.Failed { code: "item_id_collision", .. }
+
+        // SettleEffect(Failed) on Run 2 while Run 3 is queued: transitions attempt 2 to Failed/Exited AND keeps thread Working (#7).
+        let _ = writer.settle_effect(
+            claimed2[0].id,
+            EffectSettlement.Failed { failure_class: "store_error", code: "test_fail", message: "boom" },
+            orch.core.EpochMs { ms: 1_013 },
+        )?
+        let ReadResp.ThreadSnapshot { thread: t_after, attempts: atts2, items: items2, .. } = writer.read(ReadReq.GetThreadSnapshot {
+            thread_id: tid,
+            max_items: 20u32,
+        })? else { assert false; return () }
+        assert t_after.work_state == orch.core.WorkState.Working
+        assert atts2[1].status == orch.core.AttemptStatus.Failed
+        assert atts2[1].liveness == orch.core.ResourceLiveness.Exited
+        assert atts2[1].ended_at.is_some()
+        // Turn 1's assistant item was NOT corrupted by Run 2's collision attempt!
+        let t1_item: Option<orch.core.TurnItem> = for it in items2 {
+            if it.id == orch.core.TurnItemId.parse("itm_shared_asst")? { break .Some(it.clone()) }
+        } else { .None }
+        let .Some(kept) = t1_item else { assert false; return () }
+        assert kept.text == .Some("Turn 1 output")
+    }
+}
+
+test "LiveWriter checkpoints WAL every 256 commits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-ckpt-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let cfg = LiveStoreConfig {
+            db_path,
+            origin_host_id: orch.core.EnvironmentId.parse("env_ckpt")?,
+            log_run_id: "lr_ckpt",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+
+        let caller = test_human_caller()
+        let ct = make_create_thread_cmd("cmd_ct_ckpt", "thr_ckpt", .None)?
+        let _ = writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        for i in 1u32..WAL_CHECKPOINT_COMMIT_INTERVAL {
+            let sm = make_submit_msg_cmd("cmd_sm_${i}", "thr_ckpt", "run_${i}", "p_${i}")?
+            let _ = writer.commit_command(caller, sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_001 + i.to_i64() })?
+        }
+        assert LiveWriter.checkpoint_count(writer) >= 1u64
+        assert cell_str(writer.db.query_params("PRAGMA integrity_check;", [])?, 0u64, 0u64)? == "ok"
+    }
+}
+
+test "ReaderPool exercises 4 concurrent readers, bounds overflow connections, and stays under 50 MB RSS" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("orch-rss-")?
         defer close_tmp(move tmp)
         let db_path = std.path.join(tmp.path(), "orch.db")
@@ -1183,18 +658,75 @@ test "1 RW (-4096) + 4 RO (-2048) bsqlite pool stays strictly under 50 MB RSS" {
         let sm = make_submit_msg_cmd("cmd_rss_sm", "thr_rss", "run_rss", "Warm up WAL and reader pool")?
         let _ = writer.commit_command(caller, sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_002 })?
 
-        let pool = StoreReaderPool.open(db_path, 4u32, test_sip_key())?
-        defer StoreReaderPool.close(move pool)
-        for _ in 0u32..8u32 {
-            let _ = StoreReaderPool.read(pool, StoreReadReq.GetThreadSnapshot {
-                thread_id: orch.core.ThreadId.parse("thr_rss")?,
-                max_items: 50u32,
-            })?
-        }
+        let pool = ReaderPool.open(db_path, 4u32, test_sip_key())?
+        assert ReaderPool.idle_count(pool) == 4u64
+        let pool_shared = ReaderPool.into_shared(move pool)
+        defer close_shared_pool(move pool_shared)
 
-        if read_linux_vm_rss_kib() is .Some(rss_kib) {
-            // Strictly < 50 MB (51_200 KiB).
-            assert rss_kib < 51_200u64
+        // Exercise 6 concurrent readers against a 4-reader pool to stress concurrency + overflow cleanup (#18, #24).
+        let tid = orch.core.ThreadId.parse("thr_rss")?
+        let ok_count = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move ok_count)
+        scope {
+            let t1 = fork {
+                for _ in 0u32..4u32 {
+                    if (try read_from_shared_pool(pool_shared, ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 50u32 })).is_ok() {
+                        std.sync.Shared.with(ok_count, |a| -> () { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst) })
+                    }
+                }
+            }
+            let t2 = fork {
+                for _ in 0u32..4u32 {
+                    if (try read_from_shared_pool(pool_shared, ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 50u32 })).is_ok() {
+                        std.sync.Shared.with(ok_count, |a| -> () { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst) })
+                    }
+                }
+            }
+            let t3 = fork {
+                for _ in 0u32..4u32 {
+                    if (try read_from_shared_pool(pool_shared, ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 50u32 })).is_ok() {
+                        std.sync.Shared.with(ok_count, |a| -> () { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst) })
+                    }
+                }
+            }
+            let t4 = fork {
+                for _ in 0u32..4u32 {
+                    if (try read_from_shared_pool(pool_shared, ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 50u32 })).is_ok() {
+                        std.sync.Shared.with(ok_count, |a| -> () { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst) })
+                    }
+                }
+            }
+            let t5 = fork {
+                for _ in 0u32..4u32 {
+                    if (try read_from_shared_pool(pool_shared, ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 50u32 })).is_ok() {
+                        std.sync.Shared.with(ok_count, |a| -> () { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst) })
+                    }
+                }
+            }
+            let t6 = fork {
+                for _ in 0u32..4u32 {
+                    if (try read_from_shared_pool(pool_shared, ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 50u32 })).is_ok() {
+                        std.sync.Shared.with(ok_count, |a| -> () { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.SeqCst) })
+                    }
+                }
+            }
+            t1.join()
+            t2.join()
+            t3.join()
+            t4.join()
+            t5.join()
+            t6.join()
+        }
+        let completed_reads = std.sync.Shared.with(ok_count, |a| -> u64 { std.sync.Atomic.load(a, std.sync.Ordering.SeqCst) })
+        assert completed_reads == 24u64
+        // Overflow connections were closed on return so idle count stays bounded at pool_size (4).
+        let final_idle = std.sync.Shared.with_mutex(pool_shared) { mut st => st.readers.len_linear() }
+        assert final_idle == 4u64
+
+        // Mandatory Linux RSS gate (< 50 MB = 51_200 KiB; fails if unreadable or 0) (#24).
+        if std.os.target() is .Linux {
+            let .Some(rss_kib) = read_linux_vm_rss_kib() else { assert false; return () }
+            assert rss_kib > 0u64 && rss_kib < 51_200u64
         }
     }
 }

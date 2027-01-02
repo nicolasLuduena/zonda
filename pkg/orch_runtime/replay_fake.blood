@@ -23,6 +23,7 @@ pub struct ReplayFakeState {
     priv open_sessions: Vec<orch.core.SessionHandleId>,
     priv dispatched_prompts: Vec<str>,
     priv closed_sessions: Vec<orch.core.SessionHandleId>,
+    priv send_errors: u64,
 }
 
 pub fn ReplayFakeState.new(scripts: Vec<ReplayAttemptScript>) -> ReplayFakeState {
@@ -33,6 +34,7 @@ pub fn ReplayFakeState.new(scripts: Vec<ReplayAttemptScript>) -> ReplayFakeState
         open_sessions: [],
         dispatched_prompts: [],
         closed_sessions: [],
+        send_errors: 0u64,
     }
 }
 
@@ -52,6 +54,10 @@ pub fn ReplayFakeState.closed_session_count(st: ReplayFakeState) -> u64 {
     st.closed_sessions.len()
 }
 
+pub fn ReplayFakeState.send_error_count(st: ReplayFakeState) -> u64 {
+    st.send_errors
+}
+
 priv fn release_replay_fake(move state: std.sync.Shared<std.sync.Mutex<ReplayFakeState>>) {
     std.sync.Shared.release_mutex(move state)
 }
@@ -63,17 +69,6 @@ pub layer ProviderAdapter.ReplayFake(
     move state: std.sync.Shared<std.sync.Mutex<ReplayFakeState>>,
 ): ProviderAdapter {
     defer release_replay_fake(move state)
-
-    fn capabilities(instance_id: orch.core.ProviderInstanceId) -> orch.core.ProviderCapabilities fails { ProviderError } {
-        let _ = instance_id
-        orch.core.ProviderCapabilities {
-            driver_kind: orch.core.DriverKind.ReplayFake,
-            native_ref_strength: orch.core.NativeRefStrength.Strong,
-            model_switch_support: orch.core.SelectionTransitionSupport.InSession,
-            mode_switch_support: orch.core.SelectionTransitionSupport.InSession,
-            workspace_switch_support: orch.core.SelectionTransitionSupport.CreateWithHandoff,
-        }
-    }
 
     fn open_session(req: OpenSessionReq) -> orch.core.SessionHandleId fails { ProviderError } {
         let _ = req
@@ -124,7 +119,12 @@ pub layer ProviderAdapter.ReplayFake(
             ReplayStartBehavior.Started => {
                 let dispatched = orch.store.BarrierReceipt.into_dispatched(move barrier)
                 for ev in script.events {
-                    let _ = std.sync.Sink.send(event_sink, ev.clone())
+                    if std.sync.Sink.send(event_sink, ev.clone()) is .Err(_) {
+                        std.sync.Shared.with_mutex(state) { mut st =>
+                            st.send_errors = st.send_errors + 1u64
+                        }
+                        break
+                    }
                 }
                 std.sync.Sink.close(event_sink)
                 std.sync.Sink.release(move event_sink)

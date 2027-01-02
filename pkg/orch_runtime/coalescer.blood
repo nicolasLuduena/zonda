@@ -1,0 +1,117 @@
+namespace orch.runtime
+
+/// Default coalescing threshold for adjacent streaming text deltas (16 KiB; `§5.6`).
+pub const DEFAULT_DELTA_COALESCE_BYTES: u64 = 16_384u64
+
+/// Default idle flush deadline for buffered text deltas (50 ms; spec §5.6).
+pub const DEFAULT_IDLE_FLUSH_MS: u64 = 50u64
+
+/// Validated runtime configuration for the single-turn orchestrator (`§5.1`).
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OrchestratorConfig {
+    pub delta_coalesce_bytes: u64,
+    pub idle_flush_ms: u64,
+}
+
+// ============================================================================
+// ProviderTextDeltaCoalescer (order-preserving adjacent delta coalescing; §5.6)
+// ============================================================================
+
+priv struct PendingDelta {
+    item_id: orch.core.TurnItemId,
+    kind: orch.core.TurnItemKind,
+    text: str,
+}
+
+/// Order-preserving coalescer that merges adjacent `ProviderEvent.TextDelta` chunks for the
+/// same `(item_id, kind)` up to `max_bytes` before emitting `ProviderBatchUnit.AppendTextDelta`,
+/// flushing immediately on any non-delta event boundary, idle timeout, or stream end.
+pub struct ProviderTextDeltaCoalescer {
+    priv thread_id: orch.core.ThreadId,
+    priv run_id: orch.core.RunId,
+    priv attempt_id: orch.core.AttemptId,
+    priv max_bytes: u64,
+    priv pending: Option<PendingDelta>,
+}
+
+pub fn ProviderTextDeltaCoalescer.new(
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    attempt_id: orch.core.AttemptId,
+    max_bytes: u64,
+) -> ProviderTextDeltaCoalescer {
+    let cap = if max_bytes == 0u64 { DEFAULT_DELTA_COALESCE_BYTES } else { max_bytes }
+    ProviderTextDeltaCoalescer {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        attempt_id: attempt_id.clone(),
+        max_bytes: cap,
+        pending: .None,
+    }
+}
+
+pub fn ProviderTextDeltaCoalescer.has_pending(c: ProviderTextDeltaCoalescer) -> bool {
+    c.pending.is_some()
+}
+
+pub fn ProviderTextDeltaCoalescer.flush(mut c: ProviderTextDeltaCoalescer) -> Option<orch.store.ProviderBatchUnit> {
+    let prev = std.mem.replace(mut c.pending, .None)
+    match move prev {
+        .Some(p) => .Some(orch.store.ProviderBatchUnit.AppendTextDelta {
+            thread_id: c.thread_id.clone(),
+            run_id: c.run_id.clone(),
+            attempt_id: c.attempt_id.clone(),
+            item_id: p.item_id,
+            kind: p.kind,
+            text_chunk: p.text,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn ProviderTextDeltaCoalescer.push_delta(
+    mut c: ProviderTextDeltaCoalescer,
+    item_id: orch.core.TurnItemId,
+    kind: orch.core.TurnItemKind,
+    utf8_chunk: str,
+) -> Vec<orch.store.ProviderBatchUnit> {
+    let out: Vec<orch.store.ProviderBatchUnit> = []
+    let prev = std.mem.replace(mut c.pending, .None)
+    match move prev {
+        .Some(p) => {
+            if p.item_id == item_id && p.kind == kind && p.text.len() + utf8_chunk.len() <= c.max_bytes {
+                let merged = p.text
+                merged.push(utf8_chunk)
+                c.pending = .Some(PendingDelta { item_id: p.item_id, kind: p.kind, text: merged })
+            } else {
+                out.push(orch.store.ProviderBatchUnit.AppendTextDelta {
+                    thread_id: c.thread_id.clone(),
+                    run_id: c.run_id.clone(),
+                    attempt_id: c.attempt_id.clone(),
+                    item_id: p.item_id,
+                    kind: p.kind,
+                    text_chunk: p.text,
+                })
+                c.pending = .Some(PendingDelta {
+                    item_id: item_id.clone(),
+                    kind: kind.clone(),
+                    text: utf8_chunk.clone(),
+                })
+            }
+        },
+        .None => {
+            c.pending = .Some(PendingDelta {
+                item_id: item_id.clone(),
+                kind: kind.clone(),
+                text: utf8_chunk.clone(),
+            })
+        },
+    }
+    if c.pending is .Some(cur) {
+        if cur.text.len() >= c.max_bytes {
+            if c.flush() is .Some(u) { out.push(u) }
+        }
+    }
+    out
+}

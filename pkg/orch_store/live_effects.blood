@@ -1,0 +1,444 @@
+namespace orch.store
+
+/// Durable prompt-dispatch barrier executed under `PRAGMA synchronous = FULL` strictly BEFORE
+/// prompt bytes cross to the provider (`F-01` Clause 1).
+/// Mints at most ONE `BarrierReceipt` per `attempt_id`, strictly post-COMMIT.
+/// Ambiguous-COMMIT recovery runs ONLY when `COMMIT` itself faults after this TX's
+/// `prompt_dispatched_at IS NULL` update and event insert succeeded.
+pub fn LiveWriter.record_prompt_dispatched(
+    mut w: LiveWriter,
+    move claimed: ClaimedRun,
+    now_ms: orch.core.EpochMs,
+) -> BarrierReceipt needs { std.sys.Fs } fails { Error } {
+    let key = ClaimedRun.abandon(move claimed)
+    ensure_healthy_writer(mut w)?
+
+    let rid_s = orch.core.RunId.as_str(key.run_id)
+    let aid_s = orch.core.AttemptId.as_str(key.attempt_id)
+    let evt_id = derive_event_id("evt_disp", aid_s)?
+    let evt_id_s = orch.core.EventId.as_str(evt_id)
+
+    try { let _ = w.db.exec("BEGIN IMMEDIATE")? } catch { e => fail map_bsqlite_error(e, w.db.is_poisoned()) }
+    let committed = false
+    defer {
+        if !committed && w.db.is_in_transaction() {
+            let _ = try w.db.exec("ROLLBACK")
+        }
+    }
+
+    // Clause 1 precondition: run.status == 'starting' && queue_held == 0 && active_attempt_id == attempt_id.
+    let p_run: Vec<bsqlite.OwnedVal> = [val_text(rid_s), val_text(aid_s)]
+    let run_rows = try {
+        w.db.query_params(
+            "SELECT thread_id FROM runs WHERE run_id = ?1 AND status = 'starting' AND queue_held = 0 AND active_attempt_id = ?2",
+            p_run.view_of(),
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+    }
+    if run_rows.is_empty() {
+        fail Error.InvalidState {
+            message: "RecordPromptDispatched precondition failed: run not starting/unheld/active",
+        }
+    }
+    let tid = parse_id_corrupt(try orch.core.ThreadId.parse(cell_str(run_rows, 0u64, 0u64)?))?
+
+    // Clause 1 single-receipt-per-attempt guard: prompt_dispatched_at IS NULL.
+    let p_upd: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(now_ms.ms),
+        val_text(aid_s),
+        val_text(rid_s),
+    ]
+    let updated = try {
+        w.db.returning_params(
+            "UPDATE provider_turn_attempts SET prompt_dispatched_at = ?1 WHERE attempt_id = ?2 AND run_id = ?3 AND prompt_dispatched_at IS NULL RETURNING attempt_id",
+            p_upd.view_of(),
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, w.db.is_poisoned()),
+    }
+    if updated.is_empty() {
+        fail Error.InvalidState {
+            message: "RecordPromptDispatched refused: barrier already committed for attempt",
+        }
+    }
+
+    let _ = append_event_tx(
+        mut w.db,
+        evt_id,
+        "run.prompt_dispatched",
+        "system",
+        "system",
+        .Some(tid),
+        .None,
+        .Some(key.run_id.clone()),
+        .None,
+        now_ms,
+        "{\"attempt_id\":\"${aid_s}\"}",
+    )?
+
+    // Only COMMIT itself is eligible for ambiguous-COMMIT recovery!
+    match (try w.db.exec("COMMIT")) {
+        .Ok(_) => {
+            committed = true
+            maybe_checkpoint_wal(mut w)
+            BarrierReceipt { run_id: key.run_id, attempt_id: key.attempt_id }
+        },
+        .Err(raw_e) => {
+            let err = map_bsqlite_error(raw_e, w.db.is_poisoned())
+            if err is Error.Io { .. } || err is Error.Busy { .. } || err is Error.Poisoned { .. } {
+                let reopen_try = try reopen_writer_after_fault(mut w)
+                if reopen_try is .Ok(_) {
+                    let chk_att = try {
+                        w.db.query_params(
+                            "SELECT prompt_dispatched_at FROM provider_turn_attempts WHERE attempt_id = ?1 AND run_id = ?2",
+                            [val_text(aid_s), val_text(rid_s)],
+                        )?
+                    }
+                    let chk_evt = try {
+                        w.db.query_params(
+                            "SELECT 1 FROM orchestration_events WHERE event_id = ?1",
+                            [val_text(evt_id_s)],
+                        )?
+                    }
+                    if chk_att is .Ok(rows) && !rows.is_empty() && chk_evt is .Ok(erows) && !erows.is_empty() {
+                        if rows.cell(0u64, 0u64) is .Some(bsqlite.OwnedVal.Int(ts)) && ts == now_ms.ms {
+                            committed = true
+                            return BarrierReceipt { run_id: key.run_id, attempt_id: key.attempt_id }
+                        }
+                    }
+                }
+            }
+            fail err
+        },
+    }
+}
+
+/// Claims runnable effects from `effect_runnable_heads`, increments `attempt_count += 1` at claim time,
+/// stamps `claim_token`, and recomputes affected per-thread runnable heads atomically (`synchronous = FULL`).
+pub fn LiveWriter.claim_effects(
+    mut w: LiveWriter,
+    lane: orch.core.EffectLane,
+    admission_class: orch.core.AdmissionClass,
+    deleted_thread_cleanup: bool,
+    limit: u32,
+    claim_token: str,
+    now_ms: orch.core.EpochMs,
+) -> Vec<orch.core.EffectOutboxEntry> needs { std.sys.Fs } fails { Error } {
+    ensure_healthy_writer(mut w)?
+    if limit == 0u32 { return [] }
+    let tx_res = try {
+        run_tx_immediate(mut w.db, |mut tx| -> Vec<orch.core.EffectOutboxEntry> {
+            let p_sel: Vec<bsqlite.OwnedVal> = [
+                val_text(effect_lane_str(lane)),
+                val_text(admission_class_str(admission_class)),
+                bsqlite.OwnedVal.Int(if deleted_thread_cleanup { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+                bsqlite.OwnedVal.Int(limit.to_i64()),
+            ]
+            let head_rows = try {
+                tx.query_params(
+                    "SELECT effect_id FROM effect_runnable_heads WHERE lane = ?1 AND admission_class = ?2 AND deleted_thread_cleanup = ?3 AND available_at <= ?4 ORDER BY available_at ASC, priority DESC, seq_order ASC LIMIT ?5",
+                    p_sel.view_of(),
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            let claimed: Vec<orch.core.EffectOutboxEntry> = []
+            let dummy_woken: Vec<orch.core.EffectLane> = []
+            for i in 0u64..head_rows.len() {
+                let eid_s = cell_str(head_rows, i, 0u64)?
+                let _ = try {
+                    tx.exec_params(
+                        "UPDATE effect_outbox SET status = 'running', attempt_count = attempt_count + 1, claim_token = ?1, claimed_at = ?2 WHERE effect_id = ?3 AND status = 'pending'",
+                        [val_text(claim_token), bsqlite.OwnedVal.Int(now_ms.ms), val_text(eid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                let row = try {
+                    tx.query_params(
+                        "SELECT effect_id, seq_order, lane, admission_class, kind, status, thread_id, run_id, attempt_id, provider_instance_id, model, restore_files, deleted_thread_cleanup, dedupe_key, priority, attempt_count, max_attempts, failure_class, available_at, claimed_at, completed_at, payload_json, last_error, created_at FROM effect_outbox WHERE effect_id = ?1",
+                        [val_text(eid_s)],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+                if !row.is_empty() {
+                    let entry = decode_effect_row(row, 0u64)?
+                    if entry.thread_id is .Some(tid) {
+                        recompute_runnable_heads_tx(mut tx, tid, mut dummy_woken)?
+                    } else {
+                        let _ = try {
+                            tx.exec_params("DELETE FROM effect_runnable_heads WHERE effect_id = ?1", [val_text(eid_s)])?
+                        } catch {
+                            e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                        }
+                    }
+                    claimed.push(entry)
+                }
+            }
+            claimed
+        })?
+    }
+    match tx_res {
+        .Ok(entries) => {
+            if !entries.is_empty() { maybe_checkpoint_wal(mut w) }
+            entries
+        },
+        .Err(err) => {
+            let reopen_try = try reopen_writer_after_fault(mut w)
+            if reopen_try is .Ok(_) {
+                let re_rows = try {
+                    w.db.query_params(
+                        "SELECT effect_id, seq_order, lane, admission_class, kind, status, thread_id, run_id, attempt_id, provider_instance_id, model, restore_files, deleted_thread_cleanup, dedupe_key, priority, attempt_count, max_attempts, failure_class, available_at, claimed_at, completed_at, payload_json, last_error, created_at FROM effect_outbox INDEXED BY idx_effect_outbox_claim_token WHERE claim_token IS NOT NULL AND claim_token = ?1 AND status = 'running'",
+                        [val_text(claim_token)],
+                    )?
+                }
+                if re_rows is .Ok(rows) && !rows.is_empty() {
+                    let recovered: Vec<orch.core.EffectOutboxEntry> = []
+                    for i in 0u64..rows.len() {
+                        recovered.push(decode_effect_row(rows, i)?)
+                    }
+                    return recovered
+                }
+            }
+            fail err
+        },
+    }
+}
+
+/// Settles a claimed effect (`Completed`, `Retry`, or `Failed`), refreshes `effect_runnable_heads`,
+/// and returns newly unblocked lanes (`synchronous = FULL`).
+pub fn LiveWriter.settle_effect(
+    mut w: LiveWriter,
+    effect_id: orch.core.EffectId,
+    outcome: EffectSettlement,
+    now_ms: orch.core.EpochMs,
+) -> SettleEffectResult needs { std.sys.Fs } fails { Error } {
+    ensure_healthy_writer(mut w)?
+    let eid_s = orch.core.EffectId.as_str(effect_id)
+    let tx_res = try {
+        run_tx_immediate(mut w.db, |mut tx| -> SettleEffectResult {
+            let rows = try {
+                tx.query_params(
+                    "SELECT status, thread_id, run_id FROM effect_outbox WHERE effect_id = ?1",
+                    [val_text(eid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if rows.is_empty() {
+                fail Error.NotFound { entity: "effect", id: eid_s.clone() }
+            }
+            let status = cell_str(rows, 0u64, 0u64)?
+            if status == "cancelled" { return SettleEffectResult.AlreadyCancelled }
+            if status != "running" { return SettleEffectResult.AlreadySettled }
+
+            let tid_opt: Option<orch.core.ThreadId> = match cell_opt_str(rows, 0u64, 1u64)? {
+                .Some(s) => .Some(parse_id_corrupt(try orch.core.ThreadId.parse(s))?),
+                .None => .None,
+            }
+            let rid_opt: Option<orch.core.RunId> = match cell_opt_str(rows, 0u64, 2u64)? {
+                .Some(s) => .Some(parse_id_corrupt(try orch.core.RunId.parse(s))?),
+                .None => .None,
+            }
+            let events: Vec<orch.core.DomainEvent> = []
+            let woken_lanes: Vec<orch.core.EffectLane> = []
+
+            match outcome {
+                EffectSettlement.Completed => {
+                    let _ = try {
+                        tx.exec_params(
+                            "UPDATE effect_outbox SET status = 'completed', completed_at = ?1 WHERE effect_id = ?2",
+                            [bsqlite.OwnedVal.Int(now_ms.ms), val_text(eid_s)],
+                        )?
+                    } catch {
+                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                    }
+                },
+                EffectSettlement.Retry { next_at_ms, last_error } => {
+                    let _ = try {
+                        tx.exec_params(
+                            "UPDATE effect_outbox SET status = 'pending', claim_token = NULL, available_at = ?1, last_error = ?2 WHERE effect_id = ?3",
+                            [bsqlite.OwnedVal.Int(next_at_ms.ms), val_text(last_error), val_text(eid_s)],
+                        )?
+                    } catch {
+                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                    }
+                },
+                EffectSettlement.Failed { failure_class, code, message } => {
+                    let _ = try {
+                        tx.exec_params(
+                            "UPDATE effect_outbox SET status = 'failed', failure_class = ?1, completed_at = ?2, last_error = ?3 WHERE effect_id = ?4",
+                            [val_text(failure_class), bsqlite.OwnedVal.Int(now_ms.ms), val_text("${code}: ${message}"), val_text(eid_s)],
+                        )?
+                    } catch {
+                        e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                    }
+                    // Atomic failStartingRun settlement: align attempt state and queued work_state with FinalizeRun.
+                    if rid_opt is .Some(rid) && tid_opt is .Some(tid) {
+                        let rid_s = orch.core.RunId.as_str(rid)
+                        let tid_s = orch.core.ThreadId.as_str(tid)
+                        let chk = try {
+                            tx.query_params("SELECT 1 FROM runs WHERE run_id = ?1 AND status = 'starting'", [val_text(rid_s)])?
+                        } catch {
+                            e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                        }
+                        if !chk.is_empty() {
+                            let _ = try {
+                                tx.exec_params(
+                                    "UPDATE provider_turn_attempts SET status = 'failed', liveness = 'exited', ended_at = ?1 WHERE run_id = ?2 AND status IN ('starting', 'running')",
+                                    [bsqlite.OwnedVal.Int(now_ms.ms), val_text(rid_s)],
+                                )?
+                            } catch {
+                                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                            }
+                            let evt_id = derive_event_id("evt_fail", eid_s)?
+                            let evt = append_event_tx(
+                                mut tx,
+                                evt_id,
+                                "run.failed",
+                                "system",
+                                "system",
+                                .Some(tid.clone()),
+                                .None,
+                                .Some(rid.clone()),
+                                .None,
+                                now_ms,
+                                "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}",
+                            )?
+                            let _ = try {
+                                tx.exec_params(
+                                    "UPDATE runs SET status = 'failed', ended_at = ?1, failure_code = ?2, failure_message = ?3, last_sequence = ?4 WHERE run_id = ?5",
+                                    [bsqlite.OwnedVal.Int(now_ms.ms), val_text(code), val_text(message), bsqlite.OwnedVal.Int(evt.sequence.seq), val_text(rid_s)],
+                                )?
+                            } catch {
+                                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                            }
+                            let next_ws = next_work_state_after_terminal_tx(mut tx, tid_s)?
+                            let _ = try {
+                                tx.exec_params(
+                                    "UPDATE threads SET active_run_id = NULL, work_state = ?1, last_sequence = ?2, updated_at = ?3 WHERE thread_id = ?4",
+                                    [val_text(next_ws), bsqlite.OwnedVal.Int(evt.sequence.seq), bsqlite.OwnedVal.Int(now_ms.ms), val_text(tid_s)],
+                                )?
+                            } catch {
+                                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                            }
+                            events.push(evt)
+                        }
+                    }
+                },
+            }
+
+            if tid_opt is .Some(tid) {
+                recompute_runnable_heads_tx(mut tx, tid, mut woken_lanes)?
+            } else {
+                let _ = try {
+                    tx.exec_params("DELETE FROM effect_runnable_heads WHERE effect_id = ?1", [val_text(eid_s)])?
+                } catch {
+                    e => fail map_bsqlite_error(e, tx.is_poisoned()),
+                }
+            }
+            SettleEffectResult.Settled { events, woken_lanes }
+        })?
+    }
+    match tx_res {
+        .Ok(res) => {
+            maybe_checkpoint_wal(mut w)
+            res
+        },
+        .Err(err) => {
+            let reopen_try = try reopen_writer_after_fault(mut w)
+            if reopen_try is .Ok(_) {
+                let chk = try {
+                    w.db.query_params("SELECT status FROM effect_outbox WHERE effect_id = ?1", [val_text(eid_s)])?
+                }
+                if chk is .Ok(rows) && !rows.is_empty() {
+                    if (try cell_str(rows, 0u64, 0u64)) is .Ok(st) {
+                        if st == "cancelled" { return SettleEffectResult.AlreadyCancelled }
+                        if st != "running" { return SettleEffectResult.AlreadySettled }
+                    }
+                }
+            }
+            fail err
+        },
+    }
+}
+
+pub fn LiveWriter.read(
+    mut w: LiveWriter,
+    query: ReadReq,
+) -> ReadResp needs { std.sys.Fs } fails { Error } {
+    ensure_healthy_writer(mut w)?
+    execute_read_on(mut w.db, query)?
+}
+
+/// Dispatches one `WriteReq` on `LiveWriter`, returning affected outbox lanes to wake post-COMMIT.
+pub fn LiveWriter.dispatch(
+    mut w: LiveWriter,
+    move req: WriteReq,
+) -> Vec<orch.core.EffectLane> needs { std.sys.Fs } {
+    let woken: Vec<orch.core.EffectLane> = []
+    match move req {
+        WriteReq.CommitCommand { caller, cmd, payload_hash, now_ms, reply } => {
+            let res = try w.commit_command(caller, cmd, payload_hash, now_ms)
+            if res is .Ok(CommitOutcome.Committed { woken_lanes, .. }) {
+                for l in woken_lanes { push_unique_lane(mut woken, l) }
+            }
+            let _ = std.sync.Sink.send(reply, move res)
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.RecordPromptDispatched { claimed, now_ms, reply } => {
+            let res = try w.record_prompt_dispatched(move claimed, now_ms)
+            send_barrier_reply(move reply, move res)
+        },
+        WriteReq.CommitProviderBatch { units, now_ms, reply } => {
+            let res = try w.commit_provider_batch(units, now_ms)
+            if res is .Ok(unit_results) {
+                for ur in unit_results {
+                    if ur is ProviderBatchUnitResult.Applied { woken_lanes, .. } {
+                        for l in woken_lanes { push_unique_lane(mut woken, l) }
+                    }
+                }
+            }
+            let _ = std.sync.Sink.send(reply, move res)
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.ClaimEffects { lane, admission_class, deleted_thread_cleanup, limit, claim_token, now_ms, reply } => {
+            let res = try w.claim_effects(lane, admission_class, deleted_thread_cleanup, limit, claim_token, now_ms)
+            let _ = std.sync.Sink.send(reply, move res)
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.SettleEffect { effect_id, outcome, now_ms, reply } => {
+            let res = try w.settle_effect(effect_id, outcome, now_ms)
+            if res is .Ok(SettleEffectResult.Settled { woken_lanes, .. }) {
+                for l in woken_lanes { push_unique_lane(mut woken, l) }
+            }
+            let _ = std.sync.Sink.send(reply, move res)
+            std.sync.Sink.release(move reply)
+        },
+    }
+    woken
+}
+
+/// Runs the single-writer actor loop reading `WriteReq` from `write_ch` and waking `turns_wake` post-COMMIT.
+pub fn run_live_writer_loop(
+    mut writer: LiveWriter,
+    write_ch: view std.sync.Channel<WriteReq>,
+    turns_wake: view std.sync.Channel<()>,
+) needs { std.sys.Fs } {
+    loop {
+        match (try std.sync.Channel.recv(write_ch)) {
+            .Ok(req) => {
+                let woken = writer.dispatch(move req)
+                for l in woken {
+                    if l == orch.core.EffectLane.Turns {
+                        let _ = std.sync.Channel.try_send(turns_wake, ())
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
