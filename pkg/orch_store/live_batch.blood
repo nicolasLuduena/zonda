@@ -57,6 +57,22 @@ priv fn apply_batch_unit_tx(
                 return ProviderBatchUnitResult.StaleSkipped { reason: "run is not starting/unheld" }
             }
 
+            // Never allocate a second attempt while an active dispatched attempt exists for this run.
+            let disp_chk = try {
+                tx.query_params(
+                    "SELECT 1 FROM provider_turn_attempts WHERE run_id = ?1 AND prompt_dispatched_at IS NOT NULL AND status IN ('starting', 'running') LIMIT 1",
+                    [val_text(rid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if !disp_chk.is_empty() {
+                fail Error.Constraint {
+                    code: "already_dispatched",
+                    message: "active attempt already crossed prompt-dispatch barrier",
+                }
+            }
+
             let p_t: Vec<bsqlite.OwnedVal> = [val_text(tid_s)]
             let t_rows = try {
                 tx.query_params(
@@ -218,7 +234,7 @@ priv fn apply_batch_unit_tx(
                 .Some(run_id),
                 .None,
                 now_ms,
-                "{\"attempt_id\":\"${aid_s}\",\"provider_turn_id\":\"${pt_s}\"}",
+                "{\"attempt_id\":${std.json.encode<str>(aid_s)},\"provider_turn_id\":${std.json.encode<str>(pt_s)}}",
             )?
             let _ = try {
                 tx.exec_params(
@@ -310,7 +326,7 @@ priv fn apply_batch_unit_tx(
                     e => fail map_bsqlite_error(e, tx.is_poisoned()),
                 }
                 let seq_order = next_effect_seq_order(mut tx, now_ms)?
-                let eff_id = derive_effect_id("eff_restart", "${rid_s}_${next_resends}")?
+                let eff_id = derive_effect_id_parts("eff_restart", [rid_s.clone(), "${next_resends}"])?
                 let p_eff: Vec<bsqlite.OwnedVal> = [
                     val_text(orch.core.EffectId.as_str(eff_id)),
                     bsqlite.OwnedVal.Int(seq_order),

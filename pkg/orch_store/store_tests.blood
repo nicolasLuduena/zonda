@@ -10,7 +10,6 @@ priv fn test_human_caller() -> orch.core.AuthContext {
         orch.core.InteractionMode.Default,
         .None,
         .None,
-        0u32,
     )
 }
 
@@ -170,7 +169,7 @@ test "CommitCommand enforces idempotency, conflict, persists attachments/output_
         defer LiveWriter.close(move writer)
 
         let caller = test_human_caller()
-        // Unsupported ThreadKind.Subagent rejected cleanly without writing a receipt (#16).
+        // Unsupported ThreadKind.Subagent is rejected cleanly without writing a receipt.
         let sub_ct = orch.core.Command.CreateThread {
             command_id: orch.core.CommandId.parse("cmd_sub_rej")?,
             project_id: orch.core.ProjectId.parse("proj_1")?,
@@ -187,7 +186,13 @@ test "CommitCommand enforces idempotency, conflict, persists attachments/output_
 
         let ct = make_create_thread_cmd("cmd_ct_1", "thr_1", .Some("First Thread"))?
         let out_ct = writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
-        assert out_ct is CommitOutcome.Committed { .. }
+        let CommitOutcome.Committed { receipt: ct_rec, events: ct_evts, woken_lanes: ct_lanes } = out_ct else {
+            assert false
+            return ()
+        }
+        assert ct_evts.len() == 1u64
+        assert ct_evts[0].event_type == "thread.created"
+        assert ct_lanes.is_empty()
 
         let sm = orch.core.Command.SubmitMessage {
             command_id: orch.core.CommandId.parse("cmd_sm_1")?,
@@ -203,7 +208,13 @@ test "CommitCommand enforces idempotency, conflict, persists attachments/output_
         }
         let sm_hash = orch.core.canonical_payload_hash(sm)
         let out_sm = writer.commit_command(caller, sm, sm_hash, orch.core.EpochMs { ms: 1_002 })?
-        let CommitOutcome.Committed { receipt: sm_rec, .. } = out_sm else { assert false; return () }
+        let CommitOutcome.Committed { receipt: sm_rec, events: sm_evts, woken_lanes: sm_lanes } = out_sm else {
+            assert false
+            return ()
+        }
+        assert sm_evts.len() == 1u64
+        assert sm_evts[0].event_type == "run.started"
+        assert sm_lanes == [orch.core.EffectLane.Turns]
 
         // Duplicate with fresh run_id replays prior receipt; tampered prompt conflicts.
         let sm_dup = orch.core.Command.SubmitMessage {
@@ -227,12 +238,21 @@ test "CommitCommand enforces idempotency, conflict, persists attachments/output_
 
         let pool = ReaderPool.open(db_path, 2u32, test_sip_key())?
         defer ReaderPool.close(move pool)
-        let ReadResp.ThreadSnapshot { runs, .. } = ReaderPool.read(pool, ReadReq.GetThreadSnapshot {
+        let ReadResp.ThreadSnapshot { thread, runs, items, .. } = ReaderPool.read(pool, ReadReq.GetThreadSnapshot {
             thread_id: orch.core.ThreadId.parse("thr_1")?,
             max_items: 50u32,
         })? else { assert false; return () }
+        assert thread.work_state == orch.core.WorkState.Working
+        assert runs.len() == 1u64
+        assert runs[0].id == orch.core.RunId.parse("run_1")?
         assert runs[0].attachments_json == .Some("[{\"path\":\"a.txt\"}]")
         assert runs[0].output_schema_json == .Some("{\"type\":\"object\"}")
+        assert items.len() == 1u64
+        assert items[0].text == .Some("Hello tracer bullet")
+        let rec_resp = ReaderPool.read(pool, ReadReq.GetReceipt {
+            command_id: orch.core.CommandId.parse("cmd_ct_1")?,
+        })?
+        assert rec_resp == ReadResp.Receipt(.Some(ct_rec))
     }
 }
 
@@ -279,7 +299,6 @@ test "SubmitMessage enforces mode ceiling on inherited thread modes when request
             orch.core.InteractionMode.Default,
             .None,
             .None,
-            0u32,
         )
         let sm = make_submit_msg_cmd("cmd_sm_esc", "thr_fa", "run_esc", "Escalate privilege")?
         let sm_h = orch.core.canonical_payload_hash(sm)
@@ -330,7 +349,7 @@ test "RecordPromptDispatched enforces exact InvalidState on duplicate and never 
         let d1 = BarrierReceipt.into_dispatched(move r1)
         let _ = DispatchedRun.finalize_run(move d1)
 
-        // Exact Error.InvalidState on second barrier call (#24).
+        // Exact Error.InvalidState on second barrier call.
         let c2 = ClaimedRun.for_attempt(entry, aid)?
         match move (try writer.record_prompt_dispatched(move c2, orch.core.EpochMs { ms: 1_006 })) {
             .Ok(bar) => {
@@ -342,7 +361,7 @@ test "RecordPromptDispatched enforces exact InvalidState on duplicate and never 
             .Err(_) => assert false,
         }
 
-        // Hold an external IMMEDIATE lock so BEGIN IMMEDIATE hits Busy BEFORE the IS NULL guard (#11):
+        // Hold an external IMMEDIATE lock so BEGIN IMMEDIATE hits Busy before the IS NULL guard:
         // MUST fail with Busy and NEVER recover the earlier barrier timestamp into a 2nd BarrierReceipt!
         let locker = bsqlite.Database.open_rw_with_key(db_path, test_sip_key())?
         defer bsqlite.Database.close(move locker)
@@ -428,7 +447,7 @@ test "128-byte IDs, requested_model on attempts, cross-run item_id collision, la
         defer LiveWriter.close(move writer)
 
         let caller = test_human_caller()
-        // 128-byte valid IDs (#20).
+        // 128-byte valid IDs stay bounded across derived rows.
         let long_thr: str = "t"
         let long_run1: str = "r"
         let long_cmd1: str = "c"
@@ -447,7 +466,7 @@ test "128-byte IDs, requested_model on attempts, cross-run item_id collision, la
         assert writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
             is CommitOutcome.Committed { .. }
 
-        // Submit run 1 with custom requested_model (#15).
+        // Submit run 1 with custom requested_model.
         let custom_model = orch.core.ModelSelection {
             provider_instance_id: orch.core.ProviderInstanceId.parse("prov_custom")?,
             driver_kind: orch.core.DriverKind.ReplayFake,
@@ -490,7 +509,7 @@ test "128-byte IDs, requested_model on attempts, cross-run item_id collision, la
         let d1 = BarrierReceipt.into_dispatched(move b1)
         let _ = DispatchedRun.finalize_run(move d1)
 
-        // Duplicate RecordPromptAccepted returns StaleSkipped (#14), and after FinalizeRun late acceptance returns StaleSkipped (#17).
+        // Duplicate RecordPromptAccepted returns StaleSkipped, and after FinalizeRun late acceptance returns StaleSkipped.
         let shared_iid = orch.core.TurnItemId.parse("itm_shared_asst")?
         let pt_turn = orch.core.ProviderTurnId.parse("pturn_e1")?
         let b_res = writer.commit_provider_batch(
@@ -544,7 +563,7 @@ test "128-byte IDs, requested_model on attempts, cross-run item_id collision, la
         assert b_res[4] is ProviderBatchUnitResult.StaleSkipped { .. }
         let _ = writer.settle_effect(claimed1[0].id, EffectSettlement.Completed, orch.core.EpochMs { ms: 1_007 })?
 
-        // Verify attempt 1 recorded custom requested_model (#15) and run 1 stayed Completed (#17).
+        // Verify attempt 1 recorded custom requested_model and run 1 stayed Completed.
         let ReadResp.ThreadSnapshot { attempts: atts1, runs: runs1, .. } = writer.read(ReadReq.GetThreadSnapshot {
             thread_id: tid.clone(),
             max_items: 20u32,
@@ -553,7 +572,7 @@ test "128-byte IDs, requested_model on attempts, cross-run item_id collision, la
         assert atts1[0].model == "custom-model-v2"
         assert runs1[0].status == orch.core.RunStatus.Completed
 
-        // Run 2 starts; Run 3 queues behind it. Reusing `shared_iid` in Run 2 fails cleanly (#23).
+        // Run 2 starts; Run 3 queues behind it. Reusing `shared_iid` in Run 2 fails cleanly.
         let rid2 = orch.core.RunId.parse("run_2")?
         let sm2 = make_submit_msg_cmd("cmd_sm_2", long_thr, "run_2", "Run 2")?
         let _ = writer.commit_command(caller, sm2, orch.core.canonical_payload_hash(sm2), orch.core.EpochMs { ms: 1_008 })?
@@ -585,7 +604,7 @@ test "128-byte IDs, requested_model on attempts, cross-run item_id collision, la
         )?
         assert coll[0] is ProviderBatchUnitResult.Failed { code: "item_id_collision", .. }
 
-        // SettleEffect(Failed) on Run 2 while Run 3 is queued: transitions attempt 2 to Failed/Exited AND keeps thread Working (#7).
+        // SettleEffect(Failed) on Run 2 while Run 3 is queued transitions attempt 2 to Failed/Exited and keeps thread Working.
         let _ = writer.settle_effect(
             claimed2[0].id,
             EffectSettlement.Failed { failure_class: "store_error", code: "test_fail", message: "boom" },
@@ -663,7 +682,7 @@ test "ReaderPool exercises 4 concurrent readers, bounds overflow connections, an
         let pool_shared = ReaderPool.into_shared(move pool)
         defer close_shared_pool(move pool_shared)
 
-        // Exercise 6 concurrent readers against a 4-reader pool to stress concurrency + overflow cleanup (#18, #24).
+        // Exercise 6 concurrent readers against a 4-reader pool to stress concurrency and overflow cleanup.
         let tid = orch.core.ThreadId.parse("thr_rss")?
         let ok_count = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move ok_count)
@@ -719,11 +738,11 @@ test "ReaderPool exercises 4 concurrent readers, bounds overflow connections, an
         }
         let completed_reads = std.sync.Shared.with(ok_count, |a| -> u64 { std.sync.Atomic.load(a, std.sync.Ordering.SeqCst) })
         assert completed_reads == 24u64
-        // Overflow connections were closed on return so idle count stays bounded at pool_size (4).
-        let final_idle = std.sync.Shared.with_mutex(pool_shared) { mut st => st.readers.len_linear() }
+        // Pool stays strictly bounded at pool_size (4) with all connections returned.
+        let final_idle = std.sync.Shared.with(pool_shared, |st| -> u64 { std.sync.Channel.len(st.ch) })
         assert final_idle == 4u64
 
-        // Mandatory Linux RSS gate (< 50 MB = 51_200 KiB; fails if unreadable or 0) (#24).
+        // Mandatory Linux RSS gate (< 50 MB = 51_200 KiB; fails if unreadable or 0).
         if std.os.target() is .Linux {
             let .Some(rss_kib) = read_linux_vm_rss_kib() else { assert false; return () }
             assert rss_kib > 0u64 && rss_kib < 51_200u64

@@ -472,83 +472,103 @@ pub fn execute_read_on(
 // ============================================================================
 
 pub struct ReaderPoolState {
-    priv readers: Vec<bsqlite.Database>,
-    priv max_pool_size: u32,
+    priv ch: std.sync.Channel<bsqlite.Database>,
+    priv keep_open_sink: std.sync.Sink<bsqlite.Database>,
     priv db_path: str,
     priv sip_key: std.crypto.SipKey,
 }
 
 pub linear struct ReaderPool {
-    priv inner: std.sync.Shared<std.sync.Mutex<ReaderPoolState>>,
+    priv inner: std.sync.Shared<ReaderPoolState>,
 }
 
-pub fn ReaderPool.into_shared(move pool: ReaderPool) -> std.sync.Shared<std.sync.Mutex<ReaderPoolState>> {
+pub fn ReaderPool.into_shared(move pool: ReaderPool) -> std.sync.Shared<ReaderPoolState> {
     let ReaderPool { inner } = move pool
     inner
 }
 
 pub fn ReaderPool.idle_count(pool: view ReaderPool) -> u64 {
-    std.sync.Shared.with_mutex(pool.inner) { mut st =>
-        st.readers.len_linear()
+    std.sync.Shared.with(pool.inner, |st| -> u64 {
+        std.sync.Channel.len(st.ch)
+    })
+}
+
+priv fn open_single_reader(
+    db_path: str,
+    sip_key: std.crypto.SipKey,
+) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open_with_key(db_path, sip_key)? } catch { e => fail map_bsqlite_error(e, false) }
+    let cfg_res = try configure_reader_pragmas(mut db)
+    if cfg_res is .Err(e) {
+        let p = db.is_poisoned()
+        bsqlite.Database.close(move db)
+        fail map_bsqlite_error(e, p)
+    }
+    move db
+}
+
+priv fn return_reader_to_channel(ch: view std.sync.Channel<bsqlite.Database>, move db: bsqlite.Database) needs { std.sys.Fs } {
+    match std.sync.Channel.send(ch, move db) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            bsqlite.Database.close(move item)
+        },
     }
 }
 
+priv fn return_reader_to_sink(move sink: std.sync.Sink<bsqlite.Database>, move db: bsqlite.Database) needs { std.sys.Fs } {
+    match std.sync.Sink.send(sink, move db) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            bsqlite.Database.close(move item)
+        },
+    }
+    std.sync.Sink.release(move sink)
+}
+
 pub fn read_from_shared_pool(
-    inner: view std.sync.Shared<std.sync.Mutex<ReaderPoolState>>,
+    inner: view std.sync.Shared<ReaderPoolState>,
     query: ReadReq,
 ) -> ReadResp needs { std.sys.Fs } fails { Error } {
-    let maybe_db: Option<bsqlite.Database> = std.sync.Shared.with_mutex(inner) { mut st =>
-        if st.readers.is_empty_linear() {
-            .None
-        } else {
-            match move (try st.readers.pop_linear()) {
-                .Ok(d) => .Some(move d),
-                .Err(_) => .None,
-            }
+    let (db_res, ret_sink, path, key) = std.sync.Shared.with(inner, |st| -> (
+        Result<bsqlite.Database, Error>,
+        std.sync.Sink<bsqlite.Database>,
+        str,
+        std.crypto.SipKey,
+    ) {
+        let got: Result<bsqlite.Database, Error> = match (try std.sync.Channel.recv(st.ch)) {
+            .Ok(d) => .Ok(move d),
+            .Err(_) => .Err(Error.Io { message: "reader pool closed" }),
         }
-    }
-    let db: bsqlite.Database = match move maybe_db {
-        .Some(d) => move d,
-        .None => {
-            let (path, key) = std.sync.Shared.with_mutex(inner) { mut st =>
-                (st.db_path.clone(), st.sip_key)
-            }
-            let d = try { bsqlite.Database.open_with_key(path, key)? } catch { e => fail map_bsqlite_error(e, false) }
-            let cfg_res = try configure_reader_pragmas(mut d)
-            if cfg_res is .Err(e) {
-                let p = d.is_poisoned()
-                bsqlite.Database.close(move d)
-                fail map_bsqlite_error(e, p)
-            }
-            move d
+        (move got, std.sync.Channel.sink(st.ch), st.db_path.clone(), st.sip_key)
+    })
+    let db = match move db_res {
+        .Ok(d) => move d,
+        .Err(e) => {
+            std.sync.Sink.release(move ret_sink)
+            fail e
         },
     }
     let res = try execute_read_on(mut db, query)
     if db.is_poisoned() {
         bsqlite.Database.close(move db)
+        match move (try open_single_reader(path, key)) {
+            .Ok(fresh) => return_reader_to_sink(move ret_sink, move fresh),
+            .Err(_) => std.sync.Sink.release(move ret_sink),
+        }
     } else {
-        // Bound pool capacity: close overflow connections instead of retaining them forever.
-        let overflow: Option<bsqlite.Database> = std.sync.Shared.with_mutex(inner) { mut st =>
-            if st.readers.len_linear() < st.max_pool_size.to_u64() {
-                st.readers.push_linear(move db)
-                .None
-            } else {
-                .Some(move db)
-            }
-        }
-        if move overflow is .Some(extra) {
-            bsqlite.Database.close(move extra)
-        }
+        return_reader_to_sink(move ret_sink, move db)
     }
     res?
 }
 
-pub fn close_shared_pool(move inner: std.sync.Shared<std.sync.Mutex<ReaderPoolState>>) needs { std.sys.Fs } {
-    std.sync.Shared.release_mutex_with(move inner, |move st| -> () {
-        let ReaderPoolState { readers, .. } = move st
-        for db in move readers {
+pub fn close_shared_pool(move inner: std.sync.Shared<ReaderPoolState>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move inner, |move st| -> () {
+        let ReaderPoolState { ch, keep_open_sink, .. } = move st
+        std.sync.Sink.release(move keep_open_sink)
+        std.sync.Channel.close_drain(move ch, |move db| -> () {
             bsqlite.Database.close(move db)
-        }
+        })
     })
 }
 
@@ -558,39 +578,26 @@ pub fn ReaderPool.open(
     sip_key: std.crypto.SipKey,
 ) -> ReaderPool needs { std.sys.Fs } fails { Error } {
     let n: u32 = if pool_size == 0u32 { 1u32 } else { pool_size }
-    let readers: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+    let ch = std.sync.Channel.new<bsqlite.Database>(n.to_u64())
     for _ in 0u32..n {
-        let open_res = try {
-            let db = try { bsqlite.Database.open_with_key(db_path, sip_key)? } catch { e => fail map_bsqlite_error(e, false) }
-            let cfg_res = try configure_reader_pragmas(mut db)
-            if cfg_res is .Err(e) {
-                let p = db.is_poisoned()
-                bsqlite.Database.close(move db)
-                fail map_bsqlite_error(e, p)
-            }
-            move db
-        }
-        match move open_res {
-            .Ok(db) => readers.push_linear(move db),
+        match move (try open_single_reader(db_path, sip_key)) {
+            .Ok(db) => return_reader_to_channel(ch, move db),
             .Err(e) => {
-                for old_db in move readers {
+                std.sync.Channel.close_drain(move ch, |move old_db| -> () {
                     bsqlite.Database.close(move old_db)
-                }
+                })
                 fail e
             },
         }
     }
+    let keep_open_sink = std.sync.Channel.sink(ch)
     let state = ReaderPoolState {
-        readers: move readers,
-        max_pool_size: n,
+        ch: move ch,
+        keep_open_sink: move keep_open_sink,
         db_path: db_path.clone(),
         sip_key,
     }
-    ReaderPool { inner: std.sync.Shared.new_mutex(move state) }
-}
-
-pub fn ReaderPool.share(pool: ReaderPool) -> ReaderPool {
-    ReaderPool { inner: std.sync.Shared.share(pool.inner) }
+    ReaderPool { inner: std.sync.Shared.new(move state) }
 }
 
 pub fn ReaderPool.read(
@@ -607,7 +614,7 @@ pub fn ReaderPool.close(move pool: ReaderPool) needs { std.sys.Fs } {
 
 priv fn release_live_port(
     move write_sink: std.sync.Sink<WriteReq>,
-    move reader_pool: std.sync.Shared<std.sync.Mutex<ReaderPoolState>>,
+    move reader_pool: std.sync.Shared<ReaderPoolState>,
 ) needs { std.sys.Fs } {
     std.sync.Sink.release(move write_sink)
     close_shared_pool(move reader_pool)
@@ -616,7 +623,7 @@ priv fn release_live_port(
 /// Live `Port.Live` layer backed by a single-owner writer channel and bounded WAL `ReaderPool`.
 pub layer Port.Live(
     move write_sink: std.sync.Sink<WriteReq>,
-    move reader_pool: std.sync.Shared<std.sync.Mutex<ReaderPoolState>>,
+    move reader_pool: std.sync.Shared<ReaderPoolState>,
 ): Port needs { std.sys.Fs } {
     defer release_live_port(move write_sink, move reader_pool)
     fn write(move req: WriteReq) {

@@ -1,0 +1,616 @@
+namespace orch.runtime
+
+// ============================================================================
+// Runtime Recovery, Precedence, Delayed-Retry & Adversarial Lifecycle Tests
+// ============================================================================
+
+priv struct RecoveryFaultState {
+    fail_finalize_busy: u32,
+    fail_finalize_unit: bool,
+    fail_settle_busy: u32,
+    fail_delta_unit: bool,
+    fail_snapshot_busy_for_thr: Option<orch.core.ThreadId>,
+    finalize_calls: u64,
+    settle_calls: u64,
+    claim_tokens: Vec<str>,
+}
+
+priv fn RecoveryFaultState.new() -> RecoveryFaultState {
+    RecoveryFaultState {
+        fail_finalize_busy: 0u32,
+        fail_finalize_unit: false,
+        fail_settle_busy: 0u32,
+        fail_delta_unit: false,
+        fail_snapshot_busy_for_thr: .None,
+        finalize_calls: 0u64,
+        settle_calls: 0u64,
+        claim_tokens: [],
+    }
+}
+
+priv fn release_recovery_port(
+    move model: std.sync.Shared<std.sync.Mutex<orch.store.ModelStore>>,
+    move turns_wake: std.sync.Sink<()>,
+    move faults: std.sync.Shared<std.sync.Mutex<RecoveryFaultState>>,
+    move notify_sink: std.sync.Sink<()>,
+) {
+    std.sync.Sink.release(move turns_wake)
+    std.sync.Sink.release(move notify_sink)
+    std.sync.Shared.release_mutex(move model)
+    std.sync.Shared.release_mutex(move faults)
+}
+
+priv layer RecoveryFaultPort(
+    move model: std.sync.Shared<std.sync.Mutex<orch.store.ModelStore>>,
+    move turns_wake: std.sync.Sink<()>,
+    move faults: std.sync.Shared<std.sync.Mutex<RecoveryFaultState>>,
+    move notify_sink: std.sync.Sink<()>,
+): orch.store.Port {
+    defer release_recovery_port(move model, move turns_wake, move faults, move notify_sink)
+
+    fn write(move req: orch.store.WriteReq) {
+        match move req {
+            orch.store.WriteReq.ClaimEffects { lane, admission_class, deleted_thread_cleanup, limit, claim_token, now_ms, reply } => {
+                std.sync.Shared.with_mutex(faults) { mut f =>
+                    f.claim_tokens.push(claim_token.clone())
+                }
+                let _ = std.sync.Sink.try_send(notify_sink, ())
+                let woken = std.sync.Shared.with_mutex(model) { mut m =>
+                    m.dispatch(orch.store.WriteReq.ClaimEffects {
+                        lane,
+                        admission_class,
+                        deleted_thread_cleanup,
+                        limit,
+                        claim_token,
+                        now_ms,
+                        reply: move reply,
+                    })
+                }
+                for l in woken {
+                    if l == orch.core.EffectLane.Turns { let _ = std.sync.Sink.try_send(turns_wake, ()) }
+                }
+            },
+            orch.store.WriteReq.SettleEffect { effect_id, outcome, now_ms, reply } => {
+                let inject_busy = std.sync.Shared.with_mutex(faults) { mut f =>
+                    f.settle_calls = f.settle_calls + 1u64
+                    if f.fail_settle_busy > 0u32 {
+                        f.fail_settle_busy = f.fail_settle_busy - 1u32
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if inject_busy {
+                    let _ = std.sync.Sink.send(reply, .Err(orch.store.Error.Busy { message: "injected settle busy" }))
+                    std.sync.Sink.release(move reply)
+                    return
+                }
+                let woken = std.sync.Shared.with_mutex(model) { mut m =>
+                    m.dispatch(orch.store.WriteReq.SettleEffect { effect_id, outcome, now_ms, reply: move reply })
+                }
+                let _ = std.sync.Sink.try_send(notify_sink, ())
+                for l in woken {
+                    if l == orch.core.EffectLane.Turns { let _ = std.sync.Sink.try_send(turns_wake, ()) }
+                }
+            },
+            orch.store.WriteReq.CommitProviderBatch { units, now_ms, reply } => {
+                let has_fin = for u in units {
+                    if u is orch.store.ProviderBatchUnit.FinalizeRun { .. } { break true }
+                } else { false }
+                let has_delta = for u in units {
+                    if u is orch.store.ProviderBatchUnit.AppendTextDelta { .. } { break true }
+                } else { false }
+
+                if has_fin {
+                    let (inject_busy, inject_unit) = std.sync.Shared.with_mutex(faults) { mut f =>
+                        f.finalize_calls = f.finalize_calls + 1u64
+                        if f.fail_finalize_busy > 0u32 {
+                            f.fail_finalize_busy = f.fail_finalize_busy - 1u32
+                            (true, false)
+                        } else if f.fail_finalize_unit {
+                            f.fail_finalize_unit = false
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
+                    }
+                    if inject_busy {
+                        let _ = std.sync.Sink.send(reply, .Err(orch.store.Error.Busy { message: "injected finalize busy" }))
+                        std.sync.Sink.release(move reply)
+                        return
+                    }
+                    if inject_unit {
+                        let _ = std.sync.Sink.send(reply, .Ok([orch.store.ProviderBatchUnitResult.Failed {
+                            code: "injected_finalize_unit",
+                            message: "simulated FinalizeRun rollback",
+                        }]))
+                        std.sync.Sink.release(move reply)
+                        return
+                    }
+                }
+                if has_delta {
+                    let inject_delta = std.sync.Shared.with_mutex(faults) { mut f =>
+                        if f.fail_delta_unit { f.fail_delta_unit = false; true } else { false }
+                    }
+                    if inject_delta {
+                        let _ = std.sync.Sink.send(reply, .Ok([orch.store.ProviderBatchUnitResult.Failed {
+                            code: "injected_delta_unit",
+                            message: "simulated delta rollback",
+                        }]))
+                        std.sync.Sink.release(move reply)
+                        return
+                    }
+                }
+                let woken = std.sync.Shared.with_mutex(model) { mut m =>
+                    m.dispatch(orch.store.WriteReq.CommitProviderBatch { units, now_ms, reply: move reply })
+                }
+                for l in woken {
+                    if l == orch.core.EffectLane.Turns { let _ = std.sync.Sink.try_send(turns_wake, ()) }
+                }
+            },
+            other => {
+                let woken = std.sync.Shared.with_mutex(model) { mut m => m.dispatch(move other) }
+                for l in woken {
+                    if l == orch.core.EffectLane.Turns { let _ = std.sync.Sink.try_send(turns_wake, ()) }
+                }
+            },
+        }
+    }
+
+    fn read(query: orch.store.ReadReq) -> orch.store.ReadResp fails { orch.store.Error } {
+        if query is orch.store.ReadReq.GetThreadSnapshot { thread_id, .. } {
+            let inject_busy = std.sync.Shared.with_mutex(faults) { mut f =>
+                if f.fail_snapshot_busy_for_thr == .Some(thread_id.clone()) {
+                    f.fail_snapshot_busy_for_thr = .None
+                    true
+                } else {
+                    false
+                }
+            }
+            if inject_busy {
+                fail orch.store.Error.Busy { message: "injected per-thread snapshot busy" }
+            }
+        }
+        std.sync.Shared.with_mutex(model) { mut m => m.read(query)? }
+    }
+}
+
+test "FinalizeRun and SettleEffect retry past old limits and permanent FinalizeRun failure repairs running run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_fin")?
+        let scripts: Vec<ReplayAttemptScript> = [
+            // Turn 1: hits 6 transient FinalizeRun Busy + 10 transient SettleEffect Busy -> succeeds!
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.PromptAccepted { provider_turn_id: orch.core.ProviderTurnId.parse("pt_f1")?, native_turn_ref: .None },
+                    ProviderEvent.TextDelta { item_id: orch.core.TurnItemId.parse("itm_f1")?, kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "retried finalize ok" },
+                    ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+                ],
+            },
+            // Turn 2: FinalizeRun returns permanent unit Failed while run is running -> SettleEffect(Failed) repairs run!
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.PromptAccepted { provider_turn_id: orch.core.ProviderTurnId.parse("pt_f2")?, native_turn_ref: .None },
+                    ProviderEvent.TextDelta { item_id: orch.core.TurnItemId.parse("itm_f2")?, kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "partial before perm fail" },
+                    ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+                ],
+            },
+        ]
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_fin"))
+        let fstate = RecoveryFaultState.new()
+        fstate.fail_finalize_busy = 6u32
+        fstate.fail_settle_busy = 10u32
+        let faults = std.sync.Shared.new_mutex(fstate)
+        let faults_inspect = std.sync.Shared.share(faults)
+        defer std.sync.Shared.release_mutex(move faults_inspect)
+
+        let turns_wake = std.sync.Channel.new<()>(1u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        let notify_ch = std.sync.Channel.new<()>(16u64)
+        let notify_sink = std.sync.Channel.sink(notify_ch)
+        defer {
+            std.sync.Channel.release(move turns_wake)
+            std.sync.Channel.release(move notify_ch)
+        }
+
+        provide {
+            RecoveryFaultPort(move model, move wake_sink, move faults, move notify_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(default_test_config(), turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                let tid1 = orch.core.ThreadId.parse("thr_fin1")?
+                let rid1 = orch.core.RunId.parse("run_fin1")?
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_f1")?,
+                    project_id: orch.core.ProjectId.parse("proj_f")?,
+                    thread_id: tid1.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/fin",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_f1")?,
+                    thread_id: tid1,
+                    run_id: rid1.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Retry finalize and settle",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let .Some(r1) = rt.wait_for_run_settled(rid1, 1000u32)? else { assert false; return () }
+                assert r1.status == orch.core.RunStatus.Completed
+                // Wait deterministically for all 10 injected SettleEffect Busy retries + final settlement.
+                loop {
+                    let sc = std.sync.Shared.with_mutex(faults_inspect) { mut f => f.settle_calls }
+                    if sc >= 11u64 { break }
+                    if std.sync.Channel.recv_timeout(notify_ch, 5_000_000_000u64) is .Err(_) { break }
+                }
+
+                // Arm permanent FinalizeRun unit failure for Turn 2.
+                std.sync.Shared.with_mutex(faults_inspect) { mut f => f.fail_finalize_unit = true }
+                let tid2 = orch.core.ThreadId.parse("thr_fin2")?
+                let rid2 = orch.core.RunId.parse("run_fin2")?
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_f2")?,
+                    project_id: orch.core.ProjectId.parse("proj_f")?,
+                    thread_id: tid2.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/fin",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_f2")?,
+                    thread_id: tid2.clone(),
+                    run_id: rid2.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Permanent finalize unit fail",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let .Some(r2) = rt.wait_for_run_settled(rid2, 500u32)? else { assert false; return () }
+                assert r2.status == orch.core.RunStatus.Failed
+                assert r2.failure_code == .Some("finalize_batch_failed")
+                let orch.store.ReadResp.ThreadSnapshot { thread: t2, .. } = rt.get_thread_snapshot(tid2, 10u32)? else {
+                    assert false
+                    return ()
+                }
+                assert t2.active_run_id.is_none()
+                rt.shutdown()
+            })
+        }
+
+        let (fin_calls, set_calls) = std.sync.Shared.with_mutex(faults_inspect) { mut f =>
+            (f.finalize_calls, f.settle_calls)
+        }
+        assert fin_calls >= 8u64
+        assert set_calls >= 12u64
+    }
+}
+
+test "failed delta plus TransportClosed preserves OutcomeUnknown hold and TransportClosed before PromptAccepted holds run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_prec")?
+        let scripts: Vec<ReplayAttemptScript> = [
+            // Turn 1: delta write fails, then TransportClosed arrives -> MUST stay held as OutcomeUnknown!
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.PromptAccepted { provider_turn_id: orch.core.ProviderTurnId.parse("pt_p1")?, native_turn_ref: .None },
+                    ProviderEvent.TextDelta { item_id: orch.core.TurnItemId.parse("itm_p1")?, kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "chunk triggers delta fail" },
+                    ProviderEvent.TurnFailed { error: ProviderError.TransportClosed { message: "drop after failed delta" } },
+                ],
+            },
+            // Turn 2: TransportClosed emitted BEFORE PromptAccepted -> MUST hold as OutcomeUnknown!
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.TurnFailed { error: ProviderError.TransportClosed { message: "drop before prompt accepted" } },
+                ],
+            },
+            // Turn 3: StartTurnOutcome.OutcomeUnknown with buffered text delta -> flushes partial text before holding!
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.OutcomeUnknown { code: "unknown_after_delta", message: "ambiguous end" },
+                events: [
+                    ProviderEvent.PromptAccepted { provider_turn_id: orch.core.ProviderTurnId.parse("pt_p3")?, native_turn_ref: .None },
+                    ProviderEvent.TextDelta { item_id: orch.core.TurnItemId.parse("itm_p3")?, kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "Partial before unknown" },
+                ],
+            },
+        ]
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_prec"))
+        let fstate = RecoveryFaultState.new()
+        fstate.fail_delta_unit = true
+        let faults = std.sync.Shared.new_mutex(fstate)
+        let turns_wake = std.sync.Channel.new<()>(1u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        let notify_ch = std.sync.Channel.new<()>(8u64)
+        let notify_sink = std.sync.Channel.sink(notify_ch)
+        defer {
+            std.sync.Channel.release(move turns_wake)
+            std.sync.Channel.release(move notify_ch)
+        }
+
+        // Use tiny coalesce threshold (8 bytes) so Turn 1 flushes its delta during the stream before TransportClosed.
+        let cfg = OrchestratorConfig { delta_coalesce_bytes: 8u64, idle_flush_ms: 50u64 }
+        provide {
+            RecoveryFaultPort(move model, move wake_sink, move faults, move notify_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(cfg, turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                for idx in 1u32..4u32 {
+                    let tid = orch.core.ThreadId.parse("thr_prec_${idx}")?
+                    let rid = orch.core.RunId.parse("run_prec_${idx}")?
+                    let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                        command_id: orch.core.CommandId.parse("cmd_ct_pr_${idx}")?,
+                        project_id: orch.core.ProjectId.parse("proj_pr")?,
+                        thread_id: tid.clone(),
+                        kind: orch.core.ThreadKind.Root,
+                        model_selection: test_model_selection()?,
+                        execution_modes: test_exec_modes(),
+                        workspace_root: "/workspace/prec",
+                        title: .None,
+                    })?
+                    let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                        command_id: orch.core.CommandId.parse("cmd_sm_pr_${idx}")?,
+                        thread_id: tid.clone(),
+                        run_id: rid.clone(),
+                        queue_lane: orch.core.QueueLane.Message,
+                        intent: orch.core.FollowUpIntent.Queue,
+                        prompt: "P${idx}",
+                        attachments_json: .None,
+                        requested_modes: .None,
+                        requested_model: .None,
+                        output_schema_json: .None,
+                    })?
+                    let .Some(held) = rt.wait_for_run_settled(rid, 500u32)? else { assert false; return () }
+                    assert held.status == orch.core.RunStatus.Queued
+                    assert held.queue_held
+                    assert held.hold_reason == .Some(orch.core.HoldReason.OutcomeUnknown)
+                    if idx == 3u32 {
+                        let orch.store.ReadResp.ThreadSnapshot { items, .. } = rt.get_thread_snapshot(tid, 20u32)? else {
+                            assert false
+                            return ()
+                        }
+                        assert items.len() == 2u64
+                        assert items[1].text == .Some("Partial before unknown")
+                    }
+                }
+                rt.shutdown()
+            })
+        }
+    }
+}
+
+test "delayed retry deadline is preserved across an intervening effect and worker lease tokens are unique across restarts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_delay")?
+        let scripts: Vec<ReplayAttemptScript> = [
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.PromptAccepted { provider_turn_id: orch.core.ProviderTurnId.parse("pt_d1")?, native_turn_ref: .None },
+                    ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+                ],
+            },
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.PromptAccepted { provider_turn_id: orch.core.ProviderTurnId.parse("pt_d2")?, native_turn_ref: .None },
+                    ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+                ],
+            },
+        ]
+        let tid1 = orch.core.ThreadId.parse("thr_delay_1")?
+        let tid2 = orch.core.ThreadId.parse("thr_delay_2")?
+        let rid1 = orch.core.RunId.parse("run_delay_1")?
+        let rid2 = orch.core.RunId.parse("run_delay_2")?
+
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_delay"))
+        let fstate = RecoveryFaultState.new()
+        // Thread 1 hits transient snapshot Busy -> delayed Retry (+50ms), while Thread 2 runs immediately.
+        fstate.fail_snapshot_busy_for_thr = .Some(tid1.clone())
+        let faults = std.sync.Shared.new_mutex(fstate)
+        let faults_inspect = std.sync.Shared.share(faults)
+        defer std.sync.Shared.release_mutex(move faults_inspect)
+
+        let turns_wake = std.sync.Channel.new<()>(2u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        let notify_ch = std.sync.Channel.new<()>(8u64)
+        let notify_sink = std.sync.Channel.sink(notify_ch)
+        defer {
+            std.sync.Channel.release(move turns_wake)
+            std.sync.Channel.release(move notify_ch)
+        }
+
+        provide {
+            RecoveryFaultPort(move model, move wake_sink, move faults, move notify_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(default_test_config(), turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                for t in [tid1.clone(), tid2.clone()] {
+                    let ts = orch.core.ThreadId.as_str(t)
+                    let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                        command_id: orch.core.CommandId.parse("cmd_ct_${ts}")?,
+                        project_id: orch.core.ProjectId.parse("proj_d")?,
+                        thread_id: t.clone(),
+                        kind: orch.core.ThreadKind.Root,
+                        model_selection: test_model_selection()?,
+                        execution_modes: test_exec_modes(),
+                        workspace_root: "/workspace/delay",
+                        title: .None,
+                    })?
+                }
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_d1")?,
+                    thread_id: tid1.clone(),
+                    run_id: rid1.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Delayed thread 1",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_d2")?,
+                    thread_id: tid2.clone(),
+                    run_id: rid2.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Immediate thread 2",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                // Both runs must settle Completed without any external wake signal!
+                let .Some(r2) = rt.wait_for_run_settled(rid2, 500u32)? else { assert false; return () }
+                assert r2.status == orch.core.RunStatus.Completed
+                let .Some(r1) = rt.wait_for_run_settled(rid1, 500u32)? else { assert false; return () }
+                assert r1.status == orch.core.RunStatus.Completed
+                rt.shutdown()
+            })
+        }
+
+        let worker1_tokens = std.sync.Shared.with_mutex(faults_inspect) { mut f => f.claim_tokens.clone() }
+        assert !worker1_tokens.is_empty()
+
+        // Boot a second worker instance and verify its lease token differs from worker 1's!
+        let model2 = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_delay_2"))
+        let faults2 = std.sync.Shared.new_mutex(RecoveryFaultState.new())
+        let faults2_inspect = std.sync.Shared.share(faults2)
+        defer std.sync.Shared.release_mutex(move faults2_inspect)
+        let fake2 = std.sync.Shared.new_mutex(ReplayFakeState.new([]))
+        let wake2 = std.sync.Channel.new<()>(1u64)
+        let wake2_sink = std.sync.Channel.sink(wake2)
+        let notify2 = std.sync.Channel.new<()>(2u64)
+        let notify2_sink = std.sync.Channel.sink(notify2)
+        defer {
+            std.sync.Channel.release(move wake2)
+            std.sync.Channel.release(move notify2)
+        }
+        provide {
+            RecoveryFaultPort(move model2, move wake2_sink, move faults2, move notify2_sink),
+            ProviderAdapter.ReplayFake(move fake2),
+        } {
+            run_with_ports(default_test_config(), wake2, |rt| -> () {
+                let _ = std.sync.Channel.recv_timeout(notify2, 10_000_000u64)
+                rt.shutdown()
+            })
+        }
+        let worker2_tokens = std.sync.Shared.with_mutex(faults2_inspect) { mut f => f.claim_tokens.clone() }
+        assert !worker2_tokens.is_empty()
+        assert worker1_tokens[0] != worker2_tokens[0]
+    }
+}
+
+/// Misbehaving adapter that emits `PromptAccepted` and a text delta yet returns `StartTurnOutcome.NotSent`.
+priv layer MisbehavingNotSentProvider(): ProviderAdapter {
+    fn open_session(req: OpenSessionReq) -> orch.core.SessionHandleId fails { ProviderError } {
+        let _ = req
+        try { orch.core.SessionHandleId.parse("sess_misbehave")? } catch { _ => fail ProviderError.TransportClosed { message: "id" } }
+    }
+    fn start_turn(
+        session: orch.core.SessionHandleId,
+        req: StartTurnReq,
+        move barrier: orch.store.BarrierReceipt,
+        move event_sink: std.sync.Sink<ProviderEvent>,
+    ) -> StartTurnOutcome {
+        let _ = session
+        let _ = req
+        let refused = orch.store.BarrierReceipt.into_refused(move barrier)
+        if (try orch.core.ProviderTurnId.parse("pt_mis")) is .Ok(pt_id) {
+            let _ = std.sync.Sink.send(event_sink, ProviderEvent.PromptAccepted { provider_turn_id: pt_id, native_turn_ref: .None })
+        }
+        if (try orch.core.TurnItemId.parse("itm_mis")) is .Ok(iid) {
+            let _ = std.sync.Sink.send(event_sink, ProviderEvent.TextDelta {
+                item_id: iid,
+                kind: orch.core.TurnItemKind.AssistantMessage,
+                utf8_chunk: "leaked before NotSent",
+            })
+        }
+        std.sync.Sink.close(event_sink)
+        std.sync.Sink.release(move event_sink)
+        StartTurnOutcome.NotSent {
+            refused,
+            retryable: true,
+            code: "bogus_refusal",
+            message: "contradictory refusal after acceptance",
+        }
+    }
+    fn close_session(session: orch.core.SessionHandleId) fails { ProviderError } {
+        let _ = session
+    }
+}
+
+test "misbehaving adapter emitting PromptAccepted before returning NotSent holds run instead of stranding running" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_mis")?
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_mis"))
+        let turns_wake = std.sync.Channel.new<()>(1u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        defer std.sync.Channel.release(move turns_wake)
+
+        provide {
+            orch.store.Port.Model(move model, move wake_sink),
+            MisbehavingNotSentProvider(),
+        } {
+            run_with_ports(default_test_config(), turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_mis")?
+                let rid = orch.core.RunId.parse("run_mis")?
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_mis")?,
+                    project_id: orch.core.ProjectId.parse("proj_mis")?,
+                    thread_id: tid.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/mis",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_mis")?,
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Contradictory provider",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let .Some(held) = rt.wait_for_run_settled(rid, 500u32)? else { assert false; return () }
+                assert held.status == orch.core.RunStatus.Queued
+                assert held.queue_held
+                assert held.hold_reason == .Some(orch.core.HoldReason.OutcomeUnknown)
+                assert held.failure_code == .Some("contradictory_not_sent")
+                let orch.store.ReadResp.ThreadSnapshot { thread, .. } = rt.get_thread_snapshot(tid, 20u32)? else {
+                    assert false
+                    return ()
+                }
+                assert thread.active_run_id.is_none()
+                rt.shutdown()
+            })
+        }
+    }
+}

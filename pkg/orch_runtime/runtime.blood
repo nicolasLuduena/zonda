@@ -1,7 +1,7 @@
 namespace orch.runtime
 
 // ============================================================================
-// Linear Handoff Helpers for Concurrent Provider Streaming
+// Linear Handoff Helpers & Shutdown-Aware Retry Loops
 // ============================================================================
 
 priv linear struct StartTurnHandoff {
@@ -31,11 +31,25 @@ priv fn drop_start_outcome(move o: StartTurnOutcome) {
     }
 }
 
+priv fn is_shutdown_requested(flag: view std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(flag, |a| -> u64 {
+        std.sync.Atomic.load(a, std.sync.Ordering.SeqCst)
+    }) != 0u64
+}
+
+priv fn next_backoff_ms(cur_ms: i64) -> i64 {
+    let doubled = cur_ms * 2
+    if doubled > 50 { 50 } else { doubled }
+}
+
+/// Retries a terminal batch commit (`FinalizeRun` / `RecordPromptRefused`) on transient store
+/// errors with bounded exponential backoff until accepted or shutdown is requested.
 priv fn commit_finalize_with_retry(
     unit: orch.store.ProviderBatchUnit,
+    shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Result<(), str> needs { orch.store.Port, std.tasks.Tasks, std.sys.Clock } {
-    let last_err: str = "finalize returned empty batch result"
-    for attempt in 0u32..4u32 {
+    let backoff_ms: i64 = 5
+    loop {
         match (try store_commit_batch([unit.clone()], now_epoch_ms())) {
             .Ok(urs) => {
                 if urs.is_empty() {
@@ -47,17 +61,35 @@ priv fn commit_finalize_with_retry(
                 }
             },
             .Err(e) => {
-                last_err = "${e}"
-                if !is_transient_store_error(e) || attempt == 3u32 {
-                    return .Err(last_err)
+                if !is_transient_store_error(e) || is_shutdown_requested(shutdown_requested) {
+                    return .Err("${e}")
                 }
-                if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) {
-                    return .Err(last_err)
+                if (try std.tasks.sleep(std.time.millis(backoff_ms))) is .Err(_) {
+                    return .Err("${e}")
                 }
+                backoff_ms = next_backoff_ms(backoff_ms)
             },
         }
     }
-    .Err(last_err)
+}
+
+/// Generates a unique lease-token prefix per worker instance so restarted processes
+/// never share claim tokens with an earlier worker.
+priv fn generate_worker_lease_prefix() -> str needs { std.sys.Random, std.sys.Clock } {
+    match (try std.sys.Random.bytes(16u64)) {
+        .Ok(raw) => {
+            let digest = orch.core.sha256_hex(raw.view_of())
+            "tw_${digest[0u64..16u64]}"
+        },
+        .Err(_) => "tw_${now_epoch_ms().ms}",
+    }
+}
+
+priv fn min_opt_ms(existing: Option<i64>, candidate: i64) -> Option<i64> {
+    match existing {
+        .Some(prev) => .Some(if candidate < prev { candidate } else { prev }),
+        .None => .Some(candidate),
+    }
 }
 
 // ============================================================================
@@ -66,6 +98,7 @@ priv fn commit_finalize_with_retry(
 
 priv fn execute_turn_effect(
     entry: orch.core.EffectOutboxEntry,
+    shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
     coalesce_bytes: u64,
     idle_flush_ns: u64,
 ) -> orch.store.EffectSettlement needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock } {
@@ -139,7 +172,7 @@ priv fn execute_turn_effect(
 
     let rid_s = orch.core.RunId.as_str(rid)
     let tid_s = orch.core.ThreadId.as_str(tid)
-    let aid_raw = orch.core.derive_bounded_id("att", "${rid_s}_${next_att_ord}")
+    let aid_raw = orch.core.derive_bounded_id_parts("att", [rid_s.clone(), "${next_att_ord}"])
     let aid = match (try orch.core.AttemptId.parse(aid_raw)) {
         .Ok(id) => id,
         .Err(_) => return orch.store.EffectSettlement.Failed {
@@ -261,8 +294,8 @@ priv fn execute_turn_effect(
         },
     }
 
-    // 5. Concurrent post-barrier streaming over bounded 64-slot channel (`#21`)
-    //    with 50 ms idle coalescer flush (`#18`) and per-run item_id scoping (`#23`).
+    // 5. Concurrent post-barrier streaming over bounded 64-slot channel with idle coalescer flush
+    //    and unambiguous per-run provider item_id scoping.
     let event_ch = std.sync.Channel.new<ProviderEvent>(64u64)
     let event_sink = std.sync.Channel.sink(event_ch)
     let handoff_ch = std.sync.Channel.new<StartTurnHandoff>(1u64)
@@ -283,6 +316,8 @@ priv fn execute_turn_effect(
         run_id: rid.clone(),
         attempt_id: aid.clone(),
         prompt: run.prompt.clone(),
+        attachments_json: run.attachments_json.clone(),
+        output_schema_json: run.output_schema_json.clone(),
         execution_modes: modes,
     }
     let coalescer = ProviderTextDeltaCoalescer.new(tid, rid, aid, coalesce_bytes)
@@ -291,6 +326,7 @@ priv fn execute_turn_effect(
     let fail_code: Option<str> = .None
     let fail_msg: Option<str> = .None
     let saw_terminal = false
+    let saw_provider_event = false
     let hold_unknown = false
     let stream_batch_err: Option<str> = .None
 
@@ -334,6 +370,7 @@ priv fn execute_turn_effect(
 
             match ev {
                 ProviderEvent.PromptAccepted { provider_turn_id, native_turn_ref } => {
+                    saw_provider_event = true
                     let batch: Vec<orch.store.ProviderBatchUnit> = []
                     if coalescer.flush() is .Some(u) { batch.push(u) }
                     batch.push(orch.store.ProviderBatchUnit.RecordPromptAccepted {
@@ -348,7 +385,8 @@ priv fn execute_turn_effect(
                     }
                 },
                 ProviderEvent.TextDelta { item_id, kind, utf8_chunk } => {
-                    let scoped_raw = orch.core.derive_bounded_id("itm", "${rid_s}:${orch.core.TurnItemId.as_str(item_id)}")
+                    saw_provider_event = true
+                    let scoped_raw = orch.core.derive_bounded_id_parts("itm_prov", [rid_s.clone(), orch.core.TurnItemId.as_str(item_id)])
                     match (try orch.core.TurnItemId.parse(scoped_raw)) {
                         .Ok(scoped_iid) => {
                             let ready = coalescer.push_delta(scoped_iid, kind, utf8_chunk)
@@ -373,7 +411,7 @@ priv fn execute_turn_effect(
                     match error {
                         ProviderError.TransportClosed { message }
                         | ProviderError.OutcomeUnknown { message } => {
-                            // Post-dispatch transport loss MUST hold for review (OutcomeUnknown), never auto-fail/retry.
+                            // Post-dispatch transport loss must hold for review (OutcomeUnknown), never auto-fail/retry.
                             hold_unknown = true
                             final_status = orch.core.RunStatus.Failed
                             fail_code = .Some("outcome_unknown")
@@ -405,25 +443,34 @@ priv fn execute_turn_effect(
 
     match move outcome {
         StartTurnOutcome.Started { dispatched } => {
-            // Flush tail text delta BEFORE finalizing so a failed delta never finalizes as Completed!
+            // Flush tail text delta before finalizing so a failed delta never finalizes as Completed.
             if coalescer.flush() is .Some(u) {
                 if store_commit_batch_checked([u], now_epoch_ms()) is .Err(msg) {
                     stream_batch_err = .Some(msg)
                 }
             }
 
-            if stream_batch_err is .Some(msg) {
-                hold_unknown = false
+            if !saw_terminal {
+                // Unexpected stream EOF after prompt bytes crossed must hold as OutcomeUnknown.
+                hold_unknown = true
+                final_status = orch.core.RunStatus.Failed
+                fail_code = .Some("outcome_unknown")
+                if fail_msg.is_none() {
+                    fail_msg = .Some("provider event stream closed without terminal event")
+                }
+            }
+
+            if hold_unknown {
+                // Preserve OutcomeUnknown hold even when an earlier delta write also failed.
+                if stream_batch_err is .Some(msg) {
+                    let base = fail_msg ?? "outcome_unknown"
+                    fail_msg = .Some("${base} (batch_err: ${msg})")
+                }
+            } else if stream_batch_err is .Some(msg) {
                 final_status = orch.core.RunStatus.Failed
                 stop_reason = .None
                 fail_code = .Some("provider_batch_failed")
                 fail_msg = .Some(msg)
-            } else if !saw_terminal {
-                // Unexpected stream EOF after prompt bytes crossed -> OutcomeUnknown hold (`#12`).
-                hold_unknown = true
-                final_status = orch.core.RunStatus.Failed
-                fail_code = .Some("outcome_unknown")
-                fail_msg = .Some("provider event stream closed without terminal event")
             }
 
             if hold_unknown {
@@ -442,7 +489,7 @@ priv fn execute_turn_effect(
                 failure_message: fail_msg,
                 hold_for_review: hold_unknown,
             }
-            if commit_finalize_with_retry(fin_unit) is .Err(msg) {
+            if commit_finalize_with_retry(fin_unit, shutdown_requested) is .Err(msg) {
                 return orch.store.EffectSettlement.Failed {
                     failure_class: "store_error",
                     code: "finalize_batch_failed",
@@ -453,6 +500,31 @@ priv fn execute_turn_effect(
         },
         StartTurnOutcome.NotSent { refused, retryable, code, message } => {
             let _ = orch.store.RefusedRun.settle_refused(move refused)
+            // If an adapter emitted post-prompt events before returning NotSent, treat outcome
+            // as contradictory/unknown and hold for review instead of stranding the run in `running`.
+            if saw_provider_event {
+                if coalescer.flush() is .Some(u) {
+                    let _ = store_commit_batch_checked([u], now_epoch_ms())
+                }
+                let hold_unit = orch.store.ProviderBatchUnit.FinalizeRun {
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    attempt_id: aid.clone(),
+                    terminal_status: orch.core.RunStatus.Failed,
+                    stop_reason: .None,
+                    failure_code: .Some("contradictory_not_sent"),
+                    failure_message: .Some("adapter emitted events before returning NotSent (${code}: ${message})"),
+                    hold_for_review: true,
+                }
+                if commit_finalize_with_retry(hold_unit, shutdown_requested) is .Err(msg) {
+                    return orch.store.EffectSettlement.Failed {
+                        failure_class: "store_error",
+                        code: "contradictory_not_sent_hold_failed",
+                        message: msg,
+                    }
+                }
+                return orch.store.EffectSettlement.Completed
+            }
             let ref_unit = orch.store.ProviderBatchUnit.RecordPromptRefused {
                 thread_id: tid.clone(),
                 run_id: rid.clone(),
@@ -461,7 +533,7 @@ priv fn execute_turn_effect(
                 code,
                 message,
             }
-            if commit_finalize_with_retry(ref_unit) is .Err(msg) {
+            if commit_finalize_with_retry(ref_unit, shutdown_requested) is .Err(msg) {
                 return orch.store.EffectSettlement.Failed {
                     failure_class: "store_error",
                     code: "record_refused_failed",
@@ -471,6 +543,10 @@ priv fn execute_turn_effect(
             orch.store.EffectSettlement.Completed
         },
         StartTurnOutcome.OutcomeUnknown { dispatched, code, message } => {
+            // Flush any buffered deltas emitted prior to OutcomeUnknown so partial output is preserved.
+            if coalescer.flush() is .Some(u) {
+                let _ = store_commit_batch_checked([u], now_epoch_ms())
+            }
             let _ = orch.store.DispatchedRun.hold_unknown_outcome(move dispatched)
             let hold_unit = orch.store.ProviderBatchUnit.FinalizeRun {
                 thread_id: tid.clone(),
@@ -482,7 +558,7 @@ priv fn execute_turn_effect(
                 failure_message: .Some(message),
                 hold_for_review: true,
             }
-            if commit_finalize_with_retry(hold_unit) is .Err(msg) {
+            if commit_finalize_with_retry(hold_unit, shutdown_requested) is .Err(msg) {
                 return orch.store.EffectSettlement.Failed {
                     failure_class: "store_error",
                     code: "hold_unknown_failed",
@@ -494,61 +570,74 @@ priv fn execute_turn_effect(
     }
 }
 
-/// Retries `SettleEffect` on transient store errors so settlements are never silently dropped (`#13`).
+/// Retries `SettleEffect` on transient store errors with bounded exponential backoff
+/// until settled or shutdown is requested so settlements are never silently dropped.
 priv fn settle_effect_with_retry(
     effect_id: orch.core.EffectId,
     settlement: orch.store.EffectSettlement,
+    shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Option<orch.store.SettleEffectResult> needs { orch.store.Port, std.tasks.Tasks, std.sys.Clock } {
-    for attempt in 0u32..8u32 {
+    let backoff_ms: i64 = 5
+    loop {
         match (try store_settle_effect(effect_id, settlement, now_epoch_ms())) {
             .Ok(res) => return .Some(res),
             .Err(e) => {
-                if !is_transient_store_error(e) || attempt == 7u32 {
+                if !is_transient_store_error(e) || is_shutdown_requested(shutdown_requested) {
                     return .None
                 }
-                if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) {
+                if (try std.tasks.sleep(std.time.millis(backoff_ms))) is .Err(_) {
                     return .None
                 }
+                backoff_ms = next_backoff_ms(backoff_ms)
             },
         }
     }
-    .None
 }
 
 /// Runs the `Turns` lane worker loop until `turns_wake` is closed during inside-out shutdown.
+/// Tracks the earliest due delayed-retry deadline across claims so intervening work never drops a retry wakeup.
 priv fn run_turns_worker_loop(
     turns_wake: view std.sync.Channel<()>,
+    shutdown_requested: view std.sync.Shared<std.sync.Atomic<u64>>,
     coalesce_bytes: u64,
     idle_flush_ns: u64,
-) needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock } {
+) needs { orch.store.Port, ProviderAdapter, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    let lease_prefix = generate_worker_lease_prefix()
     let claim_seq: u64 = 0u64
-    let pending_retry = false
+    let earliest_retry_ms: Option<i64> = .None
+
     loop {
         let did_work = false
+        let last_empty_now: Option<i64> = .None
         loop {
             claim_seq = claim_seq + 1u64
+            let claim_now = now_epoch_ms()
             let claimed = match (try store_claim_effects(
                 orch.core.EffectLane.Turns,
                 orch.core.AdmissionClass.Foreground,
                 1u32,
-                "turns_worker_${claim_seq}",
-                now_epoch_ms(),
+                "${lease_prefix}_${claim_seq}",
+                claim_now,
             )) {
                 .Ok(entries) => entries,
                 .Err(e) => {
-                    if is_transient_store_error(e) { pending_retry = true }
+                    if is_transient_store_error(e) {
+                        earliest_retry_ms = min_opt_ms(earliest_retry_ms, claim_now.ms + 50)
+                    }
                     break
                 },
             }
-            if claimed.is_empty() { break }
-            did_work = true
-            pending_retry = false
-            let entry = claimed[0]
-            let settlement = execute_turn_effect(entry, coalesce_bytes, idle_flush_ns)
-            if settlement is orch.store.EffectSettlement.Retry { .. } {
-                pending_retry = true
+            if claimed.is_empty() {
+                last_empty_now = .Some(claim_now.ms)
+                break
             }
-            if settle_effect_with_retry(entry.id, settlement) is .Some(
+            did_work = true
+            let entry = claimed[0]
+            let settlement = execute_turn_effect(entry, shutdown_requested, coalesce_bytes, idle_flush_ns)
+            if settlement is orch.store.EffectSettlement.Retry { next_at_ms, .. } {
+                earliest_retry_ms = min_opt_ms(earliest_retry_ms, next_at_ms.ms)
+            }
+            if settle_effect_with_retry(entry.id, settlement, shutdown_requested) is .Some(
                 orch.store.SettleEffectResult.Settled { woken_lanes, .. }
             ) {
                 for l in woken_lanes {
@@ -559,10 +648,22 @@ priv fn run_turns_worker_loop(
             }
         }
         if !did_work {
-            if pending_retry {
-                match std.sync.Channel.recv_timeout(turns_wake, 25_000_000u64) {
-                    .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => (),
-                    .Err(std.sync.RecvTimeoutError.Closed) => break,
+            if earliest_retry_ms is .Some(due_ms) {
+                let probe_ms = last_empty_now ?? now_epoch_ms().ms
+                if probe_ms >= due_ms {
+                    // Already polled at/after the earliest retry deadline and found nothing runnable.
+                    earliest_retry_ms = .None
+                    match (try std.sync.Channel.recv(turns_wake)) {
+                        .Ok(_) => (),
+                        .Err(_) => break,
+                    }
+                } else {
+                    let delta = due_ms - probe_ms
+                    let wait_ms = if delta < 1 { 1 } else if delta > 50 { 50 } else { delta }
+                    match std.sync.Channel.recv_timeout(turns_wake, wait_ms.to_u64() * 1_000_000u64) {
+                        .Ok(_) | .Err(std.sync.RecvTimeoutError.Timeout) => (),
+                        .Err(std.sync.RecvTimeoutError.Closed) => break,
+                    }
                 }
             } else {
                 match (try std.sync.Channel.recv(turns_wake)) {
@@ -573,4 +674,3 @@ priv fn run_turns_worker_loop(
         }
     }
 }
-

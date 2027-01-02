@@ -1,0 +1,314 @@
+namespace orch.store
+
+// ============================================================================
+// Adversarial & Durability Edge Tests:
+// - Double-send prevention across restarted worker Busy claim + AllocateAttempt guard
+// - SettleEffect(Retry) max_attempts exhaustion & SettleEffect(Failed) running-run repair
+// - JSON-escaped event payloads for IDs containing quotes and backslashes
+// ============================================================================
+
+test "claim_effects pre-COMMIT Busy never reclaims running effect and AllocateAttempt refuses second attempt while dispatched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-dbl-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let env_id = orch.core.EnvironmentId.parse("env_dbl")?
+        let cfg = LiveStoreConfig {
+            db_path: db_path.clone(),
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_dbl",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+        let model = ModelStore.new(env_id, "lr_dbl")
+
+        let caller = test_human_caller()
+        let ct = make_create_thread_cmd("cmd_ct_d", "thr_d", .None)?
+        let ct_h = orch.core.canonical_payload_hash(ct)
+        let _ = writer.commit_command(caller, ct, ct_h, orch.core.EpochMs { ms: 1_001 })?
+        let _ = model.commit_command(caller, ct, ct_h, orch.core.EpochMs { ms: 1_001 })?
+        let sm = make_submit_msg_cmd("cmd_sm_d", "thr_d", "run_d", "Do not double-send")?
+        let sm_h = orch.core.canonical_payload_hash(sm)
+        let _ = writer.commit_command(caller, sm, sm_h, orch.core.EpochMs { ms: 1_002 })?
+        let _ = model.commit_command(caller, sm, sm_h, orch.core.EpochMs { ms: 1_002 })?
+
+        // Process A claims effect with token "tok_shared", allocates attempt 1, and commits dispatch barrier.
+        let effs_live = writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_shared", orch.core.EpochMs { ms: 1_003 })?
+        let effs_model = model.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_shared", orch.core.EpochMs { ms: 1_003 })
+        assert effs_live.len() == 1u64 && effs_model.len() == 1u64
+
+        let tid = orch.core.ThreadId.parse("thr_d")?
+        let rid = orch.core.RunId.parse("run_d")?
+        let aid1 = orch.core.AttemptId.parse("att_d_1")?
+        let ptid = orch.core.ProviderThreadId.parse("pt_d")?
+        let alloc1: Vec<ProviderBatchUnit> = [ProviderBatchUnit.AllocateAttempt {
+            thread_id: tid.clone(),
+            run_id: rid.clone(),
+            attempt_id: aid1.clone(),
+            attempt_ordinal: 1,
+            provider_thread_id: ptid.clone(),
+        }]
+        let _ = writer.commit_provider_batch(alloc1, orch.core.EpochMs { ms: 1_004 })?
+        let _ = model.commit_provider_batch(alloc1, orch.core.EpochMs { ms: 1_004 })?
+
+        let c_live = ClaimedRun.for_attempt(effs_live[0], aid1)?
+        let b_live = writer.record_prompt_dispatched(move c_live, orch.core.EpochMs { ms: 1_005 })?
+        let d_live = BarrierReceipt.into_dispatched(move b_live)
+        let _ = DispatchedRun.finalize_run(move d_live)
+
+        let c_model = ClaimedRun.for_attempt(effs_model[0], aid1)?
+        let b_model = model.record_prompt_dispatched(move c_model, orch.core.EpochMs { ms: 1_005 })?
+        let d_model = BarrierReceipt.into_dispatched(move b_model)
+        let _ = DispatchedRun.finalize_run(move d_model)
+
+        // Hold an external IMMEDIATE lock so Process B calling claim_effects with the same token hits Busy on BEGIN:
+        // claim recovery must NOT fire on pre-COMMIT errors and must NEVER return Process A's running effect!
+        let locker = bsqlite.Database.open_rw_with_key(db_path, test_sip_key())?
+        defer bsqlite.Database.close(move locker)
+        let _ = locker.exec("BEGIN IMMEDIATE")?
+        let _ = writer.db.exec("PRAGMA busy_timeout = 10;")?
+        let claim_b_res = try writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_shared", orch.core.EpochMs { ms: 1_006 })
+        let _ = locker.exec("ROLLBACK")?
+        assert claim_b_res is .Err(Error.Busy { .. })
+
+        // Even if AllocateAttempt is attempted directly for attempt 2 while attempt 1 is active & dispatched,
+        // both Live and Model MUST refuse it with `already_dispatched`!
+        let alloc2: Vec<ProviderBatchUnit> = [ProviderBatchUnit.AllocateAttempt {
+            thread_id: tid,
+            run_id: rid,
+            attempt_id: orch.core.AttemptId.parse("att_d_2")?,
+            attempt_ordinal: 2,
+            provider_thread_id: ptid,
+        }]
+        let live_r2 = writer.commit_provider_batch(alloc2, orch.core.EpochMs { ms: 1_007 })?
+        let model_r2 = model.commit_provider_batch(alloc2, orch.core.EpochMs { ms: 1_007 })?
+        assert live_r2[0] is ProviderBatchUnitResult.Failed { code: "already_dispatched", .. }
+        assert model_r2[0] is ProviderBatchUnitResult.Failed { code: "already_dispatched", .. }
+    }
+}
+
+test "SettleEffect Retry exhausts max_attempts and SettleEffect Failed repairs running runs on Live and Model" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-retry-cap-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let env_id = orch.core.EnvironmentId.parse("env_cap")?
+        let cfg = LiveStoreConfig {
+            db_path,
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_cap",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+        let model = ModelStore.new(env_id, "lr_cap")
+        let caller = test_human_caller()
+
+        // Thread 1: claim & Retry effect 5 times (`max_attempts == 5`) -> 5th Retry exhausts and fails run!
+        let ct1 = make_create_thread_cmd("cmd_ct_1", "thr_cap1", .None)?
+        let _ = writer.commit_command(caller, ct1, orch.core.canonical_payload_hash(ct1), orch.core.EpochMs { ms: 1_001 })?
+        let _ = model.commit_command(caller, ct1, orch.core.canonical_payload_hash(ct1), orch.core.EpochMs { ms: 1_001 })?
+        let sm1 = make_submit_msg_cmd("cmd_sm_1", "thr_cap1", "run_cap1", "Retry cap")?
+        let _ = writer.commit_command(caller, sm1, orch.core.canonical_payload_hash(sm1), orch.core.EpochMs { ms: 1_002 })?
+        let _ = model.commit_command(caller, sm1, orch.core.canonical_payload_hash(sm1), orch.core.EpochMs { ms: 1_002 })?
+
+        let now: i64 = 1_010
+        for i in 1i64..6i64 {
+            let l_eff = writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_l_${i}", orch.core.EpochMs { ms: now })?
+            let m_eff = model.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_m_${i}", orch.core.EpochMs { ms: now })
+            assert l_eff.len() == 1u64 && m_eff.len() == 1u64
+            assert l_eff[0].attempt_count == i.to_u32() && m_eff[0].attempt_count == i.to_u32()
+            let retry = EffectSettlement.Retry { next_at_ms: orch.core.EpochMs { ms: now + 1 }, last_error: "still busy" }
+            let l_set = writer.settle_effect(l_eff[0].id, retry, orch.core.EpochMs { ms: now })?
+            let m_set = model.settle_effect(m_eff[0].id, retry, orch.core.EpochMs { ms: now })?
+            assert l_set == m_set
+            now = now + 5
+        }
+        // No 6th claim is possible; run is Failed with `retry_exhausted` and thread cleared `active_run_id`.
+        assert writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_l_6", orch.core.EpochMs { ms: now })?.is_empty()
+        assert model.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_m_6", orch.core.EpochMs { ms: now }).is_empty()
+        let q1 = ReadReq.GetThreadSnapshot { thread_id: orch.core.ThreadId.parse("thr_cap1")?, max_items: 20u32 }
+        let live_s1 = writer.read(q1)?
+        let model_s1 = model.read(q1)?
+        assert live_s1 == model_s1
+        let ReadResp.ThreadSnapshot { thread: t1, runs: rs1, .. } = live_s1 else { assert false; return () }
+        assert t1.active_run_id.is_none()
+        assert rs1[0].status == orch.core.RunStatus.Failed
+        assert rs1[0].failure_code == .Some("retry_exhausted")
+
+        // Thread 2: advance run to `running` with a streaming item, then settle effect `Failed` ->
+        // repairs the `running` run cleanly, compacts streaming item to `failed`, and frees thread!
+        let ct2 = make_create_thread_cmd("cmd_ct_2", "thr_cap2", .None)?
+        let _ = writer.commit_command(caller, ct2, orch.core.canonical_payload_hash(ct2), orch.core.EpochMs { ms: 2_000 })?
+        let _ = model.commit_command(caller, ct2, orch.core.canonical_payload_hash(ct2), orch.core.EpochMs { ms: 2_000 })?
+        let sm2 = make_submit_msg_cmd("cmd_sm_2", "thr_cap2", "run_cap2", "Repair running")?
+        let _ = writer.commit_command(caller, sm2, orch.core.canonical_payload_hash(sm2), orch.core.EpochMs { ms: 2_001 })?
+        let _ = model.commit_command(caller, sm2, orch.core.canonical_payload_hash(sm2), orch.core.EpochMs { ms: 2_001 })?
+
+        let l_e2 = writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_r2", orch.core.EpochMs { ms: 2_002 })?
+        let m_e2 = model.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_r2", orch.core.EpochMs { ms: 2_002 })
+        let tid2 = orch.core.ThreadId.parse("thr_cap2")?
+        let rid2 = orch.core.RunId.parse("run_cap2")?
+        let aid2 = orch.core.AttemptId.parse("att_cap2_1")?
+        let u_alloc: Vec<ProviderBatchUnit> = [ProviderBatchUnit.AllocateAttempt {
+            thread_id: tid2.clone(),
+            run_id: rid2.clone(),
+            attempt_id: aid2.clone(),
+            attempt_ordinal: 1,
+            provider_thread_id: orch.core.ProviderThreadId.parse("pt_cap2")?,
+        }]
+        let _ = writer.commit_provider_batch(u_alloc, orch.core.EpochMs { ms: 2_003 })?
+        let _ = model.commit_provider_batch(u_alloc, orch.core.EpochMs { ms: 2_003 })?
+
+        let cl2 = ClaimedRun.for_attempt(l_e2[0], aid2)?
+        let bl2 = writer.record_prompt_dispatched(move cl2, orch.core.EpochMs { ms: 2_004 })?
+        let dl2 = BarrierReceipt.into_dispatched(move bl2)
+        let _ = DispatchedRun.finalize_run(move dl2)
+        let cm2 = ClaimedRun.for_attempt(m_e2[0], aid2)?
+        let bm2 = model.record_prompt_dispatched(move cm2, orch.core.EpochMs { ms: 2_004 })?
+        let dm2 = BarrierReceipt.into_dispatched(move bm2)
+        let _ = DispatchedRun.finalize_run(move dm2)
+
+        let u_run: Vec<ProviderBatchUnit> = [
+            ProviderBatchUnit.RecordPromptAccepted {
+                thread_id: tid2.clone(),
+                run_id: rid2.clone(),
+                attempt_id: aid2.clone(),
+                provider_turn_id: orch.core.ProviderTurnId.parse("pturn_cap2")?,
+                native_turn_ref: .None,
+            },
+            ProviderBatchUnit.AppendTextDelta {
+                thread_id: tid2.clone(),
+                run_id: rid2.clone(),
+                attempt_id: aid2.clone(),
+                item_id: orch.core.TurnItemId.parse("itm_cap2_stream")?,
+                kind: orch.core.TurnItemKind.AssistantMessage,
+                text_chunk: "partial before fail",
+            },
+        ]
+        let _ = writer.commit_provider_batch(u_run, orch.core.EpochMs { ms: 2_005 })?
+        let _ = model.commit_provider_batch(u_run, orch.core.EpochMs { ms: 2_005 })?
+
+        let fail_out = EffectSettlement.Failed { failure_class: "store_error", code: "finalize_failed", message: "disk full" }
+        let ls2 = writer.settle_effect(l_e2[0].id, fail_out, orch.core.EpochMs { ms: 2_006 })?
+        let ms2 = model.settle_effect(m_e2[0].id, fail_out, orch.core.EpochMs { ms: 2_006 })?
+        assert ls2 == ms2
+
+        let q2 = ReadReq.GetThreadSnapshot { thread_id: tid2, max_items: 20u32 }
+        let live_s2 = writer.read(q2)?
+        let model_s2 = model.read(q2)?
+        assert live_s2 == model_s2
+        let ReadResp.ThreadSnapshot { thread: t2, runs: rs2, attempts: as2, items: is2, .. } = live_s2 else { assert false; return () }
+        assert t2.active_run_id.is_none()
+        assert rs2[0].status == orch.core.RunStatus.Failed
+        assert as2[0].status == orch.core.AttemptStatus.Failed
+        assert is2[1].status == orch.core.TurnItemStatus.Failed
+        assert is2[1].text == .Some("partial before fail")
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DispatchedPayload {
+    attempt_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AcceptedPayload {
+    attempt_id: str,
+    provider_turn_id: str,
+}
+
+test "event payloads JSON-escape valid IDs containing quotes and backslashes on Live and Model" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-json-esc-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let env_id = orch.core.EnvironmentId.parse("env_esc")?
+        let cfg = LiveStoreConfig {
+            db_path,
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_esc",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let writer = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move writer)
+        let model = ModelStore.new(env_id, "lr_esc")
+        let caller = test_human_caller()
+
+        let ct = make_create_thread_cmd("cmd_ct_q", "thr_q", .None)?
+        let _ = writer.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        let _ = model.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        let sm = make_submit_msg_cmd("cmd_sm_q", "thr_q", "run_q", "Quotes in IDs")?
+        let _ = writer.commit_command(caller, sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_002 })?
+        let _ = model.commit_command(caller, sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_002 })?
+
+        let l_e = writer.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_q", orch.core.EpochMs { ms: 1_003 })?
+        let m_e = model.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_q", orch.core.EpochMs { ms: 1_003 })
+
+        // Printable ASCII IDs containing `"` and `\` are valid per 0x21..=0x7E and must be JSON-escaped.
+        let weird_aid_s = "att_q\"1\\x"
+        let weird_pt_s = "pt_q\"2\\y"
+        let weird_aid = orch.core.AttemptId.parse(weird_aid_s)?
+        let weird_pt = orch.core.ProviderTurnId.parse(weird_pt_s)?
+        let tid = orch.core.ThreadId.parse("thr_q")?
+        let rid = orch.core.RunId.parse("run_q")?
+
+        let u_alloc: Vec<ProviderBatchUnit> = [ProviderBatchUnit.AllocateAttempt {
+            thread_id: tid.clone(),
+            run_id: rid.clone(),
+            attempt_id: weird_aid.clone(),
+            attempt_ordinal: 1,
+            provider_thread_id: orch.core.ProviderThreadId.parse("pt_q")?,
+        }]
+        let _ = writer.commit_provider_batch(u_alloc, orch.core.EpochMs { ms: 1_004 })?
+        let _ = model.commit_provider_batch(u_alloc, orch.core.EpochMs { ms: 1_004 })?
+
+        let cl = ClaimedRun.for_attempt(l_e[0], weird_aid)?
+        let bl = writer.record_prompt_dispatched(move cl, orch.core.EpochMs { ms: 1_005 })?
+        let dl = BarrierReceipt.into_dispatched(move bl)
+        let _ = DispatchedRun.finalize_run(move dl)
+        let cm = ClaimedRun.for_attempt(m_e[0], weird_aid)?
+        let bm = model.record_prompt_dispatched(move cm, orch.core.EpochMs { ms: 1_005 })?
+        let dm = BarrierReceipt.into_dispatched(move bm)
+        let _ = DispatchedRun.finalize_run(move dm)
+
+        let u_acc: Vec<ProviderBatchUnit> = [ProviderBatchUnit.RecordPromptAccepted {
+            thread_id: tid,
+            run_id: rid,
+            attempt_id: weird_aid,
+            provider_turn_id: weird_pt,
+            native_turn_ref: .None,
+        }]
+        let _ = writer.commit_provider_batch(u_acc, orch.core.EpochMs { ms: 1_006 })?
+        let _ = model.commit_provider_batch(u_acc, orch.core.EpochMs { ms: 1_006 })?
+
+        let q = ReadReq.EventsSince { after_sequence: orch.core.Sequence { seq: 0 }, limit: 50u32 }
+        let live_evts = writer.read(q)?
+        let model_evts = model.read(q)?
+        assert live_evts == model_evts
+
+        let ReadResp.Events { events, .. } = live_evts else { assert false; return () }
+        let saw_disp = false
+        let saw_acc = false
+        for ev in events {
+            if ev.event_type == "run.prompt_dispatched" {
+                let dec = std.json.decode<DispatchedPayload>(ev.payload_json)?
+                assert dec.attempt_id == weird_aid_s
+                saw_disp = true
+            } else if ev.event_type == "run.prompt_accepted" {
+                let dec = std.json.decode<AcceptedPayload>(ev.payload_json)?
+                assert dec.attempt_id == weird_aid_s
+                assert dec.provider_turn_id == weird_pt_s
+                saw_acc = true
+            }
+        }
+        assert saw_disp && saw_acc
+    }
+}

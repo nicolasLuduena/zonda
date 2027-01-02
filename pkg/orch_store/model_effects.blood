@@ -53,6 +53,76 @@ pub fn ModelStore.claim_effects(
     claimed
 }
 
+priv fn model_fail_active_run_on_effect_failure(
+    mut m: ModelStore,
+    eid_s: str,
+    rid: orch.core.RunId,
+    tid: orch.core.ThreadId,
+    code: str,
+    message: str,
+    now_ms: orch.core.EpochMs,
+    mut events: Vec<orch.core.DomainEvent>,
+) fails { Error } {
+    let .Some(r_idx) = model_find_run_idx(m, rid) else { return }
+    let is_active = m.runs[r_idx].status == orch.core.RunStatus.Starting
+        || m.runs[r_idx].status == orch.core.RunStatus.Running
+    if !is_active { return }
+
+    // Compact any streaming items for this run into Failed.
+    for i in 0u64..m.items.len() {
+        if m.items[i].run_id == rid && m.items[i].status == orch.core.TurnItemStatus.Streaming {
+            let buf: str = ""
+            for c in m.chunks {
+                if c.item_id == m.items[i].id { buf.push(c.text_chunk.clone()) }
+            }
+            m.items[i].text = .Some(buf)
+            m.items[i].status = orch.core.TurnItemStatus.Failed
+            m.items[i].updated_at = now_ms
+        }
+    }
+    for a_idx in 0u64..m.attempts.len() {
+        if m.attempts[a_idx].run_id == rid
+            && (m.attempts[a_idx].status == orch.core.AttemptStatus.Starting
+                || m.attempts[a_idx].status == orch.core.AttemptStatus.Running)
+        {
+            m.attempts[a_idx].status = orch.core.AttemptStatus.Failed
+            m.attempts[a_idx].liveness = orch.core.ResourceLiveness.Exited
+            m.attempts[a_idx].ended_at = .Some(now_ms)
+        }
+    }
+    let evt_id = derive_event_id("evt_fail", eid_s)?
+    let evt = model_append_event(
+        mut m,
+        evt_id,
+        "run.failed",
+        "system",
+        "system",
+        .Some(tid.clone()),
+        .None,
+        .Some(rid.clone()),
+        .None,
+        now_ms,
+        "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}",
+    )
+    m.runs[r_idx].status = orch.core.RunStatus.Failed
+    m.runs[r_idx].ended_at = .Some(now_ms)
+    m.runs[r_idx].failure_code = .Some(code.clone())
+    m.runs[r_idx].failure_message = .Some(message.clone())
+    m.runs[r_idx].last_sequence = evt.sequence
+    let has_queued = model_has_queued_runs(m, tid)
+    if model_find_thread_idx(m, tid) is .Some(t_idx) {
+        m.threads[t_idx].active_run_id = .None
+        m.threads[t_idx].work_state = if has_queued {
+            orch.core.WorkState.Working
+        } else {
+            orch.core.WorkState.ResultAvailable
+        }
+        m.threads[t_idx].last_sequence = evt.sequence
+        m.threads[t_idx].updated_at = now_ms
+    }
+    events.push(evt)
+}
+
 pub fn ModelStore.settle_effect(
     mut m: ModelStore,
     effect_id: orch.core.EffectId,
@@ -83,9 +153,28 @@ pub fn ModelStore.settle_effect(
             m.effects[idx].completed_at = .Some(now_ms)
         },
         EffectSettlement.Retry { next_at_ms, last_error } => {
-            m.effects[idx].status = orch.core.EffectStatus.Pending
-            m.effects[idx].available_at = next_at_ms
-            m.effects[idx].last_error = .Some(last_error.clone())
+            if m.effects[idx].attempt_count >= m.effects[idx].max_attempts {
+                m.effects[idx].status = orch.core.EffectStatus.Failed
+                m.effects[idx].failure_class = .Some("retry_exhausted")
+                m.effects[idx].completed_at = .Some(now_ms)
+                m.effects[idx].last_error = .Some(last_error.clone())
+                if rid_opt is .Some(rid) && tid_opt is .Some(tid) {
+                    model_fail_active_run_on_effect_failure(
+                        mut m,
+                        eid_s,
+                        rid,
+                        tid,
+                        "retry_exhausted",
+                        last_error,
+                        now_ms,
+                        mut events,
+                    )?
+                }
+            } else {
+                m.effects[idx].status = orch.core.EffectStatus.Pending
+                m.effects[idx].available_at = next_at_ms
+                m.effects[idx].last_error = .Some(last_error.clone())
+            }
         },
         EffectSettlement.Failed { failure_class, code, message } => {
             m.effects[idx].status = orch.core.EffectStatus.Failed
@@ -93,51 +182,16 @@ pub fn ModelStore.settle_effect(
             m.effects[idx].completed_at = .Some(now_ms)
             m.effects[idx].last_error = .Some("${code}: ${message}")
             if rid_opt is .Some(rid) && tid_opt is .Some(tid) {
-                if model_find_run_idx(m, rid) is .Some(r_idx) {
-                    if m.runs[r_idx].status == orch.core.RunStatus.Starting {
-                        for a_idx in 0u64..m.attempts.len() {
-                            if m.attempts[a_idx].run_id == rid
-                                && (m.attempts[a_idx].status == orch.core.AttemptStatus.Starting
-                                    || m.attempts[a_idx].status == orch.core.AttemptStatus.Running)
-                            {
-                                m.attempts[a_idx].status = orch.core.AttemptStatus.Failed
-                                m.attempts[a_idx].liveness = orch.core.ResourceLiveness.Exited
-                                m.attempts[a_idx].ended_at = .Some(now_ms)
-                            }
-                        }
-                        let evt_id = derive_event_id("evt_fail", eid_s)?
-                        let evt = model_append_event(
-                            mut m,
-                            evt_id,
-                            "run.failed",
-                            "system",
-                            "system",
-                            .Some(tid.clone()),
-                            .None,
-                            .Some(rid.clone()),
-                            .None,
-                            now_ms,
-                            "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}",
-                        )
-                        m.runs[r_idx].status = orch.core.RunStatus.Failed
-                        m.runs[r_idx].ended_at = .Some(now_ms)
-                        m.runs[r_idx].failure_code = .Some(code.clone())
-                        m.runs[r_idx].failure_message = .Some(message.clone())
-                        m.runs[r_idx].last_sequence = evt.sequence
-                        let has_queued = model_has_queued_runs(m, tid)
-                        if model_find_thread_idx(m, tid) is .Some(t_idx) {
-                            m.threads[t_idx].active_run_id = .None
-                            m.threads[t_idx].work_state = if has_queued {
-                                orch.core.WorkState.Working
-                            } else {
-                                orch.core.WorkState.ResultAvailable
-                            }
-                            m.threads[t_idx].last_sequence = evt.sequence
-                            m.threads[t_idx].updated_at = now_ms
-                        }
-                        events.push(evt)
-                    }
-                }
+                model_fail_active_run_on_effect_failure(
+                    mut m,
+                    eid_s,
+                    rid,
+                    tid,
+                    code,
+                    message,
+                    now_ms,
+                    mut events,
+                )?
             }
         },
     }
