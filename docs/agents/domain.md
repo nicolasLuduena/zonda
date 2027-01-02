@@ -7,7 +7,7 @@ This repo uses the **single-context** layout: one `GLOSSARY.md` and one `docs/ad
 ## Before exploring, read these
 
 - **`GLOSSARY.md`** at the repo root.
-- **`docs/adr/`**: read ADRs that touch the area you're about to work in.
+- **`docs/adr/`** and **`docs/blood/adr/`**: read ADRs that touch the area you're about to work in.
 
 If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates or updates them lazily when terms or decisions actually get resolved.
 
@@ -18,10 +18,15 @@ Single-context repo:
 ```
 /
 ├── GLOSSARY.md
-├── docs/adr/
-│   ├── 0001-example-decision.md
-│   └── 0002-another-decision.md
-└── crates/
+├── docs/
+│   ├── adr/
+│   │   ├── 0001-crate-dag-and-boundaries.md
+│   │   └── ...
+│   └── blood/adr/
+│       ├── 0001-pinned-blood-and-host-patch.md
+│       └── ...
+├── pkg/
+└── apps/
 ```
 
 ## Use the glossary's vocabulary

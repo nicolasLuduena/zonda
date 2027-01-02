@@ -1,6 +1,6 @@
 # Verification
 
-Per-repo verification policy read by `implement`, `implement-spec`, `code-review`, and `verify-*` skills. Machine-specific bindings (remote hosts and default agent models) live in gitignored `.agents/verification.local.md`; a worktree lacks it, so read it from the main checkout (the first path in `git worktree list`).
+Per-repo verification policy read by `implement`, `implement-spec`, `implement-loop`, `code-review`, and `verify-*` skills. Machine-specific bindings (remote hosts, concurrency, and default agent models) live in gitignored `.agents/verification.local.md`; a worktree lacks it, so read it from the main checkout (the first path in `git worktree list`).
 
 ## Protected paths
 
@@ -8,6 +8,14 @@ Only a test-author commit (`test(<id>): freeze acceptance tests` or `test(<id>):
 
 - `tests/fixtures/**`
 - `tests/snapshots/**`
+
+## Pinned toolchain
+
+Every agent must use the repo wrappers instead of `PATH` defaults:
+
+- `blood`: `tools/blood` (pinned Blood `0.0.25`; auto-fetches toolchain, `wgpu-native`, and HarfBuzz into `${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}`)
+- `heavy`: `tools/heavy` (`../tools/heavy` from `pkg/`) — prefix all `blood build`, `blood test`, `blood check`, `blood lint`, and `ci-test` commands
+- `build-bin`: `tools/build-bin ENTRY -o out/BIN` — build `zondad.main`, `mock_acp.main`, `mock_media_tool.main`, `zonda_ui.main`, and `zonda_cli.main` instead of raw `tools/blood build`
 
 ## Threat model and adversarial checks
 
@@ -64,3 +72,9 @@ On machines with `/mnt/agent-land/zonda-win11` provisioned (overridable via `ZON
 - **Dual-stack broken-IPv6 fault mode (`--ipv6-blackhole`):** Available on `start`, `exec`, and `verify-installer`. Assigns a global-unicast RFC 3849 SLIRP prefix (`2001:db8:530::/64`) so Windows `getaddrinfo` ranks `AAAA` ahead of `A` while applying guest Windows Firewall outbound block rules on `2000::/3` (leaving `::1` loopback and UDP/53 DNS intact), deterministically reproducing dual-stack IPv6-to-IPv4 fallback locally.
 - **Exclusive host lock:** All mutating/lifecycle subcommands acquire an exclusive `flock` lock at `/run/user/<uid>/zonda-win-vm.lock` (fallback `/tmp/zonda-win-vm-<uid>.lock`, overridable via `ZONDA_WIN_VM_LOCK_FILE` and `--lock-timeout` / `ZONDA_WIN_VM_LOCK_TIMEOUT`) so concurrent agents never collide booting or reverting the VM. `status` and `snapshot list` never block.
 - **When to run:** Whenever modifying Windows/cross-platform-sensitive code (C FFI, `pkg/https_client`, `pkg/acp`, `packaging/windows/`, `apps/zondad` OS/process/socket/path code) or verifying a Windows RC installer on a host where `/mnt/agent-land/zonda-win11` is available. Always confirm `tools/win-vm status` shows `qemu: stopped` and `swtpm: stopped` afterward.
+
+## PR state after review
+
+Read by `implement-loop` once the independent `code-review` loop finishes clean.
+
+- `pr-after-review`: `draft`

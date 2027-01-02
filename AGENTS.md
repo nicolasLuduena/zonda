@@ -8,7 +8,24 @@ Layer order (`docs/adr/0001-crate-dag-and-boundaries.md`), lowest first: `time` 
 
 - `docs/invariants.md` — **Canonical Owners** (extend the canonical owner; never mirror logic locally) and PR review checklist
 - Area handbooks: `apps/zonda_ui/AGENTS.md`, `apps/zondad/AGENTS.md`, `pkg/engine/AGENTS.md`
-- `docs/agents/`: `docs/agents/issue-tracker.md`, `docs/agents/triage-labels.md`, `docs/agents/domain.md`, `docs/agents/verification.md`
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `nicolasLuduena/zonda` via the `gh` CLI (PRs as a request surface: off). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md`, `docs/adr/`, and `docs/blood/adr/`). See `docs/agents/domain.md`.
+
+### Verification
+
+Protected test fixtures/snapshots, Blood `0.0.25` pinned toolchain, threat-model checks, `local`/`ci` execution tiers, and `pr-after-review: draft`. See `docs/agents/verification.md` (and gitignored `.agents/verification.local.md` for local models and concurrency).
 
 ## Where to work
 
