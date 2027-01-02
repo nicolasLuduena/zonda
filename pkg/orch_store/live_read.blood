@@ -1,0 +1,662 @@
+namespace orch.store
+
+// ============================================================================
+// SQL Row Decoders, Atomic WAL Read Queries, Bounded ReaderPool & Port.Live
+// ============================================================================
+
+/// Runs `body` inside a `BEGIN DEFERRED` read transaction so multi-query reads
+/// (such as `GetThreadSnapshot`) observe a single consistent WAL snapshot.
+@inline
+priv fn run_tx_deferred<T>(
+    mut db: bsqlite.Database,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { Error, E } {
+    try { let _ = db.exec("BEGIN DEFERRED")? } catch { e => fail map_bsqlite_error(e, db.is_poisoned()) }
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            let _ = try db.exec("ROLLBACK")
+        }
+    }
+    let val = body(mut db)?
+    try { let _ = db.exec("COMMIT")? } catch { e => fail map_bsqlite_error(e, db.is_poisoned()) }
+    committed = true
+    val
+}
+
+pub fn query_receipt_on(
+    mut db: bsqlite.Database,
+    command_id: orch.core.CommandId,
+) -> Option<orch.core.CommandReceipt> needs { std.sys.Fs } fails { Error } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(orch.core.CommandId.as_str(command_id))]
+    let rows = try {
+        db.query_params(
+            "SELECT command_id, command_type, thread_id, actor_kind, actor_id, payload_hash, status, result_sequence, result_json, error_code, created_at FROM command_receipts WHERE command_id = ?1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_bsqlite_error(e, db.is_poisoned()),
+    }
+    if rows.is_empty() { return .None }
+    let tid_opt: Option<orch.core.ThreadId> = match cell_opt_str(rows, 0u64, 2u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.ThreadId.parse(s))?),
+        .None => .None,
+    }
+    .Some(orch.core.CommandReceipt {
+        command_id: parse_id_corrupt(try orch.core.CommandId.parse(cell_str(rows, 0u64, 0u64)?))?,
+        command_type: cell_str(rows, 0u64, 1u64)?,
+        thread_id: tid_opt,
+        actor_kind: cell_str(rows, 0u64, 3u64)?,
+        actor_id: cell_str(rows, 0u64, 4u64)?,
+        payload_hash: cell_str(rows, 0u64, 5u64)?,
+        status: parse_receipt_status(cell_str(rows, 0u64, 6u64)?)?,
+        result_sequence: orch.core.Sequence { seq: cell_i64(rows, 0u64, 7u64)? },
+        result_json: cell_opt_str(rows, 0u64, 8u64)?,
+        error_code: cell_opt_str(rows, 0u64, 9u64)?,
+        created_at: orch.core.EpochMs { ms: cell_i64(rows, 0u64, 10u64)? },
+    })
+}
+
+priv fn decode_thread_row(rows: bsqlite.RowSet, r: u64) -> orch.core.ThreadProjection fails { Error } {
+    let parent_opt: Option<orch.core.ThreadId> = match cell_opt_str(rows, r, 4u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.ThreadId.parse(s))?),
+        .None => .None,
+    }
+    let active_run_opt: Option<orch.core.RunId> = match cell_opt_str(rows, r, 7u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.RunId.parse(s))?),
+        .None => .None,
+    }
+    let active_pt_opt: Option<orch.core.ProviderThreadId> = match cell_opt_str(rows, r, 8u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.ProviderThreadId.parse(s))?),
+        .None => .None,
+    }
+    orch.core.ThreadProjection {
+        id: parse_id_corrupt(try orch.core.ThreadId.parse(cell_str(rows, r, 0u64)?))?,
+        project_id: parse_id_corrupt(try orch.core.ProjectId.parse(cell_str(rows, r, 1u64)?))?,
+        kind: parse_thread_kind(cell_str(rows, r, 2u64)?)?,
+        status: parse_thread_status(cell_str(rows, r, 3u64)?)?,
+        parent_thread_id: parent_opt,
+        root_thread_id: parse_id_corrupt(try orch.core.ThreadId.parse(cell_str(rows, r, 5u64)?))?,
+        delegation_depth: cell_i64(rows, r, 6u64)?.to_u32(),
+        active_run_id: active_run_opt,
+        active_provider_thread_id: active_pt_opt,
+        model_selection: orch.core.ModelSelection {
+            driver_kind: orch.core.driver_kind_from_wire(cell_str(rows, r, 9u64)?),
+            provider_instance_id: parse_id_corrupt(try orch.core.ProviderInstanceId.parse(cell_str(rows, r, 10u64)?))?,
+            model: cell_str(rows, r, 11u64)?,
+            options_json: cell_str(rows, r, 21u64)?,
+        },
+        execution_modes: orch.core.ExecutionModes {
+            runtime_mode: parse_runtime_mode(cell_str(rows, r, 12u64)?)?,
+            interaction_mode: parse_interaction_mode(cell_str(rows, r, 13u64)?)?,
+        },
+        native_ref_strength: parse_native_ref_strength(cell_str(rows, r, 14u64)?)?,
+        work_state: parse_work_state(cell_str(rows, r, 15u64)?)?,
+        latest_turn_ordinal: cell_i64(rows, r, 16u64)?,
+        origin_host_id: parse_id_corrupt(try orch.core.EnvironmentId.parse(cell_str(rows, r, 17u64)?))?,
+        last_sequence: orch.core.Sequence { seq: cell_i64(rows, r, 18u64)? },
+        created_at: orch.core.EpochMs { ms: cell_i64(rows, r, 19u64)? },
+        updated_at: orch.core.EpochMs { ms: cell_i64(rows, r, 20u64)? },
+        title: cell_opt_str(rows, r, 22u64)?,
+        workspace_root: cell_str(rows, r, 23u64)?,
+    }
+}
+
+priv fn decode_run_row(rows: bsqlite.RowSet, r: u64) -> orch.core.RunProjection fails { Error } {
+    let hold_opt: Option<orch.core.HoldReason> = match cell_opt_str(rows, r, 7u64)? {
+        .Some(s) => .Some(parse_hold_reason(s)?),
+        .None => .None,
+    }
+    let started_opt: Option<orch.core.EpochMs> = match cell_opt_i64(rows, r, 10u64)? {
+        .Some(v) => .Some(orch.core.EpochMs { ms: v }),
+        .None => .None,
+    }
+    let ended_opt: Option<orch.core.EpochMs> = match cell_opt_i64(rows, r, 11u64)? {
+        .Some(v) => .Some(orch.core.EpochMs { ms: v }),
+        .None => .None,
+    }
+    let attempt_opt: Option<orch.core.AttemptId> = match cell_opt_str(rows, r, 12u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.AttemptId.parse(s))?),
+        .None => .None,
+    }
+    let req_modes: Option<orch.core.ExecutionModes> = match cell_opt_str(rows, r, 17u64)? {
+        .Some(s) => try { .Some(std.json.decode<orch.core.ExecutionModes>(s)?) } catch { _ => fail Error.Corrupt { message: "corrupt requested_modes_json" } },
+        .None => .None,
+    }
+    let req_model: Option<orch.core.ModelSelection> = match cell_opt_str(rows, r, 18u64)? {
+        .Some(s) => try { .Some(std.json.decode<orch.core.ModelSelection>(s)?) } catch { _ => fail Error.Corrupt { message: "corrupt requested_model_json" } },
+        .None => .None,
+    }
+    let started_modes: Option<orch.core.ExecutionModes> = match cell_opt_str(rows, r, 20u64)? {
+        .Some(s) => try { .Some(std.json.decode<orch.core.ExecutionModes>(s)?) } catch { _ => fail Error.Corrupt { message: "corrupt started_modes_json" } },
+        .None => .None,
+    }
+    orch.core.RunProjection {
+        id: parse_id_corrupt(try orch.core.RunId.parse(cell_str(rows, r, 0u64)?))?,
+        thread_id: parse_id_corrupt(try orch.core.ThreadId.parse(cell_str(rows, r, 1u64)?))?,
+        ordinal: cell_i64(rows, r, 2u64)?,
+        status: parse_run_status(cell_str(rows, r, 3u64)?)?,
+        queue_lane: parse_queue_lane(cell_str(rows, r, 4u64)?)?,
+        queue_position: cell_i64(rows, r, 5u64)?,
+        queue_held: cell_bool(rows, r, 6u64)?,
+        hold_reason: hold_opt,
+        user_authored: cell_bool(rows, r, 8u64)?,
+        requested_at: orch.core.EpochMs { ms: cell_i64(rows, r, 9u64)? },
+        started_at: started_opt,
+        ended_at: ended_opt,
+        active_attempt_id: attempt_opt,
+        restart_resend_count: cell_i64(rows, r, 13u64)?.to_u32(),
+        last_sequence: orch.core.Sequence { seq: cell_i64(rows, r, 14u64)? },
+        prompt: cell_str(rows, r, 15u64)?,
+        attachments_json: cell_opt_str(rows, r, 16u64)?,
+        requested_modes: req_modes,
+        requested_model: req_model,
+        output_schema_json: cell_opt_str(rows, r, 19u64)?,
+        started_modes,
+        stop_reason: cell_opt_str(rows, r, 21u64)?,
+        failure_code: cell_opt_str(rows, r, 22u64)?,
+        failure_message: cell_opt_str(rows, r, 23u64)?,
+    }
+}
+
+priv fn decode_attempt_row(rows: bsqlite.RowSet, r: u64) -> orch.core.ProviderTurnAttempt fails { Error } {
+    let ptid_opt: Option<orch.core.ProviderTurnId> = match cell_opt_str(rows, r, 7u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.ProviderTurnId.parse(s))?),
+        .None => .None,
+    }
+    let disp_opt: Option<orch.core.EpochMs> = match cell_opt_i64(rows, r, 10u64)? {
+        .Some(v) => .Some(orch.core.EpochMs { ms: v }),
+        .None => .None,
+    }
+    let ended_opt: Option<orch.core.EpochMs> = match cell_opt_i64(rows, r, 13u64)? {
+        .Some(v) => .Some(orch.core.EpochMs { ms: v }),
+        .None => .None,
+    }
+    orch.core.ProviderTurnAttempt {
+        id: parse_id_corrupt(try orch.core.AttemptId.parse(cell_str(rows, r, 0u64)?))?,
+        run_id: parse_id_corrupt(try orch.core.RunId.parse(cell_str(rows, r, 1u64)?))?,
+        thread_id: parse_id_corrupt(try orch.core.ThreadId.parse(cell_str(rows, r, 2u64)?))?,
+        attempt_ordinal: cell_i64(rows, r, 3u64)?,
+        provider_thread_id: parse_id_corrupt(try orch.core.ProviderThreadId.parse(cell_str(rows, r, 4u64)?))?,
+        provider_instance_id: parse_id_corrupt(try orch.core.ProviderInstanceId.parse(cell_str(rows, r, 5u64)?))?,
+        model: cell_str(rows, r, 6u64)?,
+        provider_turn_id: ptid_opt,
+        status: parse_attempt_status(cell_str(rows, r, 8u64)?)?,
+        liveness: parse_liveness(cell_str(rows, r, 9u64)?)?,
+        prompt_dispatched_at: disp_opt,
+        prompt_accepted: cell_bool(rows, r, 11u64)?,
+        started_at: orch.core.EpochMs { ms: cell_i64(rows, r, 12u64)? },
+        ended_at: ended_opt,
+        native_turn_ref: cell_opt_str(rows, r, 14u64)?,
+    }
+}
+
+pub fn decode_effect_row(rows: bsqlite.RowSet, r: u64) -> orch.core.EffectOutboxEntry fails { Error } {
+    let tid_opt: Option<orch.core.ThreadId> = match cell_opt_str(rows, r, 6u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.ThreadId.parse(s))?),
+        .None => .None,
+    }
+    let rid_opt: Option<orch.core.RunId> = match cell_opt_str(rows, r, 7u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.RunId.parse(s))?),
+        .None => .None,
+    }
+    let aid_opt: Option<orch.core.AttemptId> = match cell_opt_str(rows, r, 8u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.AttemptId.parse(s))?),
+        .None => .None,
+    }
+    let pid_opt: Option<orch.core.ProviderInstanceId> = match cell_opt_str(rows, r, 9u64)? {
+        .Some(s) => .Some(parse_id_corrupt(try orch.core.ProviderInstanceId.parse(s))?),
+        .None => .None,
+    }
+    let claimed_opt: Option<orch.core.EpochMs> = match cell_opt_i64(rows, r, 19u64)? {
+        .Some(v) => .Some(orch.core.EpochMs { ms: v }),
+        .None => .None,
+    }
+    let completed_opt: Option<orch.core.EpochMs> = match cell_opt_i64(rows, r, 20u64)? {
+        .Some(v) => .Some(orch.core.EpochMs { ms: v }),
+        .None => .None,
+    }
+    orch.core.EffectOutboxEntry {
+        id: parse_id_corrupt(try orch.core.EffectId.parse(cell_str(rows, r, 0u64)?))?,
+        seq_order: cell_i64(rows, r, 1u64)?,
+        lane: parse_effect_lane(cell_str(rows, r, 2u64)?)?,
+        admission_class: parse_admission_class(cell_str(rows, r, 3u64)?)?,
+        kind: orch.core.effect_kind_from_wire(cell_str(rows, r, 4u64)?),
+        status: parse_effect_status(cell_str(rows, r, 5u64)?)?,
+        thread_id: tid_opt,
+        run_id: rid_opt,
+        attempt_id: aid_opt,
+        provider_instance_id: pid_opt,
+        model: cell_opt_str(rows, r, 10u64)?,
+        restore_files: cell_bool(rows, r, 11u64)?,
+        deleted_thread_cleanup: cell_bool(rows, r, 12u64)?,
+        dedupe_key: cell_opt_str(rows, r, 13u64)?,
+        priority: cell_i64(rows, r, 14u64)?,
+        attempt_count: cell_i64(rows, r, 15u64)?.to_u32(),
+        max_attempts: cell_i64(rows, r, 16u64)?.to_u32(),
+        failure_class: cell_opt_str(rows, r, 17u64)?,
+        available_at: orch.core.EpochMs { ms: cell_i64(rows, r, 18u64)? },
+        claimed_at: claimed_opt,
+        completed_at: completed_opt,
+        payload_json: cell_str(rows, r, 21u64)?,
+        last_error: cell_opt_str(rows, r, 22u64)?,
+        created_at: orch.core.EpochMs { ms: cell_i64(rows, r, 23u64)? },
+    }
+}
+
+pub fn execute_read_on(
+    mut db: bsqlite.Database,
+    query: ReadReq,
+) -> ReadResp needs { std.sys.Fs } fails { Error } {
+    match query {
+        ReadReq.GetReceipt { command_id } => {
+            ReadResp.Receipt(query_receipt_on(mut db, command_id)?)
+        },
+        ReadReq.GetRun { run_id } => {
+            let p: Vec<bsqlite.OwnedVal> = [val_text(orch.core.RunId.as_str(run_id))]
+            let rows = try {
+                db.query_params(
+                    "SELECT run_id, thread_id, ordinal, status, queue_lane, queue_position, queue_held, hold_reason, user_authored, requested_at, started_at, ended_at, active_attempt_id, restart_resend_count, last_sequence, prompt, attachments_json, requested_modes_json, requested_model_json, output_schema_json, started_modes_json, stop_reason, failure_code, failure_message FROM runs WHERE run_id = ?1",
+                    p.view_of(),
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, db.is_poisoned()),
+            }
+            if rows.is_empty() { ReadResp.Run(.None) }
+            else { ReadResp.Run(.Some(decode_run_row(rows, 0u64)?)) }
+        },
+        ReadReq.GetThreadSnapshot { thread_id, max_items } => {
+            run_tx_deferred(mut db, |mut rtx| -> ReadResp {
+                let tid_s = orch.core.ThreadId.as_str(thread_id)
+                let p_tid: Vec<bsqlite.OwnedVal> = [val_text(tid_s)]
+                let t_rows = try {
+                    rtx.query_params(
+                        "SELECT thread_id, project_id, kind, status, parent_thread_id, root_thread_id, delegation_depth, active_run_id, active_provider_thread_id, driver_kind, provider_instance_id, model, runtime_mode, interaction_mode, native_ref_strength, work_state, latest_turn_ordinal, origin_host_id, last_sequence, created_at, updated_at, model_options_json, title, workspace_root FROM threads WHERE thread_id = ?1",
+                        p_tid.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                }
+                if t_rows.is_empty() {
+                    fail Error.NotFound { entity: "thread", id: tid_s }
+                }
+                let thread = decode_thread_row(t_rows, 0u64)?
+                let head_rows = try {
+                    rtx.query_params("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events", [])?
+                } catch {
+                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                }
+                let snapshot_sequence = orch.core.Sequence { seq: cell_i64(head_rows, 0u64, 0u64)? }
+
+                let r_rows = try {
+                    rtx.query_params(
+                        "SELECT run_id, thread_id, ordinal, status, queue_lane, queue_position, queue_held, hold_reason, user_authored, requested_at, started_at, ended_at, active_attempt_id, restart_resend_count, last_sequence, prompt, attachments_json, requested_modes_json, requested_model_json, output_schema_json, started_modes_json, stop_reason, failure_code, failure_message FROM runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
+                        p_tid.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                }
+                let runs: Vec<orch.core.RunProjection> = []
+                for i in 0u64..r_rows.len() {
+                    runs.push(decode_run_row(r_rows, i)?)
+                }
+
+                let a_rows = try {
+                    rtx.query_params(
+                        "SELECT attempt_id, run_id, thread_id, attempt_ordinal, provider_thread_id, provider_instance_id, model, provider_turn_id, status, liveness, prompt_dispatched_at, prompt_accepted, started_at, ended_at, native_turn_ref FROM provider_turn_attempts WHERE thread_id = ?1 ORDER BY started_at ASC, attempt_ordinal ASC",
+                        p_tid.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                }
+                let attempts: Vec<orch.core.ProviderTurnAttempt> = []
+                for i in 0u64..a_rows.len() {
+                    attempts.push(decode_attempt_row(a_rows, i)?)
+                }
+
+                // Return the newest `max_items` items in chronological (`ordinal ASC`) order.
+                let lim: i64 = if max_items == 0u32 { 1000 } else { max_items.to_i64() }
+                let p_items: Vec<bsqlite.OwnedVal> = [val_text(tid_s), bsqlite.OwnedVal.Int(lim)]
+                let i_rows = try {
+                    rtx.query_params(
+                        "SELECT item_id, thread_id, run_id, attempt_id, ordinal, kind, status, created_at, updated_at, text_body, payload_json FROM (SELECT item_id, thread_id, run_id, attempt_id, ordinal, kind, status, created_at, updated_at, text_body, payload_json FROM turn_items WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT ?2) ORDER BY ordinal ASC",
+                        p_items.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                }
+                let items: Vec<orch.core.TurnItem> = []
+                for i in 0u64..i_rows.len() {
+                    let item_id_s = cell_str(i_rows, i, 0u64)?
+                    let item_id = parse_id_corrupt(try orch.core.TurnItemId.parse(item_id_s))?
+                    let text_body = cell_opt_str(i_rows, i, 9u64)?
+                    let resolved_text: Option<str> = match text_body {
+                        .Some(s) => .Some(s),
+                        .None => {
+                            let p_c: Vec<bsqlite.OwnedVal> = [val_text(item_id_s)]
+                            let c_rows = try {
+                                rtx.query_params(
+                                    "SELECT text_chunk FROM turn_item_chunks WHERE item_id = ?1 ORDER BY chunk_ordinal ASC",
+                                    p_c.view_of(),
+                                )?
+                            } catch {
+                                e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                            }
+                            if c_rows.is_empty() { .None }
+                            else {
+                                let buf: str = ""
+                                for j in 0u64..c_rows.len() {
+                                    buf.push(cell_str(c_rows, j, 0u64)?)
+                                }
+                                .Some(buf)
+                            }
+                        },
+                    }
+                    let aid_opt: Option<orch.core.AttemptId> = match cell_opt_str(i_rows, i, 3u64)? {
+                        .Some(s) => .Some(parse_id_corrupt(try orch.core.AttemptId.parse(s))?),
+                        .None => .None,
+                    }
+                    items.push(orch.core.TurnItem {
+                        id: item_id,
+                        thread_id: parse_id_corrupt(try orch.core.ThreadId.parse(cell_str(i_rows, i, 1u64)?))?,
+                        run_id: parse_id_corrupt(try orch.core.RunId.parse(cell_str(i_rows, i, 2u64)?))?,
+                        attempt_id: aid_opt,
+                        ordinal: cell_i64(i_rows, i, 4u64)?,
+                        kind: orch.core.turn_item_kind_from_wire(cell_str(i_rows, i, 5u64)?),
+                        status: orch.core.turn_item_status_from_wire(cell_str(i_rows, i, 6u64)?),
+                        created_at: orch.core.EpochMs { ms: cell_i64(i_rows, i, 7u64)? },
+                        updated_at: orch.core.EpochMs { ms: cell_i64(i_rows, i, 8u64)? },
+                        text: resolved_text,
+                        payload_json: cell_str(i_rows, i, 10u64)?,
+                    })
+                }
+                ReadResp.ThreadSnapshot { snapshot_sequence, thread, runs, attempts, items }
+            })?
+        },
+        ReadReq.EventsSince { after_sequence, limit } => {
+            run_tx_deferred(mut db, |mut rtx| -> ReadResp {
+                let pr_rows = try {
+                    rtx.query_params("SELECT COALESCE(value_int, 0) FROM orch_meta WHERE key = 'event_log_pruned_through'", [])?
+                } catch {
+                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                }
+                let pruned_through = if pr_rows.is_empty() { orch.core.Sequence { seq: 0 } }
+                    else { orch.core.Sequence { seq: cell_i64(pr_rows, 0u64, 0u64)? } }
+                let lim: i64 = if limit == 0u32 { 1000 } else { limit.to_i64() }
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(after_sequence.seq), bsqlite.OwnedVal.Int(lim)]
+                let rows = try {
+                    rtx.query_params(
+                        "SELECT sequence, event_id, event_type, schema_v, actor_kind, actor_id, cause_event_id, thread_id, project_id, run_id, command_id, occurred_at, payload_json FROM orchestration_events WHERE sequence > ?1 ORDER BY sequence ASC LIMIT ?2",
+                        p.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                }
+                let events: Vec<orch.core.DomainEvent> = []
+                for i in 0u64..rows.len() {
+                    let cause_opt: Option<orch.core.EventId> = match cell_opt_str(rows, i, 6u64)? {
+                        .Some(s) => .Some(parse_id_corrupt(try orch.core.EventId.parse(s))?),
+                        .None => .None,
+                    }
+                    let tid_opt: Option<orch.core.ThreadId> = match cell_opt_str(rows, i, 7u64)? {
+                        .Some(s) => .Some(parse_id_corrupt(try orch.core.ThreadId.parse(s))?),
+                        .None => .None,
+                    }
+                    let pid_opt: Option<orch.core.ProjectId> = match cell_opt_str(rows, i, 8u64)? {
+                        .Some(s) => .Some(parse_id_corrupt(try orch.core.ProjectId.parse(s))?),
+                        .None => .None,
+                    }
+                    let rid_opt: Option<orch.core.RunId> = match cell_opt_str(rows, i, 9u64)? {
+                        .Some(s) => .Some(parse_id_corrupt(try orch.core.RunId.parse(s))?),
+                        .None => .None,
+                    }
+                    let cid_opt: Option<orch.core.CommandId> = match cell_opt_str(rows, i, 10u64)? {
+                        .Some(s) => .Some(parse_id_corrupt(try orch.core.CommandId.parse(s))?),
+                        .None => .None,
+                    }
+                    events.push(orch.core.DomainEvent {
+                        sequence: orch.core.Sequence { seq: cell_i64(rows, i, 0u64)? },
+                        event_id: parse_id_corrupt(try orch.core.EventId.parse(cell_str(rows, i, 1u64)?))?,
+                        event_type: cell_str(rows, i, 2u64)?,
+                        schema_v: cell_i64(rows, i, 3u64)?.to_u32(),
+                        actor_kind: cell_str(rows, i, 4u64)?,
+                        actor_id: cell_str(rows, i, 5u64)?,
+                        cause_event_id: cause_opt,
+                        thread_id: tid_opt,
+                        project_id: pid_opt,
+                        run_id: rid_opt,
+                        command_id: cid_opt,
+                        occurred_at: orch.core.EpochMs { ms: cell_i64(rows, i, 11u64)? },
+                        payload_json: cell_str(rows, i, 12u64)?,
+                    })
+                }
+                ReadResp.Events { pruned_through, events }
+            })?
+        },
+        ReadReq.NextRunnableAvailableAt { lane, admission_class, deleted_thread_cleanup } => {
+            run_tx_deferred(mut db, |mut rtx| -> ReadResp {
+                let p: Vec<bsqlite.OwnedVal> = [
+                    val_text(effect_lane_str(lane)),
+                    val_text(admission_class_str(admission_class)),
+                    bsqlite.OwnedVal.Int(if deleted_thread_cleanup { 1 } else { 0 }),
+                ]
+                let rows = try {
+                    rtx.query_params(
+                        "SELECT MIN(available_at) FROM effect_runnable_heads WHERE lane = ?1 AND admission_class = ?2 AND deleted_thread_cleanup = ?3",
+                        p.view_of(),
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, rtx.is_poisoned()),
+                }
+                let next_at: Option<orch.core.EpochMs> = if rows.is_empty() {
+                    .None
+                } else {
+                    match cell_opt_i64(rows, 0u64, 0u64)? {
+                        .Some(ms) => .Some(orch.core.EpochMs { ms }),
+                        .None => .None,
+                    }
+                }
+                ReadResp.NextAvailableAt(next_at)
+            })?
+        },
+    }
+}
+
+// ============================================================================
+// Bounded WAL ReaderPool (`-2048` KiB cache per reader) & Port.Live Layer
+// ============================================================================
+
+priv linear enum ReaderSlot {
+    Open { db: bsqlite.Database },
+    Empty,
+}
+
+priv fn close_reader_slot(move slot: ReaderSlot) needs { std.sys.Fs } {
+    match move slot {
+        ReaderSlot.Open { db } => bsqlite.Database.close(move db),
+        ReaderSlot.Empty => (),
+    }
+}
+
+pub struct ReaderPoolState {
+    priv ch: std.sync.Channel<ReaderSlot>,
+    priv keep_open_sink: std.sync.Sink<ReaderSlot>,
+    priv db_path: str,
+    priv sip_key: std.crypto.SipKey,
+}
+
+pub linear struct ReaderPool {
+    priv inner: std.sync.Shared<ReaderPoolState>,
+}
+
+pub fn ReaderPool.into_shared(move pool: ReaderPool) -> std.sync.Shared<ReaderPoolState> {
+    let ReaderPool { inner } = move pool
+    inner
+}
+
+pub fn ReaderPool.idle_count(pool: view ReaderPool) -> u64 {
+    std.sync.Shared.with(pool.inner, |st| -> u64 {
+        std.sync.Channel.len(st.ch)
+    })
+}
+
+priv fn open_single_reader(
+    db_path: str,
+    sip_key: std.crypto.SipKey,
+) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open_with_key(db_path, sip_key)? } catch { e => fail map_bsqlite_error(e, false) }
+    let cfg_res = try configure_reader_pragmas(mut db)
+    if cfg_res is .Err(e) {
+        let p = db.is_poisoned()
+        bsqlite.Database.close(move db)
+        fail map_bsqlite_error(e, p)
+    }
+    move db
+}
+
+priv fn return_slot_to_channel(ch: view std.sync.Channel<ReaderSlot>, move slot: ReaderSlot) needs { std.sys.Fs } {
+    match std.sync.Channel.send(ch, move slot) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            close_reader_slot(move item)
+        },
+    }
+}
+
+priv fn return_slot_to_sink(move sink: std.sync.Sink<ReaderSlot>, move slot: ReaderSlot) needs { std.sys.Fs } {
+    match std.sync.Sink.send(sink, move slot) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            close_reader_slot(move item)
+        },
+    }
+    std.sync.Sink.release(move sink)
+}
+
+pub fn read_from_shared_pool(
+    inner: view std.sync.Shared<ReaderPoolState>,
+    query: ReadReq,
+) -> ReadResp needs { std.sys.Fs } fails { Error } {
+    let (slot_res, ret_sink, path, key) = std.sync.Shared.with(inner, |st| -> (
+        Result<ReaderSlot, Error>,
+        std.sync.Sink<ReaderSlot>,
+        str,
+        std.crypto.SipKey,
+    ) {
+        let got: Result<ReaderSlot, Error> = match (try std.sync.Channel.recv(st.ch)) {
+            .Ok(s) => .Ok(move s),
+            .Err(_) => .Err(Error.Io { message: "reader pool closed" }),
+        }
+        (move got, std.sync.Channel.sink(st.ch), st.db_path.clone(), st.sip_key)
+    })
+    let slot = match move slot_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            std.sync.Sink.release(move ret_sink)
+            fail e
+        },
+    }
+    let db = match move slot {
+        ReaderSlot.Open { db } => move db,
+        ReaderSlot.Empty => {
+            match move (try open_single_reader(path, key)) {
+                .Ok(fresh) => move fresh,
+                .Err(e) => {
+                    return_slot_to_sink(move ret_sink, ReaderSlot.Empty)
+                    fail e
+                },
+            }
+        },
+    }
+    let res = try execute_read_on(mut db, query)
+    let needs_reopen = db.is_poisoned()
+        || res is .Err(Error.Io { .. })
+        || res is .Err(Error.Poisoned { .. })
+    if needs_reopen {
+        bsqlite.Database.close(move db)
+        match move (try open_single_reader(path, key)) {
+            .Ok(fresh) => return_slot_to_sink(move ret_sink, ReaderSlot.Open { db: move fresh }),
+            .Err(_) => return_slot_to_sink(move ret_sink, ReaderSlot.Empty),
+        }
+    } else {
+        return_slot_to_sink(move ret_sink, ReaderSlot.Open { db: move db })
+    }
+    res?
+}
+
+pub fn close_shared_pool(move inner: std.sync.Shared<ReaderPoolState>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move inner, |move st| -> () {
+        let ReaderPoolState { ch, keep_open_sink, .. } = move st
+        std.sync.Sink.release(move keep_open_sink)
+        std.sync.Channel.close_drain(move ch, |move slot| -> () {
+            close_reader_slot(move slot)
+        })
+    })
+}
+
+pub fn ReaderPool.open(
+    db_path: str,
+    pool_size: u32,
+    sip_key: std.crypto.SipKey,
+) -> ReaderPool needs { std.sys.Fs } fails { Error } {
+    let n: u32 = if pool_size == 0u32 { 1u32 } else { pool_size }
+    let ch = std.sync.Channel.new<ReaderSlot>(n.to_u64())
+    for _ in 0u32..n {
+        match move (try open_single_reader(db_path, sip_key)) {
+            .Ok(db) => return_slot_to_channel(ch, ReaderSlot.Open { db: move db }),
+            .Err(e) => {
+                std.sync.Channel.close_drain(move ch, |move old_slot| -> () {
+                    close_reader_slot(move old_slot)
+                })
+                fail e
+            },
+        }
+    }
+    let keep_open_sink = std.sync.Channel.sink(ch)
+    let state = ReaderPoolState {
+        ch: move ch,
+        keep_open_sink: move keep_open_sink,
+        db_path: db_path.clone(),
+        sip_key,
+    }
+    ReaderPool { inner: std.sync.Shared.new(move state) }
+}
+
+pub fn ReaderPool.read(
+    pool: view ReaderPool,
+    query: ReadReq,
+) -> ReadResp needs { std.sys.Fs } fails { Error } {
+    read_from_shared_pool(pool.inner, query)?
+}
+
+pub fn ReaderPool.close(move pool: ReaderPool) needs { std.sys.Fs } {
+    let ReaderPool { inner } = move pool
+    close_shared_pool(move inner)
+}
+
+priv fn release_live_port(
+    move write_sink: std.sync.Sink<WriteReq>,
+    move reader_pool: std.sync.Shared<ReaderPoolState>,
+) needs { std.sys.Fs } {
+    std.sync.Sink.release(move write_sink)
+    close_shared_pool(move reader_pool)
+}
+
+/// Live `Port.Live` layer backed by a single-owner writer channel and bounded WAL `ReaderPool`.
+pub layer Port.Live(
+    move write_sink: std.sync.Sink<WriteReq>,
+    move reader_pool: std.sync.Shared<ReaderPoolState>,
+): Port needs { std.sys.Fs } {
+    defer release_live_port(move write_sink, move reader_pool)
+    fn write(move req: WriteReq) {
+        match std.sync.Sink.send(write_sink, move req) {
+            .Ok(_) => (),
+            .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+                drop_write_req(move item)
+            },
+        }
+    }
+    fn read(query: ReadReq) -> ReadResp fails { Error } {
+        read_from_shared_pool(reader_pool, query)?
+    }
+}

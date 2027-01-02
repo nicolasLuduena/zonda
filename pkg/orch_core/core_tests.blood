@@ -1,0 +1,169 @@
+namespace orch.core
+
+test "validated IDs enforce printable ASCII 1..=128 bytes and transparent JSON" {
+    let tid = ThreadId.parse("thr_01")?
+    assert ThreadId.as_str(tid) == "thr_01"
+
+    let json = std.json.encode<ThreadId>(tid)
+    assert json == "\"thr_01\""
+    let decoded = std.json.decode<ThreadId>(json)?
+    assert decoded == tid
+
+    // Invalid IDs fail parse and JSON decode
+    assert (try ThreadId.parse("")).is_err()
+    assert (try ThreadId.parse("thr with space")).is_err()
+    assert (try ThreadId.parse("thr\nline")).is_err()
+    assert (try std.json.decode<ThreadId>("\"\"")).is_err()
+    assert (try std.json.decode<ThreadId>("\"bad id\"")).is_err()
+    assert (try std.json.decode<ThreadId>("123")).is_err()
+
+    // > 128 bytes fails
+    let long_s: str = ""
+    for _ in 0u64..129u64 { long_s.push("a") }
+    assert (try ThreadId.parse(long_s)).is_err()
+
+    // SipHash consistency
+    let key = std.crypto.SipKey.from_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    assert std.SipHash.sip_hash(tid, key) == std.SipHash.sip_hash("thr_01", key)
+}
+
+test "open enums preserve unknown variants losslessly while strict wire structs deny unknown fields" {
+    let dk = std.json.decode<DriverKind>("\"future_provider_v9\"")?
+    assert dk == DriverKind.Unknown("future_provider_v9")
+    assert std.json.encode<DriverKind>(dk) == "\"future_provider_v9\""
+
+    let ek = std.json.decode<EffectKind>("\"future_effect\"")?
+    assert ek == EffectKind.Unknown("future_effect")
+    assert !effect_is_process_bound(ek)
+    assert effect_is_process_bound(EffectKind.ProviderTurnStart)
+    assert effect_is_process_bound(EffectKind.ProviderTurnRestart)
+    assert !effect_is_process_bound(EffectKind.ProviderRuntimeContinue)
+
+    // deny_unknown_fields on ExecutionModes, ModelSelection, and Command
+    let bad_modes = "{\"runtime_mode\":\"auto\",\"interaction_mode\":\"default\",\"extra\":1}"
+    assert (try std.json.decode<ExecutionModes>(bad_modes)).is_err()
+
+    let bad_cmd = "{\"type\":\"submit_message\",\"command_id\":\"cmd_1\",\"thread_id\":\"thr_1\",\"run_id\":\"run_1\",\"queue_lane\":\"message\",\"intent\":\"queue\",\"prompt\":\"hi\",\"rogue\":true}"
+    assert (try std.json.decode<Command>(bad_cmd)).is_err()
+}
+
+test "canonical_payload_hash excludes freshly generated output IDs and detects semantic changes" {
+    let cmd1 = Command.SubmitMessage {
+        command_id: CommandId.parse("cmd_1")?,
+        thread_id: ThreadId.parse("thr_1")?,
+        run_id: RunId.parse("run_generated_a")?,
+        queue_lane: QueueLane.Message,
+        intent: FollowUpIntent.Queue,
+        prompt: "hello world",
+        attachments_json: .None,
+        requested_modes: .None,
+        requested_model: .None,
+        output_schema_json: .None,
+    }
+    let cmd1_retry_diff_run_id = Command.SubmitMessage {
+        command_id: CommandId.parse("cmd_1")?,
+        thread_id: ThreadId.parse("thr_1")?,
+        run_id: RunId.parse("run_generated_b")?,
+        queue_lane: QueueLane.Message,
+        intent: FollowUpIntent.Queue,
+        prompt: "hello world",
+        attachments_json: .None,
+        requested_modes: .None,
+        requested_model: .None,
+        output_schema_json: .None,
+    }
+    let cmd1_changed_prompt = Command.SubmitMessage {
+        command_id: CommandId.parse("cmd_1")?,
+        thread_id: ThreadId.parse("thr_1")?,
+        run_id: RunId.parse("run_generated_a")?,
+        queue_lane: QueueLane.Message,
+        intent: FollowUpIntent.Queue,
+        prompt: "different prompt",
+        attachments_json: .None,
+        requested_modes: .None,
+        requested_model: .None,
+        output_schema_json: .None,
+    }
+    let h1 = canonical_payload_hash(cmd1)
+    let h2 = canonical_payload_hash(cmd1_retry_diff_run_id)
+    let h3 = canonical_payload_hash(cmd1_changed_prompt)
+    assert h1.len() == 64u64
+    assert h1 == h2
+    assert h1 != h3
+}
+
+test "mode ceiling and zero-alloc hot kernel checks" {
+    assert mode_within_ceiling(RuntimeMode.ApprovalRequired, RuntimeMode.Auto)
+    assert mode_within_ceiling(RuntimeMode.Auto, RuntimeMode.Auto)
+    assert !mode_within_ceiling(RuntimeMode.FullAccess, RuntimeMode.Auto)
+    assert interaction_within_ceiling(InteractionMode.Plan, InteractionMode.Default)
+    assert !interaction_within_ceiling(InteractionMode.Default, InteractionMode.Plan)
+
+    let a = EffectHead {
+        seq_order: 2,
+        kind: EffectKind.ProviderTurnStart,
+        status: EffectStatus.Pending,
+        restore_files: true,
+    }
+    let b = EffectHead {
+        seq_order: 1,
+        kind: EffectKind.ProviderTurnStart,
+        status: EffectStatus.Running,
+        restore_files: true,
+    }
+    assert !check_can_bypass_zero_alloc(a, b)
+    assert check_mode_rank_zero_alloc(RuntimeMode.FullAccess) == 3u8
+}
+
+test "sha256_hex matches NIST vector and derive_bounded_id keeps 128-byte seeds within 128 bytes" {
+    assert sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    // Short seed stays readable verbatim.
+    let short_id = derive_bounded_id("evt_sm", "cmd_1")
+    assert short_id == "evt_sm_cmd_1"
+    assert EventId.parse(short_id)?.as_str() == "evt_sm_cmd_1"
+
+    // 128-byte valid seed with prefix would exceed 128 bytes -> deterministically hashed <= 80 bytes.
+    let max_seed: str = ""
+    for _ in 0u64..128u64 { max_seed.push("x") }
+    let _ = RunId.parse(max_seed)?
+    let derived1 = derive_bounded_id("itm_user", max_seed)
+    let derived2 = derive_bounded_id("itm_user", max_seed)
+    assert derived1 == derived2
+    assert derived1.len() <= 128u64
+    assert derived1.starts_with("itm_user_")
+    let _ = TurnItemId.parse(derived1)?
+
+    // Distinct 128-byte seeds never collide.
+    let max_seed_b: str = ""
+    for _ in 0u64..127u64 { max_seed_b.push("x") }
+    max_seed_b.push("y")
+    let derived_b = derive_bounded_id("itm_user", max_seed_b)
+    assert derived_b != derived1
+    assert derived_b.len() <= 128u64
+
+    // Delimiter-bearing multi-part tuples never collide across segment boundaries.
+    let p1 = derive_bounded_id_parts("itm_prov", ["a:b", "c"])
+    let p2 = derive_bounded_id_parts("itm_prov", ["a", "b:c"])
+    assert p1 != p2
+    assert p1.len() <= 128u64 && p2.len() <= 128u64
+    let _ = TurnItemId.parse(p1)?
+    let _ = TurnItemId.parse(p2)?
+
+    // Distinct prefixes (`itm_user` vs `itm_prov`) and `"h_"`-prefixed seeds never collide.
+    assert derive_bounded_id("itm_user", "x") != derive_bounded_id_parts("itm_prov", ["x", "r"])
+    let h_seed = derive_bounded_id("evt_sm", "h_deadbeef")
+    assert h_seed != "evt_sm_h_deadbeef"
+    assert h_seed.starts_with("evt_sm_h_")
+    assert derive_bounded_id_parts("att", ["run_1", "2"]) != derive_bounded_id_parts("att", ["run", "1_2"])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_can_bypass_zero_alloc(a: view EffectHead, b: view EffectHead) -> bool {
+    can_bypass(a, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_mode_rank_zero_alloc(m: RuntimeMode) -> u8 {
+    runtime_mode_rank(m)
+}

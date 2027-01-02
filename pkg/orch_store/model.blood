@@ -1,0 +1,530 @@
+namespace orch.store
+
+// ============================================================================
+// Pure In-Memory ModelStore (`Port.Model`) — ZERO bsqlite, ZERO Fs!
+// Verified against `Port.Live` via `verify.compare`.
+// ============================================================================
+
+priv struct ModelChunk {
+    item_id: orch.core.TurnItemId,
+    chunk_ordinal: i64,
+    text_chunk: str,
+}
+
+priv struct ModelProviderThread {
+    id: orch.core.ProviderThreadId,
+    thread_id: orch.core.ThreadId,
+    is_active_owner: bool,
+}
+
+priv struct ModelRunnableHead {
+    effect_id: orch.core.EffectId,
+    lane: orch.core.EffectLane,
+    admission_class: orch.core.AdmissionClass,
+    deleted_thread_cleanup: bool,
+    available_at: orch.core.EpochMs,
+    priority: i64,
+    seq_order: i64,
+    thread_id: Option<orch.core.ThreadId>,
+}
+
+pub struct ModelStore {
+    priv origin_host_id: orch.core.EnvironmentId,
+    priv next_sequence: i64,
+    priv pruned_through: i64,
+    priv next_effect_seq: i64,
+    priv receipts: Vec<orch.core.CommandReceipt>,
+    priv events: Vec<orch.core.DomainEvent>,
+    priv threads: Vec<orch.core.ThreadProjection>,
+    priv runs: Vec<orch.core.RunProjection>,
+    priv provider_threads: Vec<ModelProviderThread>,
+    priv attempts: Vec<orch.core.ProviderTurnAttempt>,
+    priv items: Vec<orch.core.TurnItem>,
+    priv chunks: Vec<ModelChunk>,
+    priv effects: Vec<orch.core.EffectOutboxEntry>,
+    priv heads: Vec<ModelRunnableHead>,
+}
+
+pub fn ModelStore.new(origin_host_id: orch.core.EnvironmentId, log_run_id: str) -> ModelStore {
+    let _ = log_run_id
+    ModelStore {
+        origin_host_id: origin_host_id.clone(),
+        next_sequence: 1,
+        pruned_through: 0,
+        next_effect_seq: 1,
+        receipts: [],
+        events: [],
+        threads: [],
+        runs: [],
+        provider_threads: [],
+        attempts: [],
+        items: [],
+        chunks: [],
+        effects: [],
+        heads: [],
+    }
+}
+
+priv fn model_find_receipt(m: ModelStore, cid: orch.core.CommandId) -> Option<orch.core.CommandReceipt> {
+    for r in m.receipts {
+        if r.command_id == cid { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn model_find_thread_idx(m: ModelStore, tid: orch.core.ThreadId) -> Option<u64> {
+    for i in 0u64..m.threads.len() {
+        if m.threads[i].id == tid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn model_find_run_idx(m: ModelStore, rid: orch.core.RunId) -> Option<u64> {
+    for i in 0u64..m.runs.len() {
+        if m.runs[i].id == rid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn model_find_attempt_idx(m: ModelStore, aid: orch.core.AttemptId) -> Option<u64> {
+    for i in 0u64..m.attempts.len() {
+        if m.attempts[i].id == aid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn model_has_queued_runs(m: ModelStore, tid: orch.core.ThreadId) -> bool {
+    for r in m.runs {
+        if r.thread_id == tid && r.status == orch.core.RunStatus.Queued {
+            return true
+        }
+    }
+    false
+}
+
+priv fn model_append_event(
+    mut m: ModelStore,
+    event_id: orch.core.EventId,
+    event_type: str,
+    actor_kind: str,
+    actor_id: str,
+    thread_id: Option<orch.core.ThreadId>,
+    project_id: Option<orch.core.ProjectId>,
+    run_id: Option<orch.core.RunId>,
+    command_id: Option<orch.core.CommandId>,
+    occurred_at: orch.core.EpochMs,
+    payload_json: str,
+) -> orch.core.DomainEvent {
+    let seq = orch.core.Sequence { seq: m.next_sequence }
+    m.next_sequence = m.next_sequence + 1
+    let evt = orch.core.DomainEvent {
+        sequence: seq,
+        event_id: event_id.clone(),
+        event_type: event_type.clone(),
+        schema_v: 1u32,
+        actor_kind: actor_kind.clone(),
+        actor_id: actor_id.clone(),
+        cause_event_id: .None,
+        thread_id: thread_id.clone(),
+        project_id: project_id.clone(),
+        run_id: run_id.clone(),
+        command_id: command_id.clone(),
+        occurred_at,
+        payload_json: payload_json.clone(),
+    }
+    m.events.push(evt.clone())
+    evt
+}
+
+priv fn model_recompute_heads(
+    mut m: ModelStore,
+    tid: orch.core.ThreadId,
+    mut woken_lanes: Vec<orch.core.EffectLane>,
+) {
+    let old_ids: Vec<orch.core.EffectId> = []
+    let kept: Vec<ModelRunnableHead> = []
+    for h in m.heads {
+        if h.thread_id == .Some(tid.clone()) {
+            old_ids.push(h.effect_id.clone())
+        } else {
+            kept.push(h.clone())
+        }
+    }
+    m.heads = move kept
+
+    let unsettled: Vec<u64> = []
+    let eff_heads: Vec<orch.core.EffectHead> = []
+    for i in 0u64..m.effects.len() {
+        let e = m.effects[i]
+        if e.thread_id == .Some(tid.clone())
+            && (e.status == orch.core.EffectStatus.Pending || e.status == orch.core.EffectStatus.Running)
+        {
+            unsettled.push(i)
+            eff_heads.push(orch.core.EffectHead {
+                seq_order: e.seq_order,
+                kind: e.kind.clone(),
+                status: e.status,
+                restore_files: e.restore_files,
+            })
+        }
+    }
+
+    for a in 0u64..unsettled.len() {
+        if eff_heads[a].status != orch.core.EffectStatus.Pending { continue }
+        let blocked = for b in 0u64..unsettled.len() {
+            if b == a { continue }
+            let is_blocker = eff_heads[b].status == orch.core.EffectStatus.Running
+                || (eff_heads[b].status == orch.core.EffectStatus.Pending && eff_heads[b].seq_order < eff_heads[a].seq_order)
+            if is_blocker && !orch.core.can_bypass(eff_heads[a], eff_heads[b]) {
+                break true
+            }
+        } else { false }
+        if blocked { continue }
+        let e = m.effects[unsettled[a]]
+        m.heads.push(ModelRunnableHead {
+            effect_id: e.id.clone(),
+            lane: e.lane,
+            admission_class: e.admission_class,
+            deleted_thread_cleanup: e.deleted_thread_cleanup,
+            available_at: e.available_at,
+            priority: e.priority,
+            seq_order: e.seq_order,
+            thread_id: e.thread_id.clone(),
+        })
+        if !old_ids.contains(e.id) {
+            push_unique_lane(mut woken_lanes, e.lane)
+        }
+    }
+}
+
+priv fn model_has_unsettled_dedupe(m: ModelStore, dedupe_key: str) -> bool {
+    for e in m.effects {
+        if e.dedupe_key == .Some(dedupe_key.clone())
+            && (e.status == orch.core.EffectStatus.Pending || e.status == orch.core.EffectStatus.Running)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ModelStore.commit_command(
+    mut m: ModelStore,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+    payload_hash: str,
+    now_ms: orch.core.EpochMs,
+) -> CommitOutcome fails { Error } {
+    let cid = orch.core.command_id_of(cmd)
+    if model_find_receipt(m, cid) is .Some(existing) {
+        if existing.payload_hash == payload_hash {
+            return CommitOutcome.Duplicate { existing }
+        }
+        return CommitOutcome.Conflict {
+            command_id: cid,
+            reason: "command_id already committed with a different payload_hash",
+        }
+    }
+
+    let actor_kind = orch.core.principal_actor_kind(caller.principal())
+    let actor_id = orch.core.principal_actor_id(caller.principal(), caller.device_id())
+    let cmd_type = orch.core.command_type_name(cmd)
+    let cmd_tid = orch.core.command_thread_id(cmd)
+    let cid_s = orch.core.CommandId.as_str(cid)
+
+    match cmd {
+        orch.core.Command.CreateThread {
+            project_id, thread_id, kind, model_selection, execution_modes, workspace_root, title, ..
+        } => {
+            if validate_create_thread_gates(caller, project_id, kind, execution_modes, workspace_root) is .Some(rej) {
+                return rej
+            }
+            if model_find_thread_idx(m, thread_id).is_some() {
+                return CommitOutcome.RejectedWithoutReceipt {
+                    code: "thread_already_exists",
+                    message: "thread already exists",
+                }
+            }
+            let res_dto = orch.core.CreateThreadResult { thread_id: thread_id.clone() }
+            let result_json = std.json.encode<orch.core.CreateThreadResult>(res_dto)
+            let evt_id = derive_event_id("evt_ct", cid_s)?
+            let evt = model_append_event(
+                mut m,
+                evt_id,
+                "thread.created",
+                actor_kind,
+                actor_id,
+                .Some(thread_id.clone()),
+                .Some(project_id.clone()),
+                .None,
+                .Some(cid.clone()),
+                now_ms,
+                result_json,
+            )
+            m.threads.push(orch.core.ThreadProjection {
+                id: thread_id.clone(),
+                project_id: project_id.clone(),
+                kind,
+                status: orch.core.ThreadStatus.Active,
+                title: title.clone(),
+                parent_thread_id: .None,
+                root_thread_id: thread_id.clone(),
+                delegation_depth: 0u32,
+                model_selection: model_selection.clone(),
+                execution_modes,
+                workspace_root: workspace_root.clone(),
+                active_run_id: .None,
+                active_provider_thread_id: .None,
+                native_ref_strength: orch.core.NativeRefStrength.None,
+                latest_turn_ordinal: 0,
+                origin_host_id: m.origin_host_id.clone(),
+                work_state: orch.core.WorkState.Idle,
+                last_sequence: evt.sequence,
+                created_at: now_ms,
+                updated_at: now_ms,
+            })
+            let receipt = orch.core.CommandReceipt {
+                command_id: cid,
+                command_type: cmd_type,
+                thread_id: cmd_tid,
+                actor_kind,
+                actor_id,
+                payload_hash: payload_hash.clone(),
+                status: orch.core.ReceiptStatus.Accepted,
+                result_sequence: evt.sequence,
+                result_json: .Some(result_json),
+                error_code: .None,
+                created_at: now_ms,
+            }
+            m.receipts.push(receipt.clone())
+            CommitOutcome.Committed { receipt, events: [evt], woken_lanes: [] }
+        },
+        orch.core.Command.SubmitMessage {
+            thread_id, run_id, queue_lane, prompt, attachments_json,
+            requested_modes, requested_model, output_schema_json, ..
+        } => {
+            let .Some(t_idx) = model_find_thread_idx(m, thread_id) else {
+                return CommitOutcome.RejectedWithoutReceipt {
+                    code: "thread_not_found",
+                    message: "target thread does not exist",
+                }
+            }
+            if validate_submit_message_gates(
+                caller,
+                prompt,
+                requested_modes,
+                m.threads[t_idx].status,
+                m.threads[t_idx].project_id,
+                m.threads[t_idx].execution_modes,
+            ) is .Some(rej) {
+                return rej
+            }
+            if model_find_run_idx(m, run_id).is_some() {
+                return CommitOutcome.RejectedWithoutReceipt {
+                    code: "run_already_exists",
+                    message: "run_id already exists",
+                }
+            }
+
+            let rid_s = orch.core.RunId.as_str(run_id)
+            let start_now = m.threads[t_idx].active_run_id.is_none()
+            let next_ordinal = m.threads[t_idx].latest_turn_ordinal + 1
+            let disposition = if start_now { orch.core.Disposition.StartedNow } else { orch.core.Disposition.Queued }
+            let eff_id_opt: Option<orch.core.EffectId> = if start_now {
+                .Some(derive_effect_id("eff_start", rid_s)?)
+            } else {
+                .None
+            }
+            let res_dto = orch.core.SubmitMessageResult {
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                disposition,
+                effect_id: eff_id_opt.clone(),
+            }
+            let result_json = std.json.encode<orch.core.SubmitMessageResult>(res_dto)
+            let evt_id = derive_event_id("evt_sm", cid_s)?
+            let evt_type = if start_now { "run.started" } else { "run.queued" }
+            let evt = model_append_event(
+                mut m,
+                evt_id,
+                evt_type,
+                actor_kind,
+                actor_id,
+                .Some(thread_id.clone()),
+                .Some(m.threads[t_idx].project_id.clone()),
+                .Some(run_id.clone()),
+                .Some(cid.clone()),
+                now_ms,
+                result_json,
+            )
+
+            let max_pos: i64 = 0
+            for r in m.runs {
+                if r.thread_id == thread_id && r.queue_position > max_pos {
+                    max_pos = r.queue_position
+                }
+            }
+            let q_pos = max_pos + orch.core.QUEUE_GAP
+            let eff_modes = requested_modes ?? m.threads[t_idx].execution_modes
+            let eff_pinst = match requested_model {
+                .Some(rm) => rm.provider_instance_id.clone(),
+                .None => m.threads[t_idx].model_selection.provider_instance_id.clone(),
+            }
+            let eff_model = match requested_model {
+                .Some(rm) => rm.model.clone(),
+                .None => m.threads[t_idx].model_selection.model.clone(),
+            }
+            m.runs.push(orch.core.RunProjection {
+                id: run_id.clone(),
+                thread_id: thread_id.clone(),
+                ordinal: next_ordinal,
+                status: if start_now { orch.core.RunStatus.Starting } else { orch.core.RunStatus.Queued },
+                queue_lane,
+                queue_position: q_pos,
+                queue_held: false,
+                hold_reason: .None,
+                user_authored: caller.principal() == orch.core.Principal.Human,
+                prompt: prompt.clone(),
+                attachments_json: attachments_json.clone(),
+                requested_modes,
+                requested_model: requested_model.clone(),
+                output_schema_json: output_schema_json.clone(),
+                started_modes: if start_now { .Some(eff_modes) } else { .None },
+                requested_at: now_ms,
+                started_at: if start_now { .Some(now_ms) } else { .None },
+                ended_at: .None,
+                active_attempt_id: .None,
+                restart_resend_count: 0u32,
+                stop_reason: .None,
+                failure_code: .None,
+                failure_message: .None,
+                last_sequence: evt.sequence,
+            })
+
+            let max_item_ord: i64 = 0
+            for it in m.items {
+                if it.thread_id == thread_id && it.ordinal > max_item_ord {
+                    max_item_ord = it.ordinal
+                }
+            }
+            let user_item_id = derive_item_id("itm_user", rid_s)?
+            m.items.push(orch.core.TurnItem {
+                id: user_item_id,
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                attempt_id: .None,
+                ordinal: max_item_ord + 1,
+                kind: orch.core.TurnItemKind.UserMessage,
+                status: orch.core.TurnItemStatus.Completed,
+                text: .Some(prompt.clone()),
+                payload_json: "{}",
+                created_at: now_ms,
+                updated_at: now_ms,
+            })
+
+            let woken_lanes: Vec<orch.core.EffectLane> = []
+            m.threads[t_idx].latest_turn_ordinal = next_ordinal
+            m.threads[t_idx].last_sequence = evt.sequence
+            m.threads[t_idx].updated_at = now_ms
+            if start_now {
+                m.threads[t_idx].active_run_id = .Some(run_id.clone())
+                m.threads[t_idx].work_state = orch.core.WorkState.Working
+                if eff_id_opt is .Some(eff_id) {
+                    let dedupe = "turn_start:${rid_s}"
+                    if !model_has_unsettled_dedupe(m, dedupe) {
+                        let seq_order = m.next_effect_seq
+                        m.next_effect_seq = m.next_effect_seq + 1
+                        m.effects.push(orch.core.EffectOutboxEntry {
+                            id: eff_id,
+                            seq_order,
+                            lane: orch.core.EffectLane.Turns,
+                            admission_class: orch.core.AdmissionClass.Foreground,
+                            kind: orch.core.EffectKind.ProviderTurnStart,
+                            status: orch.core.EffectStatus.Pending,
+                            thread_id: .Some(thread_id.clone()),
+                            run_id: .Some(run_id.clone()),
+                            attempt_id: .None,
+                            provider_instance_id: .Some(eff_pinst),
+                            model: .Some(eff_model),
+                            restore_files: true,
+                            deleted_thread_cleanup: false,
+                            dedupe_key: .Some(dedupe),
+                            priority: 0,
+                            attempt_count: 0u32,
+                            max_attempts: 5u32,
+                            failure_class: .None,
+                            available_at: now_ms,
+                            claimed_at: .None,
+                            completed_at: .None,
+                            payload_json: "{}",
+                            last_error: .None,
+                            created_at: now_ms,
+                        })
+                    }
+                    model_recompute_heads(mut m, thread_id, mut woken_lanes)
+                }
+            }
+
+            let receipt = orch.core.CommandReceipt {
+                command_id: cid,
+                command_type: cmd_type,
+                thread_id: cmd_tid,
+                actor_kind,
+                actor_id,
+                payload_hash: payload_hash.clone(),
+                status: orch.core.ReceiptStatus.Accepted,
+                result_sequence: evt.sequence,
+                result_json: .Some(result_json),
+                error_code: .None,
+                created_at: now_ms,
+            }
+            m.receipts.push(receipt.clone())
+            CommitOutcome.Committed { receipt, events: [evt], woken_lanes }
+        },
+    }
+}
+
+pub fn ModelStore.record_prompt_dispatched(
+    mut m: ModelStore,
+    move claimed: ClaimedRun,
+    now_ms: orch.core.EpochMs,
+) -> BarrierReceipt fails { Error } {
+    let key = ClaimedRun.abandon(move claimed)
+    let .Some(r_idx) = model_find_run_idx(m, key.run_id) else {
+        fail Error.InvalidState { message: "RecordPromptDispatched precondition failed: run not found" }
+    }
+    if m.runs[r_idx].status != orch.core.RunStatus.Starting
+        || m.runs[r_idx].queue_held
+        || m.runs[r_idx].active_attempt_id != .Some(key.attempt_id.clone())
+    {
+        fail Error.InvalidState {
+            message: "RecordPromptDispatched precondition failed: run not starting/unheld/active",
+        }
+    }
+    let .Some(a_idx) = model_find_attempt_idx(m, key.attempt_id) else {
+        fail Error.InvalidState { message: "RecordPromptDispatched precondition failed: attempt not found" }
+    }
+    if m.attempts[a_idx].run_id != key.run_id || m.attempts[a_idx].prompt_dispatched_at.is_some() {
+        fail Error.InvalidState {
+            message: "RecordPromptDispatched refused: barrier already committed for attempt",
+        }
+    }
+    m.attempts[a_idx].prompt_dispatched_at = .Some(now_ms)
+    let aid_s = orch.core.AttemptId.as_str(key.attempt_id)
+    let evt_id = derive_event_id("evt_disp", aid_s)?
+    let _ = model_append_event(
+        mut m,
+        evt_id,
+        "run.prompt_dispatched",
+        "system",
+        "system",
+        .Some(m.runs[r_idx].thread_id.clone()),
+        .None,
+        .Some(key.run_id.clone()),
+        .None,
+        now_ms,
+        "{\"attempt_id\":${std.json.encode<str>(aid_s)}}",
+    )
+    BarrierReceipt { run_id: key.run_id, attempt_id: key.attempt_id }
+}
+

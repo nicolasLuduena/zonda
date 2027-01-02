@@ -1,0 +1,584 @@
+namespace orch.store
+
+// ============================================================================
+// L3 std.sim.SimDisk Power-Cut Sweeps:
+// 1. First-open atomic migration v1
+// 2. CommitCommand (`synchronous = FULL`)
+// 3. RecordPromptDispatched (`synchronous = FULL`)
+// ============================================================================
+
+priv fn verify_sqlite_integrity(db_path: str) -> bool needs { std.sys.Fs } {
+    let db = match (try bsqlite.Database.open_rw_with_key(db_path, test_sip_key())) {
+        .Ok(d) => move d,
+        .Err(_) => return false,
+    }
+    defer bsqlite.Database.close(move db)
+    let ok: Option<bool> = try {
+        configure_writer_pragmas(mut db)?
+        let ic = db.query_params("PRAGMA integrity_check;", [])?
+        let ic_s = match ic.cell(0u64, 0u64) {
+            .Some(bsqlite.OwnedVal.Text(b)) => std.text.from_utf8_slice(b.view_of())?,
+            _ => "",
+        }
+        if ic_s != "ok" { return false }
+        let fkc = db.query_params("PRAGMA foreign_key_check;", [])?
+        fkc.is_empty()
+    }
+    ok ?? false
+}
+
+priv fn sim_io_err(msg: str) -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Invalid, msg)
+}
+
+// ----------------------------------------------------------------------------
+// Sweep 1: First-open atomic migration v1
+// ----------------------------------------------------------------------------
+
+priv fn verify_first_open_recovered(
+    was_committed: bool,
+    do_reopen_write: bool,
+) -> bool needs { std.sys.Fs } {
+    let exists = match (try std.sys.Fs.read("/cut_mig.db")) {
+        .Ok(b) => !b.is_empty(),
+        .Err(_) => false,
+    }
+    if !exists {
+        return !was_committed
+    }
+    let atomic_ok: Option<bool> = {
+        let db = match (try bsqlite.Database.open_rw_with_key("/cut_mig.db", test_sip_key())) {
+            .Ok(d) => move d,
+            .Err(_) => return false,
+        }
+        defer bsqlite.Database.close(move db)
+        try {
+            let ic = db.query_params("PRAGMA integrity_check;", [])?
+            let ic_ok = cell_str(ic, 0u64, 0u64)? == "ok"
+            let fkc = db.query_params("PRAGMA foreign_key_check;", [])?
+            if !ic_ok || !fkc.is_empty() {
+                false
+            } else {
+                let tbls = db.query_params(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                    [],
+                )?
+                let tbl_n = cell_i64(tbls, 0u64, 0u64)?
+                if tbl_n == 0 {
+                    // Clean rollback before migration commit: valid iff !was_committed.
+                    !was_committed
+                } else if tbl_n == 12 {
+                    // Full migration committed atomically: schema_version MUST be stamped!
+                    let sv = db.query_params("SELECT value_int FROM orch_meta WHERE key = 'schema_version'", [])?
+                    !sv.is_empty() && cell_i64(sv, 0u64, 0u64)? == SCHEMA_VERSION
+                } else {
+                    // Partial/half-migrated schema MUST NEVER occur!
+                    false
+                }
+            }
+        }
+    }
+    if !(atomic_ok ?? false) {
+        return false
+    }
+    if do_reopen_write {
+        let env = match (try orch.core.EnvironmentId.parse("env_mig")) {
+            .Ok(e) => e,
+            .Err(_) => return false,
+        }
+        let cfg = LiveStoreConfig {
+            db_path: "/cut_mig.db",
+            origin_host_id: env,
+            log_run_id: "lr_mig_reopen",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let w = match (try LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 2_000 })) {
+            .Ok(writer) => move writer,
+            .Err(_) => return false,
+        }
+        defer LiveWriter.close(move w)
+        let ok: Option<bool> = try {
+            let ct = make_create_thread_cmd("cmd_post_mig", "thr_post_mig", .None)?
+            let out = w.commit_command(test_human_caller(), ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 2_001 })?
+            out is CommitOutcome.Committed { .. }
+        }
+        return ok ?? false
+    }
+    true
+}
+
+priv fn run_first_open_once() -> bool needs { std.sys.Fs } {
+    let env = match (try orch.core.EnvironmentId.parse("env_mig")) {
+        .Ok(e) => e,
+        .Err(_) => return false,
+    }
+    let cfg = LiveStoreConfig {
+        db_path: "/cut_mig.db",
+        origin_host_id: env,
+        log_run_id: "lr_mig_1",
+        strict_durability: true,
+        reader_pool_size: 1u32,
+    }
+    match (try LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })) {
+        .Ok(w) => {
+            LiveWriter.close(move w)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "L3 SimDisk power-cut sweep during first-open migration v1 never bricks DB" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // 1. Baseline run to count every mutating write/sync edge during first-open migration v1.
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+        assert run_first_open_once()
+        let edges: u64 = match std.sim.Disk.run(std.sim.SimOp.CutState)? {
+            std.sim.SimOut.Cut { edges: n, .. } => n,
+            _ => 0u64,
+        }
+        assert edges > 0u64
+
+        // 2. Verify completed first-open survives power loss under all CUT_CRASH_SEEDS.
+        for seed in 0u64..std.sim.CUT_CRASH_SEEDS {
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+            assert run_first_open_once()
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+            assert verify_first_open_recovered(true, seed == 0u64)
+        }
+
+        // 3. Sweep EVERY write/sync edge (before and after) across migration v1.
+        let checks: u64 = 0u64
+        for k in 1u64..(edges + 1u64) {
+            let seeds_for_edge: u64 = if k + 3u64 >= edges { std.sim.CUT_CRASH_SEEDS } else { 1u64 }
+            for before in [true, false] {
+                for seed in 0u64..seeds_for_edge {
+                    checks = checks + 1u64
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: k, before })?
+                    let committed = run_first_open_once()
+                    let hit = match std.sim.Disk.run(std.sim.SimOp.CutState)? {
+                        std.sim.SimOut.Cut { hit: h, .. } => h,
+                        _ => false,
+                    }
+                    assert hit
+                    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                    let do_reopen = (k == 1u64 || k == edges / 2u64 || k + 1u64 >= edges) && seed == 0u64
+                    assert verify_first_open_recovered(committed, do_reopen)
+                }
+            }
+        }
+        assert checks >= edges * 2u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Sweep 2: CommitCommand (`synchronous = FULL`)
+// ----------------------------------------------------------------------------
+
+priv fn build_commit_cmd_base_image() -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError, orch.core.InvalidId } {
+    {
+        let cfg = LiveStoreConfig {
+            db_path: "/seed_cmd.db",
+            origin_host_id: orch.core.EnvironmentId.parse("env_cut")?,
+            log_run_id: "lr_cut",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let w = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move w)
+        let ct = make_create_thread_cmd("cmd_setup_ct", "thr_cut", .Some("Cut Test"))?
+        let _ = w.commit_command(test_human_caller(), ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+    }
+    std.sys.Fs.read("/seed_cmd.db")?
+}
+
+priv layer CommitCommandCutTarget(
+    committed_flag: view std.sync.Shared<std.sync.Atomic<u64>>,
+    base_image: view Vec<u8>,
+): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sync.Shared.with(committed_flag, |a| -> () {
+            std.sync.Atomic.store(a, 0u64, std.sync.Ordering.SeqCst)
+        })
+        std.sys.Fs.write_durable("/cut_cmd.db", base_image.view_of(), std.os.SyncMode.Stable)?
+    }
+    fn run() fails { std.sys.IoError } {
+        let env = try { orch.core.EnvironmentId.parse("env_cut")? } catch { _ => fail sim_io_err("env") }
+        let cfg = LiveStoreConfig {
+            db_path: "/cut_cmd.db",
+            origin_host_id: env,
+            log_run_id: "lr_cut_2",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let w = try { LiveWriter.open_existing(cfg, test_sip_key())? } catch { _ => fail sim_io_err("open") }
+        let sm = try { make_submit_msg_cmd("cmd_cut_sm", "thr_cut", "run_cut", "Durable prompt under power cut")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("cmd") } }
+        let res = try w.commit_command(test_human_caller(), sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 2_001 })
+        LiveWriter.close(move w)
+        match res {
+            .Ok(CommitOutcome.Committed { .. }) => {
+                std.sync.Shared.with(committed_flag, |a| -> () {
+                    std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst)
+                })
+            },
+            _ => fail sim_io_err("cut"),
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !verify_sqlite_integrity("/cut_cmd.db") { return false }
+        let was_committed = std.sync.Shared.with(committed_flag, |a| -> u64 {
+            std.sync.Atomic.load(a, std.sync.Ordering.SeqCst)
+        }) != 0u64
+        let db = match (try bsqlite.Database.open_rw_with_key("/cut_cmd.db", test_sip_key())) {
+            .Ok(d) => move d,
+            .Err(_) => return false,
+        }
+        defer bsqlite.Database.close(move db)
+        let ok: Option<bool> = try {
+            let r_n = cell_i64(db.query_params("SELECT COUNT(*) FROM command_receipts WHERE command_id = 'cmd_cut_sm'", [])?, 0u64, 0u64)?
+            let run_n = cell_i64(db.query_params("SELECT COUNT(*) FROM runs WHERE run_id = 'run_cut'", [])?, 0u64, 0u64)?
+            let eff_n = cell_i64(db.query_params("SELECT COUNT(*) FROM effect_outbox WHERE effect_id = 'eff_start_run_cut'", [])?, 0u64, 0u64)?
+            let head_n = cell_i64(db.query_params("SELECT COUNT(*) FROM effect_runnable_heads WHERE effect_id = 'eff_start_run_cut'", [])?, 0u64, 0u64)?
+            let atomic_all_present = r_n == 1 && run_n == 1 && eff_n == 1 && head_n == 1
+            let atomic_all_absent = r_n == 0 && run_n == 0 && eff_n == 0 && head_n == 0
+            if was_committed { atomic_all_present } else { atomic_all_present || atomic_all_absent }
+        }
+        ok ?? false
+    }
+}
+
+test "L3 SimDisk power-cut sweep loses 0 committed writes across CommitCommand (synchronous = FULL)" {
+    let base_image: Vec<u8> = provide { std.sim.SimDisk, std.sys.SimFs } {
+        build_commit_cmd_base_image()?
+    }
+    let committed_flag = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move committed_flag)
+    provide { std.sim.SimDisk, std.sys.SimFs, CommitCommandCutTarget(committed_flag, base_image) } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.checks() > 0u64
+        assert sweep.passed()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Sweep 3: RecordPromptDispatched (`synchronous = FULL`)
+// ----------------------------------------------------------------------------
+
+priv fn build_barrier_base_image() -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError, orch.core.InvalidId } {
+    {
+        let cfg = LiveStoreConfig {
+            db_path: "/seed_bar.db",
+            origin_host_id: orch.core.EnvironmentId.parse("env_cut")?,
+            log_run_id: "lr_bar",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let w = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move w)
+        let ct = make_create_thread_cmd("cmd_b_ct", "thr_b", .None)?
+        let _ = w.commit_command(test_human_caller(), ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        let sm = make_submit_msg_cmd("cmd_b_sm", "thr_b", "run_b", "Barrier cut test")?
+        let _ = w.commit_command(test_human_caller(), sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_002 })?
+        let _ = w.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_b", orch.core.EpochMs { ms: 1_003 })?
+        let _ = w.commit_provider_batch(
+            [ProviderBatchUnit.AllocateAttempt {
+                thread_id: orch.core.ThreadId.parse("thr_b")?,
+                run_id: orch.core.RunId.parse("run_b")?,
+                attempt_id: orch.core.AttemptId.parse("att_b")?,
+                attempt_ordinal: 1,
+                provider_thread_id: orch.core.ProviderThreadId.parse("pt_b")?,
+            }],
+            orch.core.EpochMs { ms: 1_004 },
+        )?
+    }
+    std.sys.Fs.read("/seed_bar.db")?
+}
+
+priv layer BarrierCutTarget(
+    committed_flag: view std.sync.Shared<std.sync.Atomic<u64>>,
+    base_image: view Vec<u8>,
+): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sync.Shared.with(committed_flag, |a| -> () {
+            std.sync.Atomic.store(a, 0u64, std.sync.Ordering.SeqCst)
+        })
+        std.sys.Fs.write_durable("/cut_bar.db", base_image.view_of(), std.os.SyncMode.Stable)?
+    }
+    fn run() fails { std.sys.IoError } {
+        let env = try { orch.core.EnvironmentId.parse("env_cut")? } catch { _ => fail sim_io_err("env") }
+        let cfg = LiveStoreConfig {
+            db_path: "/cut_bar.db",
+            origin_host_id: env,
+            log_run_id: "lr_bar_2",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let w = try { LiveWriter.open_existing(cfg, test_sip_key())? } catch { _ => fail sim_io_err("open") }
+        let eid = try { orch.core.EffectId.parse("eff_start_run_b")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("eid") } }
+        let tid = try { orch.core.ThreadId.parse("thr_b")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("tid") } }
+        let rid = try { orch.core.RunId.parse("run_b")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("rid") } }
+        let aid = try { orch.core.AttemptId.parse("att_b")? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("aid") } }
+        let entry = orch.core.EffectOutboxEntry {
+            id: eid,
+            seq_order: 1,
+            lane: orch.core.EffectLane.Turns,
+            admission_class: orch.core.AdmissionClass.Foreground,
+            kind: orch.core.EffectKind.ProviderTurnStart,
+            status: orch.core.EffectStatus.Running,
+            thread_id: .Some(tid),
+            run_id: .Some(rid),
+            attempt_id: .None,
+            provider_instance_id: .None,
+            model: .None,
+            restore_files: true,
+            deleted_thread_cleanup: false,
+            dedupe_key: .None,
+            priority: 0,
+            attempt_count: 1u32,
+            max_attempts: 5u32,
+            failure_class: .None,
+            available_at: orch.core.EpochMs { ms: 1_002 },
+            claimed_at: .Some(orch.core.EpochMs { ms: 1_003 }),
+            completed_at: .None,
+            payload_json: "{}",
+            last_error: .None,
+            created_at: orch.core.EpochMs { ms: 1_002 },
+        }
+        let claimed = try { ClaimedRun.for_attempt(entry, aid)? } catch { _ => { LiveWriter.close(move w); fail sim_io_err("claimed") } }
+        let res = try w.record_prompt_dispatched(move claimed, orch.core.EpochMs { ms: 2_001 })
+        LiveWriter.close(move w)
+        match move res {
+            .Ok(bar) => {
+                let d = BarrierReceipt.into_dispatched(move bar)
+                let _ = DispatchedRun.finalize_run(move d)
+                std.sync.Shared.with(committed_flag, |a| -> () {
+                    std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst)
+                })
+            },
+            .Err(_) => fail sim_io_err("cut"),
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !verify_sqlite_integrity("/cut_bar.db") { return false }
+        let was_committed = std.sync.Shared.with(committed_flag, |a| -> u64 {
+            std.sync.Atomic.load(a, std.sync.Ordering.SeqCst)
+        }) != 0u64
+        let db = match (try bsqlite.Database.open_rw_with_key("/cut_bar.db", test_sip_key())) {
+            .Ok(d) => move d,
+            .Err(_) => return false,
+        }
+        defer bsqlite.Database.close(move db)
+        let ok: Option<bool> = try {
+            let rows = db.query_params("SELECT prompt_dispatched_at FROM provider_turn_attempts WHERE attempt_id = 'att_b'", [])?
+            let evts = db.query_params("SELECT COUNT(*) FROM orchestration_events WHERE event_id = 'evt_disp_att_b'", [])?
+            let has_disp = cell_opt_i64(rows, 0u64, 0u64)?.is_some()
+            let has_evt = cell_i64(evts, 0u64, 0u64)? == 1
+            if was_committed { has_disp && has_evt } else { has_disp == has_evt }
+        }
+        ok ?? false
+    }
+}
+
+test "L3 SimDisk power-cut sweep loses 0 committed writes across RecordPromptDispatched (synchronous = FULL)" {
+    let base_image: Vec<u8> = provide { std.sim.SimDisk, std.sys.SimFs } {
+        build_barrier_base_image()?
+    }
+    let committed_flag = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move committed_flag)
+    provide { std.sim.SimDisk, std.sys.SimFs, BarrierCutTarget(committed_flag, base_image) } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.checks() > 0u64
+        assert sweep.passed()
+    }
+}
+
+test "LiveWriter recovers from SimDisk write faults across commit_provider_batch, settle_effect, and commit_command" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+
+        let cfg = LiveStoreConfig {
+            db_path: "/fault_rec.db",
+            origin_host_id: orch.core.EnvironmentId.parse("env_fault")?,
+            log_run_id: "lr_fault",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+        }
+        let w = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move w)
+
+        let caller = test_human_caller()
+        let ct = make_create_thread_cmd("cmd_f_ct", "thr_f", .None)?
+        let _ = w.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        let sm = make_submit_msg_cmd("cmd_f_sm", "thr_f", "run_f", "Fault test")?
+        let _ = w.commit_command(caller, sm, orch.core.canonical_payload_hash(sm), orch.core.EpochMs { ms: 1_002 })?
+        let effs = w.claim_effects(orch.core.EffectLane.Turns, orch.core.AdmissionClass.Foreground, false, 1u32, "tok_f", orch.core.EpochMs { ms: 1_003 })?
+        assert effs.len() == 1u64
+
+        // 1. Arm SimDisk I/O fault on next write -> commit_provider_batch fails & poisons pager,
+        //    then disarm fault -> retry commit_provider_batch succeeds via automatic reopen.
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 1u64, before: true })?
+        let alloc_unit = ProviderBatchUnit.AllocateAttempt {
+            thread_id: orch.core.ThreadId.parse("thr_f")?,
+            run_id: orch.core.RunId.parse("run_f")?,
+            attempt_id: orch.core.AttemptId.parse("att_f_1")?,
+            attempt_ordinal: 1,
+            provider_thread_id: orch.core.ProviderThreadId.parse("pt_f")?,
+        }
+        assert (try w.commit_provider_batch([alloc_unit.clone()], orch.core.EpochMs { ms: 1_004 })).is_err()
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+        let recovered_alloc = w.commit_provider_batch([alloc_unit], orch.core.EpochMs { ms: 1_005 })?
+        assert recovered_alloc[0] is ProviderBatchUnitResult.Applied { .. }
+
+        // 2. Arm SimDisk I/O fault on settle_effect -> fails, disarm -> retry settle_effect succeeds.
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 1u64, before: true })?
+        assert (try w.settle_effect(effs[0].id, EffectSettlement.Completed, orch.core.EpochMs { ms: 1_006 })).is_err()
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+        let settled = w.settle_effect(effs[0].id, EffectSettlement.Completed, orch.core.EpochMs { ms: 1_007 })?
+        assert settled is SettleEffectResult.Settled { .. }
+
+        // 3. Subsequent commit_command works cleanly on the recovered writer!
+        let sm2 = make_submit_msg_cmd("cmd_f_sm2", "thr_f", "run_f2", "After recovery")?
+        let out2 = w.commit_command(caller, sm2, orch.core.canonical_payload_hash(sm2), orch.core.EpochMs { ms: 1_008 })?
+        assert out2 is CommitOutcome.Committed { .. }
+    }
+}
+
+priv fn release_fault_disk(
+    move sim: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>>,
+    move fail_io: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    std.sync.Shared.release_mutex(move sim)
+    std.sync.Shared.release_atomic(move fail_io)
+}
+
+priv layer ReaderPoolFaultDisk(
+    move sim: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>>,
+    move fail_io: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sim.Disk {
+    defer release_fault_disk(move sim, move fail_io)
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let armed = std.sync.Shared.with(fail_io, |a| -> u64 {
+            std.sync.Atomic.load(a, std.sync.Ordering.SeqCst)
+        }) != 0u64
+        if armed {
+            match op {
+                std.sim.SimOp.Open { .. }
+                | std.sim.SimOp.Read { .. }
+                | std.sim.SimOp.ReadAt { .. }
+                | std.sim.SimOp.ReadSome { .. }
+                | std.sim.SimOp.ReadSomeMax { .. }
+                | std.sim.SimOp.Stat { .. }
+                | std.sim.SimOp.StatFd { .. }
+                | std.sim.SimOp.Lock { .. } => {
+                    fail sim_io_err("injected reader disk I/O failure")
+                },
+                _ => (),
+            }
+        }
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(sim_io_err("uninitialized"))
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            got = try std.sim.sim_fs_run(mut s, op)
+        })
+        match got {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            std.sim.sim_fs_crash(mut s, seed)
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            std.sim.sim_fs_crash_from(mut s, mut t)
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            s.faults = f
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(sim, |mut s: std.sim.SimFs| {
+            s.faults = f
+        })
+    }
+}
+
+test "ReaderPool preserves slots across pool_size+ reopen failures and recovers cleanly after disk returns" {
+    let sim = std.sync.Shared.new_mutex(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }))
+    let fail_io = std.sync.Shared.new_atomic<u64>(0u64)
+    let fail_io_disk = std.sync.Shared.share(fail_io)
+    defer std.sync.Shared.release_atomic(move fail_io)
+
+    provide { ReaderPoolFaultDisk(move sim, move fail_io_disk), std.sys.SimFs } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+
+        let cfg = LiveStoreConfig {
+            db_path: "/pool_rec.db",
+            origin_host_id: orch.core.EnvironmentId.parse("env_pool_rec")?,
+            log_run_id: "lr_pool_rec",
+            strict_durability: true,
+            reader_pool_size: 2u32,
+        }
+        let w = LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        defer LiveWriter.close(move w)
+
+        let caller = test_human_caller()
+        let tid = orch.core.ThreadId.parse("thr_pr")?
+        let ct = make_create_thread_cmd("cmd_pr_ct", "thr_pr", .Some("Pool Recovery"))?
+        let _ = w.commit_command(caller, ct, orch.core.canonical_payload_hash(ct), orch.core.EpochMs { ms: 1_001 })?
+        let sm1 = make_submit_msg_cmd("cmd_pr_sm1", "thr_pr", "run_pr1", "Before outage")?
+        let _ = w.commit_command(caller, sm1, orch.core.canonical_payload_hash(sm1), orch.core.EpochMs { ms: 1_002 })?
+
+        let pool = ReaderPool.open("/pool_rec.db", 2u32, test_sip_key())?
+        defer ReaderPool.close(move pool)
+        assert ReaderPool.idle_count(pool) == 2u64
+
+        // Warm read succeeds.
+        let ReadResp.ThreadSnapshot { items: before_items, .. } = ReaderPool.read(
+            pool,
+            ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 20u32 },
+        )? else { assert false; return () }
+        assert before_items.len() == 1u64
+
+        // Commit a second message so readers must read new WAL pages on the next query.
+        let sm2 = make_submit_msg_cmd("cmd_pr_sm2", "thr_pr", "run_pr2", "Committed before disk outage")?
+        let _ = w.commit_command(caller, sm2, orch.core.canonical_payload_hash(sm2), orch.core.EpochMs { ms: 1_003 })?
+
+        // Inject disk outage: fail pool_size + 4 (= 6) consecutive reads + reopens!
+        std.sync.Shared.with(fail_io, |a| -> () { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst) })
+        for _ in 0u32..6u32 {
+            let err_res = try ReaderPool.read(
+                pool,
+                ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 20u32 },
+            )
+            assert err_res.is_err()
+            // Every failed reopen MUST return an Empty slot so the pool never empties or hangs!
+            assert ReaderPool.idle_count(pool) == 2u64
+        }
+
+        // Disk recovers: subsequent reads lazily reopen readers and succeed, and deferred close never hangs!
+        std.sync.Shared.with(fail_io, |a| -> () { std.sync.Atomic.store(a, 0u64, std.sync.Ordering.SeqCst) })
+        for _ in 0u32..4u32 {
+            let ReadResp.ThreadSnapshot { items: after_items, .. } = ReaderPool.read(
+                pool,
+                ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 20u32 },
+            )? else { assert false; return () }
+            assert after_items.len() == 2u64
+        }
+        assert ReaderPool.idle_count(pool) == 2u64
+    }
+}

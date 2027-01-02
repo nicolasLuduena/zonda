@@ -1,0 +1,404 @@
+namespace orch.store
+
+/// Writer connection cache size pragma: 4 MiB (`-4096`).
+pub const WRITER_CACHE_SIZE_KIB: i64 = -4096
+
+/// Reader connection cache size pragma: 2 MiB (`-2048`).
+pub const READER_CACHE_SIZE_KIB: i64 = -2048
+
+/// Schema version bootstrapped by migration v1.
+pub const SCHEMA_VERSION: i64 = 1
+
+/// Passive WAL checkpoint cadence in durable writer commits (spec §4.1).
+pub const WAL_CHECKPOINT_COMMIT_INTERVAL: u32 = 256u32
+
+/// Minimal migration v1 DDL for the single-turn tracer bullet:
+/// exactly 12 tables (`orch_meta`, `event_log_runs`, `command_receipts`,
+/// `orchestration_events`, `threads`, `runs`, `provider_threads`,
+/// `provider_turn_attempts`, `turn_items`, `turn_item_chunks`,
+/// `effect_outbox`, `effect_runnable_heads`), 100% named `CONSTRAINT ck_*`
+/// checks on all closed enums/booleans, 0 triggers, and 0 expression indexes.
+pub const MIGRATION_V1_SQL: str = "
+CREATE TABLE IF NOT EXISTS orch_meta (
+    key        TEXT PRIMARY KEY NOT NULL,
+    value_int  INTEGER,
+    value_text TEXT,
+    updated_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS event_log_runs (
+    ordinal       INTEGER PRIMARY KEY,
+    log_run_id    TEXT NOT NULL UNIQUE,
+    started_after INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS command_receipts (
+    command_id      TEXT PRIMARY KEY NOT NULL,
+    command_type    TEXT NOT NULL,
+    thread_id       TEXT,
+    actor_kind      TEXT NOT NULL,
+    actor_id        TEXT NOT NULL,
+    payload_hash    TEXT NOT NULL,
+    status          TEXT NOT NULL CONSTRAINT ck_receipts_status CHECK (status IN ('accepted', 'rejected')),
+    result_sequence INTEGER NOT NULL,
+    error_code      TEXT,
+    created_at      INTEGER NOT NULL,
+    result_json     TEXT
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_command_receipts_thread
+    ON command_receipts (thread_id, command_id)
+    WHERE thread_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS orchestration_events (
+    sequence       INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id       TEXT NOT NULL UNIQUE,
+    event_type     TEXT NOT NULL,
+    schema_v       INTEGER NOT NULL DEFAULT 1,
+    actor_kind     TEXT NOT NULL,
+    actor_id       TEXT NOT NULL,
+    cause_event_id TEXT,
+    thread_id      TEXT,
+    project_id     TEXT,
+    run_id         TEXT,
+    command_id     TEXT,
+    occurred_at    INTEGER NOT NULL,
+    payload_json   TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_events_thread_seq
+    ON orchestration_events (thread_id, sequence)
+    WHERE thread_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_events_project_seq
+    ON orchestration_events (project_id, sequence)
+    WHERE project_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS threads (
+    thread_id                 TEXT PRIMARY KEY NOT NULL,
+    project_id                TEXT NOT NULL,
+    kind                      TEXT NOT NULL CONSTRAINT ck_threads_kind CHECK (kind IN ('root', 'subagent', 'forked')),
+    status                    TEXT NOT NULL CONSTRAINT ck_threads_status CHECK (status IN ('active', 'settled', 'archived', 'deleting', 'deleted')),
+    parent_thread_id          TEXT REFERENCES threads(thread_id),
+    root_thread_id            TEXT NOT NULL,
+    delegation_depth          INTEGER NOT NULL CONSTRAINT ck_threads_depth CHECK (delegation_depth >= 0),
+    active_run_id             TEXT,
+    active_provider_thread_id TEXT,
+    driver_kind               TEXT NOT NULL,
+    provider_instance_id      TEXT NOT NULL,
+    model                     TEXT NOT NULL,
+    runtime_mode              TEXT NOT NULL CONSTRAINT ck_threads_rt_mode CHECK (runtime_mode IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
+    interaction_mode          TEXT NOT NULL CONSTRAINT ck_threads_ix_mode CHECK (interaction_mode IN ('plan', 'default')),
+    native_ref_strength       TEXT NOT NULL CONSTRAINT ck_threads_ref_str CHECK (native_ref_strength IN ('none', 'weak', 'strong')),
+    work_state                TEXT NOT NULL CONSTRAINT ck_threads_work_state CHECK (work_state IN ('idle', 'working', 'waiting_for_children', 'result_available')),
+    latest_turn_ordinal       INTEGER NOT NULL DEFAULT 0,
+    origin_host_id            TEXT NOT NULL,
+    last_sequence             INTEGER NOT NULL,
+    created_at                INTEGER NOT NULL,
+    updated_at                INTEGER NOT NULL,
+    title                     TEXT,
+    workspace_root            TEXT NOT NULL,
+    model_options_json        TEXT NOT NULL,
+    payload_json              TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_threads_project_status_updated
+    ON threads (project_id, status, updated_at DESC, thread_id);
+
+CREATE INDEX IF NOT EXISTS idx_threads_parent
+    ON threads (parent_thread_id, status)
+    WHERE parent_thread_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_threads_root
+    ON threads (root_thread_id, delegation_depth, thread_id);
+
+CREATE INDEX IF NOT EXISTS idx_threads_active_run
+    ON threads (active_run_id)
+    WHERE active_run_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id                TEXT PRIMARY KEY NOT NULL,
+    thread_id             TEXT NOT NULL REFERENCES threads(thread_id),
+    ordinal               INTEGER NOT NULL,
+    status                TEXT NOT NULL CONSTRAINT ck_runs_status CHECK (status IN (
+                              'queued', 'starting', 'running',
+                              'completed', 'interrupted', 'failed', 'cancelled'
+                          )),
+    queue_lane            TEXT NOT NULL CONSTRAINT ck_runs_lane CHECK (queue_lane IN ('completion', 'notification', 'message')),
+    queue_position        INTEGER NOT NULL,
+    queue_held            INTEGER NOT NULL DEFAULT 0 CONSTRAINT ck_runs_held CHECK (queue_held IN (0, 1)),
+    hold_reason           TEXT CONSTRAINT ck_runs_hold_reason CHECK (hold_reason IS NULL OR hold_reason IN (
+                              'outcome_unknown', 'crash_review', 'user_editing',
+                              'user_paused', 'prior_failure', 'invalid_selection'
+                          )),
+    user_authored         INTEGER NOT NULL DEFAULT 0 CONSTRAINT ck_runs_user_auth CHECK (user_authored IN (0, 1)),
+    requested_at          INTEGER NOT NULL,
+    started_at            INTEGER,
+    ended_at              INTEGER,
+    active_attempt_id     TEXT,
+    restart_resend_count  INTEGER NOT NULL DEFAULT 0,
+    last_sequence         INTEGER NOT NULL,
+    prompt                TEXT NOT NULL,
+    attachments_json      TEXT,
+    requested_modes_json  TEXT,
+    requested_model_json  TEXT,
+    output_schema_json    TEXT,
+    started_modes_json    TEXT,
+    stop_reason           TEXT,
+    failure_code          TEXT,
+    failure_message       TEXT,
+    payload_json          TEXT NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_runs_active_per_thread
+    ON runs (thread_id)
+    WHERE status IN ('starting', 'running');
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_runs_thread_ordinal
+    ON runs (thread_id, ordinal);
+
+CREATE INDEX IF NOT EXISTS idx_runs_queued_by_thread_lane
+    ON runs (thread_id, status, queue_held, queue_lane, queue_position, requested_at, run_id);
+
+CREATE TABLE IF NOT EXISTS provider_threads (
+    provider_thread_id   TEXT PRIMARY KEY NOT NULL,
+    thread_id            TEXT NOT NULL REFERENCES threads(thread_id),
+    driver_kind          TEXT NOT NULL,
+    provider_instance_id TEXT NOT NULL,
+    native_thread_ref    TEXT,
+    native_ref_strength  TEXT NOT NULL CONSTRAINT ck_pthreads_ref_str CHECK (native_ref_strength IN ('none', 'weak', 'strong')),
+    is_active_owner      INTEGER NOT NULL CONSTRAINT ck_pthreads_owner CHECK (is_active_owner IN (0, 1)),
+    generation           INTEGER NOT NULL,
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    closed_at            INTEGER,
+    payload_json         TEXT NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_provider_threads_active_owner
+    ON provider_threads (thread_id)
+    WHERE is_active_owner = 1;
+
+CREATE TABLE IF NOT EXISTS provider_turn_attempts (
+    attempt_id            TEXT PRIMARY KEY NOT NULL,
+    run_id                TEXT NOT NULL REFERENCES runs(run_id),
+    thread_id             TEXT NOT NULL REFERENCES threads(thread_id),
+    attempt_ordinal       INTEGER NOT NULL,
+    provider_thread_id    TEXT NOT NULL REFERENCES provider_threads(provider_thread_id),
+    provider_instance_id  TEXT NOT NULL,
+    model                 TEXT NOT NULL,
+    provider_turn_id      TEXT,
+    status                TEXT NOT NULL CONSTRAINT ck_attempts_status CHECK (status IN (
+                              'starting', 'running', 'completed', 'interrupted', 'failed', 'abandoned', 'refused'
+                          )),
+    liveness              TEXT NOT NULL DEFAULT 'live' CONSTRAINT ck_attempts_liveness CHECK (liveness IN (
+                              'live', 'exited', 'unverifiable'
+                          )),
+    prompt_dispatched_at  INTEGER,
+    prompt_accepted       INTEGER NOT NULL DEFAULT 0 CONSTRAINT ck_attempts_accepted CHECK (prompt_accepted IN (0, 1)),
+    started_at            INTEGER NOT NULL,
+    ended_at              INTEGER,
+    native_turn_ref       TEXT,
+    payload_json          TEXT NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_attempts_run_ordinal
+    ON provider_turn_attempts (run_id, attempt_ordinal);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_thread_status
+    ON provider_turn_attempts (thread_id, status, started_at);
+
+CREATE TABLE IF NOT EXISTS turn_items (
+    item_id       TEXT PRIMARY KEY NOT NULL,
+    thread_id     TEXT NOT NULL REFERENCES threads(thread_id),
+    run_id        TEXT NOT NULL REFERENCES runs(run_id),
+    attempt_id    TEXT,
+    ordinal       INTEGER NOT NULL,
+    kind          TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    text_body     TEXT,
+    payload_json  TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS turn_item_chunks (
+    item_id       TEXT NOT NULL REFERENCES turn_items(item_id),
+    chunk_ordinal INTEGER NOT NULL,
+    text_chunk    TEXT NOT NULL,
+    PRIMARY KEY (item_id, chunk_ordinal)
+) STRICT, WITHOUT ROWID;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_turn_items_thread_ordinal
+    ON turn_items (thread_id, ordinal);
+
+CREATE INDEX IF NOT EXISTS idx_turn_items_run_ordinal
+    ON turn_items (run_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS effect_outbox (
+    effect_id              TEXT PRIMARY KEY NOT NULL,
+    seq_order              INTEGER NOT NULL UNIQUE,
+    lane                   TEXT NOT NULL CONSTRAINT ck_outbox_lane CHECK (lane IN ('control', 'turns', 'titles', 'housekeeping')),
+    admission_class        TEXT NOT NULL CONSTRAINT ck_outbox_class CHECK (admission_class IN ('interrupt', 'foreground', 'delegate', 'other')),
+    kind                   TEXT NOT NULL,
+    status                 TEXT NOT NULL CONSTRAINT ck_outbox_status CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
+    thread_id              TEXT,
+    run_id                 TEXT,
+    attempt_id             TEXT,
+    provider_instance_id   TEXT,
+    model                  TEXT,
+    restore_files          INTEGER NOT NULL DEFAULT 1 CONSTRAINT ck_outbox_restore CHECK (restore_files IN (0, 1)),
+    deleted_thread_cleanup INTEGER NOT NULL DEFAULT 0 CONSTRAINT ck_outbox_del_clean CHECK (deleted_thread_cleanup IN (0, 1)),
+    claim_token            TEXT,
+    dedupe_key             TEXT,
+    priority               INTEGER NOT NULL DEFAULT 0,
+    attempt_count          INTEGER NOT NULL DEFAULT 0,
+    max_attempts           INTEGER NOT NULL DEFAULT 5,
+    failure_class          TEXT,
+    available_at           INTEGER NOT NULL,
+    claimed_at             INTEGER,
+    completed_at           INTEGER,
+    created_at             INTEGER NOT NULL,
+    last_error             TEXT,
+    payload_json           TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS effect_runnable_heads (
+    effect_id              TEXT PRIMARY KEY NOT NULL REFERENCES effect_outbox(effect_id),
+    lane                   TEXT NOT NULL CONSTRAINT ck_heads_lane CHECK (lane IN ('control', 'turns', 'titles', 'housekeeping')),
+    admission_class        TEXT NOT NULL CONSTRAINT ck_heads_class CHECK (admission_class IN ('interrupt', 'foreground', 'delegate', 'other')),
+    deleted_thread_cleanup INTEGER NOT NULL DEFAULT 0 CONSTRAINT ck_heads_del_clean CHECK (deleted_thread_cleanup IN (0, 1)),
+    available_at           INTEGER NOT NULL,
+    priority               INTEGER NOT NULL DEFAULT 0,
+    seq_order              INTEGER NOT NULL,
+    thread_id              TEXT,
+    provider_instance_id   TEXT,
+    model                  TEXT
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_effect_runnable_heads_claim
+    ON effect_runnable_heads (
+        lane, admission_class, deleted_thread_cleanup, available_at, priority DESC, seq_order
+    );
+
+CREATE INDEX IF NOT EXISTS idx_effect_runnable_heads_thread
+    ON effect_runnable_heads (thread_id)
+    WHERE thread_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_effect_outbox_thread_unsettled
+    ON effect_outbox (
+        thread_id, seq_order, kind, status, admission_class, restore_files,
+        deleted_thread_cleanup, available_at, priority
+    )
+    WHERE thread_id IS NOT NULL AND status IN ('pending', 'running');
+
+CREATE INDEX IF NOT EXISTS idx_effect_outbox_claim_token
+    ON effect_outbox (claim_token)
+    WHERE claim_token IS NOT NULL AND status = 'running';
+
+CREATE INDEX IF NOT EXISTS idx_effect_outbox_triage
+    ON effect_outbox (status, completed_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_effect_outbox_dedupe_unsettled
+    ON effect_outbox (dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running');
+"
+
+/// Configures a writer connection (`WAL`, `foreign_keys = ON`, `synchronous = FULL`,
+/// `wal_autocheckpoint = 0`, `busy_timeout = 5000`, `cache_size = -4096`).
+pub fn configure_writer_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode = WAL;")?
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+    let _ = db.exec("PRAGMA synchronous = FULL;")?
+    let _ = db.exec("PRAGMA wal_autocheckpoint = 0;")?
+    let _ = db.exec("PRAGMA busy_timeout = 5000;")?
+    let _ = db.exec("PRAGMA cache_size = -4096;")?
+}
+
+/// Configures a WAL reader connection (`busy_timeout = 5000`, `foreign_keys = ON`, `cache_size = -2048`).
+pub fn configure_reader_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA busy_timeout = 5000;")?
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
+    let _ = db.exec("PRAGMA cache_size = -2048;")?
+}
+
+/// Applies migration v1 atomically inside a single `BEGIN IMMEDIATE` transaction,
+/// stamping `orch_meta.schema_version = 1` last so any power cut during first open
+/// rolls back cleanly and never leaves a half-migrated database.
+pub fn apply_migration_v1(
+    mut db: bsqlite.Database,
+    log_run_id: str,
+    now_ms: orch.core.EpochMs,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx| -> () {
+        let has_meta = tx.query_params(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orch_meta'",
+            [],
+        )?
+        let migrated = if has_meta.is_empty() {
+            false
+        } else {
+            let sv = tx.query_params(
+                "SELECT value_int FROM orch_meta WHERE key = 'schema_version'",
+                [],
+            )?
+            match sv.cell(0u64, 0u64) {
+                .Some(bsqlite.OwnedVal.Int(v)) => v >= SCHEMA_VERSION,
+                _ => false,
+            }
+        }
+        if !migrated {
+            let _ = tx.exec(MIGRATION_V1_SQL)?
+            let p_mr: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("min_reader_version")),
+                bsqlite.OwnedVal.Int(SCHEMA_VERSION),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+            ]
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                p_mr.view_of(),
+            )?
+            let p_pr: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("event_log_pruned_through")),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+            ]
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                p_pr.view_of(),
+            )?
+            let p_ns: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("next_effect_seq_order")),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+            ]
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                p_ns.view_of(),
+            )?
+            // Stamp schema_version LAST inside the atomic migration transaction.
+            let p_sv: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("schema_version")),
+                bsqlite.OwnedVal.Int(SCHEMA_VERSION),
+                bsqlite.OwnedVal.Int(now_ms.ms),
+            ]
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO orch_meta (key, value_int, value_text, updated_at) VALUES (?1, ?2, NULL, ?3)",
+                p_sv.view_of(),
+            )?
+        }
+        let head_rows = tx.query_params("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events", [])?
+        let head_seq: i64 = match head_rows.cell(0u64, 0u64) {
+            .Some(bsqlite.OwnedVal.Int(v)) => v,
+            _ => 0,
+        }
+        let p_lr: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(log_run_id)),
+            bsqlite.OwnedVal.Int(head_seq),
+        ]
+        let _ = tx.exec_params(
+            "INSERT OR IGNORE INTO event_log_runs (log_run_id, started_after) VALUES (?1, ?2)",
+            p_lr.view_of(),
+        )?
+    })?
+}

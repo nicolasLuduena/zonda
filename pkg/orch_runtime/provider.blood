@@ -1,0 +1,85 @@
+namespace orch.runtime
+
+/// Session open request (`§7.1`, `F-05`): deliberately omits `@derive(Show)` and `@derive(Eq)`
+/// and stores `mcp_session_token` as `std.Redacted<str>` so credentials never leak into logs.
+pub struct OpenSessionReq {
+    pub provider_instance_id: orch.core.ProviderInstanceId,
+    pub thread_id: orch.core.ThreadId,
+    pub provider_thread_id: orch.core.ProviderThreadId,
+    pub model_selection: orch.core.ModelSelection,
+    pub execution_modes: orch.core.ExecutionModes,
+    pub workspace_root: str,
+    pub mcp_session_token: Option<std.Redacted<str>>,
+}
+
+@derive(Eq, Show)
+pub struct StartTurnReq {
+    pub run_id: orch.core.RunId,
+    pub attempt_id: orch.core.AttemptId,
+    pub prompt: str,
+    pub attachments_json: Option<str>,
+    pub output_schema_json: Option<str>,
+    pub execution_modes: orch.core.ExecutionModes,
+}
+
+@derive(Eq, Show)
+pub enum ProviderError {
+    RefusedBeforePrompt { code: str, message: str, retryable: bool },
+    OutcomeUnknown { message: str },
+    TransportClosed { message: str },
+    AuthFailed { message: str },
+}
+
+@derive(Eq, Show)
+pub enum ProviderEvent {
+    PromptAccepted {
+        provider_turn_id: orch.core.ProviderTurnId,
+        native_turn_ref: Option<str>,
+    },
+    TextDelta {
+        item_id: orch.core.TurnItemId,
+        kind: orch.core.TurnItemKind,
+        utf8_chunk: str,
+    },
+    TurnCompleted {
+        stop_reason: Option<str>,
+    },
+    TurnFailed {
+        error: ProviderError,
+    },
+}
+
+/// Infallible must-consume return union for `ProviderAdapter.start_turn` (`F-01`, `N-02`, `N-05`).
+/// Declared as a plain `pub enum` so adapters in external packages can construct variants directly,
+/// while remaining must-consume because every variant holds a sealed linear token (`DispatchedRun`
+/// or `RefusedRun`) minted by consuming `move barrier: orch.store.BarrierReceipt`.
+pub enum StartTurnOutcome {
+    Started {
+        dispatched: orch.store.DispatchedRun,
+    },
+    NotSent {
+        refused: orch.store.RefusedRun,
+        retryable: bool,
+        code: str,
+        message: str,
+    },
+    OutcomeUnknown {
+        dispatched: orch.store.DispatchedRun,
+        code: str,
+        message: str,
+    },
+}
+
+/// Zero-`dyn` provider adapter port (`§7.1`).
+pub shareable service ProviderAdapter {
+    fn open_session(req: OpenSessionReq) -> orch.core.SessionHandleId fails { ProviderError }
+    /// Infallible post-barrier turn start (`F-01`): requires post-COMMIT sealed `BarrierReceipt`
+    /// and returns must-consume `StartTurnOutcome`.
+    fn start_turn(
+        session: orch.core.SessionHandleId,
+        req: StartTurnReq,
+        move barrier: orch.store.BarrierReceipt,
+        move event_sink: std.sync.Sink<ProviderEvent>,
+    ) -> StartTurnOutcome
+    fn close_session(session: orch.core.SessionHandleId) fails { ProviderError }
+}

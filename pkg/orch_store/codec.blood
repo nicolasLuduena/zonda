@@ -1,0 +1,486 @@
+namespace orch.store
+
+// ============================================================================
+// Wire-string conversions, shared domain/auth gates, bounded IDs & bsqlite helpers
+// ============================================================================
+
+pub fn map_bsqlite_error(e: bsqlite.Error, db_poisoned: bool) -> Error {
+    if db_poisoned {
+        return Error.Poisoned { message: "bsqlite pager poisoned (${e})" }
+    }
+    match e {
+        bsqlite.Error.Busy => Error.Busy { message: "database is busy" },
+        bsqlite.Error.Full => Error.Full { message: "database full" },
+        bsqlite.Error.Io | bsqlite.Error.BrokenPipe => Error.Io { message: "bsqlite io error (${e})" },
+        bsqlite.Error.Constraint => Error.Constraint { code: "constraint", message: "sqlite constraint violation" },
+        bsqlite.Error.Corrupt | bsqlite.Error.Truncated | bsqlite.Error.InvalidHeader =>
+            Error.Corrupt { message: "bsqlite corrupt (${e})" },
+        bsqlite.Error.Unsupported => Error.Unsupported { message: "bsqlite unsupported" },
+        bsqlite.Error.NotFound => Error.NotFound { entity: "sqlite", id: "" },
+        _ => Error.InvalidState { message: "bsqlite error: ${e}" },
+    }
+}
+
+pub fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+pub fn val_opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(s) => bsqlite.OwnedVal.Text(std.bytes.of_str(s)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+pub fn val_opt_int(o: Option<i64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(v) => bsqlite.OwnedVal.Int(v),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+pub fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { Error } {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Text(b)) => {
+            try {
+                std.text.from_utf8_slice(b.view_of())?
+            } catch {
+                _ => fail Error.Corrupt { message: "invalid UTF-8 in SQLite TEXT column" },
+            }
+        },
+        _ => fail Error.Corrupt { message: "expected TEXT cell at row ${row} col ${col}" },
+    }
+}
+
+pub fn cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { Error } {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Null) | .None => .None,
+        .Some(bsqlite.OwnedVal.Text(b)) => {
+            try {
+                .Some(std.text.from_utf8_slice(b.view_of())?)
+            } catch {
+                _ => fail Error.Corrupt { message: "invalid UTF-8 in nullable SQLite TEXT column" },
+            }
+        },
+        _ => fail Error.Corrupt { message: "expected nullable TEXT cell at row ${row} col ${col}" },
+    }
+}
+
+pub fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { Error } {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Int(v)) => v,
+        _ => fail Error.Corrupt { message: "expected INTEGER cell at row ${row} col ${col}" },
+    }
+}
+
+pub fn cell_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { Error } {
+    match rows.cell(row, col) {
+        .Some(bsqlite.OwnedVal.Null) | .None => .None,
+        .Some(bsqlite.OwnedVal.Int(v)) => .Some(v),
+        _ => fail Error.Corrupt { message: "expected nullable INTEGER cell at row ${row} col ${col}" },
+    }
+}
+
+pub fn cell_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool fails { Error } {
+    cell_i64(rows, row, col)? != 0
+}
+
+pub fn parse_id_corrupt<T>(move res: Result<T, orch.core.InvalidId>) -> T fails { Error } {
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail Error.Corrupt { message: "corrupt stored ${e.kind}: ${e.reason}" },
+    }
+}
+
+/// Derives a bounded `EventId` (`<= 128` bytes) from a prefix and seed.
+pub fn derive_event_id(prefix: str, seed: str) -> orch.core.EventId fails { Error } {
+    let raw = orch.core.derive_bounded_id(prefix, seed)
+    parse_id_corrupt(try orch.core.EventId.parse(raw))?
+}
+
+/// Derives a bounded `EffectId` (`<= 128` bytes) from a prefix and seed.
+pub fn derive_effect_id(prefix: str, seed: str) -> orch.core.EffectId fails { Error } {
+    let raw = orch.core.derive_bounded_id(prefix, seed)
+    parse_id_corrupt(try orch.core.EffectId.parse(raw))?
+}
+
+/// Derives an unambiguous, delimiter-safe `EffectId` (`<= 128` bytes) from multiple segments.
+pub fn derive_effect_id_parts(prefix: str, parts: [str]) -> orch.core.EffectId fails { Error } {
+    let raw = orch.core.derive_bounded_id_parts(prefix, parts)
+    parse_id_corrupt(try orch.core.EffectId.parse(raw))?
+}
+
+/// Derives a bounded `TurnItemId` (`<= 128` bytes) from a prefix and seed.
+pub fn derive_item_id(prefix: str, seed: str) -> orch.core.TurnItemId fails { Error } {
+    let raw = orch.core.derive_bounded_id(prefix, seed)
+    parse_id_corrupt(try orch.core.TurnItemId.parse(raw))?
+}
+
+// ============================================================================
+// Shared Authorization & Domain Gates (used identically by LiveWriter & ModelStore)
+// ============================================================================
+
+/// Validates caller authorization and static domain invariants for `CreateThread`.
+/// Returns `.Some(CommitOutcome.RejectedWithoutReceipt { .. })` on refusal.
+pub fn validate_create_thread_gates(
+    caller: orch.core.AuthContext,
+    project_id: orch.core.ProjectId,
+    kind: orch.core.ThreadKind,
+    execution_modes: orch.core.ExecutionModes,
+    workspace_root: str,
+) -> Option<CommitOutcome> {
+    if kind != orch.core.ThreadKind.Root {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "unsupported_thread_kind",
+            message: "only root threads are supported in the single-turn slice",
+        })
+    }
+    let rt_ceil = caller.runtime_mode_ceiling()
+    let ix_ceil = caller.interaction_mode_ceiling()
+    if !orch.core.mode_within_ceiling(execution_modes.runtime_mode, rt_ceil)
+        || !orch.core.interaction_within_ceiling(execution_modes.interaction_mode, ix_ceil)
+    {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "mode_ceiling_exceeded",
+            message: "requested execution modes exceed caller ceiling",
+        })
+    }
+    if caller.allowed_project_id() is .Some(allowed_pid) {
+        if allowed_pid != project_id {
+            return .Some(CommitOutcome.RejectedWithoutReceipt {
+                code: "project_forbidden",
+                message: "caller is not authorized for project",
+            })
+        }
+    }
+    if workspace_root.is_empty() {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "invalid_workspace_root",
+            message: "workspace_root must not be empty",
+        })
+    }
+    .None
+}
+
+/// Validates caller authorization and effective execution modes (`requested_modes ?? thread_modes`)
+/// for `SubmitMessage`. Enforces mode ceilings even when `requested_modes` is `.None`.
+pub fn validate_submit_message_gates(
+    caller: orch.core.AuthContext,
+    prompt: str,
+    requested_modes: Option<orch.core.ExecutionModes>,
+    thread_status: orch.core.ThreadStatus,
+    thread_project_id: orch.core.ProjectId,
+    thread_modes: orch.core.ExecutionModes,
+) -> Option<CommitOutcome> {
+    if prompt.is_empty() {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "empty_prompt",
+            message: "prompt must not be empty",
+        })
+    }
+    if thread_status != orch.core.ThreadStatus.Active {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "thread_not_active",
+            message: "target thread is not active",
+        })
+    }
+    if caller.allowed_project_id() is .Some(allowed_pid) {
+        if allowed_pid != thread_project_id {
+            return .Some(CommitOutcome.RejectedWithoutReceipt {
+                code: "project_forbidden",
+                message: "caller is not authorized for thread project",
+            })
+        }
+    }
+    let eff_modes = requested_modes ?? thread_modes
+    let rt_ceil = caller.runtime_mode_ceiling()
+    let ix_ceil = caller.interaction_mode_ceiling()
+    if !orch.core.mode_within_ceiling(eff_modes.runtime_mode, rt_ceil)
+        || !orch.core.interaction_within_ceiling(eff_modes.interaction_mode, ix_ceil)
+    {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "mode_ceiling_exceeded",
+            message: "effective execution modes exceed caller ceiling",
+        })
+    }
+    .None
+}
+
+pub fn send_barrier_reply(
+    move reply: std.sync.Sink<Result<BarrierReceipt, Error>>,
+    move res: Result<BarrierReceipt, Error>,
+) {
+    match std.sync.Sink.send(reply, move res) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            if move item is .Ok(bar) {
+                let d = BarrierReceipt.into_dispatched(move bar)
+                let _ = DispatchedRun.finalize_run(move d)
+            }
+        },
+    }
+    std.sync.Sink.release(move reply)
+}
+
+// ============================================================================
+// Closed Enum <-> SQL TEXT String Helpers (1:1 with named CONSTRAINT ck_*)
+// ============================================================================
+
+pub fn thread_kind_str(k: orch.core.ThreadKind) -> str {
+    match k {
+        orch.core.ThreadKind.Root => "root",
+        orch.core.ThreadKind.Subagent => "subagent",
+        orch.core.ThreadKind.Forked => "forked",
+    }
+}
+
+pub fn parse_thread_kind(s: str) -> orch.core.ThreadKind fails { Error } {
+    if s == "root" { orch.core.ThreadKind.Root }
+    else if s == "subagent" { orch.core.ThreadKind.Subagent }
+    else if s == "forked" { orch.core.ThreadKind.Forked }
+    else { fail Error.Corrupt { message: "invalid ThreadKind: ${s}" } }
+}
+
+pub fn thread_status_str(s: orch.core.ThreadStatus) -> str {
+    match s {
+        orch.core.ThreadStatus.Active => "active",
+        orch.core.ThreadStatus.Settled => "settled",
+        orch.core.ThreadStatus.Archived => "archived",
+        orch.core.ThreadStatus.Deleting => "deleting",
+        orch.core.ThreadStatus.Deleted => "deleted",
+    }
+}
+
+pub fn parse_thread_status(s: str) -> orch.core.ThreadStatus fails { Error } {
+    if s == "active" { orch.core.ThreadStatus.Active }
+    else if s == "settled" { orch.core.ThreadStatus.Settled }
+    else if s == "archived" { orch.core.ThreadStatus.Archived }
+    else if s == "deleting" { orch.core.ThreadStatus.Deleting }
+    else if s == "deleted" { orch.core.ThreadStatus.Deleted }
+    else { fail Error.Corrupt { message: "invalid ThreadStatus: ${s}" } }
+}
+
+pub fn runtime_mode_str(m: orch.core.RuntimeMode) -> str {
+    match m {
+        orch.core.RuntimeMode.ApprovalRequired => "approval-required",
+        orch.core.RuntimeMode.AutoAcceptEdits => "auto-accept-edits",
+        orch.core.RuntimeMode.Auto => "auto",
+        orch.core.RuntimeMode.FullAccess => "full-access",
+    }
+}
+
+pub fn parse_runtime_mode(s: str) -> orch.core.RuntimeMode fails { Error } {
+    if s == "approval-required" { orch.core.RuntimeMode.ApprovalRequired }
+    else if s == "auto-accept-edits" { orch.core.RuntimeMode.AutoAcceptEdits }
+    else if s == "auto" { orch.core.RuntimeMode.Auto }
+    else if s == "full-access" { orch.core.RuntimeMode.FullAccess }
+    else { fail Error.Corrupt { message: "invalid RuntimeMode: ${s}" } }
+}
+
+pub fn interaction_mode_str(m: orch.core.InteractionMode) -> str {
+    match m {
+        orch.core.InteractionMode.Plan => "plan",
+        orch.core.InteractionMode.Default => "default",
+    }
+}
+
+pub fn parse_interaction_mode(s: str) -> orch.core.InteractionMode fails { Error } {
+    if s == "plan" { orch.core.InteractionMode.Plan }
+    else if s == "default" { orch.core.InteractionMode.Default }
+    else { fail Error.Corrupt { message: "invalid InteractionMode: ${s}" } }
+}
+
+pub fn native_ref_strength_str(s: orch.core.NativeRefStrength) -> str {
+    match s {
+        orch.core.NativeRefStrength.None => "none",
+        orch.core.NativeRefStrength.Weak => "weak",
+        orch.core.NativeRefStrength.Strong => "strong",
+    }
+}
+
+pub fn parse_native_ref_strength(s: str) -> orch.core.NativeRefStrength fails { Error } {
+    if s == "none" { orch.core.NativeRefStrength.None }
+    else if s == "weak" { orch.core.NativeRefStrength.Weak }
+    else if s == "strong" { orch.core.NativeRefStrength.Strong }
+    else { fail Error.Corrupt { message: "invalid NativeRefStrength: ${s}" } }
+}
+
+pub fn work_state_str(s: orch.core.WorkState) -> str {
+    match s {
+        orch.core.WorkState.Idle => "idle",
+        orch.core.WorkState.Working => "working",
+        orch.core.WorkState.WaitingForChildren => "waiting_for_children",
+        orch.core.WorkState.ResultAvailable => "result_available",
+    }
+}
+
+pub fn parse_work_state(s: str) -> orch.core.WorkState fails { Error } {
+    if s == "idle" { orch.core.WorkState.Idle }
+    else if s == "working" { orch.core.WorkState.Working }
+    else if s == "waiting_for_children" { orch.core.WorkState.WaitingForChildren }
+    else if s == "result_available" { orch.core.WorkState.ResultAvailable }
+    else { fail Error.Corrupt { message: "invalid WorkState: ${s}" } }
+}
+
+pub fn run_status_str(s: orch.core.RunStatus) -> str {
+    match s {
+        orch.core.RunStatus.Queued => "queued",
+        orch.core.RunStatus.Starting => "starting",
+        orch.core.RunStatus.Running => "running",
+        orch.core.RunStatus.Completed => "completed",
+        orch.core.RunStatus.Interrupted => "interrupted",
+        orch.core.RunStatus.Failed => "failed",
+        orch.core.RunStatus.Cancelled => "cancelled",
+    }
+}
+
+pub fn parse_run_status(s: str) -> orch.core.RunStatus fails { Error } {
+    if s == "queued" { orch.core.RunStatus.Queued }
+    else if s == "starting" { orch.core.RunStatus.Starting }
+    else if s == "running" { orch.core.RunStatus.Running }
+    else if s == "completed" { orch.core.RunStatus.Completed }
+    else if s == "interrupted" { orch.core.RunStatus.Interrupted }
+    else if s == "failed" { orch.core.RunStatus.Failed }
+    else if s == "cancelled" { orch.core.RunStatus.Cancelled }
+    else { fail Error.Corrupt { message: "invalid RunStatus: ${s}" } }
+}
+
+pub fn queue_lane_str(l: orch.core.QueueLane) -> str {
+    match l {
+        orch.core.QueueLane.Completion => "completion",
+        orch.core.QueueLane.Notification => "notification",
+        orch.core.QueueLane.Message => "message",
+    }
+}
+
+pub fn parse_queue_lane(s: str) -> orch.core.QueueLane fails { Error } {
+    if s == "completion" { orch.core.QueueLane.Completion }
+    else if s == "notification" { orch.core.QueueLane.Notification }
+    else if s == "message" { orch.core.QueueLane.Message }
+    else { fail Error.Corrupt { message: "invalid QueueLane: ${s}" } }
+}
+
+pub fn hold_reason_str(r: orch.core.HoldReason) -> str {
+    match r {
+        orch.core.HoldReason.OutcomeUnknown => "outcome_unknown",
+        orch.core.HoldReason.CrashReview => "crash_review",
+        orch.core.HoldReason.UserEditing => "user_editing",
+        orch.core.HoldReason.UserPaused => "user_paused",
+        orch.core.HoldReason.PriorFailure => "prior_failure",
+        orch.core.HoldReason.InvalidSelection => "invalid_selection",
+    }
+}
+
+pub fn parse_hold_reason(s: str) -> orch.core.HoldReason fails { Error } {
+    if s == "outcome_unknown" { orch.core.HoldReason.OutcomeUnknown }
+    else if s == "crash_review" { orch.core.HoldReason.CrashReview }
+    else if s == "user_editing" { orch.core.HoldReason.UserEditing }
+    else if s == "user_paused" { orch.core.HoldReason.UserPaused }
+    else if s == "prior_failure" { orch.core.HoldReason.PriorFailure }
+    else if s == "invalid_selection" { orch.core.HoldReason.InvalidSelection }
+    else { fail Error.Corrupt { message: "invalid HoldReason: ${s}" } }
+}
+
+pub fn attempt_status_str(s: orch.core.AttemptStatus) -> str {
+    match s {
+        orch.core.AttemptStatus.Starting => "starting",
+        orch.core.AttemptStatus.Running => "running",
+        orch.core.AttemptStatus.Completed => "completed",
+        orch.core.AttemptStatus.Interrupted => "interrupted",
+        orch.core.AttemptStatus.Failed => "failed",
+        orch.core.AttemptStatus.Abandoned => "abandoned",
+        orch.core.AttemptStatus.Refused => "refused",
+    }
+}
+
+pub fn parse_attempt_status(s: str) -> orch.core.AttemptStatus fails { Error } {
+    if s == "starting" { orch.core.AttemptStatus.Starting }
+    else if s == "running" { orch.core.AttemptStatus.Running }
+    else if s == "completed" { orch.core.AttemptStatus.Completed }
+    else if s == "interrupted" { orch.core.AttemptStatus.Interrupted }
+    else if s == "failed" { orch.core.AttemptStatus.Failed }
+    else if s == "abandoned" { orch.core.AttemptStatus.Abandoned }
+    else if s == "refused" { orch.core.AttemptStatus.Refused }
+    else { fail Error.Corrupt { message: "invalid AttemptStatus: ${s}" } }
+}
+
+pub fn liveness_str(l: orch.core.ResourceLiveness) -> str {
+    match l {
+        orch.core.ResourceLiveness.Live => "live",
+        orch.core.ResourceLiveness.Exited => "exited",
+        orch.core.ResourceLiveness.Unverifiable => "unverifiable",
+    }
+}
+
+pub fn parse_liveness(s: str) -> orch.core.ResourceLiveness fails { Error } {
+    if s == "live" { orch.core.ResourceLiveness.Live }
+    else if s == "exited" { orch.core.ResourceLiveness.Exited }
+    else if s == "unverifiable" { orch.core.ResourceLiveness.Unverifiable }
+    else { fail Error.Corrupt { message: "invalid ResourceLiveness: ${s}" } }
+}
+
+pub fn effect_lane_str(l: orch.core.EffectLane) -> str {
+    match l {
+        orch.core.EffectLane.Control => "control",
+        orch.core.EffectLane.Turns => "turns",
+        orch.core.EffectLane.Titles => "titles",
+        orch.core.EffectLane.Housekeeping => "housekeeping",
+    }
+}
+
+pub fn parse_effect_lane(s: str) -> orch.core.EffectLane fails { Error } {
+    if s == "control" { orch.core.EffectLane.Control }
+    else if s == "turns" { orch.core.EffectLane.Turns }
+    else if s == "titles" { orch.core.EffectLane.Titles }
+    else if s == "housekeeping" { orch.core.EffectLane.Housekeeping }
+    else { fail Error.Corrupt { message: "invalid EffectLane: ${s}" } }
+}
+
+pub fn effect_status_str(s: orch.core.EffectStatus) -> str {
+    match s {
+        orch.core.EffectStatus.Pending => "pending",
+        orch.core.EffectStatus.Running => "running",
+        orch.core.EffectStatus.Completed => "completed",
+        orch.core.EffectStatus.Failed => "failed",
+        orch.core.EffectStatus.Cancelled => "cancelled",
+    }
+}
+
+pub fn parse_effect_status(s: str) -> orch.core.EffectStatus fails { Error } {
+    if s == "pending" { orch.core.EffectStatus.Pending }
+    else if s == "running" { orch.core.EffectStatus.Running }
+    else if s == "completed" { orch.core.EffectStatus.Completed }
+    else if s == "failed" { orch.core.EffectStatus.Failed }
+    else if s == "cancelled" { orch.core.EffectStatus.Cancelled }
+    else { fail Error.Corrupt { message: "invalid EffectStatus: ${s}" } }
+}
+
+pub fn admission_class_str(c: orch.core.AdmissionClass) -> str {
+    match c {
+        orch.core.AdmissionClass.Interrupt => "interrupt",
+        orch.core.AdmissionClass.Foreground => "foreground",
+        orch.core.AdmissionClass.Delegate => "delegate",
+        orch.core.AdmissionClass.Other => "other",
+    }
+}
+
+pub fn parse_admission_class(s: str) -> orch.core.AdmissionClass fails { Error } {
+    if s == "interrupt" { orch.core.AdmissionClass.Interrupt }
+    else if s == "foreground" { orch.core.AdmissionClass.Foreground }
+    else if s == "delegate" { orch.core.AdmissionClass.Delegate }
+    else if s == "other" { orch.core.AdmissionClass.Other }
+    else { fail Error.Corrupt { message: "invalid AdmissionClass: ${s}" } }
+}
+
+pub fn parse_receipt_status(s: str) -> orch.core.ReceiptStatus fails { Error } {
+    if s == "accepted" { orch.core.ReceiptStatus.Accepted }
+    else if s == "rejected" { orch.core.ReceiptStatus.Rejected }
+    else { fail Error.Corrupt { message: "invalid ReceiptStatus: ${s}" } }
+}
+
+pub fn push_unique_lane(mut lanes: Vec<orch.core.EffectLane>, lane: orch.core.EffectLane) {
+    for existing in lanes {
+        if existing == lane { return }
+    }
+    lanes.push(lane)
+}

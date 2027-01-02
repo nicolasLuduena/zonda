@@ -1,0 +1,487 @@
+namespace orch.store
+
+// ============================================================================
+// Differential Equivalence Test: Port.Model vs Port.Live (`verify.compare`)
+// Single deduplicated trace runner with branch coverage assertions.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum TraceOp {
+    CreateThread { cmd_idx: u8, thr_idx: u8, restricted: bool },
+    SubmitMessage { cmd_idx: u8, thr_idx: u8, run_idx: u8, prompt_idx: u8, restricted: bool },
+    ClaimAndDispatch { att_idx: u8, mode: u8 },
+    ReadSnapshot { thr_idx: u8 },
+}
+
+priv struct CompareCoverage {
+    dispatches: u64,
+    completed: u64,
+    refused_retry: u64,
+    refused_nonretry: u64,
+    held_unknown: u64,
+    settle_retry: u64,
+    settle_failed: u64,
+    dup_accept_skipped: u64,
+    ceiling_rejected: u64,
+}
+
+priv fn CompareCoverage.new() -> CompareCoverage {
+    CompareCoverage {
+        dispatches: 0u64,
+        completed: 0u64,
+        refused_retry: 0u64,
+        refused_nonretry: 0u64,
+        held_unknown: 0u64,
+        settle_retry: 0u64,
+        settle_failed: 0u64,
+        dup_accept_skipped: 0u64,
+        ceiling_rejected: 0u64,
+    }
+}
+
+priv fn gen_trace(mut t: std.Tape) -> Vec<TraceOp> {
+    let ops: Vec<TraceOp> = []
+    // Always bootstrap thread 0 and an initial message early so every trial exercises live lifecycles,
+    // followed by 8 randomized operations spanning all state transitions and edge cases.
+    ops.push(TraceOp.CreateThread { cmd_idx: 0u8, thr_idx: 0u8, restricted: false })
+    ops.push(TraceOp.SubmitMessage { cmd_idx: 1u8, thr_idx: 0u8, run_idx: 0u8, prompt_idx: 0u8, restricted: false })
+    let rand_ops = t.vec<TraceOp>(8u64, |mut inner: std.Tape| -> TraceOp {
+        let tag = inner.uint_span(0u64, 5u64)
+        if tag == 0u64 {
+            TraceOp.CreateThread {
+                cmd_idx: inner.uint_span(0u64, 4u64).to_u8(),
+                thr_idx: inner.uint_span(0u64, 1u64).to_u8(),
+                restricted: inner.uint_span(0u64, 1u64) == 1u64,
+            }
+        } else if tag == 1u64 || tag == 2u64 {
+            TraceOp.SubmitMessage {
+                cmd_idx: inner.uint_span(1u64, 8u64).to_u8(),
+                thr_idx: inner.uint_span(0u64, 1u64).to_u8(),
+                run_idx: inner.uint_span(0u64, 6u64).to_u8(),
+                prompt_idx: inner.uint_span(0u64, 2u64).to_u8(),
+                restricted: inner.uint_span(0u64, 2u64) == 2u64,
+            }
+        } else if tag == 3u64 || tag == 4u64 {
+            TraceOp.ClaimAndDispatch {
+                att_idx: inner.uint_span(0u64, 5u64).to_u8(),
+                mode: inner.uint_span(0u64, 5u64).to_u8(),
+            }
+        } else {
+            TraceOp.ReadSnapshot {
+                thr_idx: inner.uint_span(0u64, 1u64).to_u8(),
+            }
+        }
+    })
+    for o in rand_ops { ops.push(o) }
+    ops
+}
+
+priv fn cmp_prompt_for(idx: u8) -> str {
+    if idx == 0u8 { "alpha prompt" }
+    else if idx == 1u8 { "beta prompt" }
+    else { "" }
+}
+
+priv fn cmp_caller(restricted: bool) -> orch.core.AuthContext {
+    if restricted {
+        orch.core.AuthContext.for_human(
+            orch.core.RuntimeMode.ApprovalRequired,
+            orch.core.InteractionMode.Plan,
+            .None,
+            .None,
+        )
+    } else {
+        test_human_caller()
+    }
+}
+
+@inline
+priv fn port_commit_cmd(
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+    now_ms: orch.core.EpochMs,
+    do_write: |move WriteReq| -> () from { do_write },
+) -> Result<CommitOutcome, Error> {
+    let hash = orch.core.canonical_payload_hash(cmd)
+    let ch = std.sync.Channel.new<Result<CommitOutcome, Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    do_write(WriteReq.CommitCommand { caller: caller.clone(), cmd: cmd.clone(), payload_hash: hash, now_ms, reply: move sink })
+    let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(Error.Io { message: "closed" }) }
+    std.sync.Channel.release(move ch)
+    res
+}
+
+@inline
+priv fn port_claim_one(
+    claim_token: str,
+    now_ms: orch.core.EpochMs,
+    do_write: |move WriteReq| -> () from { do_write },
+) -> Result<Vec<orch.core.EffectOutboxEntry>, Error> {
+    let ch = std.sync.Channel.new<Result<Vec<orch.core.EffectOutboxEntry>, Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    do_write(WriteReq.ClaimEffects {
+        lane: orch.core.EffectLane.Turns,
+        admission_class: orch.core.AdmissionClass.Foreground,
+        deleted_thread_cleanup: false,
+        limit: 1u32,
+        claim_token: claim_token.clone(),
+        now_ms,
+        reply: move sink,
+    })
+    let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(Error.Io { message: "closed" }) }
+    std.sync.Channel.release(move ch)
+    res
+}
+
+@inline
+priv fn port_batch(
+    units: Vec<ProviderBatchUnit>,
+    now_ms: orch.core.EpochMs,
+    do_write: |move WriteReq| -> () from { do_write },
+) -> Result<Vec<ProviderBatchUnitResult>, Error> {
+    let ch = std.sync.Channel.new<Result<Vec<ProviderBatchUnitResult>, Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    do_write(WriteReq.CommitProviderBatch { units: units.clone(), now_ms, reply: move sink })
+    let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(Error.Io { message: "closed" }) }
+    std.sync.Channel.release(move ch)
+    res
+}
+
+@inline
+priv fn port_barrier(
+    move claimed: ClaimedRun,
+    now_ms: orch.core.EpochMs,
+    do_write: |move WriteReq| -> () from { do_write },
+) -> Result<BarrierReceipt, Error> {
+    let ch = std.sync.Channel.new<Result<BarrierReceipt, Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    do_write(WriteReq.RecordPromptDispatched { claimed: move claimed, now_ms, reply: move sink })
+    let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(Error.Io { message: "closed" }) }
+    std.sync.Channel.close_drain(move ch, |move item| -> () {
+        if move item is .Ok(bar) {
+            let d = BarrierReceipt.into_dispatched(move bar)
+            let _ = DispatchedRun.finalize_run(move d)
+        }
+    })
+    res
+}
+
+@inline
+priv fn port_settle(
+    effect_id: orch.core.EffectId,
+    outcome: EffectSettlement,
+    now_ms: orch.core.EpochMs,
+    do_write: |move WriteReq| -> () from { do_write },
+) -> Result<SettleEffectResult, Error> {
+    let ch = std.sync.Channel.new<Result<SettleEffectResult, Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    do_write(WriteReq.SettleEffect { effect_id: effect_id.clone(), outcome: outcome.clone(), now_ms, reply: move sink })
+    let res = try { std.sync.Channel.recv(ch)? } catch { _ => .Err(Error.Io { message: "closed" }) }
+    std.sync.Channel.release(move ch)
+    res
+}
+
+/// Single shared trace runner invoked identically on both `Port.Model` and Live.
+@inline
+priv fn run_trace_with(
+    ops: Vec<TraceOp>,
+    cov: view std.sync.Shared<std.sync.Mutex<CompareCoverage>>,
+    record_cov: bool,
+    do_write: |move WriteReq| -> () from { do_write },
+    do_read: |ReadReq| -> Result<ReadResp, Error> from { do_read },
+) -> Vec<str> fails { orch.core.InvalidId } {
+    let out: Vec<str> = []
+    let now: i64 = 10_000
+    let step_idx: i64 = 0
+
+    for op in ops {
+        now = now + 10
+        step_idx = step_idx + 1
+        let ts = orch.core.EpochMs { ms: now }
+        match op {
+            TraceOp.CreateThread { cmd_idx, thr_idx, restricted } => {
+                let cmd = make_create_thread_cmd("cmd_${cmd_idx}", "thr_${thr_idx}", .Some("T${thr_idx}"))?
+                let res = port_commit_cmd(cmp_caller(restricted), cmd, ts, do_write)
+                if record_cov && res is .Ok(CommitOutcome.RejectedWithoutReceipt { code: "mode_ceiling_exceeded", .. }) {
+                    std.sync.Shared.with_mutex(cov) { mut c => c.ceiling_rejected = c.ceiling_rejected + 1u64 }
+                }
+                out.push("ct:${res}")
+            },
+            TraceOp.SubmitMessage { cmd_idx, thr_idx, run_idx, prompt_idx, restricted } => {
+                let cmd = make_submit_msg_cmd("cmd_${cmd_idx}", "thr_${thr_idx}", "run_${run_idx}", cmp_prompt_for(prompt_idx))?
+                let res = port_commit_cmd(cmp_caller(restricted), cmd, ts, do_write)
+                if record_cov && res is .Ok(CommitOutcome.RejectedWithoutReceipt { code: "mode_ceiling_exceeded", .. }) {
+                    std.sync.Shared.with_mutex(cov) { mut c => c.ceiling_rejected = c.ceiling_rejected + 1u64 }
+                }
+                out.push("sm:${res}")
+            },
+            TraceOp.ClaimAndDispatch { att_idx, mode } => {
+                let cl_res = port_claim_one("tok_${step_idx}", ts, do_write)
+                match cl_res {
+                    .Err(e) => out.push("cl_err:${e}"),
+                    .Ok(entries) => {
+                        if entries.is_empty() {
+                            out.push("cl:empty")
+                        } else {
+                            let entry = entries[0].clone()
+                            let .Some(tid_v) = entry.thread_id else { continue }
+                            let .Some(rid_v) = entry.run_id else { continue }
+                            let tid = tid_v.clone()
+                            let rid = rid_v.clone()
+                            let eid = entry.id.clone()
+                            let aid = orch.core.AttemptId.parse("att_${step_idx}_${att_idx}")?
+                            let ptid = orch.core.ProviderThreadId.parse("pt_${orch.core.ThreadId.as_str(tid)}")?
+
+                            let b1 = port_batch([ProviderBatchUnit.AllocateAttempt {
+                                thread_id: tid.clone(),
+                                run_id: rid.clone(),
+                                attempt_id: aid.clone(),
+                                attempt_ordinal: 0,
+                                provider_thread_id: ptid,
+                            }], ts, do_write)
+                            out.push("alloc:${b1}")
+
+                            if mode == 4u8 {
+                                let st = port_settle(eid, EffectSettlement.Retry {
+                                    next_at_ms: orch.core.EpochMs { ms: now + 5 },
+                                    last_error: "sim_retry",
+                                }, ts, do_write)
+                                if record_cov {
+                                    std.sync.Shared.with_mutex(cov) { mut c => c.settle_retry = c.settle_retry + 1u64 }
+                                }
+                                out.push("retry:${st}")
+                                continue
+                            }
+                            if mode == 5u8 {
+                                let st = port_settle(eid, EffectSettlement.Failed {
+                                    failure_class: "sim_fail",
+                                    code: "sim_err",
+                                    message: "simulated failure",
+                                }, ts, do_write)
+                                if record_cov {
+                                    std.sync.Shared.with_mutex(cov) { mut c => c.settle_failed = c.settle_failed + 1u64 }
+                                }
+                                out.push("fail:${st}")
+                                continue
+                            }
+
+                            let pt_turn = orch.core.ProviderTurnId.parse("pturn_${step_idx}")?
+                            let item_id = orch.core.TurnItemId.parse("itm_asst_${step_idx}")?
+                            let claimed_try = try ClaimedRun.for_attempt(entry, aid)
+                            let .Ok(claimed_tok) = move claimed_try else { continue }
+                            let bar_res = port_barrier(move claimed_tok, ts, do_write)
+                            match move bar_res {
+                                .Err(e) => out.push("bar_err:${e}"),
+                                .Ok(barrier) => {
+                                    if record_cov {
+                                        std.sync.Shared.with_mutex(cov) { mut c => c.dispatches = c.dispatches + 1u64 }
+                                    }
+                                    if mode == 0u8 {
+                                        let disp = BarrierReceipt.into_dispatched(move barrier)
+                                        let _ = DispatchedRun.finalize_run(move disp)
+                                        let units: Vec<ProviderBatchUnit> = [
+                                            ProviderBatchUnit.RecordPromptAccepted {
+                                                thread_id: tid.clone(),
+                                                run_id: rid.clone(),
+                                                attempt_id: aid.clone(),
+                                                provider_turn_id: pt_turn.clone(),
+                                                native_turn_ref: .None,
+                                            },
+                                            ProviderBatchUnit.RecordPromptAccepted {
+                                                thread_id: tid.clone(),
+                                                run_id: rid.clone(),
+                                                attempt_id: aid.clone(),
+                                                provider_turn_id: pt_turn.clone(),
+                                                native_turn_ref: .None,
+                                            },
+                                            ProviderBatchUnit.AppendTextDelta {
+                                                thread_id: tid.clone(),
+                                                run_id: rid.clone(),
+                                                attempt_id: aid.clone(),
+                                                item_id: item_id.clone(),
+                                                kind: orch.core.TurnItemKind.AssistantMessage,
+                                                text_chunk: "hello ",
+                                            },
+                                            ProviderBatchUnit.AppendTextDelta {
+                                                thread_id: tid.clone(),
+                                                run_id: rid.clone(),
+                                                attempt_id: aid.clone(),
+                                                item_id,
+                                                kind: orch.core.TurnItemKind.AssistantMessage,
+                                                text_chunk: "world",
+                                            },
+                                            ProviderBatchUnit.FinalizeRun {
+                                                thread_id: tid.clone(),
+                                                run_id: rid.clone(),
+                                                attempt_id: aid.clone(),
+                                                terminal_status: orch.core.RunStatus.Completed,
+                                                stop_reason: .Some("end_turn"),
+                                                failure_code: .None,
+                                                failure_message: .None,
+                                                hold_for_review: false,
+                                            },
+                                            ProviderBatchUnit.RecordPromptAccepted {
+                                                thread_id: tid,
+                                                run_id: rid,
+                                                attempt_id: aid,
+                                                provider_turn_id: pt_turn,
+                                                native_turn_ref: .None,
+                                            },
+                                        ]
+                                        let b2 = port_batch(units, ts, do_write)
+                                        if record_cov && b2 is .Ok(urs) {
+                                            std.sync.Shared.with_mutex(cov) { mut c =>
+                                                c.completed = c.completed + 1u64
+                                                if urs.len() >= 2u64 && urs[1] is ProviderBatchUnitResult.StaleSkipped { .. } {
+                                                    c.dup_accept_skipped = c.dup_accept_skipped + 1u64
+                                                }
+                                            }
+                                        }
+                                        out.push("run_ok:${b2}")
+                                    } else if mode == 1u8 || mode == 2u8 {
+                                        let retryable = mode == 1u8
+                                        let ref_tok = BarrierReceipt.into_refused(move barrier)
+                                        let _ = RefusedRun.settle_refused(move ref_tok)
+                                        let b2 = port_batch([ProviderBatchUnit.RecordPromptRefused {
+                                            thread_id: tid,
+                                            run_id: rid,
+                                            attempt_id: aid,
+                                            retryable,
+                                            code: if retryable { "busy" } else { "auth_failed" },
+                                            message: "refused",
+                                        }], ts, do_write)
+                                        if record_cov {
+                                            std.sync.Shared.with_mutex(cov) { mut c =>
+                                                if retryable { c.refused_retry = c.refused_retry + 1u64 }
+                                                else { c.refused_nonretry = c.refused_nonretry + 1u64 }
+                                            }
+                                        }
+                                        out.push("run_ref:${b2}")
+                                    } else {
+                                        let disp = BarrierReceipt.into_dispatched(move barrier)
+                                        let _ = DispatchedRun.hold_unknown_outcome(move disp)
+                                        let b2 = port_batch([ProviderBatchUnit.FinalizeRun {
+                                            thread_id: tid,
+                                            run_id: rid,
+                                            attempt_id: aid,
+                                            terminal_status: orch.core.RunStatus.Failed,
+                                            stop_reason: .None,
+                                            failure_code: .Some("outcome_unknown"),
+                                            failure_message: .Some("eof"),
+                                            hold_for_review: true,
+                                        }], ts, do_write)
+                                        if record_cov {
+                                            std.sync.Shared.with_mutex(cov) { mut c => c.held_unknown = c.held_unknown + 1u64 }
+                                        }
+                                        out.push("run_unk:${b2}")
+                                    }
+                                    out.push("settle:${port_settle(eid, EffectSettlement.Completed, ts, do_write)}")
+                                },
+                            }
+                        }
+                    },
+                }
+            },
+            TraceOp.ReadSnapshot { thr_idx } => {
+                let tid = orch.core.ThreadId.parse("thr_${thr_idx}")?
+                // Compare both full item history and bounded tail-slice parity between Live and Model.
+                let full_resp = do_read(ReadReq.GetThreadSnapshot { thread_id: tid.clone(), max_items: 100u32 })
+                let tail_resp = do_read(ReadReq.GetThreadSnapshot { thread_id: tid, max_items: 2u32 })
+                out.push("snap_full:${full_resp}")
+                out.push("snap_tail:${tail_resp}")
+            },
+        }
+    }
+    let evts = do_read(ReadReq.EventsSince { after_sequence: orch.core.Sequence { seq: 0 }, limit: 200u32 })
+    out.push("evts:${evts}")
+    let next_at = do_read(ReadReq.NextRunnableAvailableAt {
+        lane: orch.core.EffectLane.Turns,
+        admission_class: orch.core.AdmissionClass.Foreground,
+        deleted_thread_cleanup: false,
+    })
+    out.push("next_at:${next_at}")
+    out
+}
+
+test "Port.Model vs Port.Live equivalence passes via verify.compare with full lifecycle coverage" {
+    let cov = std.sync.Shared.new_mutex(CompareCoverage.new())
+    defer std.sync.Shared.release_mutex(move cov)
+
+    verify.compare<Vec<TraceOp>, Vec<str>>(
+        .{ name: "store_port_model_vs_live", seed: 42u64, trials: 64u64, shrink_replays: 128u64 },
+        |mut t: std.Tape| -> Vec<TraceOp> { gen_trace(mut t) },
+        |ops: Vec<TraceOp>| -> Vec<str> {
+            let env = match (try orch.core.EnvironmentId.parse("env_cmp")) {
+                .Ok(e) => e,
+                .Err(_) => return ["err:env"],
+            }
+            let model = std.sync.Shared.new_mutex(ModelStore.new(env, "lr_cmp"))
+            let wake = std.sync.Channel.new<()>(1u64)
+            let wake_sink = std.sync.Channel.sink(wake)
+            defer std.sync.Channel.release(move wake)
+            provide { Port.Model(move model, move wake_sink) } {
+                match (try run_trace_with(
+                    ops,
+                    cov,
+                    true,
+                    |move req: WriteReq| -> () { Port.write(move req) },
+                    |q: ReadReq| -> Result<ReadResp, Error> { try Port.read(q) },
+                )) {
+                    .Ok(v) => v,
+                    .Err(e) => ["err:${e}"],
+                }
+            }
+        },
+        |ops: Vec<TraceOp>| -> Vec<str> {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let env = match (try orch.core.EnvironmentId.parse("env_cmp")) {
+                    .Ok(e) => e,
+                    .Err(_) => return ["err:env"],
+                }
+                let cfg = LiveStoreConfig {
+                    db_path: "/cmp.db",
+                    origin_host_id: env,
+                    log_run_id: "lr_cmp",
+                    strict_durability: true,
+                    reader_pool_size: 2u32,
+                }
+                let writer = match (try LiveWriter.open(cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })) {
+                    .Ok(w) => move w,
+                    .Err(e) => return ["err:open_live:${e}"],
+                }
+                let pool = match (try ReaderPool.open("/cmp.db", 2u32, test_sip_key())) {
+                    .Ok(p) => move p,
+                    .Err(e) => {
+                        LiveWriter.close(move writer)
+                        return ["err:open_pool:${e}"]
+                    },
+                }
+                let res = match (try run_trace_with(
+                    ops,
+                    cov,
+                    false,
+                    |move req: WriteReq| -> () { let _ = writer.dispatch(move req) },
+                    |q: ReadReq| -> Result<ReadResp, Error> { try ReaderPool.read(pool, q) },
+                )) {
+                    .Ok(v) => v,
+                    .Err(e) => ["err:${e}"],
+                }
+                ReaderPool.close(move pool)
+                LiveWriter.close(move writer)
+                res
+            }
+        },
+    )
+
+    // Verify all critical lifecycle branches actually executed across trials.
+    let stats = std.sync.Shared.with_mutex(cov) { mut c => c.clone() }
+    assert stats.dispatches > 0u64
+    assert stats.completed > 0u64
+    assert stats.refused_retry > 0u64
+    assert stats.refused_nonretry > 0u64
+    assert stats.held_unknown > 0u64
+    assert stats.settle_retry > 0u64
+    assert stats.settle_failed > 0u64
+    assert stats.dup_accept_skipped > 0u64
+    assert stats.ceiling_rejected > 0u64
+}

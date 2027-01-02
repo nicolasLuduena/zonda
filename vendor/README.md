@@ -4,9 +4,9 @@ Nothing in `vendor/` is Zonda's own code.
 
 ## `blood/`: the parts of Blood we build from source
 
-`pkg/ui`, `pkg/abi`, `pkg/verify` (used only by ui's tests), `pkg/gpu`, `pkg/color` and `pkg/motion`
-(the last two kept here so `vendor/blood/workspace.blood` can test `pkg/ui` standalone, while root
-`workspace.blood` omits `vendor/blood/pkg/{color,motion}` and resolves `color`/`motion` from
+`pkg/ui`, `pkg/abi`, `pkg/verify`, `pkg/gpu`, `pkg/color` and `pkg/motion`
+(the last three kept here so `vendor/blood/workspace.blood` can test `pkg/ui` standalone, while root
+`workspace.blood` omits `vendor/blood/pkg/{color,motion,verify}` and resolves `color`/`motion`/`verify` from
 `pkg/vendor/**`) from
 [anomalyco/blood](https://github.com/anomalyco/blood), at the commit in `blood.commit`, plus our
 changes to its Linux window host. MIT, © Anomaly: `blood/LICENSE`, `blood/THIRD-PARTY-NOTICES.md`.
@@ -127,16 +127,16 @@ complete the install, or run `blood/tools/vendor-blood abort` to restore the pre
 and `vendor/blood.commit` while keeping `.blood/` and `pkg/ui/linux/third_party/lib/`. Until then
 `vendor-blood diff` refuses, because `vendor/blood` may be missing or half updated.
 
-## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image, SQLite, walk, watch, color, lua, audio, motion, noise, SVG and XML packages
+## `pkg/vendor/`: Blood's HTTP, HTML, TLS, Markdown, ANSI, image, SQLite, walk, watch, color, lua, audio, motion, noise, SVG, XML and verify packages
 
-`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image`, `bsqlite`, `walk`, `watch`, `color`, `lua`, `audio`, `motion`, `noise`, `svg` and `xml` come from
+`http`, `html`, `tls`, `tls.io`, `schedule`, `md`, `ansi`, `image`, `bsqlite`, `walk`, `watch`, `color`, `lua`, `audio`, `motion`, `noise`, `svg`, `xml` and `verify` come from
 [anomalyco/blood](https://github.com/anomalyco/blood) at tag `v0.0.25` (commit `427981f`). They do not
 sit in `vendor/blood/` because they must be members of the pure workspace in `pkg/`, and Blood refuses
 workspace members outside its folder. The manifests `pkg/workspace.blood` and `workspace.blood` list
 them; `../tools/vendor-libs fetch` installs them and `../tools/vendor-libs diff` prints every difference
 from upstream apart from the omissions below (no output means they match).
 
-Our packages use `http`, `md`, `image`, `bsqlite`, `watch`, `color` (`apps/render` only, for `.cube` color tables), `lua` (`pkg/code_mode` only, for the sandboxed Code Mode spike), `audio` (`apps/mix`, for bandlimited sinc resampling, BS.1770-4 loudness mastering / 4x true-peak limiting, click repair, and adaptive speech pause segmentation), `motion` and `noise` (`pkg/doc`, for closed-form springs, analytic easing, and deterministic procedural noise), and `svg` and `xml` (`pkg/picture` only: `xml` to look through an SVG before anything is drawn, `svg` to draw it). The others are there because those need them:
+Our packages use `http`, `md`, `image`, `bsqlite`, `watch`, `color` (`apps/render` only, for `.cube` color tables), `lua` (`pkg/code_mode` only, for the sandboxed Code Mode spike), `audio` (`apps/mix`, for bandlimited sinc resampling, BS.1770-4 loudness mastering / 4x true-peak limiting, click repair, and adaptive speech pause segmentation), `motion` and `noise` (`pkg/doc`, for closed-form springs, analytic easing, and deterministic procedural noise), `svg` and `xml` (`pkg/picture` only: `xml` to look through an SVG before anything is drawn, `svg` to draw it), and `verify` (`pkg/orch_store` tests, for differential `verify.compare` model-vs-live equivalence). The others are there because those need them:
 `http` needs `html`, `schedule`, `tls` and `tls.io`, `md` needs `ansi` and `html`, and `watch` needs `walk`.
 Only `apps/zondad` may use `watch` (`apps/zondad/live`): `pkg/doc` and the other pure packages never look at
 the disk by themselves.
@@ -170,3 +170,4 @@ TLS stack, the `cabi` packages export C ABIs, `audio/sfx` is an unused procedura
 | `noise` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies (deterministic seeded value/Perlin/simplex/Worley/fractal/curl/wiggle/periodic noise) |
 | `svg` | MIT, © Anomaly | none (`caps: []`), pure. Needs `color` and `xml`. It leaves out what it doesn't draw without a word, so call it through `zonda.picture` |
 | `xml` | MIT, © Anomaly | none (`caps: []`), pure. A scanner that expands no entities and opens nothing |
+| `verify` | MIT, © Anomaly | none (`caps: []`), pure. Model checking, differential testing (`verify.compare`), and PBT |

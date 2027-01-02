@@ -143,8 +143,9 @@ backend statically linked into Zonda binaries. It is pinned to `v29.0.1.1` in `t
 ## Blood Runtime, Standard Library, and Vendored Packages — MIT License (+ Notices)
 
 Zonda is compiled with Blood `0.0.25` (`tools/fetch-toolchain`) and vendors Blood's pure packages
-under `pkg/vendor/` (`ansi`, `bsqlite`, `color`, `html`, `http`, `image`, `md`, `schedule`, `svg`, `tls`,
-`walk`, `watch`, `xml`) and `vendor/blood/` (`abi`, `verify`, `ui` with Zonda's Linux host patch).
+under `pkg/vendor/` (`ansi`, `audio`, `bsqlite`, `color`, `html`, `http`, `image`, `lua`, `md`,
+`motion`, `noise`, `schedule`, `svg`, `tls`, `verify`, `walk`, `watch`, `xml`) and `vendor/blood/`
+(`abi`, `ui` with Zonda's Linux host patch).
 
 - Copyright (c) 2026 Anomaly
 - Licensed under the MIT License (`pkg/vendor/LICENSE` / `BLOOD-LICENSE.txt`).
