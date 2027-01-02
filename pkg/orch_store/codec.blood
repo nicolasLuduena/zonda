@@ -98,6 +98,12 @@ pub fn derive_event_id(prefix: str, seed: str) -> orch.core.EventId fails { Erro
     parse_id_corrupt(try orch.core.EventId.parse(raw))?
 }
 
+/// Derives an unambiguous, delimiter-safe `EventId` (`<= 128` bytes) from multiple segments.
+pub fn derive_event_id_parts(prefix: str, parts: [str]) -> orch.core.EventId fails { Error } {
+    let raw = orch.core.derive_bounded_id_parts(prefix, parts)
+    parse_id_corrupt(try orch.core.EventId.parse(raw))?
+}
+
 /// Derives a bounded `EffectId` (`<= 128` bytes) from a prefix and seed.
 pub fn derive_effect_id(prefix: str, seed: str) -> orch.core.EffectId fails { Error } {
     let raw = orch.core.derive_bounded_id(prefix, seed)
@@ -113,6 +119,12 @@ pub fn derive_effect_id_parts(prefix: str, parts: [str]) -> orch.core.EffectId f
 /// Derives a bounded `TurnItemId` (`<= 128` bytes) from a prefix and seed.
 pub fn derive_item_id(prefix: str, seed: str) -> orch.core.TurnItemId fails { Error } {
     let raw = orch.core.derive_bounded_id(prefix, seed)
+    parse_id_corrupt(try orch.core.TurnItemId.parse(raw))?
+}
+
+/// Derives an unambiguous, delimiter-safe `TurnItemId` (`<= 128` bytes) from multiple segments.
+pub fn derive_item_id_parts(prefix: str, parts: [str]) -> orch.core.TurnItemId fails { Error } {
+    let raw = orch.core.derive_bounded_id_parts(prefix, parts)
     parse_id_corrupt(try orch.core.TurnItemId.parse(raw))?
 }
 
@@ -197,6 +209,64 @@ pub fn validate_submit_message_gates(
     let ix_ceil = caller.interaction_mode_ceiling()
     if !orch.core.mode_within_ceiling(eff_modes.runtime_mode, rt_ceil)
         || !orch.core.interaction_within_ceiling(eff_modes.interaction_mode, ix_ceil)
+    {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "mode_ceiling_exceeded",
+            message: "effective execution modes exceed caller ceiling",
+        })
+    }
+    .None
+}
+
+/// Validates caller authorization and active status for thread-scoped control/queue commands.
+pub fn validate_active_thread_access(
+    caller: orch.core.AuthContext,
+    thread_status: orch.core.ThreadStatus,
+    thread_project_id: orch.core.ProjectId,
+) -> Option<CommitOutcome> {
+    if thread_status != orch.core.ThreadStatus.Active {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "thread_not_active",
+            message: "target thread is not active",
+        })
+    }
+    if caller.allowed_project_id() is .Some(allowed_pid) {
+        if allowed_pid != thread_project_id {
+            return .Some(CommitOutcome.RejectedWithoutReceipt {
+                code: "project_forbidden",
+                message: "caller is not authorized for thread project",
+            })
+        }
+    }
+    .None
+}
+
+/// Validates `SteerRun` message, thread access, mode ceilings, and capability support.
+pub fn validate_steer_run_gates(
+    caller: orch.core.AuthContext,
+    message: str,
+    supports_steer: bool,
+    thread_status: orch.core.ThreadStatus,
+    thread_project_id: orch.core.ProjectId,
+    eff_modes: orch.core.ExecutionModes,
+) -> Option<CommitOutcome> {
+    if message.is_empty() {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "empty_message",
+            message: "steer message must not be empty",
+        })
+    }
+    if validate_active_thread_access(caller, thread_status, thread_project_id) is .Some(rej) {
+        return .Some(rej)
+    }
+    if !supports_steer {
+        return .Some(CommitOutcome.RejectedWithoutReceipt {
+            code: "steer_unsupported",
+            message: "provider does not support live steering",
+        })
+    }
+    if !orch.core.mode_within_ceiling(eff_modes.runtime_mode, caller.runtime_mode_ceiling())
+        || !orch.core.interaction_within_ceiling(eff_modes.interaction_mode, caller.interaction_mode_ceiling())
     {
         return .Some(CommitOutcome.RejectedWithoutReceipt {
             code: "mode_ceiling_exceeded",

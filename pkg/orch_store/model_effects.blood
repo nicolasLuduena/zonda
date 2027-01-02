@@ -44,6 +44,12 @@ pub fn ModelStore.claim_effects(
                 let entry = m.effects[i].clone()
                 if entry.thread_id is .Some(tid) {
                     model_recompute_heads(mut m, tid, mut dummy_woken)
+                } else {
+                    let kept_h: Vec<ModelRunnableHead> = []
+                    for h in m.heads {
+                        if h.effect_id != eid { kept_h.push(h.clone()) }
+                    }
+                    m.heads = move kept_h
                 }
                 claimed.push(entry)
                 break
@@ -121,6 +127,16 @@ priv fn model_fail_active_run_on_effect_failure(
         m.threads[t_idx].updated_at = now_ms
     }
     events.push(evt)
+    for ei in 0u64..m.effects.len() {
+        if m.effects[ei].run_id == .Some(rid.clone())
+            && m.effects[ei].kind == orch.core.EffectKind.ProviderTurnSteer
+            && (m.effects[ei].status == orch.core.EffectStatus.Pending || m.effects[ei].status == orch.core.EffectStatus.Running)
+        {
+            m.effects[ei].status = orch.core.EffectStatus.Cancelled
+            m.effects[ei].completed_at = .Some(now_ms)
+            m.effects[ei].last_error = .Some("run_ended")
+        }
+    }
 }
 
 pub fn ModelStore.settle_effect(
@@ -146,6 +162,8 @@ pub fn ModelStore.settle_effect(
     let tid_opt = m.effects[idx].thread_id.clone()
     let rid_opt = m.effects[idx].run_id.clone()
     let eid_s = orch.core.EffectId.as_str(effect_id)
+    let requeued_retry = false
+    let failed_run_tid: Option<orch.core.ThreadId> = .None
 
     match outcome {
         EffectSettlement.Completed => {
@@ -169,8 +187,10 @@ pub fn ModelStore.settle_effect(
                         now_ms,
                         mut events,
                     )?
+                    failed_run_tid = .Some(tid.clone())
                 }
             } else {
+                requeued_retry = true
                 m.effects[idx].status = orch.core.EffectStatus.Pending
                 m.effects[idx].available_at = next_at_ms
                 m.effects[idx].last_error = .Some(last_error.clone())
@@ -192,13 +212,80 @@ pub fn ModelStore.settle_effect(
                     now_ms,
                     mut events,
                 )?
+                failed_run_tid = .Some(tid.clone())
             }
         },
     }
     if tid_opt is .Some(tid) {
         model_recompute_heads(mut m, tid, mut woken_lanes)
+    } else {
+        let kept_h: Vec<ModelRunnableHead> = []
+        for h in m.heads {
+            if h.effect_id != effect_id { kept_h.push(h.clone()) }
+        }
+        m.heads = move kept_h
+        if requeued_retry {
+            let e = m.effects[idx]
+            m.heads.push(ModelRunnableHead {
+                effect_id: e.id.clone(),
+                lane: e.lane,
+                admission_class: e.admission_class,
+                deleted_thread_cleanup: e.deleted_thread_cleanup,
+                available_at: e.available_at,
+                priority: e.priority,
+                seq_order: e.seq_order,
+                thread_id: .None,
+            })
+            push_unique_lane(mut woken_lanes, e.lane)
+        }
+    }
+    if failed_run_tid is .Some(ftid) {
+        let _ = model_promote_next_queued_run(mut m, ftid, now_ms, mut events, mut woken_lanes)?
     }
     SettleEffectResult.Settled { events, woken_lanes }
+}
+
+pub fn ModelStore.enqueue_effect(
+    mut m: ModelStore,
+    spec: EnqueueEffectSpec,
+    now_ms: orch.core.EpochMs,
+) -> EnqueueEffectResult {
+    let woken_lanes: Vec<orch.core.EffectLane> = []
+    let enqueued = model_enqueue_effect_inner(mut m, spec, now_ms, mut woken_lanes)
+    EnqueueEffectResult { enqueued, woken_lanes }
+}
+
+pub fn ModelStore.run_maintenance(
+    mut m: ModelStore,
+    op: MaintenanceOp,
+    now_ms: orch.core.EpochMs,
+) -> MaintenanceResult {
+    match op {
+        MaintenanceOp.RecordCleanShutdown => {
+            model_set_meta_int(mut m, "last_clean_shutdown_at", now_ms.ms)
+            let refunded: u64 = 0u64
+            for i in 0u64..m.effects.len() {
+                if m.effects[i].status == orch.core.EffectStatus.Running
+                    && !orch.core.effect_is_process_bound(m.effects[i].kind)
+                    && m.effects[i].attempt_count > 0u32
+                {
+                    m.effects[i].attempt_count = m.effects[i].attempt_count - 1u32
+                    refunded = refunded + 1u64
+                }
+            }
+            MaintenanceResult.CleanShutdownRecorded {
+                refunded_effects: refunded,
+                wal_frames_after: 0,
+            }
+        },
+        MaintenanceOp.WalCheckpointTruncate => {
+            MaintenanceResult.WalCheckpointed {
+                busy: 0,
+                log_frames: 0,
+                checkpointed_frames: 0,
+            }
+        },
+    }
 }
 
 pub fn ModelStore.read(m: ModelStore, query: ReadReq) -> ReadResp fails { Error } {
@@ -287,14 +374,37 @@ pub fn ModelStore.read(m: ModelStore, query: ReadReq) -> ReadResp fails { Error 
                 .None => .None,
             })
         },
+        ReadReq.GetMetaInt { key } => {
+            ReadResp.MetaInt(model_get_meta_int(m, key))
+        },
+        ReadReq.ListUnsettledEffects { thread_id } => {
+            let out: Vec<orch.core.EffectOutboxEntry> = []
+            for e in m.effects {
+                let unsettled = e.status == orch.core.EffectStatus.Pending
+                    || e.status == orch.core.EffectStatus.Running
+                let match_tid = match thread_id {
+                    .Some(tid) => e.thread_id == .Some(tid.clone()),
+                    .None => true,
+                }
+                if unsettled && match_tid {
+                    out.push(e.clone())
+                }
+            }
+            out.sort_by(|a, b| -> std.Ordering {
+                if a.seq_order < b.seq_order { .Less }
+                else if a.seq_order > b.seq_order { .Greater }
+                else { .Equal }
+            })
+            ReadResp.Effects(out)
+        },
     }
 }
 
 pub fn ModelStore.dispatch(mut m: ModelStore, move req: WriteReq) -> Vec<orch.core.EffectLane> {
     let woken: Vec<orch.core.EffectLane> = []
     match move req {
-        WriteReq.CommitCommand { caller, cmd, payload_hash, now_ms, reply } => {
-            let res = try m.commit_command(caller, cmd, payload_hash, now_ms)
+        WriteReq.CommitCommand { caller, cmd, payload_hash, supports_steer, now_ms, reply } => {
+            let res = try m.commit_command_with_caps(caller, cmd, payload_hash, supports_steer, now_ms)
             if res is .Ok(CommitOutcome.Committed { woken_lanes, .. }) {
                 for l in woken_lanes { push_unique_lane(mut woken, l) }
             }
@@ -328,6 +438,17 @@ pub fn ModelStore.dispatch(mut m: ModelStore, move req: WriteReq) -> Vec<orch.co
                 for l in woken_lanes { push_unique_lane(mut woken, l) }
             }
             let _ = std.sync.Sink.send(reply, move res)
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.EnqueueEffect { spec, now_ms, reply } => {
+            let res = m.enqueue_effect(spec, now_ms)
+            for l in res.woken_lanes { push_unique_lane(mut woken, l) }
+            let _ = std.sync.Sink.send(reply, .Ok(res))
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.RunMaintenance { op, now_ms, reply } => {
+            let res = m.run_maintenance(op, now_ms)
+            let _ = std.sync.Sink.send(reply, .Ok(res))
             std.sync.Sink.release(move reply)
         },
     }

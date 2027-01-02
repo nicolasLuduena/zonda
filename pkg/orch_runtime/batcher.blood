@@ -1,0 +1,122 @@
+namespace orch.runtime
+
+// ============================================================================
+// Scope 1 `ProviderCommitBatch` Task (§5.1, §5.6, §5.8)
+// Receives ordered provider batch commits from Scope 2 (`RunExecution` & lane
+// workers), forwards them into Scope 0 (`orch.store.Port`), and wakes any
+// newly unblocked lanes post-COMMIT. Closed strictly AFTER Scope 2 joins so
+// every in-flight delta and `FinalizeRun` drains cleanly before Scope 0 closes.
+// ============================================================================
+
+priv linear struct BatchCommitReq {
+    units: Vec<orch.store.ProviderBatchUnit>,
+    now_ms: orch.core.EpochMs,
+    reply: std.sync.Sink<Result<Vec<orch.store.ProviderBatchUnitResult>, orch.store.Error>>,
+}
+
+priv fn drop_batch_req(move req: BatchCommitReq) {
+    let BatchCommitReq { reply, .. } = move req
+    let _ = std.sync.Sink.send(reply, .Err(orch.store.Error.Io { message: "batcher closed" }))
+    std.sync.Sink.release(move reply)
+}
+
+/// Sends a provider batch through the Scope 1 `ProviderCommitBatch` channel and awaits its result.
+priv fn batcher_commit(
+    batch_ch: view std.sync.Channel<BatchCommitReq>,
+    units: Vec<orch.store.ProviderBatchUnit>,
+    now_ms: orch.core.EpochMs,
+) -> Vec<orch.store.ProviderBatchUnitResult> fails { orch.store.Error } {
+    let ch = std.sync.Channel.new<Result<Vec<orch.store.ProviderBatchUnitResult>, orch.store.Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    match std.sync.Channel.send(batch_ch, BatchCommitReq {
+        units: units.clone(),
+        now_ms,
+        reply: move sink,
+    }) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            drop_batch_req(move item)
+            std.sync.Channel.release(move ch)
+            fail orch.store.Error.Io { message: "batcher closed" }
+        },
+    }
+    let res = try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        _ => .Err(orch.store.Error.Io { message: "batcher closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res?
+}
+
+/// Sends a provider batch through Scope 1 `ProviderCommitBatch`, failing on any store or unit-level error.
+priv fn batcher_commit_checked(
+    batch_ch: view std.sync.Channel<BatchCommitReq>,
+    units: Vec<orch.store.ProviderBatchUnit>,
+    now_ms: orch.core.EpochMs,
+) -> Result<(), str> {
+    match (try batcher_commit(batch_ch, units, now_ms)) {
+        .Err(e) => .Err("${e}"),
+        .Ok(urs) => match first_failed_unit(urs) {
+            .Some(msg) => .Err(msg),
+            .None => .Ok(()),
+        },
+    }
+}
+
+priv fn wake_lane_ch(
+    control_wake: view std.sync.Channel<()>,
+    turns_wake: view std.sync.Channel<()>,
+    titles_wake: view std.sync.Channel<()>,
+    housekeeping_wake: view std.sync.Channel<()>,
+    lane: orch.core.EffectLane,
+) {
+    match lane {
+        orch.core.EffectLane.Control => { let _ = std.sync.Channel.try_send(control_wake, ()) },
+        orch.core.EffectLane.Turns => { let _ = std.sync.Channel.try_send(turns_wake, ()) },
+        orch.core.EffectLane.Titles => { let _ = std.sync.Channel.try_send(titles_wake, ()) },
+        orch.core.EffectLane.Housekeeping => { let _ = std.sync.Channel.try_send(housekeeping_wake, ()) },
+    }
+}
+
+priv fn wake_lanes_ch(
+    control_wake: view std.sync.Channel<()>,
+    turns_wake: view std.sync.Channel<()>,
+    titles_wake: view std.sync.Channel<()>,
+    housekeeping_wake: view std.sync.Channel<()>,
+    lanes: Vec<orch.core.EffectLane>,
+) {
+    for l in lanes {
+        wake_lane_ch(control_wake, turns_wake, titles_wake, housekeeping_wake, l)
+    }
+}
+
+/// Runs the Scope 1 `ProviderCommitBatch` loop until `batch_ch` is closed and drained.
+/// Coalesces consecutive pure-`AppendTextDelta` requests waiting in `batch_ch` into one TX
+/// while preserving strict FIFO ordering around non-delta lifecycle units (`AllocateAttempt`,
+/// `RecordPromptAccepted`, `RecordPromptRefused`, `RecordSteerOutcome`, `FinalizeRun`).
+priv fn run_provider_batcher_loop(
+    batch_ch: view std.sync.Channel<BatchCommitReq>,
+    control_wake: view std.sync.Channel<()>,
+    turns_wake: view std.sync.Channel<()>,
+    titles_wake: view std.sync.Channel<()>,
+    housekeeping_wake: view std.sync.Channel<()>,
+) needs { orch.store.Port } {
+    loop {
+        let req = match (try std.sync.Channel.recv(batch_ch)) {
+            .Ok(r) => move r,
+            .Err(_) => break,
+        }
+        let BatchCommitReq { units, now_ms, reply } = move req
+        let res = try store_commit_batch(units, now_ms)
+        if res is .Ok(urs) {
+            for ur in urs {
+                if ur is orch.store.ProviderBatchUnitResult.Applied { woken_lanes, .. } {
+                    wake_lanes_ch(control_wake, turns_wake, titles_wake, housekeeping_wake, woken_lanes)
+                }
+            }
+        }
+        let _ = std.sync.Sink.send(reply, move res)
+        std.sync.Sink.release(move reply)
+    }
+}

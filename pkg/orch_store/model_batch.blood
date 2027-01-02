@@ -276,7 +276,7 @@ pub fn ModelStore.commit_provider_batch(
                         "system",
                         .Some(thread_id.clone()),
                         .None,
-                        .Some(run_id),
+                        .Some(run_id.clone()),
                         .None,
                         now_ms,
                         "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}",
@@ -297,8 +297,41 @@ pub fn ModelStore.commit_provider_batch(
                         m.threads[t_idx].last_sequence = evt.sequence
                         m.threads[t_idx].updated_at = now_ms
                     }
-                    ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes }
+                    let out_evts: Vec<orch.core.DomainEvent> = [evt]
+                    model_cancel_run_steers(mut m, thread_id.clone(), run_id, now_ms, mut woken_lanes)
+                    let _ = model_promote_next_queued_run(mut m, thread_id, now_ms, mut out_evts, mut woken_lanes)?
+                    let last_s = out_evts[out_evts.len() - 1u64].sequence
+                    ProviderBatchUnitResult.Applied { last_sequence: last_s, events: out_evts, woken_lanes }
                 }
+            },
+            ProviderBatchUnit.RecordSteerOutcome { thread_id, run_id, attempt_id, steer_item_id, delivered, reason } => {
+                let .Some(r_idx) = model_find_run_idx(m, run_id) else {
+                    out.push(ProviderBatchUnitResult.StaleSkipped { reason: "run/attempt not active for steer outcome" })
+                    continue
+                }
+                let is_active = m.runs[r_idx].status == orch.core.RunStatus.Starting
+                    || m.runs[r_idx].status == orch.core.RunStatus.Running
+                if m.runs[r_idx].thread_id != thread_id || !is_active || m.runs[r_idx].active_attempt_id != .Some(attempt_id.clone()) {
+                    out.push(ProviderBatchUnitResult.StaleSkipped { reason: "run/attempt not active for steer outcome" })
+                    continue
+                }
+                let sid_s = orch.core.TurnItemId.as_str(steer_item_id)
+                let kind = if delivered { orch.core.TurnItemKind.SteerApplied } else { orch.core.TurnItemKind.SteerDeclined }
+                let evt_type = if delivered { "run.steer_delivered" } else { "run.steer_declined" }
+                let reason_json = match reason {
+                    .Some(r) => std.json.encode<str>(r),
+                    .None => "null",
+                }
+                let payload = "{\"steer_item_id\":${std.json.encode<str>(sid_s)},\"delivered\":${if delivered { "true" } else { "false" }},\"reason\":${reason_json}}"
+                let out_iid = derive_item_id_parts("itm_sout", [sid_s.clone(), if delivered { "ok" } else { "no" }])?
+                model_insert_turn_item(mut m, out_iid, thread_id.clone(), run_id.clone(), .Some(attempt_id), kind, reason, payload.clone(), now_ms)
+                let evt_id = derive_event_id_parts("evt_sout", [sid_s, if delivered { "ok" } else { "no" }])?
+                let evt = model_append_event(mut m, evt_id, evt_type, "system", "system", .Some(thread_id.clone()), .None, .Some(run_id), .None, now_ms, payload)
+                if model_find_thread_idx(m, thread_id) is .Some(t_idx) {
+                    m.threads[t_idx].last_sequence = evt.sequence
+                    m.threads[t_idx].updated_at = now_ms
+                }
+                ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes: [] }
             },
             ProviderBatchUnit.AppendTextDelta { thread_id, run_id, attempt_id, item_id, kind, text_chunk } => {
                 let .Some(r_idx) = model_find_run_idx(m, run_id) else {
@@ -414,7 +447,7 @@ pub fn ModelStore.commit_provider_batch(
                         "system",
                         .Some(thread_id.clone()),
                         .None,
-                        .Some(run_id),
+                        .Some(run_id.clone()),
                         .None,
                         now_ms,
                         "{\"hold_reason\":\"outcome_unknown\"}",
@@ -449,6 +482,13 @@ pub fn ModelStore.commit_provider_batch(
                         orch.core.RunStatus.Cancelled => "run.cancelled",
                         _ => "run.failed",
                     }
+                    if terminal_status == orch.core.RunStatus.Interrupted {
+                        let rid_s = orch.core.RunId.as_str(run_id)
+                        let res_iid = derive_item_id_parts("itm_fin_ires", [aid_s.clone(), rid_s])?
+                        let r_text = match stop_reason { .Some(r) => r.clone(), .None => "interrupted" }
+                        let r_payload = std.json.encode<orch.core.InterruptEffectPayload>(orch.core.InterruptEffectPayload { reason: .Some(r_text.clone()) })
+                        model_insert_turn_item(mut m, res_iid, thread_id.clone(), run_id.clone(), .Some(attempt_id), orch.core.TurnItemKind.InterruptResult, .Some(r_text), r_payload, now_ms)
+                    }
                     let evt = model_append_event(
                         mut m,
                         evt_id,
@@ -457,7 +497,7 @@ pub fn ModelStore.commit_provider_batch(
                         "system",
                         .Some(thread_id.clone()),
                         .None,
-                        .Some(run_id),
+                        .Some(run_id.clone()),
                         .None,
                         now_ms,
                         "{}",
@@ -479,7 +519,12 @@ pub fn ModelStore.commit_provider_batch(
                         m.threads[t_idx].last_sequence = evt.sequence
                         m.threads[t_idx].updated_at = now_ms
                     }
-                    ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes: [] }
+                    let out_evts: Vec<orch.core.DomainEvent> = [evt]
+                    let woken_lanes: Vec<orch.core.EffectLane> = []
+                    model_cancel_run_steers(mut m, thread_id.clone(), run_id, now_ms, mut woken_lanes)
+                    let _ = model_promote_next_queued_run(mut m, thread_id, now_ms, mut out_evts, mut woken_lanes)?
+                    let last_s = out_evts[out_evts.len() - 1u64].sequence
+                    ProviderBatchUnitResult.Applied { last_sequence: last_s, events: out_evts, woken_lanes }
                 }
             },
         }

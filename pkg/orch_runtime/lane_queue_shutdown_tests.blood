@@ -1,0 +1,672 @@
+namespace orch.runtime
+
+// ============================================================================
+// #564 Runtime Acceptance Tests (AC1, AC2, AC3, Live Steering & All 4 Lanes)
+// Executed under native `std.tasks.PoolTasks` + `BLOOD_RT_LOCKDEP=1` on real
+// SQLite (`run_live`, Scope 0 -> Scope 1 -> Scope 2 -> Scope 3).
+// ============================================================================
+
+priv fn make_completed_script(pt_id: str, item_id: str, text: str) -> ReplayAttemptScript fails { orch.core.InvalidId } {
+    ReplayAttemptScript {
+        start_behavior: ReplayStartBehavior.Started,
+        events: [
+            ProviderEvent.PromptAccepted {
+                provider_turn_id: orch.core.ProviderTurnId.parse(pt_id)?,
+                native_turn_ref: .None,
+            },
+            ProviderEvent.TextDelta {
+                item_id: orch.core.TurnItemId.parse(item_id)?,
+                kind: orch.core.TurnItemKind.AssistantMessage,
+                utf8_chunk: text.clone(),
+            },
+            ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+        ],
+    }
+}
+
+priv fn create_test_thread(
+    rt: view LiveHandle,
+    caller: orch.core.AuthContext,
+    cmd_id: str,
+    tid: orch.core.ThreadId,
+    proj_id: str,
+) needs { std.sys.Clock } fails { orch.core.InvalidId, orch.store.Error } {
+    let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+        command_id: orch.core.CommandId.parse(cmd_id)?,
+        project_id: orch.core.ProjectId.parse(proj_id)?,
+        thread_id: tid.clone(),
+        kind: orch.core.ThreadKind.Root,
+        model_selection: test_model_selection()?,
+        execution_modes: test_exec_modes(),
+        workspace_root: "/workspace/564",
+        title: .None,
+    })?
+}
+
+priv fn submit_test_msg(
+    rt: view LiveHandle,
+    caller: orch.core.AuthContext,
+    cmd_id: str,
+    tid: orch.core.ThreadId,
+    rid: orch.core.RunId,
+    lane: orch.core.QueueLane,
+    intent: orch.core.FollowUpIntent,
+    prompt: str,
+) -> orch.store.CommitOutcome needs { ProviderAdapter, std.sys.Clock, std.sys.Fs } fails { orch.core.InvalidId, orch.store.Error } {
+    rt.submit_message(caller, orch.core.Command.SubmitMessage {
+        command_id: orch.core.CommandId.parse(cmd_id)?,
+        thread_id: tid.clone(),
+        run_id: rid.clone(),
+        queue_lane: lane,
+        intent,
+        prompt: prompt.clone(),
+        attachments_json: .None,
+        requested_modes: .None,
+        requested_model: .None,
+        output_schema_json: .None,
+    })?
+}
+
+priv fn wait_until_fake(
+    fake_inspect: view std.sync.Shared<std.sync.Mutex<ReplayFakeState>>,
+    want_slow: u64,
+    want_held: u64,
+    want_interrupted: u64,
+    want_responded: u64,
+    want_steered: u64,
+) -> bool needs { std.tasks.Tasks } {
+    for _ in 0u32..500u32 {
+        let ok = std.sync.Shared.with_mutex(fake_inspect) { mut st =>
+            st.blocked_slow_count >= want_slow
+                && st.held_live_count >= want_held
+                && st.interrupted_turns.len() >= want_interrupted
+                && st.responded_requests.len() >= want_responded
+                && st.steered_reqs.len() >= want_steered
+        }
+        if ok { return true }
+        if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) { break }
+    }
+    false
+}
+
+priv fn wait_until_run_running(
+    rt: view LiveHandle,
+    rid: orch.core.RunId,
+) -> bool needs { std.tasks.Tasks, std.sys.Fs } fails { orch.store.Error } {
+    for _ in 0u32..250u32 {
+        if rt.get_run(rid)? is .Some(rp) {
+            if rp.status == orch.core.RunStatus.Running { return true }
+        }
+        if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) { break }
+    }
+    false
+}
+
+priv fn wait_until_live_and_outbox_empty(
+    rt: view LiveHandle,
+    rid: orch.core.RunId,
+) -> bool needs { std.tasks.Tasks, std.sys.Fs } fails { orch.store.Error } {
+    for _ in 0u32..250u32 {
+        let live = rt.get_run(rid)? is .Some(rp) && rp.status == orch.core.RunStatus.Running
+        let empty = rt.read(orch.store.ReadReq.ListUnsettledEffects { thread_id: .None })? is orch.store.ReadResp.Effects(es) && es.is_empty()
+        if live && empty { return true }
+        if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) { break }
+    }
+    false
+}
+
+test "AC1: 15 saturated Turns effects never delay Control Interrupt or RuntimeRequestRespond and both bypass pending Steer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_orch_ac1_")?
+        defer close_tmp(move tmp)
+        let db_path = "${tmp.path()}/orch.db"
+        let sip_key = test_sip_key()
+        let env_id = orch.core.EnvironmentId.parse("env_ac1")?
+        let store_cfg = orch.store.LiveStoreConfig {
+            db_path: db_path.clone(),
+            origin_host_id: env_id,
+            log_run_id: "lr_ac1",
+            strict_durability: false,
+            reader_pool_size: 4u32,
+        }
+        let cfg = OrchestratorConfig.defaults()
+        cfg.turns_soft_slots = 15u32
+        cfg.turns_hard_cap = 15u32
+
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new([]))
+        let fake_inspect = std.sync.Shared.share(fake_state)
+        defer std.sync.Shared.release_mutex(move fake_inspect)
+
+        let slow_gate = std.sync.Channel.new<()>(1u64)
+        let slow_release = std.sync.Channel.sink(slow_gate)
+        let hold_gate = std.sync.Channel.new<()>(1u64)
+        let hold_release = std.sync.Channel.sink(hold_gate)
+        defer {
+            std.sync.Sink.close(slow_release)
+            std.sync.Sink.release(move slow_release)
+            std.sync.Sink.close(hold_release)
+            std.sync.Sink.release(move hold_release)
+        }
+
+        provide { ProviderAdapter.ReplayFakeControlled(move fake_state, move slow_gate, move hold_gate) } {
+            run_live(cfg, store_cfg, sip_key, |rt| -> () {
+                let caller = test_human_caller()
+                // 1. Start T0 (`HOLD_primary`) and wait until PromptAccepted settles ProviderTurnStart.
+                let t0 = orch.core.ThreadId.parse("thr_ac1_0")?
+                let r0 = orch.core.RunId.parse("run_ac1_0")?
+                create_test_thread(rt, caller, "cmd_ct_ac1_0", t0, "proj_ac1")?
+                let _ = submit_test_msg(
+                    rt, caller, "cmd_sm_ac1_0", t0, r0, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "HOLD_primary",
+                )?
+                assert wait_until_fake(fake_inspect, 0u64, 1u64, 0u64, 0u64, 0u64)
+                // Confirm run_ac1_0 reached Running (PromptAccepted committed & ProviderTurnStart settled).
+                assert wait_until_run_running(rt, r0)?
+
+                // 2. Saturate ALL 15 `Turns` slots with 15 `SLOW_` turns on threads T1..T15.
+                let slow_runs: Vec<orch.core.RunId> = []
+                for i in 1u32..16u32 {
+                    let ti = orch.core.ThreadId.parse("thr_ac1_s${i}")?
+                    let ri = orch.core.RunId.parse("run_ac1_s${i}")?
+                    create_test_thread(rt, caller, "cmd_ct_s${i}", ti, "proj_ac1")?
+                    let _ = submit_test_msg(
+                        rt, caller, "cmd_sm_s${i}", ti, ri, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "SLOW_${i}",
+                    )?
+                    slow_runs.push(ri)
+                }
+                assert wait_until_fake(fake_inspect, 15u64, 1u64, 0u64, 0u64, 0u64)
+
+                // 3. Submit `SteerRun` on T0 -> enqueues `ProviderTurnSteer` on saturated `Turns` lane.
+                let steer_out = rt.steer_run(caller, orch.core.Command.SteerRun {
+                    command_id: orch.core.CommandId.parse("cmd_steer_ac1")?,
+                    thread_id: t0.clone(),
+                    run_id: r0.clone(),
+                    expected_attempt_id: .None,
+                    message: "redirect while Turns saturated",
+                })?
+                assert steer_out is orch.store.CommitOutcome.Committed { .. }
+
+                // 4. WHILE all 15 `Turns` are STILL BLOCKED and `ProviderTurnSteer` is PENDING on T0:
+                //    enqueue `RuntimeRequestRespond` (Bypass 4) AND `InterruptRun` (Bypass 3) on `Control`!
+                let req_id = orch.core.RequestId.parse("req_ac1_approve")?
+                let resp_payload = std.json.encode(orch.core.RuntimeRequestRespondPayload {
+                    request_id: req_id.clone(),
+                    answer_json: "{\"approved\":true}",
+                })
+                let enq = rt.enqueue_effect(orch.store.EnqueueEffectSpec {
+                    effect_id: orch.core.EffectId.parse("eff_ac1_resp")?,
+                    kind: orch.core.EffectKind.RuntimeRequestRespond,
+                    lane: orch.core.EffectLane.Control,
+                    admission_class: orch.core.AdmissionClass.Interrupt,
+                    thread_id: .Some(t0.clone()),
+                    run_id: .Some(r0.clone()),
+                    attempt_id: .None,
+                    provider_instance_id: .None,
+                    model: .None,
+                    restore_files: false,
+                    deleted_thread_cleanup: false,
+                    dedupe_key: .Some("resp_ac1"),
+                    priority: 100,
+                    max_attempts: 5u32,
+                    available_at: orch.core.EpochMs { ms: 0 },
+                    payload_json: resp_payload,
+                })?
+                assert enq.enqueued
+
+                let int_out = rt.interrupt_run(caller, orch.core.Command.InterruptRun {
+                    command_id: orch.core.CommandId.parse("cmd_int_ac1")?,
+                    thread_id: t0.clone(),
+                    run_id: r0.clone(),
+                    reason: .Some("user_abort"),
+                })?
+                assert int_out is orch.store.CommitOutcome.Committed { .. }
+
+                // 5. Prove BOTH `Control` effects executed IMMEDIATELY before releasing `slow_gate`,
+                //    bypassing the pending `ProviderTurnSteer` on T0 while all 15 `Turns` stayed blocked!
+                assert wait_until_fake(fake_inspect, 15u64, 1u64, 1u64, 1u64, 0u64)
+                let .Some(r0_final) = rt.wait_for_run_settled(r0, 500u32)? else { assert false; return () }
+                assert r0_final.status == orch.core.RunStatus.Interrupted
+
+                let (slow_n, steered_n, resp_n, int_n) = std.sync.Shared.with_mutex(fake_inspect) { mut st =>
+                    (st.blocked_slow_count, st.steered_reqs.len(), st.responded_requests.len(), st.interrupted_turns.len())
+                }
+                assert slow_n == 15u64
+                assert resp_n == 1u64
+                assert int_n == 1u64
+                // Pending steer on T0 was bypassed and then cancelled on terminal Interrupt!
+                assert steered_n == 0u64
+
+                // 6. Release all 15 saturated `Turns` and verify clean completion.
+                std.sync.Sink.close(slow_release)
+                for sr in slow_runs {
+                    let .Some(sf) = rt.wait_for_run_settled(sr, 500u32)? else { assert false; return () }
+                    assert sf.status == orch.core.RunStatus.Completed
+                }
+                // Steer stayed cancelled even after Turns drained.
+                assert std.sync.Shared.with_mutex(fake_inspect) { mut st => st.steered_reqs.len() } == 0u64
+                rt.shutdown()
+            })?
+        }
+    }
+}
+
+test "Live steering delivered and declined persists SteerApplied and SteerDeclined" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp1 = std.r#test.TempDir.with_prefix("zonda_orch_steer1_")?
+        defer close_tmp(move tmp1)
+        let sip_key = test_sip_key()
+        let env_id = orch.core.EnvironmentId.parse("env_steer")?
+        let cfg1 = orch.store.LiveStoreConfig {
+            db_path: "${tmp1.path()}/orch.db",
+            origin_host_id: env_id,
+            log_run_id: "lr_steer1",
+            strict_durability: false,
+            reader_pool_size: 2u32,
+        }
+        let fake1 = std.sync.Shared.new_mutex(ReplayFakeState.new([]))
+        let fake1_inspect = std.sync.Shared.share(fake1)
+        defer std.sync.Shared.release_mutex(move fake1_inspect)
+        let slow1 = std.sync.Channel.new<()>(1u64)
+        let hold1 = std.sync.Channel.new<()>(1u64)
+        let hold1_rel = std.sync.Channel.sink(hold1)
+        defer { std.sync.Sink.close(hold1_rel); std.sync.Sink.release(move hold1_rel) }
+
+        provide { ProviderAdapter.ReplayFakeControlled(move fake1, move slow1, move hold1) } {
+            run_live(OrchestratorConfig.defaults(), cfg1, sip_key, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_steer_ok")?
+                let rid = orch.core.RunId.parse("run_steer_ok")?
+                create_test_thread(rt, caller, "cmd_ct_st1", tid, "proj_st")?
+                let _ = submit_test_msg(
+                    rt, caller, "cmd_sm_st1", tid, rid, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "HOLD_steer",
+                )?
+                assert wait_until_fake(fake1_inspect, 0u64, 1u64, 0u64, 0u64, 0u64)
+
+                // Steer delivered via SubmitMessage(intent: Steer)
+                let r_ign = orch.core.RunId.parse("run_steer_ign1")?
+                let s1 = submit_test_msg(
+                    rt, caller, "cmd_st_deliv", tid, r_ign, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Steer, "be concise",
+                )?
+                let orch.store.CommitOutcome.Committed { receipt: rec1, .. } = s1 else { assert false; return () }
+                let sm1 = std.json.decode<orch.core.SubmitMessageResult>(rec1.result_json ?? "")?
+                assert sm1.disposition == orch.core.Disposition.SteeredLive
+                assert wait_until_fake(fake1_inspect, 0u64, 1u64, 0u64, 0u64, 1u64)
+
+                // Now configure provider to decline next steer via SteerOrQueue
+                std.sync.Shared.with_mutex(fake1_inspect) { mut st =>
+                    st.steer_decline_reason = .Some("tool_call_in_flight")
+                }
+                let r_ign2 = orch.core.RunId.parse("run_steer_ign2")?
+                let s2 = submit_test_msg(
+                    rt, caller, "cmd_st_dec", tid, r_ign2, orch.core.QueueLane.Message, orch.core.FollowUpIntent.SteerOrQueue, "change plan",
+                )?
+                let orch.store.CommitOutcome.Committed { receipt: rec2, .. } = s2 else { assert false; return () }
+                let sm2 = std.json.decode<orch.core.SubmitMessageResult>(rec2.result_json ?? "")?
+                assert sm2.disposition == orch.core.Disposition.SteeredLive
+                assert wait_until_fake(fake1_inspect, 0u64, 1u64, 0u64, 0u64, 2u64)
+
+                // Release hold_gate so turn completes and inspect durable SteerApplied + SteerDeclined items!
+                std.sync.Sink.close(hold1_rel)
+                let .Some(rf) = rt.wait_for_run_settled(rid, 500u32)? else { assert false; return () }
+                assert rf.status == orch.core.RunStatus.Completed
+
+                let orch.store.ReadResp.ThreadSnapshot { items, .. } = rt.get_thread_snapshot(tid, 50u32)? else {
+                    assert false; return ()
+                }
+                let saw_applied = false
+                let saw_declined = false
+                for it in items {
+                    if it.kind == orch.core.TurnItemKind.SteerApplied { saw_applied = true }
+                    if it.kind == orch.core.TurnItemKind.SteerDeclined { saw_declined = true }
+                }
+                assert saw_applied
+                assert saw_declined
+                rt.shutdown()
+            })?
+        }
+    }
+}
+
+test "FollowUpIntent matrix when supports_steer is false (Steer rejected, SteerOrQueue queues, InterruptNow preempts)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp2 = std.r#test.TempDir.with_prefix("zonda_orch_steer2_")?
+        defer close_tmp(move tmp2)
+        let sip_key = test_sip_key()
+        let env_id = orch.core.EnvironmentId.parse("env_steer2")?
+        let cfg2 = orch.store.LiveStoreConfig {
+            db_path: "${tmp2.path()}/orch.db",
+            origin_host_id: env_id,
+            log_run_id: "lr_steer2",
+            strict_durability: false,
+            reader_pool_size: 2u32,
+        }
+        let st2 = ReplayFakeState.new([
+            make_completed_script("pt_after_int", "itm_after_int", "After interrupt")?,
+            make_completed_script("pt_queued_after", "itm_queued_after", "Queued after")?,
+        ])
+        st2.supports_steer = false
+        let fake2 = std.sync.Shared.new_mutex(st2)
+        let fake2_inspect = std.sync.Shared.share(fake2)
+        defer std.sync.Shared.release_mutex(move fake2_inspect)
+        let slow2 = std.sync.Channel.new<()>(1u64)
+        let hold2 = std.sync.Channel.new<()>(1u64)
+        let hold2_rel = std.sync.Channel.sink(hold2)
+        defer { std.sync.Sink.close(hold2_rel); std.sync.Sink.release(move hold2_rel) }
+
+        provide { ProviderAdapter.ReplayFakeControlled(move fake2, move slow2, move hold2) } {
+            run_live(OrchestratorConfig.defaults(), cfg2, sip_key, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_no_steer")?
+                let r1 = orch.core.RunId.parse("run_ns_1")?
+                create_test_thread(rt, caller, "cmd_ct_ns", tid, "proj_ns")?
+                let _ = submit_test_msg(
+                    rt, caller, "cmd_sm_ns1", tid, r1, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "HOLD_ns",
+                )?
+                assert wait_until_fake(fake2_inspect, 0u64, 1u64, 0u64, 0u64, 0u64)
+
+                // Steer refused without receipt when provider lacks supports_steer
+                let r_rej = orch.core.RunId.parse("run_ns_rej")?
+                let out_rej = submit_test_msg(
+                    rt, caller, "cmd_ns_rej", tid, r_rej, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Steer, "nope",
+                )?
+                assert out_rej is orch.store.CommitOutcome.RejectedWithoutReceipt { code: "steer_unsupported", .. }
+
+                // SteerOrQueue falls back to Queued
+                let r_q = orch.core.RunId.parse("run_ns_q")?
+                let out_q = submit_test_msg(
+                    rt, caller, "cmd_ns_q", tid, r_q, orch.core.QueueLane.Message, orch.core.FollowUpIntent.SteerOrQueue, "queued fallback",
+                )?
+                let orch.store.CommitOutcome.Committed { receipt: rec_q, .. } = out_q else { assert false; return () }
+                let sm_q = std.json.decode<orch.core.SubmitMessageResult>(rec_q.result_json ?? "")?
+                assert sm_q.disposition == orch.core.Disposition.Queued
+
+                // InterruptNow interrupts r1 and runs r_int immediately next!
+                let r_int = orch.core.RunId.parse("run_ns_int")?
+                let out_int = submit_test_msg(
+                    rt, caller, "cmd_ns_int", tid, r_int, orch.core.QueueLane.Message, orch.core.FollowUpIntent.InterruptNow, "urgent replace",
+                )?
+                let orch.store.CommitOutcome.Committed { receipt: rec_int, .. } = out_int else { assert false; return () }
+                let sm_int = std.json.decode<orch.core.SubmitMessageResult>(rec_int.result_json ?? "")?
+                assert sm_int.disposition == orch.core.Disposition.InterruptedAndStarted
+
+                let .Some(r1_f) = rt.wait_for_run_settled(r1, 500u32)? else { assert false; return () }
+                assert r1_f.status == orch.core.RunStatus.Interrupted
+                let .Some(ri_f) = rt.wait_for_run_settled(r_int, 500u32)? else { assert false; return () }
+                assert ri_f.status == orch.core.RunStatus.Completed
+                let .Some(rq_f) = rt.wait_for_run_settled(r_q, 500u32)? else { assert false; return () }
+                assert rq_f.status == orch.core.RunStatus.Completed
+
+                let prompts = std.sync.Shared.with_mutex(fake2_inspect) { mut st => st.dispatched_prompts.clone() }
+                assert prompts.len() == 3u64
+                assert prompts[0] == "HOLD_ns"
+                assert prompts[1] == "urgent replace"
+                assert prompts[2] == "queued fallback"
+                rt.shutdown()
+            })?
+        }
+    }
+}
+
+test "AC2: 3-lane QueuedRunOrder priority, MoveQueuedRun, HoldQueue, and QueueFull end-to-end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_orch_ac2_")?
+        defer close_tmp(move tmp)
+        let sip_key = test_sip_key()
+        let env_id = orch.core.EnvironmentId.parse("env_ac2")?
+        let store_cfg = orch.store.LiveStoreConfig {
+            db_path: "${tmp.path()}/orch.db",
+            origin_host_id: env_id,
+            log_run_id: "lr_ac2",
+            strict_durability: false,
+            reader_pool_size: 2u32,
+        }
+        let cfg = OrchestratorConfig.defaults()
+        cfg.max_queued_runs_per_thread = 4u32
+
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new([
+            make_completed_script("pt_q1", "itm_q1", "done1")?,
+            make_completed_script("pt_q2", "itm_q2", "done2")?,
+            make_completed_script("pt_q3", "itm_q3", "done3")?,
+            make_completed_script("pt_q4", "itm_q4", "done4")?,
+        ]))
+        let fake_inspect = std.sync.Shared.share(fake_state)
+        defer std.sync.Shared.release_mutex(move fake_inspect)
+
+        let slow_gate = std.sync.Channel.new<()>(1u64)
+        let hold_gate = std.sync.Channel.new<()>(1u64)
+        let hold_release = std.sync.Channel.sink(hold_gate)
+        defer { std.sync.Sink.close(hold_release); std.sync.Sink.release(move hold_release) }
+
+        provide { ProviderAdapter.ReplayFakeControlled(move fake_state, move slow_gate, move hold_gate) } {
+            run_live(cfg, store_cfg, sip_key, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_ac2")?
+                let r_anc = orch.core.RunId.parse("run_ac2_anc")?
+                create_test_thread(rt, caller, "cmd_ct_ac2", tid, "proj_ac2")?
+                let _ = submit_test_msg(
+                    rt, caller, "cmd_sm_anc", tid, r_anc, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "HOLD_anchor",
+                )?
+                assert wait_until_fake(fake_inspect, 0u64, 1u64, 0u64, 0u64, 0u64)
+
+                // Queue 4 runs across all 3 lanes: M1, M2, N1, C1
+                let r_m1 = orch.core.RunId.parse("run_ac2_m1")?
+                let r_m2 = orch.core.RunId.parse("run_ac2_m2")?
+                let r_n1 = orch.core.RunId.parse("run_ac2_n1")?
+                let r_c1 = orch.core.RunId.parse("run_ac2_c1")?
+                let _ = submit_test_msg(rt, caller, "cmd_q_m1", tid, r_m1, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "M1")?
+                let _ = submit_test_msg(rt, caller, "cmd_q_m2", tid, r_m2, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "M2")?
+                let _ = submit_test_msg(rt, caller, "cmd_q_n1", tid, r_n1, orch.core.QueueLane.Notification, orch.core.FollowUpIntent.Queue, "N1")?
+                let _ = submit_test_msg(rt, caller, "cmd_q_c1", tid, r_c1, orch.core.QueueLane.Completion, orch.core.FollowUpIntent.Queue, "C1")?
+
+                // 5th queued run MUST be refused with QueueFull + ZERO receipt + ZERO eviction!
+                let r_ovf = orch.core.RunId.parse("run_ac2_ovf")?
+                let ovf_cmd = orch.core.CommandId.parse("cmd_q_ovf")?
+                let ovf_out = submit_test_msg(rt, caller, "cmd_q_ovf", tid, r_ovf, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "OVERFLOW")?
+                assert ovf_out is orch.store.CommitOutcome.RejectedWithoutReceipt { code: "QueueFull", .. }
+                assert rt.get_run(r_ovf)?.is_none()
+                let rec = rt.read(orch.store.ReadReq.GetReceipt { command_id: ovf_cmd })?
+                assert rec is orch.store.ReadResp.Receipt(.None)
+
+                // Move M2 ahead of M1 within the Message lane!
+                let mv = rt.move_queued_run(caller, orch.core.Command.MoveQueuedRun {
+                    command_id: orch.core.CommandId.parse("cmd_mv_m2")?,
+                    thread_id: tid.clone(),
+                    run_id: r_m2.clone(),
+                    before_run_id: .Some(r_m1.clone()),
+                    after_run_id: .None,
+                })?
+                assert mv is orch.store.CommitOutcome.Committed { .. }
+
+                // Pause queue with HoldQueue(held: true), then finish HOLD_anchor -> C1 must NOT start!
+                let h1 = rt.hold_queue(caller, orch.core.Command.HoldQueue {
+                    command_id: orch.core.CommandId.parse("cmd_hold_on")?,
+                    thread_id: tid.clone(),
+                    held: true,
+                })?
+                assert h1 is orch.store.CommitOutcome.Committed { .. }
+                std.sync.Sink.close(hold_release)
+                let .Some(anc_f) = rt.wait_for_run_settled(r_anc, 500u32)? else { assert false; return () }
+                assert anc_f.status == orch.core.RunStatus.Completed
+                // FinalizeRun runs promotion atomically in the same TX; paused queue MUST keep C1 Queued.
+                let .Some(c1_paused) = rt.get_run(r_c1)? else { assert false; return () }
+                assert c1_paused.status == orch.core.RunStatus.Queued
+                let orch.store.ReadResp.ThreadSnapshot { thread: paused_thr, .. } = rt.get_thread_snapshot(tid, 10u32)? else {
+                    assert false; return ()
+                }
+                assert paused_thr.queue_paused
+                assert paused_thr.active_run_id.is_none()
+
+                // Unhold queue -> drains in exact 3-lane priority order: C1 -> N1 -> M2 -> M1!
+                let h2 = rt.hold_queue(caller, orch.core.Command.HoldQueue {
+                    command_id: orch.core.CommandId.parse("cmd_hold_off")?,
+                    thread_id: tid.clone(),
+                    held: false,
+                })?
+                assert h2 is orch.store.CommitOutcome.Committed { .. }
+                for rid in [r_c1, r_n1, r_m2, r_m1] {
+                    let .Some(rf) = rt.wait_for_run_settled(rid, 500u32)? else { assert false; return () }
+                    assert rf.status == orch.core.RunStatus.Completed
+                }
+
+                let prompts = std.sync.Shared.with_mutex(fake_inspect) { mut st => st.dispatched_prompts.clone() }
+                assert prompts.len() == 5u64
+                assert prompts[0] == "HOLD_anchor"
+                assert prompts[1] == "C1"
+                assert prompts[2] == "N1"
+                assert prompts[3] == "M2"
+                assert prompts[4] == "M1"
+                rt.shutdown()
+            })?
+        }
+    }
+}
+
+test "AC3: inside-out Scope 3 to 0 clean shutdown drains commits, settles all 4 lanes, records clean shutdown and checkpoints WAL" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_orch_ac3_")?
+        defer close_tmp(move tmp)
+        let db_path = "${tmp.path()}/orch.db"
+        let sip_key = test_sip_key()
+        let env_id = orch.core.EnvironmentId.parse("env_ac3")?
+        let store_cfg = orch.store.LiveStoreConfig {
+            db_path: db_path.clone(),
+            origin_host_id: env_id,
+            log_run_id: "lr_ac3",
+            strict_durability: false,
+            reader_pool_size: 4u32,
+        }
+
+        let tid1 = orch.core.ThreadId.parse("thr_ac3_1")?
+        let rid1 = orch.core.RunId.parse("run_ac3_1")?
+        let tid2 = orch.core.ThreadId.parse("thr_ac3_2")?
+        let rid2 = orch.core.RunId.parse("run_ac3_2")?
+        let script1 = make_completed_script("pt_sd_1", "itm_sd_1", "Committed cleanly before Scope 0 exit")?
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new([script1]))
+        let slow_gate = std.sync.Channel.new<()>(1u64)
+        let hold_gate = std.sync.Channel.new<()>(1u64)
+        let hold_release = std.sync.Channel.sink(hold_gate)
+        defer { std.sync.Sink.close(hold_release); std.sync.Sink.release(move hold_release) }
+
+        provide { ProviderAdapter.ReplayFakeControlled(move fake_state, move slow_gate, move hold_gate) } {
+            run_live(OrchestratorConfig.defaults(), store_cfg.clone(), sip_key, |rt| -> () {
+                let caller = test_human_caller()
+                create_test_thread(rt, caller, "cmd_ct_ac3_1", tid1, "proj_ac3")?
+                create_test_thread(rt, caller, "cmd_ct_ac3_2", tid2, "proj_ac3")?
+
+                // Exercise Titles, Housekeeping, and Unknown effects alongside Turns!
+                let _ = rt.enqueue_effect(orch.store.EnqueueEffectSpec {
+                    effect_id: orch.core.EffectId.parse("eff_ac3_title")?,
+                    kind: orch.core.EffectKind.ThreadTitleGenerate,
+                    lane: orch.core.EffectLane.Titles,
+                    admission_class: orch.core.AdmissionClass.Other,
+                    thread_id: .Some(tid1.clone()),
+                    run_id: .None,
+                    attempt_id: .None,
+                    provider_instance_id: .None,
+                    model: .None,
+                    restore_files: false,
+                    deleted_thread_cleanup: false,
+                    dedupe_key: .Some("title_ac3"),
+                    priority: 0,
+                    max_attempts: 3u32,
+                    available_at: orch.core.EpochMs { ms: 0 },
+                    payload_json: "{}",
+                })?
+                let _ = rt.enqueue_effect(orch.store.EnqueueEffectSpec {
+                    effect_id: orch.core.EffectId.parse("eff_ac3_hk")?,
+                    kind: orch.core.EffectKind.EventLogPrune,
+                    lane: orch.core.EffectLane.Housekeeping,
+                    admission_class: orch.core.AdmissionClass.Other,
+                    thread_id: .None,
+                    run_id: .None,
+                    attempt_id: .None,
+                    provider_instance_id: .None,
+                    model: .None,
+                    restore_files: false,
+                    deleted_thread_cleanup: false,
+                    dedupe_key: .Some("hk_ac3"),
+                    priority: 0,
+                    max_attempts: 3u32,
+                    available_at: orch.core.EpochMs { ms: 0 },
+                    payload_json: "{}",
+                })?
+                let _ = rt.enqueue_effect(orch.store.EnqueueEffectSpec {
+                    effect_id: orch.core.EffectId.parse("eff_ac3_unk")?,
+                    kind: orch.core.EffectKind.Unknown("future_v99_effect"),
+                    lane: orch.core.EffectLane.Housekeeping,
+                    admission_class: orch.core.AdmissionClass.Other,
+                    thread_id: .None,
+                    run_id: .None,
+                    attempt_id: .None,
+                    provider_instance_id: .None,
+                    model: .None,
+                    restore_files: false,
+                    deleted_thread_cleanup: false,
+                    dedupe_key: .Some("unk_ac3"),
+                    priority: 0,
+                    max_attempts: 3u32,
+                    available_at: orch.core.EpochMs { ms: 0 },
+                    payload_json: "{}",
+                })?
+
+                // Start a normal turn (rid1) and an in-flight HOLD turn (rid2) that will finish during Scope 2 drain!
+                let _ = submit_test_msg(rt, caller, "cmd_sm_ac3_1", tid1, rid1, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "Normal turn")?
+                let .Some(r1_done) = rt.wait_for_run_settled(rid1, 500u32)? else { assert false; return () }
+                assert r1_done.status == orch.core.RunStatus.Completed
+
+                let _ = submit_test_msg(rt, caller, "cmd_sm_ac3_2", tid2, rid2, orch.core.QueueLane.Message, orch.core.FollowUpIntent.Queue, "HOLD_inflight_drain")?
+                // Wait until rid2 is live (`Running`) and Titles/Housekeeping/Unknown have settled.
+                assert wait_until_live_and_outbox_empty(rt, rid2)?
+
+                // Initiate clean shutdown: transitions Handle to Draining and cancels Scope 3 ONLY!
+                rt.shutdown_with_grace(5_000u64)
+
+                // New commands while Draining MUST be rejected immediately.
+                let rej_cmd = orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_drain_rej")?,
+                    project_id: orch.core.ProjectId.parse("proj_ac3")?,
+                    thread_id: orch.core.ThreadId.parse("thr_ac3_draining")?,
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/564",
+                    title: .None,
+                }
+                let rej_res = try rt.create_thread(caller, rej_cmd)
+                assert rej_res.is_err()
+
+                // Release rid2's hold_gate so its FinalizeRun drains through Scope 2 -> Scope 1 -> Scope 0
+                // right as body returns and lexical scopes unwind inside-out (Scope 3 -> 2 -> 1 -> 0)!
+                std.sync.Sink.close(hold_release)
+            })?
+        }
+
+        // Reopen DB post-shutdown and verify clean shutdown marker, full persisted commits, and WAL checkpoint!
+        let readers = orch.store.ReaderPool.open(db_path, 2u32, sip_key)?
+        defer orch.store.ReaderPool.close(move readers)
+
+        let orch.store.ReadResp.MetaInt(clean_ts) = readers.read(orch.store.ReadReq.GetMetaInt {
+            key: "last_clean_shutdown_at",
+        })? else { assert false; return () }
+        assert clean_ts is .Some(v) && v > 0
+
+        let orch.store.ReadResp.Run(.Some(r1_post)) = readers.read(orch.store.ReadReq.GetRun { run_id: rid1 })? else {
+            assert false; return ()
+        }
+        assert r1_post.status == orch.core.RunStatus.Completed
+
+        let orch.store.ReadResp.Run(.Some(r2_post)) = readers.read(orch.store.ReadReq.GetRun { run_id: rid2 })? else {
+            assert false; return ()
+        }
+        assert r2_post.status == orch.core.RunStatus.Completed
+
+        let orch.store.ReadResp.Effects(rem_effs) = readers.read(orch.store.ReadReq.ListUnsettledEffects { thread_id: .None })? else {
+            assert false; return ()
+        }
+        assert rem_effs.is_empty()
+
+        let w = orch.store.LiveWriter.open_existing(store_cfg, sip_key)?
+        defer orch.store.LiveWriter.close(move w)
+        let ck = w.run_maintenance(orch.store.MaintenanceOp.WalCheckpointTruncate, orch.core.EpochMs { ms: 9_999 })?
+        assert ck is orch.store.MaintenanceResult.WalCheckpointed { busy: 0, log_frames: 0, .. }
+    }
+}

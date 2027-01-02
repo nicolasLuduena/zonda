@@ -94,6 +94,7 @@ priv fn decode_thread_row(rows: bsqlite.RowSet, r: u64) -> orch.core.ThreadProje
         work_state: parse_work_state(cell_str(rows, r, 15u64)?)?,
         latest_turn_ordinal: cell_i64(rows, r, 16u64)?,
         origin_host_id: parse_id_corrupt(try orch.core.EnvironmentId.parse(cell_str(rows, r, 17u64)?))?,
+        queue_paused: cell_bool(rows, r, 24u64)?,
         last_sequence: orch.core.Sequence { seq: cell_i64(rows, r, 18u64)? },
         created_at: orch.core.EpochMs { ms: cell_i64(rows, r, 19u64)? },
         updated_at: orch.core.EpochMs { ms: cell_i64(rows, r, 20u64)? },
@@ -271,7 +272,7 @@ pub fn execute_read_on(
                 let p_tid: Vec<bsqlite.OwnedVal> = [val_text(tid_s)]
                 let t_rows = try {
                     rtx.query_params(
-                        "SELECT thread_id, project_id, kind, status, parent_thread_id, root_thread_id, delegation_depth, active_run_id, active_provider_thread_id, driver_kind, provider_instance_id, model, runtime_mode, interaction_mode, native_ref_strength, work_state, latest_turn_ordinal, origin_host_id, last_sequence, created_at, updated_at, model_options_json, title, workspace_root FROM threads WHERE thread_id = ?1",
+                        "SELECT thread_id, project_id, kind, status, parent_thread_id, root_thread_id, delegation_depth, active_run_id, active_provider_thread_id, driver_kind, provider_instance_id, model, runtime_mode, interaction_mode, native_ref_strength, work_state, latest_turn_ordinal, origin_host_id, last_sequence, created_at, updated_at, model_options_json, title, workspace_root, queue_paused FROM threads WHERE thread_id = ?1",
                         p_tid.view_of(),
                     )?
                 } catch {
@@ -458,6 +459,40 @@ pub fn execute_read_on(
                 }
                 ReadResp.NextAvailableAt(next_at)
             })?
+        },
+        ReadReq.GetMetaInt { key } => {
+            let rows = try {
+                db.query_params("SELECT value_int FROM orch_meta WHERE key = ?1", [val_text(key)])?
+            } catch {
+                e => fail map_bsqlite_error(e, db.is_poisoned()),
+            }
+            if rows.is_empty() { ReadResp.MetaInt(.None) }
+            else { ReadResp.MetaInt(cell_opt_i64(rows, 0u64, 0u64)?) }
+        },
+        ReadReq.ListUnsettledEffects { thread_id } => {
+            let rows = match thread_id {
+                .Some(tid) => try {
+                    db.query_params(
+                        "SELECT effect_id, seq_order, lane, admission_class, kind, status, thread_id, run_id, attempt_id, provider_instance_id, model, restore_files, deleted_thread_cleanup, dedupe_key, priority, attempt_count, max_attempts, failure_class, available_at, claimed_at, completed_at, payload_json, last_error, created_at FROM effect_outbox WHERE thread_id = ?1 AND status IN ('pending', 'running') ORDER BY seq_order ASC",
+                        [val_text(orch.core.ThreadId.as_str(tid))],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, db.is_poisoned()),
+                },
+                .None => try {
+                    db.query_params(
+                        "SELECT effect_id, seq_order, lane, admission_class, kind, status, thread_id, run_id, attempt_id, provider_instance_id, model, restore_files, deleted_thread_cleanup, dedupe_key, priority, attempt_count, max_attempts, failure_class, available_at, claimed_at, completed_at, payload_json, last_error, created_at FROM effect_outbox WHERE status IN ('pending', 'running') ORDER BY seq_order ASC",
+                        [],
+                    )?
+                } catch {
+                    e => fail map_bsqlite_error(e, db.is_poisoned()),
+                },
+            }
+            let out: Vec<orch.core.EffectOutboxEntry> = []
+            for i in 0u64..rows.len() {
+                out.push(decode_effect_row(rows, i)?)
+            }
+            ReadResp.Effects(out)
         },
     }
 }

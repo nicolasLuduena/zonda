@@ -360,9 +360,9 @@ priv fn apply_batch_unit_tx(
                     "run.failed",
                     "system",
                     "system",
-                    .Some(thread_id),
+                    .Some(thread_id.clone()),
                     .None,
-                    .Some(run_id),
+                    .Some(run_id.clone()),
                     .None,
                     now_ms,
                     "{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}",
@@ -384,8 +384,49 @@ priv fn apply_batch_unit_tx(
                 } catch {
                     e => fail map_bsqlite_error(e, tx.is_poisoned()),
                 }
-                ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes }
+                let out_evts: Vec<orch.core.DomainEvent> = [evt]
+                cancel_run_steers_tx(mut tx, thread_id, run_id, now_ms, mut woken_lanes)?
+                let _ = promote_next_queued_run_tx(mut tx, thread_id, now_ms, mut out_evts, mut woken_lanes)?
+                let last_s = out_evts[out_evts.len() - 1u64].sequence
+                ProviderBatchUnitResult.Applied { last_sequence: last_s, events: out_evts, woken_lanes }
             }
+        },
+        ProviderBatchUnit.RecordSteerOutcome { thread_id, run_id, attempt_id, steer_item_id, delivered, reason } => {
+            let tid_s = orch.core.ThreadId.as_str(thread_id)
+            let rid_s = orch.core.RunId.as_str(run_id)
+            let aid_s = orch.core.AttemptId.as_str(attempt_id)
+            let sid_s = orch.core.TurnItemId.as_str(steer_item_id)
+            let chk = try {
+                tx.query_params(
+                    "SELECT 1 FROM runs WHERE run_id = ?1 AND thread_id = ?2 AND active_attempt_id = ?3 AND status IN ('starting', 'running')",
+                    [val_text(rid_s), val_text(tid_s), val_text(aid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            if chk.is_empty() {
+                return ProviderBatchUnitResult.StaleSkipped { reason: "run/attempt not active for steer outcome" }
+            }
+            let kind = if delivered { orch.core.TurnItemKind.SteerApplied } else { orch.core.TurnItemKind.SteerDeclined }
+            let evt_type = if delivered { "run.steer_delivered" } else { "run.steer_declined" }
+            let reason_json = match reason {
+                .Some(r) => std.json.encode<str>(r),
+                .None => "null",
+            }
+            let payload = "{\"steer_item_id\":${std.json.encode<str>(sid_s)},\"delivered\":${if delivered { "true" } else { "false" }},\"reason\":${reason_json}}"
+            let out_iid = derive_item_id_parts("itm_sout", [sid_s.clone(), if delivered { "ok" } else { "no" }])?
+            insert_turn_item_tx(mut tx, out_iid, thread_id, run_id, .Some(attempt_id), kind, reason, payload, now_ms)?
+            let evt_id = derive_event_id_parts("evt_sout", [sid_s, if delivered { "ok" } else { "no" }])?
+            let evt = append_event_tx(mut tx, evt_id, evt_type, "system", "system", .Some(thread_id), .None, .Some(run_id), .None, now_ms, payload)?
+            let _ = try {
+                tx.exec_params(
+                    "UPDATE threads SET last_sequence = ?1, updated_at = ?2 WHERE thread_id = ?3",
+                    [bsqlite.OwnedVal.Int(evt.sequence.seq), bsqlite.OwnedVal.Int(now_ms.ms), val_text(tid_s)],
+                )?
+            } catch {
+                e => fail map_bsqlite_error(e, tx.is_poisoned()),
+            }
+            ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes: [] }
         },
         ProviderBatchUnit.AppendTextDelta { thread_id, run_id, attempt_id, item_id, kind, text_chunk } => {
             let tid_s = orch.core.ThreadId.as_str(thread_id)
@@ -545,9 +586,9 @@ priv fn apply_batch_unit_tx(
                     "run.held",
                     "system",
                     "system",
-                    .Some(thread_id),
+                    .Some(thread_id.clone()),
                     .None,
-                    .Some(run_id),
+                    .Some(run_id.clone()),
                     .None,
                     now_ms,
                     "{\"hold_reason\":\"outcome_unknown\"}",
@@ -590,15 +631,21 @@ priv fn apply_batch_unit_tx(
             } catch {
                 e => fail map_bsqlite_error(e, tx.is_poisoned()),
             }
+            if terminal_status == orch.core.RunStatus.Interrupted {
+                let res_iid = derive_item_id_parts("itm_fin_ires", [aid_s.clone(), rid_s.clone()])?
+                let r_text = match stop_reason { .Some(r) => r.clone(), .None => "interrupted" }
+                let r_payload = std.json.encode<orch.core.InterruptEffectPayload>(orch.core.InterruptEffectPayload { reason: .Some(r_text.clone()) })
+                insert_turn_item_tx(mut tx, res_iid, thread_id.clone(), run_id.clone(), .Some(attempt_id), orch.core.TurnItemKind.InterruptResult, .Some(r_text), r_payload, now_ms)?
+            }
             let evt = append_event_tx(
                 mut tx,
                 evt_id,
                 evt_type,
                 "system",
                 "system",
-                .Some(thread_id),
+                .Some(thread_id.clone()),
                 .None,
-                .Some(run_id),
+                .Some(run_id.clone()),
                 .None,
                 now_ms,
                 "{}",
@@ -628,7 +675,12 @@ priv fn apply_batch_unit_tx(
             } catch {
                 e => fail map_bsqlite_error(e, tx.is_poisoned()),
             }
-            ProviderBatchUnitResult.Applied { last_sequence: evt.sequence, events: [evt], woken_lanes: [] }
+            let out_evts: Vec<orch.core.DomainEvent> = [evt]
+            let woken_lanes: Vec<orch.core.EffectLane> = []
+            cancel_run_steers_tx(mut tx, thread_id, run_id, now_ms, mut woken_lanes)?
+            let _ = promote_next_queued_run_tx(mut tx, thread_id, now_ms, mut out_evts, mut woken_lanes)?
+            let last_s = out_evts[out_evts.len() - 1u64].sequence
+            ProviderBatchUnitResult.Applied { last_sequence: last_s, events: out_evts, woken_lanes }
         },
     }
 }

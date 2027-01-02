@@ -1,0 +1,75 @@
+namespace orch.core
+
+// ============================================================================
+// 3-Lane Sparse Integer `QueuedRunOrder` (§6.6, Invariant I-9)
+// Zero `@budget` annotations in production (enforced in private test wrappers).
+// ============================================================================
+
+/// Sparse integer spacing constant for `runs.queue_position` (I-9).
+pub const QUEUE_GAP: i64 = 2_000_000
+
+/// Half-gap offset used for inserting priority/steer items after a target ordinal.
+pub const STEER_OFFSET: i64 = 1_000_000
+
+/// Default per-thread queued run cap (overflow returns `RejectedWithoutReceipt(QueueFull)`).
+pub const DEFAULT_MAX_QUEUED_RUNS_PER_THREAD: u32 = 64u32
+
+/// Strict 3-lane priority rank (`completion` > `notification` > `message`).
+pub fn queue_lane_rank(lane: QueueLane) -> u8 {
+    match lane {
+        QueueLane.Completion => 0u8,
+        QueueLane.Notification => 1u8,
+        QueueLane.Message => 2u8,
+    }
+}
+
+/// Sparse integer position for appending a normal run to its lane given 1-based monotonic ordinal.
+pub fn last_queue_position(ordinal: i64) -> i64 {
+    ordinal * QUEUE_GAP
+}
+
+/// Sparse integer position for inserting a priority/steer item directly after `after_ordinal`
+/// without renumbering existing rows.
+pub fn steer_queue_position(after_ordinal: i64, item_ordinal: i64) -> i64 {
+    let rem = item_ordinal % STEER_OFFSET
+    let adj = if rem < 0 { rem + STEER_OFFSET } else { rem }
+    after_ordinal * QUEUE_GAP + STEER_OFFSET + adj
+}
+
+/// Computes the new sparse integer position for `MoveQueuedRun` (`§6.6`).
+/// Returns `.None` when `after_pos` and `before_pos` have no integer strictly between them,
+/// signalling `StoreWriter` to re-space that lane's queued rows by `QUEUE_GAP` in one TX.
+pub fn move_queued_run_position(after_pos: Option<i64>, before_pos: Option<i64>) -> Option<i64> {
+    match (after_pos, before_pos) {
+        (.Some(lo), .Some(hi)) => {
+            if hi > lo && (hi - lo) > 1i64 {
+                .Some(lo + (hi - lo) / 2i64)
+            } else {
+                .None
+            }
+        },
+        (.None, .Some(hi)) => .Some(hi - QUEUE_GAP),
+        (.Some(lo), .None) => .Some(lo + QUEUE_GAP),
+        (.None, .None) => .Some(QUEUE_GAP),
+    }
+}
+
+/// Value-typed sort key for comparing two unheld queued runs without heap allocation.
+@derive(Copy, Eq, Show)
+pub struct QueuedRunKey {
+    pub lane: QueueLane,
+    pub queue_position: i64,
+    pub requested_at: i64,
+}
+
+/// Returns `true` iff queued run `a` strictly precedes queued run `b` under 3-lane priority:
+/// 1. Lane priority (`Completion < Notification < Message`)
+/// 2. Within the same lane: `queue_position ASC`, then `requested_at ASC` (callers break exact
+///    ties by `run_id ASC`).
+pub fn queued_run_is_ahead(a: QueuedRunKey, b: QueuedRunKey) -> bool {
+    let ra = queue_lane_rank(a.lane)
+    let rb = queue_lane_rank(b.lane)
+    if ra != rb { return ra < rb }
+    if a.queue_position != b.queue_position { return a.queue_position < b.queue_position }
+    a.requested_at < b.requested_at
+}

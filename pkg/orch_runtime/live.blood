@@ -1,0 +1,387 @@
+namespace orch.runtime
+
+// ============================================================================
+// Live 4-Scope Runtime (`Scope 0 -> Scope 1 -> Scope 2 -> Scope 3`) (§5.1, §5.8)
+// Encapsulates `LiveWriter`, WAL `ReaderPool`, `Port.Live`, `ProviderCommitBatch`,
+// all 4 bounded outbox lane worker pools, `RunExecution`, and Scope 3 poller.
+// ============================================================================
+
+priv linear struct LiveScope0 {
+    start_ch: std.sync.Channel<orch.store.LiveWriter>,
+    write_ch: std.sync.Channel<orch.store.WriteReq>,
+    turns_wake: std.sync.Channel<()>,
+}
+
+/// Caller handle for `run_live`: routes commands directly to Scope 0's `StoreWriter`
+/// and reads through the WAL `ReaderPool` without requiring ambient `orch.store.Port`.
+pub struct LiveHandle {
+    priv inner: Handle,
+    priv write_sink: std.sync.Sink<orch.store.WriteReq>,
+    priv readers: std.sync.Shared<orch.store.ReaderPoolState>,
+}
+
+priv fn release_live_handle(move rt: LiveHandle) needs { std.sys.Fs } {
+    let LiveHandle { inner, write_sink, readers } = move rt
+    release_handle(move inner)
+    std.sync.Sink.release(move write_sink)
+    orch.store.close_shared_pool(move readers)
+}
+
+priv fn live_send_commit_command(
+    write_sink: view std.sync.Sink<orch.store.WriteReq>,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+    supports_steer: bool,
+    now_ms: orch.core.EpochMs,
+) -> orch.store.CommitOutcome fails { orch.store.Error } {
+    let hash = orch.core.canonical_payload_hash(cmd)
+    let ch = std.sync.Channel.new<Result<orch.store.CommitOutcome, orch.store.Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    match std.sync.Sink.send(write_sink, orch.store.WriteReq.CommitCommand {
+        caller: caller.clone(),
+        cmd: cmd.clone(),
+        payload_hash: hash,
+        supports_steer,
+        now_ms,
+        reply: move sink,
+    }) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            orch.store.drop_write_req(move item)
+            std.sync.Channel.release(move ch)
+            fail orch.store.Error.Io { message: "store writer closed" }
+        },
+    }
+    let res = try { std.sync.Channel.recv(ch)? } catch {
+        _ => .Err(orch.store.Error.Io { message: "store writer closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res?
+}
+
+priv fn live_send_enqueue_effect(
+    write_sink: view std.sync.Sink<orch.store.WriteReq>,
+    spec: orch.store.EnqueueEffectSpec,
+    now_ms: orch.core.EpochMs,
+) -> orch.store.EnqueueEffectResult fails { orch.store.Error } {
+    let ch = std.sync.Channel.new<Result<orch.store.EnqueueEffectResult, orch.store.Error>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    match std.sync.Sink.send(write_sink, orch.store.WriteReq.EnqueueEffect {
+        spec: spec.clone(),
+        now_ms,
+        reply: move sink,
+    }) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            orch.store.drop_write_req(move item)
+            std.sync.Channel.release(move ch)
+            fail orch.store.Error.Io { message: "store writer closed" }
+        },
+    }
+    let res = try { std.sync.Channel.recv(ch)? } catch {
+        _ => .Err(orch.store.Error.Io { message: "store writer closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res?
+}
+
+pub fn LiveHandle.read(
+    rt: view LiveHandle,
+    query: orch.store.ReadReq,
+) -> orch.store.ReadResp needs { std.sys.Fs } fails { orch.store.Error } {
+    orch.store.read_from_shared_pool(rt.readers, query)?
+}
+
+pub fn LiveHandle.create_thread(
+    rt: view LiveHandle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt.inner)?
+    live_send_commit_command(rt.write_sink, caller, cmd, true, now_epoch_ms())?
+}
+
+pub fn LiveHandle.submit_message(
+    rt: view LiveHandle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { ProviderAdapter, std.sys.Clock, std.sys.Fs } fails { orch.store.Error } {
+    ensure_not_draining(rt.inner)?
+    let needs_steer_cap = match cmd {
+        orch.core.Command.SteerRun { .. } => true,
+        orch.core.Command.SubmitMessage { intent, .. } => {
+            intent == orch.core.FollowUpIntent.Steer || intent == orch.core.FollowUpIntent.SteerOrQueue
+        },
+        _ => false,
+    }
+    let supports_steer = if needs_steer_cap {
+        match orch.core.command_thread_id(cmd) {
+            .Some(tid) => {
+                if (try rt.read(orch.store.ReadReq.GetThreadSnapshot { thread_id: tid, max_items: 1u32 })) is .Ok(
+                    orch.store.ReadResp.ThreadSnapshot { thread, .. }
+                ) {
+                    if (try ProviderAdapter.capabilities(thread.model_selection.provider_instance_id)) is .Ok(caps) {
+                        caps.supports_steer
+                    } else { true }
+                } else { true }
+            },
+            .None => true,
+        }
+    } else {
+        true
+    }
+    let out = live_send_commit_command(rt.write_sink, caller, cmd, supports_steer, now_epoch_ms())?
+    if out is orch.store.CommitOutcome.Committed { woken_lanes, .. } {
+        orch.store.LaneWakeSinks.wake_lanes(rt.inner.wakes, woken_lanes)
+    }
+    out
+}
+
+pub fn LiveHandle.steer_run(
+    rt: view LiveHandle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { ProviderAdapter, std.sys.Clock, std.sys.Fs } fails { orch.store.Error } {
+    rt.submit_message(caller, cmd)?
+}
+
+pub fn LiveHandle.interrupt_run(
+    rt: view LiveHandle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt.inner)?
+    let out = live_send_commit_command(rt.write_sink, caller, cmd, true, now_epoch_ms())?
+    if out is orch.store.CommitOutcome.Committed { woken_lanes, .. } {
+        orch.store.LaneWakeSinks.wake_lanes(rt.inner.wakes, woken_lanes)
+    }
+    out
+}
+
+pub fn LiveHandle.move_queued_run(
+    rt: view LiveHandle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt.inner)?
+    live_send_commit_command(rt.write_sink, caller, cmd, true, now_epoch_ms())?
+}
+
+pub fn LiveHandle.hold_queue(
+    rt: view LiveHandle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt.inner)?
+    let out = live_send_commit_command(rt.write_sink, caller, cmd, true, now_epoch_ms())?
+    if out is orch.store.CommitOutcome.Committed { woken_lanes, .. } {
+        orch.store.LaneWakeSinks.wake_lanes(rt.inner.wakes, woken_lanes)
+    }
+    out
+}
+
+pub fn LiveHandle.enqueue_effect(
+    rt: view LiveHandle,
+    spec: orch.store.EnqueueEffectSpec,
+) -> orch.store.EnqueueEffectResult needs { std.sys.Clock } fails { orch.store.Error } {
+    ensure_not_draining(rt.inner)?
+    let res = live_send_enqueue_effect(rt.write_sink, spec, now_epoch_ms())?
+    if !res.woken_lanes.is_empty() {
+        orch.store.LaneWakeSinks.wake_lanes(rt.inner.wakes, res.woken_lanes)
+    }
+    res
+}
+
+pub fn LiveHandle.get_thread_snapshot(
+    rt: view LiveHandle,
+    thread_id: orch.core.ThreadId,
+    max_items: u32,
+) -> orch.store.ReadResp needs { std.sys.Fs } fails { orch.store.Error } {
+    rt.read(orch.store.ReadReq.GetThreadSnapshot { thread_id: thread_id.clone(), max_items })?
+}
+
+pub fn LiveHandle.get_run(
+    rt: view LiveHandle,
+    run_id: orch.core.RunId,
+) -> Option<orch.core.RunProjection> needs { std.sys.Fs } fails { orch.store.Error } {
+    match rt.read(orch.store.ReadReq.GetRun { run_id: run_id.clone() })? {
+        orch.store.ReadResp.Run(r) => r,
+        _ => .None,
+    }
+}
+
+pub fn LiveHandle.wait_for_run_settled(
+    rt: view LiveHandle,
+    run_id: orch.core.RunId,
+    max_iters: u32,
+) -> Option<orch.core.RunProjection> needs { std.tasks.Tasks, std.sys.Fs } fails { orch.store.Error } {
+    for _ in 0u32..max_iters {
+        if rt.get_run(run_id)? is .Some(r) {
+            if orch.core.run_status_is_terminal(r.status) || r.queue_held {
+                return .Some(r)
+            }
+        }
+        if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) {
+            break
+        }
+    }
+    rt.get_run(run_id)?
+}
+
+pub fn LiveHandle.shutdown_with_grace(rt: view LiveHandle, grace_ms: u64) {
+    rt.inner.shutdown_with_grace(grace_ms)
+}
+
+pub fn LiveHandle.shutdown(rt: view LiveHandle) {
+    rt.inner.shutdown()
+}
+
+priv fn open_live_scope0(
+    config: OrchestratorConfig,
+    store_cfg: orch.store.LiveStoreConfig,
+    sip_key: std.crypto.SipKey,
+) -> (LiveScope0, std.sync.Sink<orch.store.WriteReq>, std.sync.Shared<orch.store.ReaderPoolState>) needs { std.sys.Clock, std.sys.Fs } fails { orch.store.Error } {
+    let writer = orch.store.LiveWriter.open(store_cfg, sip_key, now_epoch_ms())?
+    writer.set_max_queued_runs(config.max_queued_runs_per_thread)
+    let start_ch = std.sync.Channel.new<orch.store.LiveWriter>(1u64)
+    match std.sync.Channel.send(start_ch, move writer) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            orch.store.LiveWriter.close(move item)
+        },
+    }
+    let pool = match (try orch.store.ReaderPool.open(store_cfg.db_path, store_cfg.reader_pool_size, sip_key)) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            std.sync.Channel.close_drain(move start_ch, |move w| -> () { orch.store.LiveWriter.close(move w) })
+            fail e
+        },
+    }
+    let pool_shared = orch.store.ReaderPool.into_shared(move pool)
+    let write_ch = std.sync.Channel.new<orch.store.WriteReq>(64u64)
+    let write_sink = std.sync.Channel.sink(write_ch)
+    let turns_wake = std.sync.Channel.new<()>(1u64)
+    (LiveScope0 { start_ch: move start_ch, write_ch: move write_ch, turns_wake: move turns_wake }, move write_sink, move pool_shared)
+}
+
+priv fn close_live_scope0(
+    move start_ch: std.sync.Channel<orch.store.LiveWriter>,
+    move write_ch: std.sync.Channel<orch.store.WriteReq>,
+    move turns_wake: std.sync.Channel<()>,
+) needs { std.sys.Fs } {
+    std.sync.Channel.release(move turns_wake)
+    std.sync.Channel.close_drain(move write_ch, |move req| -> () { orch.store.drop_write_req(move req) })
+    std.sync.Channel.close_drain(move start_ch, |move w| -> () { orch.store.LiveWriter.close(move w) })
+}
+
+priv fn drain_live_scope0(
+    write_ch: view std.sync.Channel<orch.store.WriteReq>,
+    move keep_write_open: std.sync.Sink<orch.store.WriteReq>,
+    move writer_task: std.tasks.Task<(), std.tasks.NoError>,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    let _ = write_ch_run_maintenance(write_ch, orch.store.MaintenanceOp.RecordCleanShutdown, now_epoch_ms())
+    std.sync.Sink.close(keep_write_open)
+    std.sync.Sink.release(move keep_write_open)
+    std.sync.Channel.close(write_ch)
+    std.tasks.Task.join_ok(move writer_task)
+}
+
+priv fn run_live_writer_from_ch(
+    start_ch: view std.sync.Channel<orch.store.LiveWriter>,
+    write_ch: view std.sync.Channel<orch.store.WriteReq>,
+    control_wake: view std.sync.Channel<()>,
+    turns_wake: view std.sync.Channel<()>,
+    titles_wake: view std.sync.Channel<()>,
+    housekeeping_wake: view std.sync.Channel<()>,
+) needs { std.sys.Fs } {
+    let wakes = orch.store.LaneWakeSinks.new(
+        std.sync.Channel.sink(control_wake),
+        std.sync.Channel.sink(turns_wake),
+        std.sync.Channel.sink(titles_wake),
+        std.sync.Channel.sink(housekeeping_wake),
+    )
+    defer orch.store.LaneWakeSinks.release(move wakes)
+    if (try std.sync.Channel.recv(start_ch)) is .Ok(w) {
+        orch.store.run_live_writer_loop_lanes(mut w, write_ch, wakes)
+        orch.store.LiveWriter.close(move w)
+    }
+}
+
+/// Full 4-scope (`Scope 0 -> Scope 1 -> Scope 2 -> Scope 3`) live orchestrator runtime (`§5.1`, `§5.8`):
+/// - Scope 0: `StoreWriter` (`LiveWriter` + WAL `ReaderPool`), running `RecordCleanShutdown` +
+///   `PRAGMA wal_checkpoint(TRUNCATE)` on drain strictly AFTER `ReaderPool` and Scopes 1..3 exit.
+/// - Scope 1: `ProviderCommitBatch` actor draining all streaming deltas & `FinalizeRun` into Scope 0.
+/// - Scope 2: 4 bounded outbox lane worker pools (`Control`, `Turns`, `Titles`, `Housekeeping`) + `RunExecution`.
+/// - Scope 3: Innermost poller (ONLY scope cancelled on `rt.shutdown`).
+@inline
+pub fn run_live<R>(
+    config: OrchestratorConfig,
+    store_cfg: orch.store.LiveStoreConfig,
+    sip_key: std.crypto.SipKey,
+    body: |LiveHandle| -> R from { body } fails E,
+) -> R needs { ProviderAdapter, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { orch.store.Error, E } {
+    let (s0, write_sink, pool_shared) = open_live_scope0(config, store_cfg, sip_key)?
+    let LiveScope0 { start_ch, write_ch, turns_wake } = move s0
+    defer close_live_scope0(move start_ch, move write_ch, move turns_wake)
+
+    let (pipes, inner_rt) = new_scope_pipes(config, turns_wake)
+    let ScopePipes {
+        control_wake, titles_wake, housekeeping_wake, wakes, shutdown_flag, grace_atomic,
+        sessions, batch_ch, run_exec_ch, due_wake_ch, scope3_cancel, s3_ch,
+    } = move pipes
+    let live_rt = LiveHandle {
+        inner: move inner_rt,
+        write_sink: std.sync.Channel.sink(write_ch),
+        readers: std.sync.Shared.share(pool_shared),
+    }
+    defer close_scope_pipes_without_rt(
+        move control_wake, move titles_wake, move housekeeping_wake, move wakes,
+        move shutdown_flag, move grace_atomic, move sessions, move batch_ch,
+        move run_exec_ch, move due_wake_ch, move scope3_cancel, move s3_ch,
+    )
+
+    let keep_write_open = std.sync.Channel.sink(write_ch)
+
+    // Scope 0 (Outermost — NEVER scope-cancelled during drain).
+    scope {
+        let writer_task = fork {
+            run_live_writer_from_ch(
+                start_ch, write_ch, control_wake, turns_wake, titles_wake, housekeeping_wake,
+            )
+        }
+        defer drain_live_scope0(write_ch, move keep_write_open, move writer_task)
+
+        provide { orch.store.Port.Live(move write_sink, move pool_shared) } {
+            defer release_live_handle(move live_rt)
+
+            // Scope 1: ProviderCommitBatch.
+            scope {
+                let batch_task = fork {
+                    run_provider_batcher_loop(batch_ch, control_wake, turns_wake, titles_wake, housekeeping_wake)
+                }
+                defer { std.sync.Channel.close(batch_ch); std.tasks.Task.join_ok(move batch_task) }
+
+                // Scope 2: 4 bounded outbox lane pools + RunExecution.
+                scope {
+                    let s2_task = fork {
+                        run_scope2_supervisor(
+                            config, control_wake, turns_wake, titles_wake, housekeeping_wake,
+                            batch_ch, run_exec_ch, sessions, shutdown_flag,
+                        )
+                    }
+                    defer {
+                        signal_scope2_drain(shutdown_flag, control_wake, turns_wake, titles_wake, housekeeping_wake)
+                        std.tasks.Task.join_ok(move s2_task)
+                    }
+
+                    // Scope 3: Innermost poller (ONLY scope cancelled on rt.shutdown).
+                    scope {
+                        let s3_task = fork { run_scope3_from_ch(s3_ch, due_wake_ch) }
+                        defer { signal_scope3_drain(scope3_cancel, due_wake_ch); std.tasks.Task.join_ok(move s3_task) }
+                        body(live_rt)?
+                    }
+                }
+            }
+        }
+    }
+}

@@ -15,6 +15,7 @@ priv struct RecoveryFaultState {
     fail_snapshot_busy_count: u32,
     finalize_calls: u64,
     settle_calls: u64,
+    settle_failed_calls: u64,
     claim_calls: u64,
     claim_tokens: Vec<str>,
 }
@@ -31,6 +32,7 @@ priv fn new_recovery_fault_state() -> RecoveryFaultState {
         fail_snapshot_busy_count: 0u32,
         finalize_calls: 0u64,
         settle_calls: 0u64,
+        settle_failed_calls: 0u64,
         claim_calls: 0u64,
         claim_tokens: [],
     }
@@ -59,19 +61,22 @@ priv layer RecoveryFaultPort(
     fn write(move req: orch.store.WriteReq) {
         match move req {
             orch.store.WriteReq.ClaimEffects { lane, admission_class, deleted_thread_cleanup, limit, claim_token, now_ms, reply } => {
+                let is_turns = lane == orch.core.EffectLane.Turns
                 let (inject_claim_busy, inject_claim_corrupt) = std.sync.Shared.with_mutex(faults) { mut f =>
-                    f.claim_calls = f.claim_calls + 1u64
-                    f.claim_tokens.push(claim_token.clone())
+                    if is_turns {
+                        f.claim_calls = f.claim_calls + 1u64
+                        f.claim_tokens.push(claim_token.clone())
+                    }
                     if f.fail_claim_corrupt {
                         (false, true)
-                    } else if f.fail_claim_busy > 0u32 {
+                    } else if is_turns && f.fail_claim_busy > 0u32 {
                         f.fail_claim_busy = f.fail_claim_busy - 1u32
                         (true, false)
                     } else {
                         (false, false)
                     }
                 }
-                let _ = std.sync.Sink.try_send(notify_sink, ())
+                if is_turns { let _ = std.sync.Sink.try_send(notify_sink, ()) }
                 if inject_claim_corrupt {
                     let _ = std.sync.Sink.send(reply, .Err(orch.store.Error.Corrupt { message: "injected permanent claim error" }))
                     std.sync.Sink.release(move reply)
@@ -98,8 +103,10 @@ priv layer RecoveryFaultPort(
                 }
             },
             orch.store.WriteReq.SettleEffect { effect_id, outcome, now_ms, reply } => {
+                let is_failed = outcome is orch.store.EffectSettlement.Failed { .. }
                 let inject_busy = std.sync.Shared.with_mutex(faults) { mut f =>
                     f.settle_calls = f.settle_calls + 1u64
+                    if is_failed { f.settle_failed_calls = f.settle_failed_calls + 1u64 }
                     if f.fail_settle_busy > 0u32 {
                         f.fail_settle_busy = f.fail_settle_busy - 1u32
                         true
@@ -559,6 +566,10 @@ test "delayed retry deadline is preserved across an intervening effect and worke
 
 /// Misbehaving adapter that emits `PromptAccepted` and a text delta yet returns `StartTurnOutcome.NotSent`.
 priv layer MisbehavingNotSentProvider(): ProviderAdapter {
+    fn capabilities(instance_id: orch.core.ProviderInstanceId) -> ProviderCaps fails { ProviderError } {
+        let _ = instance_id
+        ProviderCaps { supports_steer: true, supports_concurrent_request_reply: true }
+    }
     fn open_session(req: OpenSessionReq) -> orch.core.SessionHandleId fails { ProviderError } {
         let _ = req
         try { orch.core.SessionHandleId.parse("sess_misbehave")? } catch { _ => fail ProviderError.TransportClosed { message: "id" } }
@@ -590,6 +601,19 @@ priv layer MisbehavingNotSentProvider(): ProviderAdapter {
             code: "bogus_refusal",
             message: "contradictory refusal after acceptance",
         }
+    }
+    fn steer_turn(session: orch.core.SessionHandleId, req: SteerTurnReq) fails { ProviderError } {
+        let _ = session
+        let _ = req
+    }
+    fn interrupt_turn(session: orch.core.SessionHandleId, turn_id: orch.core.ProviderTurnId) fails { ProviderError } {
+        let _ = session
+        let _ = turn_id
+    }
+    fn respond_request(session: orch.core.SessionHandleId, request_id: orch.core.RequestId, answer_json: str) fails { ProviderError } {
+        let _ = session
+        let _ = request_id
+        let _ = answer_json
     }
     fn close_session(session: orch.core.SessionHandleId) fails { ProviderError } {
         let _ = session
