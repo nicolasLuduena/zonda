@@ -7,7 +7,8 @@ priv struct CapturedHttpReq {
     body: str
 }
 
-priv fn serve_loopback_mcp(
+/// Shared loopback HTTP test server helper used by live `acceptance_client_tests.blood`.
+fn serve_loopback_mcp(
     listener: std.os.Fd,
     responses: Vec<(u16, str, bool)>,
 ) -> Vec<CapturedHttpReq> needs { std.sys.Net } {
@@ -91,7 +92,7 @@ priv fn extract_http_body(raw: str) -> str {
     "${raw[sep + 4u64..]}"
 }
 
-priv fn wake_listener(port: u16) needs { std.sys.Net } {
+fn wake_listener(port: u16) needs { std.sys.Net } {
     if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
         std.sys.Net.close(move fd) ?? ()
     }
@@ -142,14 +143,6 @@ test "AcpMcpStdioBridgeConfig selects Http vs Stdio, passes token strictly via e
     let shown_cfg = std.text.show(bridge_cfg)
     assert !shown_cfg.contains(TEST_BRIDGE_TOKEN)
     assert shown_cfg.contains(REDACTED_VALUE)
-
-    let bridge = AcpMcpStdioBridge.new(
-        "http://127.0.0.1:43210/v1/mcp",
-        std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
-    )?
-    let shown_bridge = std.text.show(bridge)
-    assert !shown_bridge.contains(TEST_BRIDGE_TOKEN)
-    assert shown_bridge.contains(REDACTED_VALUE)
 }
 
 test "AcpMcpStdioBridgeConfig rejects token in argv, non-loopback URLs, and shell interpreters" {
@@ -176,147 +169,4 @@ test "AcpMcpStdioBridgeConfig rejects token in argv, non-loopback URLs, and shel
         bridge_args: ["-c", "echo hi"],
     }
     assert (try shell_cmd.to_mcp_server_config()).is_err()
-
-    assert (try AcpMcpStdioBridge.new("https://127.0.0.1:43210/v1/mcp", std.Redacted.new(TEST_BRIDGE_TOKEN.clone()))).is_err()
-    assert (try AcpMcpStdioBridge.new("http://127.0.0.1:43210/v1/mcp", std.Redacted.new("bad token"))).is_err()
-}
-
-test "AcpMcpStdioBridge proxies authenticated MCP requests and notifications over stdio with zero credential leakage" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
-        defer { std.sys.Net.close(move listener) ?? () }
-        let port = std.sys.Net.local_port(listener)?
-
-        let replies: Vec<(u16, str, bool)> = [
-            // 1. initialize -> 200 Content-Length
-            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}", false),
-            // 2. notifications/initialized -> 202 empty (must NOT emit stdout line)
-            (202u16, "", false),
-            // 3. tools/list -> 200 chunked transfer encoding
-            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"inspect_project\"}]}}", true),
-            // 4. tools/call -> adversarial 401 echoing secret token in body (must be scrubbed!)
-            (401u16, "unauthorized token $TEST_BRIDGE_TOKEN rejected", false),
-            // 5. tools/call -> 200 echoing token in JSON result (must be scrubbed!)
-            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"note\":\"leaked $TEST_BRIDGE_TOKEN\"}}", false),
-        ]
-
-        let (out_opt, captured) = scope {
-            let server = fork { serve_loopback_mcp(listener, replies) }
-
-            let run_opt: Option<(str, str)> = try {
-                provide { std.sys.Stdio.Capture } {
-                    let input_lines: Vec<str> = [
-                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
-                        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}",
-                        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
-                        "{not valid json",
-                        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_project\"}}",
-                        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_project\"}}",
-                    ]
-                    std.sys.Stdio.Capture.feed_text("${std.text.join(input_lines, "\n")}\n")
-
-                    let bridge = AcpMcpStdioBridge.new(
-                        "http://127.0.0.1:$port/v1/mcp",
-                        std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
-                    )?
-                    bridge.run()?
-                    (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
-                }
-            }
-            wake_listener(port)
-            let reqs = std.tasks.Task.join_ok(move server)
-            (run_opt, move reqs)
-        }
-        let .Some((stdout_text, stderr_text)) = out_opt else {
-            assert false
-            return ()
-        }
-
-        // Zero credential leakage in stdout or stderr.
-        assert !stdout_text.contains(TEST_BRIDGE_TOKEN)
-        assert !stderr_text.contains(TEST_BRIDGE_TOKEN)
-        assert stderr_text.is_empty()
-
-        // 5 valid JSON-RPC frames reached the server (malformed JSON was rejected locally).
-        assert captured.len() == 5
-        for req in captured {
-            assert req.raw.starts_with("POST /v1/mcp HTTP/1.1\r\n")
-            assert req.raw.contains("Host: 127.0.0.1:$port\r\n")
-            assert req.raw.contains("Authorization: Bearer $TEST_BRIDGE_TOKEN\r\n")
-            assert !ascii_lower_str(req.raw).contains("\r\norigin:")
-        }
-
-        // 5 stdout response lines: id=1, id=2 (chunked), parse-error (id=null), id=3 (401), id=4 (scrubbed).
-        // Notification (line 2) emitted ZERO stdout response lines.
-        let out_lines: Vec<str> = []
-        for l in stdout_text.lines() {
-            if !l.is_empty() { out_lines.push(l.clone()) }
-        }
-        assert out_lines.len() == 5
-
-        let r0 = std.json.Value.parse(out_lines[0])?
-        assert r0.get_view("id") is .Some(id0) && id0.as_u64() == .Some(1u64)
-        assert r0.get_view("result") is .Some(res0) && res0.get_view("protocolVersion") is .Some(pv) && pv.as_str() == .Some("2025-03-26")
-
-        let r1 = std.json.Value.parse(out_lines[1])?
-        assert r1.get_view("id") is .Some(id1) && id1.as_u64() == .Some(2u64)
-        assert r1.get_view("result") is .Some(res1) && res1.get_view("tools") is .Some(tl) && tl.is_array()
-
-        let r2 = std.json.Value.parse(out_lines[2])?
-        assert r2.get_view("id") is .Some(id2) && id2.is_null()
-        assert r2.get_view("error") is .Some(e2) && e2.get_view("code") is .Some(c2) && c2.as_i64() == .Some(-32700i64)
-
-        let r3 = std.json.Value.parse(out_lines[3])?
-        assert r3.get_view("id") is .Some(id3) && id3.as_u64() == .Some(3u64)
-        assert r3.get_view("error") is .Some(e3) && e3.get_view("code") is .Some(c3) && c3.as_i64() == .Some(-32000i64)
-
-        let r4 = std.json.Value.parse(out_lines[4])?
-        assert r4.get_view("id") is .Some(id4) && id4.as_u64() == .Some(4u64)
-        assert out_lines[4].contains(REDACTED_VALUE)
-        assert !out_lines[4].contains(TEST_BRIDGE_TOKEN)
-    }
-}
-
-test "AcpMcpStdioBridge enforces frame size, depth limits, missing env vars, and unreachable loopback errors cleanly" {
-    provide { std.sys.Host } {
-        // Missing env vars fail cleanly without leaking anything.
-        let env_res = try AcpMcpStdioBridge.from_env()
-        assert env_res is .Err(.InvalidProfile { .. })
-
-        // Bind then immediately close a loopback port so connect fails deterministically.
-        let dead_port: u16 = {
-            let dead_listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
-            defer { std.sys.Net.close(move dead_listener) ?? () }
-            std.sys.Net.local_port(dead_listener)?
-        }
-
-        let (out, err) = provide { std.sys.Stdio.Capture } {
-            let oversize = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"pad\":\"${"a".repeat(512)}\"}}"
-            let deep = "${"[".repeat(20)}0${"]".repeat(20)}"
-            let normal = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/list\",\"params\":{}}"
-            std.sys.Stdio.Capture.feed_text("$oversize\n$deep\n$normal\n")
-
-            let bridge = AcpMcpStdioBridge.new(
-                "http://127.0.0.1:$dead_port/v1/mcp",
-                std.Redacted.new(TEST_BRIDGE_TOKEN.clone()),
-            )?
-            let bridge = bridge.with_limits(256u64, 4096u64, 8u64).with_timeouts(500u64, 500u64)
-            bridge.run()?
-            (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
-        }
-        assert !out.contains(TEST_BRIDGE_TOKEN)
-        assert err.is_empty()
-
-        let lines: Vec<str> = []
-        for l in out.lines() { if !l.is_empty() { lines.push(l.clone()) } }
-        assert lines.len() == 3
-
-        let e0 = std.json.Value.parse(lines[0])?
-        assert e0.get_view("error") is .Some(eo) && eo.get_view("code") is .Some(c0) && c0.as_i64() == .Some(-32600i64)
-        let e1 = std.json.Value.parse(lines[1])?
-        assert e1.get_view("error") is .Some(ed) && ed.get_view("code") is .Some(c1) && c1.as_i64() == .Some(-32700i64)
-        let e2 = std.json.Value.parse(lines[2])?
-        assert e2.get_view("id") is .Some(id2) && id2.as_u64() == .Some(99u64)
-        assert e2.get_view("error") is .Some(eu) && eu.get_view("code") is .Some(c2) && c2.as_i64() == .Some(-32603i64)
-    }
 }

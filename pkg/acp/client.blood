@@ -74,8 +74,26 @@ priv enum LineRead {
     TimedOut
 }
 
-/// Maximum number of concurrent ACP sessions hosted on one shared `AcpSession` subprocess.
+/// Maximum number of concurrent live ACP sessions hosted on one shared `AcpSession` subprocess.
 pub const MAX_CONCURRENT_SESSIONS: u64 = 64
+
+/// Maximum distinct `sessionId`s buffered in `early_updates` while a `session/new` is in flight.
+const MAX_EARLY_SESSIONS: u64 = 16
+
+/// Drained post-turn notifications for one session, including an explicit count of any events
+/// dropped because the bounded post-turn buffer filled before being drained.
+@derive(Eq)
+pub struct PostTurnBatch {
+    pub events: Vec<AgentEvent> = []
+    pub dropped: u64 = 0
+}
+
+priv struct EarlySessionState {
+    session_config: SessionConfigState = SessionConfigState { options: [] }
+    sent_title: Option<str> = .None
+    latest_usage: Option<ContextUsage> = .None
+    sent_usage: Option<ContextUsage> = .None
+}
 
 priv struct SessionSlot {
     session_id: str
@@ -96,10 +114,14 @@ priv struct SessionSlot {
     queue_head: u64 = 0
     /// [[queued_event_bytes]] of what is queued for the active turn.
     queued_bytes: u64 = 0
-    /// Post-turn notifications arriving while no turn is active on this session (bounded).
+    /// Count of streaming events dropped on the current turn due to queue bounds.
+    dropped_events: u64 = 0
+    /// True when the active turn queue overflowed while another session was active/being read.
+    concurrent_overflow: bool = false
+    /// Post-turn notifications arriving while no turn is active on this session (opt-in, bounded).
     post_turn_events: Vec<AgentEvent> = []
-    post_turn_head: u64 = 0
     post_turn_bytes: u64 = 0
+    post_turn_dropped: u64 = 0
 }
 
 /// Live stdio JSON-RPC 2.0 session connected to an external ACP agent subprocess.
@@ -109,8 +131,9 @@ priv struct SessionSlot {
 /// guaranteeing the child process tree is always terminated and reaped.
 ///
 /// Supports one primary session plus additional concurrent sessions opened via
-/// [`AcpSession.open_session`], routing every inbound `session/update`, `session/request_permission`,
-/// and `session/prompt` response strictly by `params.sessionId` / request ID.
+/// [`AcpSession.open_session`] and retired via [`AcpSession.close_session_slot`], routing every
+/// inbound `session/update`, `session/request_permission`, and `session/prompt` response strictly
+/// by `params.sessionId` / request ID.
 ///
 /// Ported from `crates/zonda-acp/src/client.rs`.
 pub linear struct AcpSession {
@@ -122,10 +145,13 @@ pub linear struct AcpSession {
     priv closed: bool
     priv shutdown_started: bool
     priv sessions: Vec<SessionSlot>
+    priv free_slots: Vec<u64>
     priv session_index: Map<str, u64>
     priv turn_requests: Map<u64, str>
-    priv permission_sessions: Map<str, str>
+    priv early_updates: Map<str, EarlySessionState>
     priv reopening_session_id: Option<str>
+    priv reading_session_idx: Option<u64>
+    priv capture_post_turn_events: bool
     priv next_permission: u64
     priv stdout_buf: std.bytes.Bytes
     /// What the agent has yet to take: answers to its requests, or the rest of a message.
@@ -145,9 +171,12 @@ pub linear struct AcpSession {
     priv cwd: str
     /// Whether `initialize` was answered.
     priv started: bool
-    /// The request a `*_within` call still waits for, and its id. Empty when there is none.
+    /// The request a `*_within` call still waits for, its params SHA-256 digest, its id, and any
+    /// late result captured while another reader pumped stdout.
     priv asked: str
+    priv asked_params_hash: [u8; 32]
     priv asked_id: u64
+    priv asked_result: Option<Result<std.json.Value, AcpError>>
     priv auth_methods: Vec<AuthMethod>
     priv reports_auth: bool
     priv auth_state: AuthState
@@ -291,10 +320,13 @@ pub fn AcpSession.launch(
         closed: false,
         shutdown_started: false,
         sessions: [],
+        free_slots: [],
         session_index: Map.new(),
         turn_requests: Map.new(),
-        permission_sessions: Map.new(),
+        early_updates: Map.new(),
         reopening_session_id: .None,
+        reading_session_idx: .None,
+        capture_post_turn_events: false,
         next_permission: 0,
         stdout_buf: std.bytes.Bytes.new(),
         outbox: std.bytes.Bytes.new(),
@@ -309,7 +341,9 @@ pub fn AcpSession.launch(
         cwd: canonical_cwd,
         started: false,
         asked: "",
+        asked_params_hash: [0u8; 32],
         asked_id: 0,
+        asked_result: .None,
         auth_methods: [],
         reports_auth: false,
         auth_state: .Unknown,
@@ -321,8 +355,11 @@ pub fn AcpError.no_answer(method: str) -> AcpError {
     AcpError.Protocol { reason: "timed out waiting for ACP `$method` response" }
 }
 
-/// Sends `method` unless that was done and the answer is still out, and waits for the answer for
-/// at most `timeout_ns`. `.None` means that it has not come; calling again goes on waiting.
+/// Sends `method` with `params_json` unless the exact same `(method, params_json)` request is
+/// already in flight, and waits for its answer for at most `timeout_ns`. `.None` means it has not
+/// arrived yet; calling again with the same `(method, params_json)` continues waiting (or returns
+/// a late reply captured meanwhile). Calling with different parameters retires the stale pending
+/// request and sends a fresh RPC so an unrelated caller never inherits a prior caller's reply.
 priv fn AcpSession.ask_within(
     mut s: AcpSession,
     method: str,
@@ -330,12 +367,30 @@ priv fn AcpSession.ask_within(
     timeout_ns: u64,
 ) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
-    if s.asked != method {
+    let params_hash = std.crypto.sha256(params_json)
+    let same_request = s.asked == method && std.crypto.ct_eq_fixed(s.asked_params_hash, params_hash)
+    if same_request {
+        if std.mem.replace(mut s.asked_result, .None) is .Some(stashed) {
+            s.asked = ""
+            s.asked_id = 0
+            return match move stashed {
+                .Ok(val) => .Some(val),
+                .Err(err) => fail err,
+            }
+        }
+    } else {
+        s.asked_result = .None
+        if method == "session/new" { s.early_updates.clear() }
         s.asked_id = s.begin_rpc(method, params_json, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
         s.asked = method.clone()
+        s.asked_params_hash = params_hash
     }
     let got = try s.await_rpc(s.asked_id, deadline)
-    if !(got is .Ok(.None)) { s.asked = "" }
+    if !(got is .Ok(.None)) {
+        s.asked = ""
+        s.asked_id = 0
+        s.asked_result = .None
+    }
     match move got {
         .Ok(answer) => move answer,
         .Err(err) => fail err,
@@ -423,35 +478,7 @@ pub fn AcpSession.open_within(
     timeout_ns: u64,
 ) -> bool needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     if !session.session_id.is_empty() { return true }
-    let new_params = session.session_params(mcp_servers, initial_context)?
-
-    let new_attempt = try session.ask_within("session/new", new_params, timeout_ns)
-    let new_result = match move new_attempt {
-        .Ok(.Some(val)) => val,
-        .Ok(.None) => return false,
-        .Err(err) => fail session.explain_startup_failure(move err),
-    }
-
-    let sid: Option<str> = match new_result.get_view("sessionId") {
-        .Some(sv) => match sv.as_str() {
-            .Some(s) if !s.is_empty() => .Some(s),
-            _ => .None,
-        },
-        .None => .None,
-    }
-    let .Some(session_id) = sid else {
-        fail AcpError.Protocol {
-            reason: "ACP session/new response missing non-empty sessionId",
-        }
-    }
-    let cfg = SessionConfigState.parse_from_session_new(new_result)
-    let fp: Option<str> = match initial_context {
-        .Some(ctx) => .Some(ctx.fingerprint.clone()),
-        .None => .None,
-    }
-    let _ = session.register_session_slot(session_id.clone(), move cfg, fp, false)?
-    session.session_id = session_id
-    true
+    session.open_session_internal(mcp_servers, initial_context, timeout_ns, true)?.is_some()
 }
 
 /// Opens an additional ACP session (`session/new`) on an already-initialized subprocess,
@@ -469,18 +496,36 @@ pub fn AcpSession.open_session_within(
             reason: "ACP session must complete `initialize` before opening additional sessions",
         }
     }
-    if s.sessions.len() >= MAX_CONCURRENT_SESSIONS {
+    for server in mcp_servers {
+        validate_mcp_server_config(server)?
+    }
+    s.open_session_internal(mcp_servers, initial_context, timeout_ns, false)?
+}
+
+priv fn AcpSession.open_session_internal(
+    mut s: AcpSession,
+    mcp_servers: Vec<McpServerConfig>,
+    initial_context: Option<ClientSessionContext>,
+    timeout_ns: u64,
+    explain_startup: bool,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if s.session_index.len() >= MAX_CONCURRENT_SESSIONS {
         fail AcpError.Protocol {
             reason: "too many concurrent ACP sessions (max $MAX_CONCURRENT_SESSIONS)",
         }
     }
-    for server in mcp_servers {
-        validate_mcp_server_config(server)?
-    }
     let new_params = s.session_params(mcp_servers, initial_context)?
-    let new_result = match s.ask_within("session/new", new_params, timeout_ns)? {
-        .Some(val) => val,
-        .None => return .None,
+    let new_attempt = try s.ask_within("session/new", new_params, timeout_ns)
+    let new_result = match move new_attempt {
+        .Ok(.Some(val)) => val,
+        .Ok(.None) => return .None,
+        .Err(err) => {
+            s.early_updates.clear()
+            if explain_startup {
+                fail s.explain_startup_failure(move err)
+            }
+            fail err
+        },
     }
     let sid: Option<str> = match new_result.get_view("sessionId") {
         .Some(sv) => match sv.as_str() {
@@ -490,16 +535,28 @@ pub fn AcpSession.open_session_within(
         .None => .None,
     }
     let .Some(new_session_id) = sid else {
+        s.early_updates.clear()
         fail AcpError.Protocol {
             reason: "ACP session/new response missing non-empty sessionId",
         }
     }
+    let early = s.early_updates.remove(new_session_id)
+    s.early_updates.clear()
+
     let cfg = SessionConfigState.parse_from_session_new(new_result)
     let fp: Option<str> = match initial_context {
         .Some(ctx) => .Some(ctx.fingerprint.clone()),
         .None => .None,
     }
-    let _ = s.register_session_slot(new_session_id, move cfg, fp, false)?
+    let idx = s.register_session_slot(new_session_id, move cfg, fp)?
+    if early is .Some(pre) {
+        if pre.sent_title.is_some() { s.sessions[idx].sent_title = pre.sent_title }
+        if pre.latest_usage.is_some() { s.sessions[idx].latest_usage = pre.latest_usage }
+        if pre.sent_usage.is_some() { s.sessions[idx].sent_usage = pre.sent_usage }
+        if s.sessions[idx].session_config.options.is_empty() && !pre.session_config.options.is_empty() {
+            s.sessions[idx].session_config = pre.session_config
+        }
+    }
     if s.session_id.is_empty() {
         s.session_id = new_session_id.clone()
     }
@@ -519,18 +576,55 @@ pub fn AcpSession.open_session(
     }
 }
 
+/// Retires `session_id` from this subprocess, cancelling any pending permissions owned by that
+/// session and returning its slot to the concurrent session pool (`MAX_CONCURRENT_SESSIONS`).
+pub fn AcpSession.close_session_slot(
+    mut s: AcpSession,
+    session_id: str,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let idx = s.require_slot_index(session_id)?
+    if s.sessions[idx].active_turn.clone() is .Some(turn) {
+        let _ = s.turn_requests.remove(turn.request_id)
+        s.sessions[idx].active_turn = .None
+    }
+    if !s.closed {
+        s.decline_pending_permissions_at(idx)
+    } else {
+        s.sessions[idx].pending_permissions.clear()
+    }
+    let _ = s.session_index.remove(session_id)
+    s.sessions[idx] = SessionSlot { session_id: "" }
+    s.free_slots.push(idx)
+    if s.session_id == session_id {
+        s.session_id = ""
+    }
+}
+
 /// Whether `session_id` is an open session tracked on this `AcpSession` subprocess.
 pub fn AcpSession.has_session(s: AcpSession, session_id: str) -> bool {
     s.session_index.contains(session_id)
 }
 
-/// Returns all open `sessionId`s hosted on this `AcpSession` subprocess.
-pub fn AcpSession.session_ids(s: AcpSession) -> Vec<str> {
-    let ids: Vec<str> = []
-    for k in s.session_index.keys_view() {
-        ids.push(k.clone())
+/// Controls whether idle post-turn `session/update` notifications are buffered for draining via
+/// [`AcpSession.drain_post_turn_events_for`]. Defaults to `false` so single-session idle callers
+/// that only read titles and usage retain zero undrained event memory.
+pub fn AcpSession.enable_post_turn_events(mut s: AcpSession, enabled: bool) {
+    s.capture_post_turn_events = enabled
+    if !enabled {
+        for i in 0..s.sessions.len() {
+            s.sessions[i].post_turn_events.clear()
+            s.sessions[i].post_turn_bytes = 0
+            s.sessions[i].post_turn_dropped = 0
+        }
     }
-    ids
+}
+
+/// Count of streaming events dropped on `session_id`'s current/last turn due to queue bounds.
+pub fn AcpSession.dropped_events_for(s: AcpSession, session_id: str) -> u64 {
+    match s.slot_index(session_id) {
+        .Some(idx) => s.sessions[idx].dropped_events,
+        .None => 0u64,
+    }
 }
 
 priv fn AcpSession.register_session_slot(
@@ -538,7 +632,6 @@ priv fn AcpSession.register_session_slot(
     session_id: str,
     move config: SessionConfigState,
     initial_context_fingerprint: Option<str>,
-    was_reopened: bool,
 ) -> u64 fails { AcpError } {
     if session_id.is_empty() {
         fail AcpError.Protocol { reason: "ACP sessionId cannot be empty" }
@@ -546,18 +639,28 @@ priv fn AcpSession.register_session_slot(
     if s.session_index.contains(session_id) {
         fail AcpError.Protocol { reason: "duplicate ACP sessionId `$session_id`" }
     }
-    if s.sessions.len() >= MAX_CONCURRENT_SESSIONS {
+    if s.session_index.len() >= MAX_CONCURRENT_SESSIONS {
         fail AcpError.Protocol {
             reason: "too many concurrent ACP sessions (max $MAX_CONCURRENT_SESSIONS)",
         }
     }
-    let idx = s.sessions.len()
-    s.sessions.push(SessionSlot {
+    let slot = SessionSlot {
         session_id: session_id.clone(),
-        was_reopened,
         initial_context_fingerprint: initial_context_fingerprint.clone(),
         session_config: move config,
-    })
+    }
+    let reused: Option<u64> = try s.free_slots.pop()
+    let idx = match reused {
+        .Some(free_idx) => {
+            s.sessions[free_idx] = move slot
+            free_idx
+        },
+        .None => {
+            let next_idx = s.sessions.len()
+            s.sessions.push(move slot)
+            next_idx
+        },
+    }
     s.session_index.insert(session_id.clone(), idx)
     idx
 }
@@ -569,6 +672,7 @@ priv fn AcpSession.discard_reopening_slot(mut s: AcpSession, saved: str) {
             let _ = s.sessions.pop() ?? SessionSlot { session_id: "" }
         } else if idx < s.sessions.len() {
             s.sessions[idx] = SessionSlot { session_id: "" }
+            s.free_slots.push(idx)
         }
     }
 }
@@ -729,7 +833,7 @@ priv fn AcpSession.try_reopening(
 priv fn AcpSession.reopen(mut s: AcpSession, saved: str, new_params: str) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let method = if s.initialize.resumes_sessions { "session/resume" } else { "session/load" }
     let deadline = sat_add_u64(std.sys.Clock.now(), REOPEN_TIMEOUT_NS)
-    let slot_idx = s.register_session_slot(saved, SessionConfigState { options: [] }, .None, false)?
+    let slot_idx = s.register_session_slot(saved, SessionConfigState { options: [] }, .None)?
     s.reopening_session_id = .Some(saved.clone())
 
     let attempt: Result<std.json.Value, AcpError> = try {
@@ -944,17 +1048,6 @@ pub fn AcpSession.start_prompt_blocks_with_context(
     s.start_prompt_blocks_with_limit(s.session_id.clone(), blocks, context, s.limits.max_outbound_prompt_bytes)?
 }
 
-/// Starts a new ACP `session/prompt` turn on `session_id` with pre-built [`PromptContentBlock`]s
-/// and optional [`ClientSessionContext`].
-pub fn AcpSession.start_prompt_blocks_for(
-    mut s: AcpSession,
-    session_id: str,
-    blocks: Vec<PromptContentBlock>,
-    context: Option<ClientSessionContext>,
-) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
-    s.start_prompt_blocks_with_limit(session_id, blocks, context, s.limits.max_outbound_prompt_bytes)?
-}
-
 priv fn AcpSession.start_prompt_blocks_with_limit(
     mut s: AcpSession,
     session_id: str,
@@ -1042,6 +1135,8 @@ priv fn AcpSession.start_prompt_blocks_with_limit(
     s.sessions[idx].queued_items.clear()
     s.sessions[idx].queue_head = 0
     s.sessions[idx].queued_bytes = 0
+    s.sessions[idx].dropped_events = 0
+    s.sessions[idx].concurrent_overflow = false
     // Only a good end of the turn tells that the agent kept what goes with it.
     let turn = ActiveTurn { request_id, context_fingerprint: .None, workspace_fingerprint: .None }
     if new_context is .Some(ctx) { turn.context_fingerprint = .Some(ctx.fingerprint.clone()); s.sessions[idx].told_context = .Unsure }
@@ -1261,7 +1356,7 @@ pub fn AcpSession.shutdown(mut s: AcpSession) needs { std.sys.Process, std.sys.C
                     false
                 },
             }
-            let _ = cancel_sent
+            if !cancel_sent { break }
         }
     }
 
@@ -1338,8 +1433,17 @@ priv fn AcpSession.push_queued_streaming_at(mut s: AcpSession, idx: u64, move en
         s.compact_queue_at(idx)
     }
     // Once there is no room nothing more gets in until something is taken out, so that what is kept
-    // has no gaps.
+    // has no gaps. Track dropped events and flag concurrent multi-session overflow so another
+    // session's reply is never silently truncated.
     if s.queued_len_at(idx) >= MAX_QUEUED_ITEMS || s.sessions[idx].queued_bytes >= MAX_QUEUED_BYTES {
+        s.sessions[idx].dropped_events = sat_add_u64(s.sessions[idx].dropped_events, 1u64)
+        let reading_other = match s.reading_session_idx {
+            .Some(r_idx) => r_idx != idx,
+            .None => false,
+        }
+        if reading_other || s.turn_requests.len() > 1u64 {
+            s.sessions[idx].concurrent_overflow = true
+        }
         return ()
     }
     if entry is .Item(.Event(event)) { s.sessions[idx].queued_bytes += queued_event_bytes(event) }
@@ -1373,12 +1477,11 @@ priv fn AcpSession.pop_queued_at(mut s: AcpSession, idx: u64) -> Option<QueuedTu
 }
 
 priv fn AcpSession.push_post_turn_event_at(mut s: AcpSession, idx: u64, move event: AgentEvent) {
-    let buffered = if s.sessions[idx].post_turn_head >= s.sessions[idx].post_turn_events.len() {
-        0u64
-    } else {
-        s.sessions[idx].post_turn_events.len() - s.sessions[idx].post_turn_head
+    if !s.capture_post_turn_events {
+        return ()
     }
-    if buffered >= MAX_QUEUED_ITEMS || s.sessions[idx].post_turn_bytes >= MAX_QUEUED_BYTES {
+    if s.sessions[idx].post_turn_events.len() >= MAX_QUEUED_ITEMS || s.sessions[idx].post_turn_bytes >= MAX_QUEUED_BYTES {
+        s.sessions[idx].post_turn_dropped = sat_add_u64(s.sessions[idx].post_turn_dropped, 1u64)
         return ()
     }
     s.sessions[idx].post_turn_bytes += queued_event_bytes(event)
@@ -1390,56 +1493,80 @@ priv fn AcpSession.next_item_until_at(
     idx: u64,
     deadline: u64,
 ) -> TurnPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
-    let has_read = false
-    loop {
-        if s.pop_queued_at(idx) is .Some(entry) {
-            match move entry {
-                // It was declined before anybody saw it.
-                .Item(.Permission(request)) if !s.sessions[idx].pending_permissions.contains(request.request_id) => continue,
-                .Item(item) => return .Item(move item),
-                .Error(err) => fail err,
-                .EndOfTurn => return .Done,
+    let prev_reading = s.reading_session_idx
+    s.reading_session_idx = .Some(idx)
+    let res: Result<TurnPoll, AcpError> = try {
+        let has_read = false
+        loop {
+            if s.pop_queued_at(idx) is .Some(entry) {
+                match move entry {
+                    // It was declined before anybody saw it.
+                    .Item(.Permission(request)) if !s.sessions[idx].pending_permissions.contains(request.request_id) => continue,
+                    .Item(item) => break .Ok(.Item(move item)),
+                    .Error(err) => fail err,
+                    .EndOfTurn => break .Ok(.Done),
+                }
+            }
+            if s.sessions[idx].concurrent_overflow {
+                let dropped = s.sessions[idx].dropped_events
+                let sid = s.sessions[idx].session_id.clone()
+                s.sessions[idx].concurrent_overflow = false
+                if s.sessions[idx].active_turn.clone() is .Some(turn) {
+                    let _ = s.turn_requests.remove(turn.request_id)
+                    s.sessions[idx].active_turn = .None
+                }
+                s.clear_permissions_at(idx)
+                fail AcpError.Protocol {
+                    reason: "ACP session `$sid` event queue overflowed ($dropped event(s) dropped while reading another session)",
+                }
+            }
+            if s.sessions[idx].active_turn.is_none() {
+                break .Ok(.Done)
+            }
+            if s.closed {
+                let err = s.reply_failure.clone() ?? AcpError.SessionClosed
+                s.fail_active_turn(err.clone())
+                fail err
+            }
+            // Lines that are there already are read without waiting, and there may be no end of them.
+            if has_read && std.sys.Clock.now() >= deadline { break .Ok(.TimedOut) }
+
+            let line_read = try s.read_bounded_line_until(deadline)
+            has_read = true
+            match move line_read {
+                .Ok(.TimedOut) => {
+                    // It may have ended meanwhile, which is told above.
+                    if s.closed { continue }
+                    break .Ok(.TimedOut)
+                },
+                .Ok(.Eof) => {
+                    s.closed = true
+                    s.fail_active_turn(.SessionClosed)
+                    fail AcpError.SessionClosed
+                },
+                .Ok(.Line(line)) => {
+                    if line.is_empty() { continue }
+                    let value = s.parse_incoming_frame(line)?
+                    let _ = s.handle_incoming_json(value, .None)
+                },
+                .Err(err) => {
+                    s.closed = true
+                    let mapped = match err {
+                        .MessageTooLarge { .. } => err,
+                        other => AcpError.Protocol { reason: other.message() },
+                    }
+                    s.fail_active_turn(mapped.clone())
+                    fail mapped
+                },
             }
         }
-        if s.sessions[idx].active_turn.is_none() {
-            return .Done
-        }
-        if s.closed {
-            let err = s.reply_failure.clone() ?? AcpError.SessionClosed
-            s.fail_active_turn(err.clone())
-            fail err
-        }
-        // Lines that are there already are read without waiting, and there may be no end of them.
-        if has_read && std.sys.Clock.now() >= deadline { return .TimedOut }
-
-        let line_read = try s.read_bounded_line_until(deadline)
-        has_read = true
-        match move line_read {
-            .Ok(.TimedOut) => {
-                // It may have ended meanwhile, which is told above.
-                if s.closed { continue }
-                return .TimedOut
-            },
-            .Ok(.Eof) => {
-                s.closed = true
-                s.fail_active_turn(.SessionClosed)
-                fail AcpError.SessionClosed
-            },
-            .Ok(.Line(line)) => {
-                if line.is_empty() { continue }
-                let value = s.parse_incoming_frame(line)?
-                let _ = s.handle_incoming_json(value, .None)
-            },
-            .Err(err) => {
-                s.closed = true
-                let mapped = match err {
-                    .MessageTooLarge { .. } => err,
-                    other => AcpError.Protocol { reason: other.message() },
-                }
-                s.fail_active_turn(mapped.clone())
-                fail mapped
-            },
-        }
+    } catch {
+        err => .Err(err),
+    }
+    s.reading_session_idx = prev_reading
+    match move res {
+        .Ok(poll) => move poll,
+        .Err(err) => fail err,
     }
 }
 
@@ -1543,7 +1670,6 @@ fn AcpSession.fail_if_ended(mut s: AcpSession) fails { AcpError } {
 
 fn AcpSession.fail_active_turn(mut s: AcpSession, move err: AcpError) {
     s.turn_requests.clear()
-    s.permission_sessions.clear()
     for i in 0..s.sessions.len() {
         s.sessions[i].pending_permissions.clear()
         if s.sessions[i].active_turn.is_some() {
@@ -1555,14 +1681,41 @@ fn AcpSession.fail_active_turn(mut s: AcpSession, move err: AcpError) {
 }
 
 fn AcpSession.clear_permissions_at(mut s: AcpSession, idx: u64) {
-    let keys: Vec<str> = []
-    for k in s.sessions[idx].pending_permissions.keys_view() {
-        keys.push(k.clone())
-    }
     s.sessions[idx].pending_permissions.clear()
-    for k in keys {
-        let _ = s.permission_sessions.remove(k)
+}
+
+priv fn AcpSession.record_early_update(mut s: AcpSession, sid: str, update: std.json.Value) {
+    let existing = s.early_updates.remove(sid)
+    if existing.is_none() && s.early_updates.len() >= MAX_EARLY_SESSIONS {
+        return ()
     }
+    let state = match move existing {
+        .Some(st) => move st,
+        .None => EarlySessionState {},
+    }
+    if parse_session_title(update) is .Some(title) {
+        state.sent_title = .Some(title)
+    }
+    if parse_session_update(update) is .Some(event) {
+        match event {
+            .ConfigOptionsUpdated { config } => {
+                if SessionConfigState.update_replaces_config(update) {
+                    state.session_config = config.clone()
+                } else {
+                    merge_config_state(mut state.session_config, config.clone())
+                }
+            },
+            .CurrentModeUpdated { mode_id } => {
+                let _ = state.session_config.apply_current_mode_update(mode_id)
+            },
+            .UsageUpdated { usage } => {
+                state.latest_usage = .Some(usage.clone())
+                state.sent_usage = .Some(usage.clone())
+            },
+            _ => (),
+        }
+    }
+    s.early_updates.insert(sid.clone(), move state)
 }
 
 priv fn extract_frame_session_id(params: std.json.Value) -> Option<str> {
@@ -1630,8 +1783,8 @@ fn AcpSession.handle_incoming_json(
         if method == "session/update" {
             if value.get_view("params") is .Some(params) {
                 if extract_frame_session_id(params) is .Some(sid) {
-                    if s.session_index.lookup(sid) is .Some(idx) {
-                        if params.get_view("update") is .Some(update) {
+                    if params.get_view("update") is .Some(update) {
+                        if s.session_index.lookup(sid) is .Some(idx) {
                             if parse_session_title(update) is .Some(title) {
                                 s.sessions[idx].sent_title = .Some(title)
                             }
@@ -1656,6 +1809,10 @@ fn AcpSession.handle_incoming_json(
                                     s.push_post_turn_event_at(idx, move event)
                                 }
                             }
+                        } else if s.asked == "session/new" {
+                            // Preserve early title/usage/config updates sent for the session being
+                            // opened right before the `session/new` response arrives, isolated by sid.
+                            s.record_early_update(sid, update)
                         }
                     }
                 }
@@ -1712,13 +1869,22 @@ fn AcpSession.handle_incoming_json(
                                 .None => .None,
                             }
                             let stop_reason = parse_stop_reason(raw_stop)
-                            if stop_reason is .EndTurn | .MaxTokens {
-                                if turn.context_fingerprint is .Some(fp) { s.sessions[idx].told_context = .Known { fingerprint: fp.clone() } }
-                                if turn.workspace_fingerprint is .Some(fp) { s.sessions[idx].told_workspace = .Known { fingerprint: fp.clone() } }
+                            if s.sessions[idx].concurrent_overflow {
+                                let dropped = s.sessions[idx].dropped_events
+                                s.sessions[idx].concurrent_overflow = false
+                                s.push_queued_control_at(idx, .Error(AcpError.Protocol {
+                                    reason: "ACP session `$turn_sid` event queue overflowed ($dropped event(s) dropped while reading another session)",
+                                }))
+                                s.push_queued_control_at(idx, .EndOfTurn)
+                            } else {
+                                if stop_reason is .EndTurn | .MaxTokens {
+                                    if turn.context_fingerprint is .Some(fp) { s.sessions[idx].told_context = .Known { fingerprint: fp.clone() } }
+                                    if turn.workspace_fingerprint is .Some(fp) { s.sessions[idx].told_workspace = .Known { fingerprint: fp.clone() } }
+                                }
+                                if value.get_view("result") is .Some(res) { s.enrich_prompt_usage_at(idx, res) }
+                                s.push_queued_control_at(idx, .Item(.Event(.TurnCompleted { stop_reason })))
+                                s.push_queued_control_at(idx, .EndOfTurn)
                             }
-                            if value.get_view("result") is .Some(res) { s.enrich_prompt_usage_at(idx, res) }
-                            s.push_queued_control_at(idx, .Item(.Event(.TurnCompleted { stop_reason })))
-                            s.push_queued_control_at(idx, .EndOfTurn)
                         },
                     }
                     return .None
@@ -1737,6 +1903,22 @@ fn AcpSession.handle_incoming_json(
                     .Some(.Ok(move result))
                 },
             }
+        }
+
+        // Retain a late reply for an in-flight `ask_within` (e.g. `open_session_within` that
+        // timed out while another session was read) so retrying the same call receives it.
+        if !s.asked.is_empty() && s.asked_id == resp_id {
+            let outcome: Result<std.json.Value, AcpError> = match move rpc_err {
+                .Some(err) => .Err(move err),
+                .None => {
+                    let result = match value.get_view("result") {
+                        .Some(r) => r.to_owned(),
+                        .None => std.json.Value.Null,
+                    }
+                    .Ok(move result)
+                },
+            }
+            s.asked_result = .Some(move outcome)
         }
     }
 
@@ -1767,7 +1949,6 @@ priv fn AcpSession.handle_permission_request(
                             rpc_id_json,
                             option_ids: move option_ids,
                         })
-                        s.permission_sessions.insert(request.request_id.clone(), sid)
                         s.push_queued_control_at(idx, .Item(.Permission(move request)))
                         return ()
                     }
@@ -1797,7 +1978,6 @@ priv fn AcpSession.answer_permission_internal_at(
         }
     }
     let removed = s.sessions[idx].pending_permissions.remove(request_id)
-    let _ = s.permission_sessions.remove(request_id)
     let .Some(entry) = removed else { return () }
     s.write_permission_result(entry.rpc_id_json, decision)?
 }

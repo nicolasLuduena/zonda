@@ -60,10 +60,16 @@ fn McpServer.find(servers: std.json.Value) -> McpServer fails { McpFailure } {
     fail McpFailure { message: "no Zonda HTTP or stdio MCP server provided in session/new mcpServers" }
 }
 
-fn McpServer.close(move s: McpServer) needs { std.sys.Process } {
+fn McpServer.close(move s: McpServer) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let McpServer { stdio_child, .. } = move s
     if move stdio_child is .Some(c) {
         c.close_stdin()
+        let _ = try c.wait_within(250_000_000u64)
+        let err_buf = std.bytes.Bytes.new()
+        let _ = try c.read_stderr_within(mut err_buf, 50_000_000u64)
+        if !err_buf.is_empty() {
+            std.sys.Stdio.write_err_bytes(err_buf.view_of()) ?? ()
+        }
         c.abort()
     }
 }
@@ -258,17 +264,14 @@ fn Work.asked_for(prompt: str) -> Option<Work> {
 fn Agent.play_work(a: Agent, id: std.json.Value, session: str, work: Work) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
-    let servers = if a.session_index.lookup(session) is .Some(idx) {
-        a.session_slots[idx].mcp_servers.clone()
-    } else {
-        a.session.mcp_servers.clone()
-    }
+    let idx = a.slot_idx_for(session)
+    let servers = a.session_slots[idx].mcp_servers.clone()
     let server = try { McpServer.find(servers)? } catch { McpFailure { message } => return refuse(id, -32000, message)? }
     defer server.close()
     let call = "tc-${a.turns}-discover"
     start_tool(session, call, "Discover Zonda MCP tools", "read")?
     try {
-        let summary = a.do_work(mut server, session, work)?
+        let summary = a.do_work(mut server, session, idx, work)?
         end_tool(session, call, "completed", "{\"summary\":${quote(summary)}}")?
         say(session, summary)?
         end_turn(id)?
@@ -282,11 +285,11 @@ fn Agent.play_work(a: Agent, id: std.json.Value, session: str, work: Work) needs
 }
 
 /// Answers what the turn did, in a sentence.
-priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work) -> str needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
+priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, idx: u64, work: Work) -> str needs {
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError, McpFailure } {
     let tools = server.greet()?
-    let folder = "{\"project_dir\":${quote(a.session.cwd)}}"
+    let folder = "{\"project_dir\":${quote(a.session_slots[idx].cwd)}}"
     let inspected = server.call("inspect_project", folder)?
     let project = at(inspected, ["structuredContent", "project"]) ?? .Null
     let title = text_at(project, ["title"]) ?? "unknown"
@@ -295,7 +298,7 @@ priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work)
     let _ = server.call("inspect_copy_docs", folder)?
     let call = "tc-${a.turns}-edit"
     start_tool(session, call, "Dispatch Zonda Transaction via MCP", "edit")?
-    let revision = a.commit(mut server, "AI MCP multi-edit (Composition + Copy Docs)", [
+    let revision = a.commit(mut server, idx, "AI MCP multi-edit (Composition + Copy Docs)", [
         rename_page("AI Updated Slide 1"),
         write_doc("docs/caption.md", "# Launch Caption\n\nUpdated by mock ACP agent via Zonda MCP.\n"),
         write_doc("docs/notes.md", "# AI Turn Notes\n\nCreated during MCP edit turn.\n"),
@@ -305,11 +308,11 @@ priv fn Agent.do_work(a: Agent, mut server: McpServer, session: str, work: Work)
 }
 
 /// Commits `commands` as one Transaction and answers the revision it made.
-priv fn Agent.commit(a: Agent, mut server: McpServer, label: str, commands: Vec<str>) -> u64 needs {
+priv fn Agent.commit(a: Agent, mut server: McpServer, idx: u64, label: str, commands: Vec<str>) -> u64 needs {
     std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process
 } fails { McpFailure } {
     let result = server.call("dispatch_transaction", """
-        {"project_dir":${quote(a.session.cwd)},"transaction":{"label":${quote(label)},"commands":[${std.text.join(commands, ",")}]}}
+        {"project_dir":${quote(a.session_slots[idx].cwd)},"transaction":{"label":${quote(label)},"commands":[${std.text.join(commands, ",")}]}}
         """)?
     match at(result, ["structuredContent", "revision"]) { .Some(revision) => revision.as_u64() ?? 0, .None => 0 }
 }

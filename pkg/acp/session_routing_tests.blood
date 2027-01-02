@@ -1,7 +1,9 @@
 namespace zonda.acp
 
-// Unit tests for strict inbound `params.sessionId` routing, multi-session isolation,
-// post-turn notification buffering, and disabled client-hosted `fs/*` capabilities.
+// Unit & regression tests for strict inbound `params.sessionId` routing, multi-session isolation,
+// timed-out `open_session_within` retries & caller isolation, concurrent queue overflow, opt-in
+// post-turn notification buffering, concurrent slot reuse, early pre-`session/new` updates, and
+// disabled client-hosted `fs/*` capabilities.
 
 test "inbound session/update and permission prompts with foreign or missing sessionId are never delivered to active session" {
     if std.os.target() is .Windows { return () }
@@ -114,7 +116,7 @@ read -r _
     }
 }
 
-test "post-turn notifications are buffered per sessionId without cross-talk" {
+test "post-turn notifications are opt-in, buffered per sessionId without cross-talk, and report drops explicitly" {
     if std.os.target() is .Windows { return () }
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zonda-post-turn")?
@@ -126,7 +128,15 @@ read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-b"}}'
 read -r _
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"turn-a"}}}}'
 printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
-printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"post-turn-a"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ignored-when-disabled"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"session_info_update","title":"IdleTitle"}}}'
+read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+i=0
+while [ "$i" -lt 260 ]; do
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"p%s"}}}}\n' "$i"
+    i=$((i + 1))
+done
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"post-turn-b"}}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-unknown","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"should-drop"}}}}'
 read -r _
@@ -137,25 +147,249 @@ read -r _
         let sid_b = session.open_session([], .None)?
         assert sid_a == "s-a" && sid_b == "s-b"
 
+        // 1. Default (disabled): read_idle() surfaces title without retaining undrained post-turn events.
         session.start_prompt_for(sid_a, "run a")?
         let (events_a, stop_a) = session.collect_events_for_within(sid_a, 5_000_000_000u64)?
         assert stop_a == .EndTurn
         assert events_a == [.MessageChunk { text: "turn-a" }, .TurnCompleted { stop_reason: .EndTurn }]
 
-        // Poll post-turn notifications arriving after TurnCompleted.
-        let deadline = std.sys.Clock.now() + 3_000_000_000u64
-        let post_a: Vec<AgentEvent> = []
-        let post_b: Vec<AgentEvent> = []
-        while (post_a.is_empty() || post_b.is_empty()) && std.sys.Clock.now() < deadline {
-            let _ = session.poll_idle_within(50_000_000u64)?
-            let batch_a = session.drain_post_turn_events_for(sid_a)
-            for ev in move batch_a { post_a.push(move ev) }
-            let batch_b = session.drain_post_turn_events_for(sid_b)
-            for ev in move batch_b { post_b.push(move ev) }
+        let title_found: Option<str> = .None
+        let d0 = std.sys.Clock.now() + 3_000_000_000u64
+        while title_found.is_none() && std.sys.Clock.now() < d0 {
+            session.read_idle()
+            title_found = session.take_sent_title_for(sid_a)
+            std.sys.Clock.sleep(std.time.millis(10))
         }
-        assert post_a == [.MessageChunk { text: "post-turn-a" }]
+        assert title_found == .Some("IdleTitle")
+        let disabled_batch = session.drain_post_turn_events_for(sid_a)
+        assert disabled_batch.events.is_empty() && disabled_batch.dropped == 0u64
+
+        // 2. Enabled: post-turn updates route per sessionId and report exact drops on overflow.
+        session.enable_post_turn_events(true)
+        session.start_prompt_for(sid_a, "trigger burst")?
+        let (_, stop2) = session.collect_events_for_within(sid_a, 5_000_000_000u64)?
+        assert stop2 == .EndTurn
+
+        let total_a: u64 = 0
+        let dropped_a: u64 = 0
+        let post_b: Vec<AgentEvent> = []
+        let d1 = std.sys.Clock.now() + 3_000_000_000u64
+        while (post_b.is_empty() || total_a + dropped_a < 260u64) && std.sys.Clock.now() < d1 {
+            let _ = session.poll_idle_within(50_000_000u64)?
+            let ba = session.drain_post_turn_events_for(sid_a)
+            total_a += ba.events.len()
+            dropped_a += ba.dropped
+            let bb = session.drain_post_turn_events_for(sid_b)
+            for ev in move bb.events { post_b.push(move ev) }
+        }
+        assert total_a + dropped_a == 260u64
         assert post_b == [.MessageChunk { text: "post-turn-b" }]
-        assert session.drain_post_turn_events_for(sid_a).is_empty()
-        assert session.drain_post_turn_events_for(sid_b).is_empty()
+    }
+}
+
+test "timed-out open_session_within retains late reply captured while reading another session" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-573-f1")?
+        defer tmp.close_quiet()
+        // Session 1 opens immediately; session 2's open reply arrives AFTER session 1 starts a turn
+        // (while caller is pumping session 1 via next_item_for_within).
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}'
+read -r _ # session/new for s-2 (id=3) - hold reply until prompt arrives!
+read -r _ # session/prompt for s-1 (id=4)
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-2-late"}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"s1-ok"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let sid1 = session.session_id()
+        assert sid1 == "s-1"
+
+        // 1. Open with 1 ms timeout -> returns .None while id=3 is still in flight.
+        let timed_out = session.open_session_within([], .None, 1_000_000u64)?
+        assert timed_out.is_none()
+
+        // 2. Run & read session 1; id=3's late reply arrives on stdout and is stashed (NOT dropped!).
+        session.start_prompt_for(sid1, "pump")?
+        let (ev1, stop1) = session.collect_events_for_within(sid1, 5_000_000_000u64)?
+        assert stop1 == .EndTurn
+        assert ev1 == [.MessageChunk { text: "s1-ok" }, .TurnCompleted { stop_reason: .EndTurn }]
+
+        // 3. Retry open_session_within with the exact same params -> returns stashed "s-2-late" immediately!
+        let retried = session.open_session_within([], .None, 5_000_000_000u64)?
+        assert retried == .Some("s-2-late")
+        assert session.has_session("s-2-late")
+    }
+}
+
+test "timed-out open_session_within with token A never leaks session A to subsequent caller with token B" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-573-f2")?
+        defer tmp.close_quiet()
+        // Agent delays reply to first session/new (id=3, tokenA) until second session/new (id=4, tokenB)
+        // arrives, then replies with id=3 ("s-token-A") followed by id=4 ("s-token-B").
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-base"}}'
+read -r line_a
+read -r line_b
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-token-A"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s-token-B"}}'
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+
+        let mcp_a = build_zonda_mcp_server_config("http://127.0.0.1:41111/v1/mcp", "token-caller-A")?
+        let mcp_b = build_zonda_mcp_server_config("http://127.0.0.1:41111/v1/mcp", "token-caller-B")?
+        let ctx_a = ClientSessionContext { fingerprint: "fp-A", rendered_markdown: "A", meta_json: "{\"caller\":\"A\"}" }
+        let ctx_b = ClientSessionContext { fingerprint: "fp-B", rendered_markdown: "B", meta_json: "{\"caller\":\"B\"}" }
+
+        // Caller A times out after 1 ms.
+        let res_a = session.open_session_within([mcp_a], .Some(ctx_a), 1_000_000u64)?
+        assert res_a.is_none()
+
+        // Caller B calls with different MCP token and context -> MUST send a fresh request (id=4),
+        // ignore A's late reply (id=3), and return ONLY "s-token-B"!
+        let res_b = session.open_session_within([mcp_b], .Some(ctx_b), 5_000_000_000u64)?
+        assert res_b == .Some("s-token-B")
+        assert session.has_session("s-token-B")
+        assert !session.has_session("s-token-A")
+    }
+}
+
+test "concurrent session streaming >256 chunks while another session is read fails explicitly instead of silently truncating" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-573-f5")?
+        defer tmp.close_quiet()
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-a"}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-b"}}'
+read -r _ # prompt A (id=4)
+read -r _ # prompt B (id=5)
+i=0
+while [ "$i" -lt 300 ]; do
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"b%s"}}}}\n' "$i"
+    i=$((i + 1))
+done
+printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a-intact"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let sid_a = session.session_id()
+        let sid_b = session.open_session([], .None)?
+
+        session.start_prompt_for(sid_a, "read A")?
+        session.start_prompt_for(sid_b, "burst B")?
+
+        // Session A completes cleanly with zero cross-talk.
+        let (ev_a, stop_a) = session.collect_events_for_within(sid_a, 5_000_000_000u64)?
+        assert stop_a == .EndTurn
+        assert ev_a == [.MessageChunk { text: "a-intact" }, .TurnCompleted { stop_reason: .EndTurn }]
+
+        // Session B overflowed while A was being read -> MUST surface explicit Protocol error (never silent EndTurn!).
+        assert session.dropped_events_for(sid_b) == 44u64
+        let res_b = try session.collect_events_for_within(sid_b, 5_000_000_000u64)
+        assert res_b is .Err(.Protocol { reason }) && reason.contains("overflowed") && reason.contains("44")
+    }
+}
+
+test "close_session_slot retires slots so concurrent 64-session cap is concurrent not lifetime" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-573-f7")?
+        defer tmp.close_quiet()
+        let script = r#"
+n=0
+while IFS= read -r line; do
+    case "$line" in
+        *"initialize"*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+        *"session/new"*)
+            n=$((n + 1))
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s"}}\n' "$id" "$n"
+            ;;
+    esac
+done
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+
+        // 1. Open and retire 70 sessions sequentially (> MAX_CONCURRENT_SESSIONS = 64).
+        for _ in 0u64..70u64 {
+            let sid = session.open_session([], .None)?
+            assert session.has_session(sid)
+            session.close_session_slot(sid)?
+            assert !session.has_session(sid)
+        }
+
+        // 2. Opening 63 more alongside the primary session reaches 64 live; the 65th simultaneous open fails.
+        for _ in 0u64..63u64 {
+            let _ = session.open_session([], .None)?
+        }
+        let over = try session.open_session([], .None)
+        assert over is .Err(.Protocol { reason }) && reason.contains("too many concurrent ACP sessions")
+    }
+}
+
+test "process EOF with two active concurrent turns fails both sessions cleanly" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-573-f8-eof")?
+        defer tmp.close_quiet()
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-a"}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-b"}}'
+read -r _
+read -r _
+exit 0
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let sid_a = session.session_id()
+        let sid_b = session.open_session([], .None)?
+
+        session.start_prompt_for(sid_a, "die A")?
+        session.start_prompt_for(sid_b, "die B")?
+
+        let res_a = try session.collect_events_for_within(sid_a, 5_000_000_000u64)
+        assert res_a is .Err(.SessionClosed)
+        let res_b = try session.collect_events_for_within(sid_b, 5_000_000_000u64)
+        assert res_b is .Err(.SessionClosed)
+    }
+}
+
+test "early title and usage updates sent before session/new reply are preserved for matching sessionId only" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-573-f21")?
+        defer tmp.close_quiet()
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-early","update":{"sessionUpdate":"session_info_update","title":"EarlyTitle"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-early","update":{"sessionUpdate":"usage_update","used":4200,"size":100000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-foreign","update":{"sessionUpdate":"session_info_update","title":"WrongTitle"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-foreign","update":{"sessionUpdate":"usage_update","used":99999,"size":100000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-early"}}'
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        assert session.session_id() == "s-early"
+        assert session.take_sent_title() == .Some("EarlyTitle")
+        assert session.latest_usage() == .Some(ContextUsage { used_tokens: 4200, size_tokens: 100000 })
+        assert session.take_sent_usage() == .Some(ContextUsage { used_tokens: 4200, size_tokens: 100000 })
     }
 }

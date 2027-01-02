@@ -1502,6 +1502,7 @@ test "live_mock_acp_concurrent_sessions_route_chunks_usage_and_permissions_with_
 
         let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, tmp.path(), [])?
         defer session.close()
+        session.enable_post_turn_events(true)
 
         let sid1 = session.session_id()
         let sid2 = session.open_session([], .None)?
@@ -1620,12 +1621,76 @@ test "live_mock_acp_concurrent_sessions_route_chunks_usage_and_permissions_with_
         while post3.is_empty() && std.sys.Clock.now() < post_deadline {
             let _ = session.poll_idle_within(50_000_000u64)?
             let batch = session.drain_post_turn_events_for(sid3)
-            for ev in move batch { post3.push(move ev) }
+            assert batch.dropped == 0u64
+            for ev in move batch.events { post3.push(move ev) }
         }
         assert post3.len() == 1
         assert post3[0] is .MessageChunk { text } && text.starts_with("post-turn:$sid3:")
-        assert session.drain_post_turn_events_for(sid1).is_empty()
-        assert session.drain_post_turn_events_for(sid2).is_empty()
+        assert session.drain_post_turn_events_for(sid1).events.is_empty()
+        assert session.drain_post_turn_events_for(sid2).events.is_empty()
+    }
+}
+
+test "live_mock_acp_cancel_for_and_context_isolation_across_concurrent_sessions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-573-cancel-ctx")?
+        defer tmp.close_quiet()
+
+        let ctx1 = ClientSessionContext { fingerprint: "fp-one", rendered_markdown: "Ctx One", meta_json: "{\"slot\":1}" }
+        let ctx2 = ClientSessionContext { fingerprint: "fp-two", rendered_markdown: "Ctx Two", meta_json: "{\"slot\":2}" }
+        let session = AcpSession.spawn_with_context(mock_profile([], AcpLimits.default())?, tmp.path(), [], .Some(ctx1))?
+        defer session.close()
+
+        let sid1 = session.session_id()
+        let sid2 = session.open_session([], .Some(ctx2))?
+
+        // 1. Finding 11 regression: [acp-echo-context] reads each session's own canonical slot, never the other's.
+        session.start_prompt_for(sid1, "[acp-echo-context]")?
+        let (c1_ev, c1_stop) = session.collect_events_for_within(sid1, STEP_TIMEOUT_NS)?
+        assert c1_stop == .EndTurn
+        let c1_text = ""
+        for ev in c1_ev { if ev is .MessageChunk { text } { c1_text.push(text) } }
+        assert c1_text.contains("\"slot\":1") && !c1_text.contains("\"slot\":2")
+
+        session.start_prompt_for(sid2, "[acp-echo-context]")?
+        let (c2_ev, c2_stop) = session.collect_events_for_within(sid2, STEP_TIMEOUT_NS)?
+        assert c2_stop == .EndTurn
+        let c2_text = ""
+        for ev in c2_ev { if ev is .MessageChunk { text } { c2_text.push(text) } }
+        assert c2_text.contains("\"slot\":2") && !c2_text.contains("\"slot\":1")
+
+        // 2. Finding 8 regression: cancel_for(sid1) cancels ONLY sid1 while sid2 completes with EndTurn.
+        session.start_prompt_for(sid1, "[concurrent-slow] cancel-me")?
+        session.start_prompt_for(sid2, "[concurrent-permission] keep-me")?
+
+        // Wait until sid1 has started and sid2 is awaiting permission.
+        let sid1_started = false
+        let sid2_perm: Option<PermissionRequest> = .None
+        let dl = sat_add_u64(std.sys.Clock.now(), STEP_TIMEOUT_NS)
+        while (!sid1_started || sid2_perm.is_none()) && std.sys.Clock.now() < dl {
+            if !sid1_started {
+                if session.next_item_for_within(sid1, 20_000_000u64)? is .Item(_) { sid1_started = true }
+            }
+            if sid2_perm.is_none() {
+                if session.next_item_for_within(sid2, 20_000_000u64)? is .Item(.Permission(req)) {
+                    sid2_perm = .Some(move req)
+                }
+            }
+        }
+        assert sid1_started
+        let .Some(perm2) = sid2_perm else { assert false; return () }
+
+        // Cancel sid1 ONLY -> sid2's pending permission MUST stay intact!
+        session.cancel_for(sid1)?
+        session.respond_permission_for(sid2, perm2.request_id, .Selected { option_id: "allow" })?
+
+        let (_, stop1) = session.collect_events_for_within(sid1, STEP_TIMEOUT_NS)?
+        let (ev2, stop2) = session.collect_events_for_within(sid2, STEP_TIMEOUT_NS)?
+        assert stop1 == .Cancelled
+        assert stop2 == .EndTurn
+        let text2 = ""
+        for ev in ev2 { if ev is .MessageChunk { text } { text2.push(text) } }
+        assert text2.contains("perm:allow|")
     }
 }
 
@@ -1742,6 +1807,59 @@ test "live_mock_acp_without_http_mcp_connects_via_acp_mcp_stdio_bridge_with_zero
         assert !stderr_excerpt.contains(run_token)
         assert !shown_cfg.contains(run_token)
         assert std.sys.Fs.list(tmp.path())?.is_empty()
+
+        // Finding 17 regression: spawn the live bridge subprocess directly and verify its OWN stdout
+        // and stderr pipes contain ZERO token leakage even when the server returns a 401 echoing the token.
+        let l2 = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move l2) ?? () }
+        let p2 = std.sys.Net.local_port(l2)?
+        let ep2 = "http://127.0.0.1:$p2/v1/mcp"
+        let replies2: Vec<(u16, str, bool)> = [
+            (401u16, "denied token $run_token", false),
+        ]
+        let (bridge_out, bridge_err) = scope {
+            let s2 = fork { serve_loopback_mcp(l2, replies2) }
+            let cmd = std.sys.command(mock_bin)
+            cmd.args = ["--mcp-stdio-bridge"]
+            let env_overrides: Map<str, str> = Map.new()
+            env_overrides.insert(ZONDA_MCP_ENDPOINT_ENV.clone(), ep2.clone())
+            env_overrides.insert(ZONDA_MCP_SESSION_TOKEN_ENV.clone(), run_token.clone())
+            cmd.env = .Some(build_merged_env(env_overrides))
+            let (out_s, err_s) = match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                stdin: .Pipe,
+                stdout: .Capture,
+                stderr: .Capture,
+                own_group: true,
+                reset_sigpipe: true,
+                detached: false,
+            })) {
+                .Ok(child) => {
+                    let req_line = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}\n")
+                    let _ = try child.write_some(req_line.view_of())
+                    child.close_stdin()
+                    let ob = std.bytes.Bytes.new()
+                    let eb = std.bytes.Bytes.new()
+                    let dl2 = sat_add_u64(std.sys.Clock.now(), 5_000_000_000u64)
+                    while std.sys.Clock.now() < dl2 {
+                        let _ = try child.read_stdout_within(mut ob, 25_000_000u64)
+                        let _ = try child.read_stderr_within(mut eb, 10_000_000u64)
+                        if (try child.try_wait()) is .Ok(.Some(_)) { break }
+                    }
+                    let _ = try child.read_stdout_within(mut ob, 50_000_000u64)
+                    let _ = try child.read_stderr_within(mut eb, 50_000_000u64)
+                    child.abort()
+                    (std.text.from_utf8_lossy(ob.view_of()), std.text.from_utf8_lossy(eb.view_of()))
+                },
+                .Err(_) => ("", "spawn-failed"),
+            }
+            wake_listener(p2)
+            let _ = std.tasks.Task.join_ok(move s2)
+            (out_s, err_s)
+        }
+        assert bridge_out.contains("\"id\":7") && bridge_out.contains("-32000")
+        assert !bridge_out.contains(run_token)
+        assert !bridge_err.contains(run_token)
+        assert bridge_err.is_empty()
     }
 }
 
