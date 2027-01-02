@@ -1,0 +1,702 @@
+namespace orch.runtime
+
+/// Default coalescing threshold for adjacent streaming text deltas (16 KiB; `§5.6`).
+pub const DEFAULT_DELTA_COALESCE_BYTES: u64 = 16_384u64
+
+/// Top-level validated configuration for the single-turn orchestrator runtime (`§5.1`).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OrchestratorConfig {
+    pub db_path: Option<str>,
+    pub origin_host_id: orch.core.EnvironmentId,
+    pub log_run_id: str,
+    pub strict_durability: bool,
+    pub reader_pool_size: u32,
+    pub delta_coalesce_bytes: u64,
+}
+
+// ============================================================================
+// ProviderTextDeltaCoalescer (order-preserving adjacent delta coalescing; §5.6)
+// ============================================================================
+
+priv struct PendingDelta {
+    item_id: orch.core.TurnItemId,
+    kind: orch.core.TurnItemKind,
+    text: str,
+}
+
+/// Order-preserving coalescer that merges adjacent `ProviderEvent.TextDelta` chunks for the
+/// same `(item_id, kind)` up to `max_bytes` before emitting `ProviderBatchUnit.AppendTextDelta`,
+/// flushing immediately on any non-delta event boundary or stream end.
+pub struct ProviderTextDeltaCoalescer {
+    priv thread_id: orch.core.ThreadId,
+    priv run_id: orch.core.RunId,
+    priv attempt_id: orch.core.AttemptId,
+    priv max_bytes: u64,
+    priv pending: Option<PendingDelta>,
+}
+
+pub fn ProviderTextDeltaCoalescer.new(
+    thread_id: orch.core.ThreadId,
+    run_id: orch.core.RunId,
+    attempt_id: orch.core.AttemptId,
+    max_bytes: u64,
+) -> ProviderTextDeltaCoalescer {
+    let cap = if max_bytes == 0u64 { DEFAULT_DELTA_COALESCE_BYTES } else { max_bytes }
+    ProviderTextDeltaCoalescer {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        attempt_id: attempt_id.clone(),
+        max_bytes: cap,
+        pending: .None,
+    }
+}
+
+pub fn ProviderTextDeltaCoalescer.flush(mut c: ProviderTextDeltaCoalescer) -> Option<orch.store.ProviderBatchUnit> {
+    let prev = std.mem.replace(mut c.pending, .None)
+    match move prev {
+        .Some(p) => .Some(orch.store.ProviderBatchUnit.AppendTextDelta {
+            thread_id: c.thread_id.clone(),
+            run_id: c.run_id.clone(),
+            attempt_id: c.attempt_id.clone(),
+            item_id: p.item_id,
+            kind: p.kind,
+            text_chunk: p.text,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn ProviderTextDeltaCoalescer.push_delta(
+    mut c: ProviderTextDeltaCoalescer,
+    item_id: orch.core.TurnItemId,
+    kind: orch.core.TurnItemKind,
+    utf8_chunk: str,
+) -> Vec<orch.store.ProviderBatchUnit> {
+    let out: Vec<orch.store.ProviderBatchUnit> = []
+    let prev = std.mem.replace(mut c.pending, .None)
+    match move prev {
+        .Some(p) => {
+            if p.item_id == item_id && p.kind == kind && p.text.len() + utf8_chunk.len() <= c.max_bytes {
+                let merged = p.text
+                merged.push(utf8_chunk)
+                c.pending = .Some(PendingDelta { item_id: p.item_id, kind: p.kind, text: merged })
+            } else {
+                out.push(orch.store.ProviderBatchUnit.AppendTextDelta {
+                    thread_id: c.thread_id.clone(),
+                    run_id: c.run_id.clone(),
+                    attempt_id: c.attempt_id.clone(),
+                    item_id: p.item_id,
+                    kind: p.kind,
+                    text_chunk: p.text,
+                })
+                c.pending = .Some(PendingDelta {
+                    item_id: item_id.clone(),
+                    kind: kind.clone(),
+                    text: utf8_chunk.clone(),
+                })
+            }
+        },
+        .None => {
+            c.pending = .Some(PendingDelta {
+                item_id: item_id.clone(),
+                kind: kind.clone(),
+                text: utf8_chunk.clone(),
+            })
+        },
+    }
+    if c.pending is .Some(cur) {
+        if cur.text.len() >= c.max_bytes {
+            if c.flush() is .Some(u) { out.push(u) }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// StorePort Synchronous RPC Helpers
+// ============================================================================
+
+priv fn now_epoch_ms() -> orch.core.EpochMs needs { std.sys.Clock } {
+    orch.core.EpochMs { ms: std.sys.Clock.wall().ns / 1_000_000 }
+}
+
+priv fn store_commit_command(
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+    now_ms: orch.core.EpochMs,
+) -> orch.store.CommitOutcome needs { orch.store.StorePort } fails { orch.store.StoreError } {
+    let hash = orch.core.canonical_payload_hash(cmd)
+    let ch = std.sync.Channel.new<Result<orch.store.CommitOutcome, orch.store.StoreError>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    orch.store.StorePort.write(orch.store.WriteReq.CommitCommand {
+        caller: caller.clone(),
+        cmd: cmd.clone(),
+        payload_hash: hash,
+        now_ms,
+        reply: move sink,
+    })
+    let res = try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        _ => .Err(orch.store.StoreError.Io { message: "store writer closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res?
+}
+
+priv fn store_claim_effects(
+    lane: orch.core.EffectLane,
+    admission_class: orch.core.AdmissionClass,
+    limit: u32,
+    claim_token: str,
+    now_ms: orch.core.EpochMs,
+) -> Vec<orch.core.EffectOutboxEntry> needs { orch.store.StorePort } fails { orch.store.StoreError } {
+    let ch = std.sync.Channel.new<Result<Vec<orch.core.EffectOutboxEntry>, orch.store.StoreError>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    orch.store.StorePort.write(orch.store.WriteReq.ClaimEffects {
+        lane,
+        admission_class,
+        deleted_thread_cleanup: false,
+        limit,
+        claim_token: claim_token.clone(),
+        now_ms,
+        reply: move sink,
+    })
+    let res = try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        _ => .Err(orch.store.StoreError.Io { message: "store writer closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res?
+}
+
+priv fn store_commit_batch(
+    units: Vec<orch.store.ProviderBatchUnit>,
+    now_ms: orch.core.EpochMs,
+) -> Vec<orch.store.ProviderBatchUnitResult> needs { orch.store.StorePort } fails { orch.store.StoreError } {
+    let ch = std.sync.Channel.new<Result<Vec<orch.store.ProviderBatchUnitResult>, orch.store.StoreError>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    orch.store.StorePort.write(orch.store.WriteReq.CommitProviderBatch {
+        units: units.clone(),
+        now_ms,
+        reply: move sink,
+    })
+    let res = try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        _ => .Err(orch.store.StoreError.Io { message: "store writer closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res?
+}
+
+priv fn store_record_prompt_dispatched(
+    move claimed: orch.store.ClaimedRun,
+    now_ms: orch.core.EpochMs,
+) -> orch.store.BarrierReceipt needs { orch.store.StorePort } fails { orch.store.StoreError } {
+    let ch = std.sync.Channel.new<Result<orch.store.BarrierReceipt, orch.store.StoreError>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    orch.store.StorePort.write(orch.store.WriteReq.RecordPromptDispatched {
+        claimed: move claimed,
+        now_ms,
+        reply: move sink,
+    })
+    let res = try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        _ => .Err(orch.store.StoreError.Io { message: "store writer closed" }),
+    }
+    std.sync.Channel.close_drain(move ch, |move item| -> () {
+        if move item is .Ok(bar) {
+            let d = orch.store.BarrierReceipt.into_dispatched(move bar)
+            let _ = orch.store.DispatchedRun.finalize_run(move d)
+        }
+    })
+    res?
+}
+
+priv fn store_settle_effect(
+    effect_id: orch.core.EffectId,
+    outcome: orch.store.EffectSettlement,
+    now_ms: orch.core.EpochMs,
+) -> orch.store.SettleEffectResult needs { orch.store.StorePort } fails { orch.store.StoreError } {
+    let ch = std.sync.Channel.new<Result<orch.store.SettleEffectResult, orch.store.StoreError>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    orch.store.StorePort.write(orch.store.WriteReq.SettleEffect {
+        effect_id: effect_id.clone(),
+        outcome: outcome.clone(),
+        now_ms,
+        reply: move sink,
+    })
+    let res = try {
+        std.sync.Channel.recv(ch)?
+    } catch {
+        _ => .Err(orch.store.StoreError.Io { message: "store writer closed" }),
+    }
+    std.sync.Channel.release(move ch)
+    res?
+}
+
+// ============================================================================
+// Single-Turn Effect Execution (ClaimedRun -> BarrierReceipt -> StartTurnOutcome)
+// ============================================================================
+
+priv fn execute_turn_effect(
+    entry: orch.core.EffectOutboxEntry,
+    attempt_seq: u64,
+    coalesce_bytes: u64,
+) -> orch.store.EffectSettlement needs { orch.store.StorePort, ProviderAdapter, std.sys.Clock } {
+    let .Some(tid) = entry.thread_id else {
+        return orch.store.EffectSettlement.Failed {
+            failure_class: "undecodable",
+            code: "missing_thread_id",
+            message: "turn effect missing thread_id",
+        }
+    }
+    let .Some(rid) = entry.run_id else {
+        return orch.store.EffectSettlement.Failed {
+            failure_class: "undecodable",
+            code: "missing_run_id",
+            message: "turn effect missing run_id",
+        }
+    }
+
+    // Load thread snapshot & run projection via WAL reader pool / StorePort.read.
+    let snap_res = try orch.store.StorePort.read(orch.store.StoreReadReq.GetThreadSnapshot {
+        thread_id: tid.clone(),
+        max_items: 16u32,
+    })
+    let .Ok(orch.store.StoreReadResp.ThreadSnapshot { thread, runs, .. }) = snap_res else {
+        return orch.store.EffectSettlement.Failed {
+            failure_class: "refused",
+            code: "thread_not_found",
+            message: "could not load thread snapshot for turn start",
+        }
+    }
+
+    let run_opt: Option<orch.core.RunProjection> = for r in runs {
+        if r.id == rid { break .Some(r.clone()) }
+    } else { .None }
+    let .Some(run) = run_opt else {
+        return orch.store.EffectSettlement.Completed
+    }
+    // Stale turn-effect execution guard (B1): run must be Starting and unheld.
+    if run.status != orch.core.RunStatus.Starting || run.queue_held {
+        return orch.store.EffectSettlement.Completed
+    }
+
+    let rid_s = orch.core.RunId.as_str(rid)
+    let tid_s = orch.core.ThreadId.as_str(tid)
+    let aid = match (try orch.core.AttemptId.parse("att_${rid_s}_${attempt_seq}")) {
+        .Ok(id) => id,
+        .Err(_) => return orch.store.EffectSettlement.Failed {
+            failure_class: "undecodable",
+            code: "invalid_attempt_id",
+            message: "could not build attempt_id",
+        },
+    }
+    let ptid = match thread.active_provider_thread_id {
+        .Some(existing) => existing.clone(),
+        .None => match (try orch.core.ProviderThreadId.parse("pt_${tid_s}")) {
+            .Ok(id) => id,
+            .Err(_) => return orch.store.EffectSettlement.Failed {
+                failure_class: "undecodable",
+                code: "invalid_provider_thread_id",
+                message: "could not build provider_thread_id",
+            },
+        },
+    }
+
+    // 1. AllocateAttempt atomically under StoreWriter.
+    let alloc_res = try store_commit_batch(
+        [orch.store.ProviderBatchUnit.AllocateAttempt {
+            thread_id: tid.clone(),
+            run_id: rid.clone(),
+            attempt_id: aid.clone(),
+            attempt_ordinal: attempt_seq.to_i64(),
+            provider_thread_id: ptid.clone(),
+        }],
+        now_epoch_ms(),
+    )
+    match alloc_res {
+        .Ok(urs) => {
+            if urs.is_empty() || !(urs[0] is orch.store.ProviderBatchUnitResult.Applied { .. }) {
+                return orch.store.EffectSettlement.Completed
+            }
+        },
+        .Err(e) => return orch.store.EffectSettlement.Failed {
+            failure_class: "refused",
+            code: "allocate_attempt_failed",
+            message: "${e}",
+        },
+    }
+
+    // 2. Construct pre-barrier linear flow token `ClaimedRun`.
+    let claimed_res = try orch.store.ClaimedRun.for_attempt(entry, aid)
+    let .Ok(claimed) = move claimed_res else {
+        return orch.store.EffectSettlement.Failed {
+            failure_class: "undecodable",
+            code: "invalid_claimed_run",
+            message: "could not mint ClaimedRun",
+        }
+    }
+
+    // 3. Open provider session before crossing prompt-dispatch barrier.
+    let modes = run.started_modes ?? thread.execution_modes
+    let model_sel = run.requested_model ?? thread.model_selection
+    let open_res = try ProviderAdapter.open_session(OpenSessionReq {
+        provider_instance_id: model_sel.provider_instance_id.clone(),
+        thread_id: tid.clone(),
+        provider_thread_id: ptid,
+        model_selection: model_sel,
+        execution_modes: modes,
+        workspace_root: thread.workspace_root.clone(),
+        mcp_session_token: .None,
+    })
+    let session = match open_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = orch.store.ClaimedRun.abandon(move claimed)
+            return orch.store.EffectSettlement.Failed {
+                failure_class: "refused",
+                code: "open_session_failed",
+                message: "${e}",
+            }
+        },
+    }
+    defer {
+        let _ = try ProviderAdapter.close_session(session)
+    }
+
+    // 4. Commit durable prompt-dispatch barrier (`PRAGMA synchronous = FULL`) -> mints sealed `BarrierReceipt`.
+    let barrier_res = try store_record_prompt_dispatched(move claimed, now_epoch_ms())
+    let barrier = match move barrier_res {
+        .Ok(b) => move b,
+        .Err(e) => return orch.store.EffectSettlement.Failed {
+            failure_class: "refused",
+            code: "barrier_commit_failed",
+            message: "${e}",
+        },
+    }
+
+    // 5. Infallible post-barrier dispatch (`ProviderAdapter.start_turn`) consuming `BarrierReceipt`
+    // and returning must-consume `StartTurnOutcome`.
+    let event_ch = std.sync.Channel.new<ProviderEvent>(64u64)
+    let event_sink = std.sync.Channel.sink(event_ch)
+    let outcome = ProviderAdapter.start_turn(
+        session,
+        StartTurnReq {
+            run_id: rid.clone(),
+            attempt_id: aid.clone(),
+            prompt: run.prompt.clone(),
+            execution_modes: modes,
+        },
+        move barrier,
+        move event_sink,
+    )
+
+    match move outcome {
+        StartTurnOutcome.Started { dispatched } => {
+            let coalescer = ProviderTextDeltaCoalescer.new(tid, rid, aid, coalesce_bytes)
+            let final_status = orch.core.RunStatus.Completed
+            let stop_reason: Option<str> = .None
+            let fail_code: Option<str> = .None
+            let fail_msg: Option<str> = .None
+            let saw_terminal = false
+
+            let batch_err: Option<orch.store.StoreError> = .None
+            loop {
+                match (try std.sync.Channel.recv(event_ch)) {
+                    .Err(_) => break,
+                    .Ok(ev) => {
+                        match ev {
+                            ProviderEvent.PromptAccepted { provider_turn_id, native_turn_ref } => {
+                                let batch: Vec<orch.store.ProviderBatchUnit> = []
+                                if coalescer.flush() is .Some(u) { batch.push(u) }
+                                batch.push(orch.store.ProviderBatchUnit.RecordPromptAccepted {
+                                    thread_id: tid.clone(),
+                                    run_id: rid.clone(),
+                                    attempt_id: aid.clone(),
+                                    provider_turn_id: provider_turn_id.clone(),
+                                    native_turn_ref: native_turn_ref.clone(),
+                                })
+                                if (try store_commit_batch(batch, now_epoch_ms())) is .Err(e) {
+                                    batch_err = .Some(e)
+                                }
+                            },
+                            ProviderEvent.TextDelta { item_id, kind, utf8_chunk } => {
+                                let ready = coalescer.push_delta(item_id, kind, utf8_chunk)
+                                if !ready.is_empty() {
+                                    if (try store_commit_batch(ready, now_epoch_ms())) is .Err(e) {
+                                        batch_err = .Some(e)
+                                    }
+                                }
+                            },
+                            ProviderEvent.TurnCompleted { stop_reason: sr } => {
+                                saw_terminal = true
+                                final_status = orch.core.RunStatus.Completed
+                                stop_reason = sr.clone()
+                            },
+                            ProviderEvent.TurnFailed { error } => {
+                                saw_terminal = true
+                                final_status = orch.core.RunStatus.Failed
+                                fail_code = .Some("provider_turn_failed")
+                                fail_msg = .Some("${error}")
+                            },
+                        }
+                    },
+                }
+            }
+            std.sync.Channel.release(move event_ch)
+
+            let final_batch: Vec<orch.store.ProviderBatchUnit> = []
+            if coalescer.flush() is .Some(u) { final_batch.push(u) }
+            if !saw_terminal {
+                final_status = orch.core.RunStatus.Failed
+                fail_code = .Some("stream_eof")
+                fail_msg = .Some("provider event stream closed without terminal event")
+            }
+            let _ = orch.store.DispatchedRun.finalize_run(move dispatched)
+            final_batch.push(orch.store.ProviderBatchUnit.FinalizeRun {
+                thread_id: tid.clone(),
+                run_id: rid.clone(),
+                attempt_id: aid.clone(),
+                terminal_status: final_status,
+                stop_reason,
+                failure_code: fail_code,
+                failure_message: fail_msg,
+                hold_for_review: false,
+            })
+            if (try store_commit_batch(final_batch, now_epoch_ms())) is .Err(e) {
+                return orch.store.EffectSettlement.Failed {
+                    failure_class: "refused",
+                    code: "finalize_batch_failed",
+                    message: "${e}",
+                }
+            }
+            if batch_err is .Some(e) {
+                return orch.store.EffectSettlement.Failed {
+                    failure_class: "refused",
+                    code: "provider_batch_failed",
+                    message: "${e}",
+                }
+            }
+            orch.store.EffectSettlement.Completed
+        },
+        StartTurnOutcome.NotSent { refused, retryable, code, message } => {
+            std.sync.Channel.release(move event_ch)
+            let _ = orch.store.RefusedRun.settle_refused(move refused)
+            if (try store_commit_batch(
+                [orch.store.ProviderBatchUnit.RecordPromptRefused {
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    attempt_id: aid.clone(),
+                    retryable,
+                    code,
+                    message,
+                }],
+                now_epoch_ms(),
+            )) is .Err(e) {
+                return orch.store.EffectSettlement.Failed {
+                    failure_class: "refused",
+                    code: "record_refused_failed",
+                    message: "${e}",
+                }
+            }
+            orch.store.EffectSettlement.Completed
+        },
+        StartTurnOutcome.OutcomeUnknown { dispatched, code, message } => {
+            std.sync.Channel.release(move event_ch)
+            let _ = orch.store.DispatchedRun.hold_unknown_outcome(move dispatched)
+            if (try store_commit_batch(
+                [orch.store.ProviderBatchUnit.FinalizeRun {
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    attempt_id: aid.clone(),
+                    terminal_status: orch.core.RunStatus.Failed,
+                    stop_reason: .None,
+                    failure_code: .Some(code),
+                    failure_message: .Some(message),
+                    hold_for_review: true,
+                }],
+                now_epoch_ms(),
+            )) is .Err(e) {
+                return orch.store.EffectSettlement.Failed {
+                    failure_class: "refused",
+                    code: "hold_unknown_failed",
+                    message: "${e}",
+                }
+            }
+            orch.store.EffectSettlement.Completed
+        },
+    }
+}
+
+/// Runs the `Turns` lane worker loop until `turns_wake` is closed during inside-out shutdown.
+priv fn run_turns_worker_loop(
+    turns_wake: view std.sync.Channel<()>,
+    coalesce_bytes: u64,
+) needs { orch.store.StorePort, ProviderAdapter, std.sys.Clock } {
+    let attempt_seq: u64 = 0u64
+    let claim_seq: u64 = 0u64
+    loop {
+        // Drain all currently runnable foreground turns before sleeping on `turns_wake`.
+        let did_work = false
+        loop {
+            claim_seq = claim_seq + 1u64
+            let claimed = match (try store_claim_effects(
+                orch.core.EffectLane.Turns,
+                orch.core.AdmissionClass.Foreground,
+                1u32,
+                "turns_worker_${claim_seq}",
+                now_epoch_ms(),
+            )) {
+                .Ok(entries) => entries,
+                .Err(_) => break,
+            }
+            if claimed.is_empty() { break }
+            did_work = true
+            let entry = claimed[0]
+            attempt_seq = attempt_seq + 1u64
+            let settlement = execute_turn_effect(entry, attempt_seq, coalesce_bytes)
+            let settle_res = try store_settle_effect(entry.id, settlement, now_epoch_ms())
+            if settle_res is .Ok(orch.store.SettleEffectResult.Settled { woken_lanes, .. }) {
+                for l in woken_lanes {
+                    if l == orch.core.EffectLane.Turns {
+                        let _ = std.sync.Channel.try_send(turns_wake, ())
+                    }
+                }
+            }
+        }
+        if !did_work {
+            match (try std.sync.Channel.recv(turns_wake)) {
+                .Ok(_) => (),
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// RuntimeHandle & Scoped OrchestratorRuntime.run_with_ports
+// ============================================================================
+
+pub struct RuntimeHandle {
+    priv turns_wake: std.sync.Sink<()>,
+    priv shutdown_requested: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn RuntimeHandle.create_thread(
+    rt: RuntimeHandle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { orch.store.StorePort, std.sys.Clock } fails { orch.store.StoreError } {
+    let _ = rt
+    store_commit_command(caller, cmd, now_epoch_ms())?
+}
+
+pub fn RuntimeHandle.submit_message(
+    rt: RuntimeHandle,
+    caller: orch.core.AuthContext,
+    cmd: orch.core.Command,
+) -> orch.store.CommitOutcome needs { orch.store.StorePort, std.sys.Clock } fails { orch.store.StoreError } {
+    let out = store_commit_command(caller, cmd, now_epoch_ms())?
+    if out is orch.store.CommitOutcome.Committed { woken_lanes, .. } {
+        for l in woken_lanes {
+            if l == orch.core.EffectLane.Turns {
+                let _ = std.sync.Sink.try_send(rt.turns_wake, ())
+            }
+        }
+    }
+    out
+}
+
+pub fn RuntimeHandle.get_thread_snapshot(
+    rt: RuntimeHandle,
+    thread_id: orch.core.ThreadId,
+    max_items: u32,
+) -> orch.store.StoreReadResp needs { orch.store.StorePort } fails { orch.store.StoreError } {
+    let _ = rt
+    orch.store.StorePort.read(orch.store.StoreReadReq.GetThreadSnapshot { thread_id: thread_id.clone(), max_items })?
+}
+
+pub fn RuntimeHandle.get_run(
+    rt: RuntimeHandle,
+    run_id: orch.core.RunId,
+) -> Option<orch.core.RunProjection> needs { orch.store.StorePort } fails { orch.store.StoreError } {
+    let _ = rt
+    match orch.store.StorePort.read(orch.store.StoreReadReq.GetRun { run_id: run_id.clone() })? {
+        orch.store.StoreReadResp.Run(r) => r,
+        _ => .None,
+    }
+}
+
+pub fn RuntimeHandle.get_receipt(
+    rt: RuntimeHandle,
+    command_id: orch.core.CommandId,
+) -> Option<orch.core.CommandReceipt> needs { orch.store.StorePort } fails { orch.store.StoreError } {
+    let _ = rt
+    match orch.store.StorePort.read(orch.store.StoreReadReq.GetReceipt { command_id: command_id.clone() })? {
+        orch.store.StoreReadResp.Receipt(r) => r,
+        _ => .None,
+    }
+}
+
+pub fn RuntimeHandle.wait_for_run_settled(
+    rt: RuntimeHandle,
+    run_id: orch.core.RunId,
+    max_iters: u32,
+) -> Option<orch.core.RunProjection> needs { orch.store.StorePort, std.tasks.Tasks } fails { orch.store.StoreError } {
+    for _ in 0u32..max_iters {
+        if rt.get_run(run_id)? is .Some(r) {
+            if orch.core.run_status_is_terminal(r.status) || r.queue_held {
+                return .Some(r)
+            }
+        }
+        if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) {
+            break
+        }
+    }
+    rt.get_run(run_id)?
+}
+
+pub fn RuntimeHandle.shutdown(rt: RuntimeHandle) {
+    std.sync.Shared.with(rt.shutdown_requested, |a| -> () {
+        std.sync.Atomic.store(a, 1u64, std.sync.Ordering.SeqCst)
+    })
+    std.sync.Sink.close(rt.turns_wake)
+}
+
+/// Scoped runtime entrypoint (`§5.1`) operating over any `StorePort` (`Live` or `Model`)
+/// and `ProviderAdapter` (`ReplayFake` or real provider).
+@inline
+pub fn run_with_ports<R>(
+    cfg: OrchestratorConfig,
+    turns_wake: view std.sync.Channel<()>,
+    body: |RuntimeHandle| -> R from { body } fails E,
+) -> R needs { orch.store.StorePort, ProviderAdapter, std.tasks.Tasks, std.sys.Clock } fails E {
+    let coalesce = if cfg.delta_coalesce_bytes == 0u64 { DEFAULT_DELTA_COALESCE_BYTES } else { cfg.delta_coalesce_bytes }
+    let shutdown_flag = std.sync.Shared.new_atomic<u64>(0u64)
+    let rt = RuntimeHandle {
+        turns_wake: std.sync.Channel.sink(turns_wake),
+        shutdown_requested: std.sync.Shared.share(shutdown_flag),
+    }
+    defer {
+        std.sync.Sink.close(rt.turns_wake)
+        std.sync.Sink.release(move rt.turns_wake)
+        std.sync.Shared.release_atomic(move rt.shutdown_requested)
+        std.sync.Shared.release_atomic(move shutdown_flag)
+    }
+    scope {
+        let worker = fork {
+            run_turns_worker_loop(turns_wake, coalesce)
+        }
+        defer {
+            std.sync.Channel.close(turns_wake)
+            worker.join()
+        }
+        body(rt)?
+    }
+}

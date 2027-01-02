@@ -1,0 +1,167 @@
+namespace orch.runtime
+
+/// Scripted behavior for `ReplayFake` on `ProviderAdapter.start_turn`.
+@derive(Eq, Show)
+pub enum ReplayStartBehavior {
+    Started,
+    Refused { retryable: bool, code: str, message: str },
+    OutcomeUnknown { code: str, message: str },
+}
+
+/// One deterministic attempt script for `ReplayFake`.
+@derive(Eq, Show)
+pub struct ReplayAttemptScript {
+    pub start_behavior: ReplayStartBehavior,
+    pub events: Vec<ProviderEvent>,
+}
+
+/// Cursor-atomic state backing `ProviderAdapter.ReplayFake` (`§10.2`).
+pub struct ReplayFakeState {
+    priv scripts: Vec<ReplayAttemptScript>,
+    priv next_script_idx: u64,
+    priv next_session_seq: u64,
+    priv open_sessions: Vec<orch.core.SessionHandleId>,
+    priv dispatched_prompts: Vec<str>,
+    priv closed_sessions: Vec<orch.core.SessionHandleId>,
+}
+
+pub fn ReplayFakeState.new(scripts: Vec<ReplayAttemptScript>) -> ReplayFakeState {
+    ReplayFakeState {
+        scripts: scripts.clone(),
+        next_script_idx: 0u64,
+        next_session_seq: 0u64,
+        open_sessions: [],
+        dispatched_prompts: [],
+        closed_sessions: [],
+    }
+}
+
+pub fn ReplayFakeState.dispatched_count(st: ReplayFakeState) -> u64 {
+    st.dispatched_prompts.len()
+}
+
+pub fn ReplayFakeState.dispatched_prompts(st: ReplayFakeState) -> Vec<str> {
+    st.dispatched_prompts.clone()
+}
+
+pub fn ReplayFakeState.open_session_count(st: ReplayFakeState) -> u64 {
+    st.open_sessions.len()
+}
+
+pub fn ReplayFakeState.closed_session_count(st: ReplayFakeState) -> u64 {
+    st.closed_sessions.len()
+}
+
+priv fn release_replay_fake(move state: std.sync.Shared<std.sync.Mutex<ReplayFakeState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Deterministic cursor-atomic `ReplayFake` provider layer (`§10.2`).
+/// Consumes post-COMMIT linear `BarrierReceipt` via `BarrierReceipt.into_dispatched` or
+/// `BarrierReceipt.into_refused` and streams scripted `ProviderEvent`s into `event_sink`.
+pub layer ProviderAdapter.ReplayFake(
+    move state: std.sync.Shared<std.sync.Mutex<ReplayFakeState>>,
+): ProviderAdapter {
+    defer release_replay_fake(move state)
+
+    fn capabilities(instance_id: orch.core.ProviderInstanceId) -> orch.core.ProviderCapabilities fails { ProviderError } {
+        let _ = instance_id
+        orch.core.ProviderCapabilities {
+            driver_kind: orch.core.DriverKind.ReplayFake,
+            native_ref_strength: orch.core.NativeRefStrength.Strong,
+            model_switch_support: orch.core.SelectionTransitionSupport.InSession,
+            mode_switch_support: orch.core.SelectionTransitionSupport.InSession,
+            workspace_switch_support: orch.core.SelectionTransitionSupport.CreateWithHandoff,
+        }
+    }
+
+    fn open_session(req: OpenSessionReq) -> orch.core.SessionHandleId fails { ProviderError } {
+        let _ = req
+        let seq = std.sync.Shared.with_mutex(state) { mut st =>
+            st.next_session_seq = st.next_session_seq + 1u64
+            st.next_session_seq
+        }
+        let handle = try {
+            orch.core.SessionHandleId.parse("sess_fake_${seq}")?
+        } catch {
+            e => fail ProviderError.TransportClosed { message: "bad session id: ${e.reason}" },
+        }
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.open_sessions.push(handle.clone())
+        }
+        handle
+    }
+
+    fn start_turn(
+        session: orch.core.SessionHandleId,
+        req: StartTurnReq,
+        move barrier: orch.store.BarrierReceipt,
+        move event_sink: std.sync.Sink<ProviderEvent>,
+    ) -> StartTurnOutcome {
+        let _ = session
+        let script_opt: Option<ReplayAttemptScript> = std.sync.Shared.with_mutex(state) { mut st =>
+            st.dispatched_prompts.push(req.prompt.clone())
+            if st.next_script_idx < st.scripts.len() {
+                let s = st.scripts[st.next_script_idx].clone()
+                st.next_script_idx = st.next_script_idx + 1u64
+                .Some(s)
+            } else {
+                .None
+            }
+        }
+        let .Some(script) = script_opt else {
+            let dispatched = orch.store.BarrierReceipt.into_dispatched(move barrier)
+            std.sync.Sink.close(event_sink)
+            std.sync.Sink.release(move event_sink)
+            return StartTurnOutcome.OutcomeUnknown {
+                dispatched,
+                code: "replay_exhausted",
+                message: "no remaining ReplayFake script for attempt",
+            }
+        }
+
+        match script.start_behavior {
+            ReplayStartBehavior.Started => {
+                let dispatched = orch.store.BarrierReceipt.into_dispatched(move barrier)
+                for ev in script.events {
+                    let _ = std.sync.Sink.send(event_sink, ev.clone())
+                }
+                std.sync.Sink.close(event_sink)
+                std.sync.Sink.release(move event_sink)
+                StartTurnOutcome.Started { dispatched }
+            },
+            ReplayStartBehavior.Refused { retryable, code, message } => {
+                let refused = orch.store.BarrierReceipt.into_refused(move barrier)
+                std.sync.Sink.close(event_sink)
+                std.sync.Sink.release(move event_sink)
+                StartTurnOutcome.NotSent {
+                    refused,
+                    retryable,
+                    code: code.clone(),
+                    message: message.clone(),
+                }
+            },
+            ReplayStartBehavior.OutcomeUnknown { code, message } => {
+                let dispatched = orch.store.BarrierReceipt.into_dispatched(move barrier)
+                std.sync.Sink.close(event_sink)
+                std.sync.Sink.release(move event_sink)
+                StartTurnOutcome.OutcomeUnknown {
+                    dispatched,
+                    code: code.clone(),
+                    message: message.clone(),
+                }
+            },
+        }
+    }
+
+    fn close_session(session: orch.core.SessionHandleId) fails { ProviderError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let kept: Vec<orch.core.SessionHandleId> = []
+            for s in st.open_sessions {
+                if s != session { kept.push(s.clone()) }
+            }
+            st.open_sessions = move kept
+            st.closed_sessions.push(session.clone())
+        }
+    }
+}

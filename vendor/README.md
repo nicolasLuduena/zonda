@@ -4,9 +4,9 @@ Nothing in `vendor/` is Zonda's own code.
 
 ## `blood/`: the parts of Blood we build from source
 
-`pkg/ui`, `pkg/abi`, `pkg/verify` (used only by ui's tests), `pkg/gpu`, `pkg/color` and `pkg/motion`
-(the last two kept here so `vendor/blood/workspace.blood` can test `pkg/ui` standalone, while root
-`workspace.blood` omits `vendor/blood/pkg/{color,motion}` and resolves `color`/`motion` from
+`pkg/ui`, `pkg/abi`, `pkg/verify`, `pkg/gpu`, `pkg/color` and `pkg/motion`
+(the last three kept here so `vendor/blood/workspace.blood` can test `pkg/ui` standalone, while root
+`workspace.blood` omits `vendor/blood/pkg/{color,motion,verify}` and resolves `color`/`motion`/`verify` from
 `pkg/vendor/**`) from
 [anomalyco/blood](https://github.com/anomalyco/blood), at the commit in `blood.commit`, plus our
 changes to its Linux window host. MIT, © Anomaly: `blood/LICENSE`, `blood/THIRD-PARTY-NOTICES.md`.
@@ -170,3 +170,4 @@ TLS stack, the `cabi` packages export C ABIs, `audio/sfx` is an unused procedura
 | `noise` | MIT, © Anomaly | none (`caps: []`), pure, no dependencies (deterministic seeded value/Perlin/simplex/Worley/fractal/curl/wiggle/periodic noise) |
 | `svg` | MIT, © Anomaly | none (`caps: []`), pure. Needs `color` and `xml`. It leaves out what it doesn't draw without a word, so call it through `zonda.picture` |
 | `xml` | MIT, © Anomaly | none (`caps: []`), pure. A scanner that expands no entities and opens nothing |
+| `verify` | MIT, © Anomaly | none (`caps: []`), pure. Model checking, differential testing (`verify.compare`), and PBT |

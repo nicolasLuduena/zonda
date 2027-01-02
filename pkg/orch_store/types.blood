@@ -1,0 +1,359 @@
+namespace orch.store
+
+/// Typed persistence errors returned across `StoreWriter`, `StoreReaderPool`, and `StorePort`.
+@derive(Eq, Show)
+pub enum StoreError {
+    Busy { message: str },
+    Full { message: str },
+    Io { message: str },
+    Poisoned { message: str },
+    Constraint { code: str, message: str },
+    Corrupt { message: str },
+    InvalidState { message: str },
+    NotFound { entity: str, id: str },
+    Unsupported { message: str },
+}
+
+@derive(Eq, Show)
+pub enum CommitOutcome {
+    Committed {
+        receipt: orch.core.CommandReceipt,
+        events: Vec<orch.core.DomainEvent>,
+        woken_lanes: Vec<orch.core.EffectLane>,
+    },
+    Duplicate {
+        existing: orch.core.CommandReceipt,
+    },
+    Conflict {
+        command_id: orch.core.CommandId,
+        reason: str,
+    },
+    RejectedWithoutReceipt {
+        code: str,
+        message: str,
+    },
+}
+
+// ============================================================================
+// Sealed Linear Prompt-Dispatch Typestate Tokens (F-01, N-02, N-05)
+// All fields are `priv`; foreign packages can only transition via home-namespace fns.
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct AttemptKey {
+    pub run_id: orch.core.RunId,
+    pub attempt_id: orch.core.AttemptId,
+}
+
+pub linear struct ClaimedRun {
+    priv run_id: orch.core.RunId,
+    priv attempt_id: orch.core.AttemptId,
+    priv effect_id: orch.core.EffectId,
+}
+
+pub linear struct BarrierReceipt {
+    priv run_id: orch.core.RunId,
+    priv attempt_id: orch.core.AttemptId,
+}
+
+pub linear struct DispatchedRun {
+    priv run_id: orch.core.RunId,
+    priv attempt_id: orch.core.AttemptId,
+}
+
+pub linear struct RefusedRun {
+    priv run_id: orch.core.RunId,
+    priv attempt_id: orch.core.AttemptId,
+}
+
+/// Flow-token constructor called after `AllocateAttempt` commits (`F-01`).
+/// Verifies `entry.run_id` is present, `entry.attempt_id` matches `attempt_id` if set,
+/// and `entry.kind` is a turn-start/restart/continue effect.
+pub fn ClaimedRun.for_attempt(
+    entry: orch.core.EffectOutboxEntry,
+    attempt_id: orch.core.AttemptId,
+) -> ClaimedRun fails { StoreError } {
+    let .Some(run_id) = entry.run_id else {
+        fail StoreError.InvalidState { message: "ClaimedRun requires an effect with run_id" }
+    }
+    if entry.attempt_id is .Some(expected) {
+        if expected != attempt_id {
+            fail StoreError.InvalidState { message: "ClaimedRun attempt_id does not match effect entry" }
+        }
+    }
+    let valid_kind = match entry.kind {
+        orch.core.EffectKind.ProviderTurnStart
+        | orch.core.EffectKind.ProviderTurnRestart
+        | orch.core.EffectKind.ProviderRuntimeContinue => true,
+        _ => false,
+    }
+    if !valid_kind {
+        fail StoreError.InvalidState { message: "ClaimedRun requires a turn-dispatch EffectKind" }
+    }
+    ClaimedRun {
+        run_id: run_id.clone(),
+        attempt_id: attempt_id.clone(),
+        effect_id: entry.id.clone(),
+    }
+}
+
+/// Pre-barrier exit (session open failed or cancelled before barrier): no prompt byte crossed.
+pub fn ClaimedRun.abandon(move c: ClaimedRun) -> AttemptKey {
+    let ClaimedRun { run_id, attempt_id, .. } = move c
+    AttemptKey { run_id, attempt_id }
+}
+
+/// Read-only accessor for the attempt identity bound to a sealed `BarrierReceipt`.
+pub fn BarrierReceipt.attempt_key(r: BarrierReceipt) -> AttemptKey {
+    AttemptKey {
+        run_id: r.run_id.clone(),
+        attempt_id: r.attempt_id.clone(),
+    }
+}
+
+/// Transitions post-COMMIT `BarrierReceipt` into `DispatchedRun` once prompt bytes cross.
+pub fn BarrierReceipt.into_dispatched(move r: BarrierReceipt) -> DispatchedRun {
+    let BarrierReceipt { run_id, attempt_id } = move r
+    DispatchedRun { run_id, attempt_id }
+}
+
+/// Transitions post-COMMIT `BarrierReceipt` into `RefusedRun` only when provider provably refused before prompt execution.
+pub fn BarrierReceipt.into_refused(move r: BarrierReceipt) -> RefusedRun {
+    let BarrierReceipt { run_id, attempt_id } = move r
+    RefusedRun { run_id, attempt_id }
+}
+
+/// Terminal consuming exit for a dispatched run reaching completion/failure.
+pub fn DispatchedRun.finalize_run(move d: DispatchedRun) -> AttemptKey {
+    let DispatchedRun { run_id, attempt_id } = move d
+    AttemptKey { run_id, attempt_id }
+}
+
+/// Terminal consuming exit for a dispatched run whose outcome is unknown (held for review, never auto-retried).
+pub fn DispatchedRun.hold_unknown_outcome(move d: DispatchedRun) -> AttemptKey {
+    let DispatchedRun { run_id, attempt_id } = move d
+    AttemptKey { run_id, attempt_id }
+}
+
+/// Terminal consuming exit for an explicit pre-prompt refusal.
+pub fn RefusedRun.settle_refused(move r: RefusedRun) -> AttemptKey {
+    let RefusedRun { run_id, attempt_id } = move r
+    AttemptKey { run_id, attempt_id }
+}
+
+// ============================================================================
+// Provider Batch Units, Outbox Settlement & Read/Write Contracts
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum ProviderBatchUnit {
+    AllocateAttempt {
+        thread_id: orch.core.ThreadId,
+        run_id: orch.core.RunId,
+        attempt_id: orch.core.AttemptId,
+        attempt_ordinal: i64,
+        provider_thread_id: orch.core.ProviderThreadId,
+    },
+    RecordPromptRefused {
+        thread_id: orch.core.ThreadId,
+        run_id: orch.core.RunId,
+        attempt_id: orch.core.AttemptId,
+        retryable: bool,
+        code: str,
+        message: str,
+    },
+    RecordPromptAccepted {
+        thread_id: orch.core.ThreadId,
+        run_id: orch.core.RunId,
+        attempt_id: orch.core.AttemptId,
+        provider_turn_id: orch.core.ProviderTurnId,
+        native_turn_ref: Option<str>,
+    },
+    AppendTextDelta {
+        thread_id: orch.core.ThreadId,
+        run_id: orch.core.RunId,
+        attempt_id: orch.core.AttemptId,
+        item_id: orch.core.TurnItemId,
+        kind: orch.core.TurnItemKind,
+        text_chunk: str,
+    },
+    FinalizeRun {
+        thread_id: orch.core.ThreadId,
+        run_id: orch.core.RunId,
+        attempt_id: orch.core.AttemptId,
+        terminal_status: orch.core.RunStatus,
+        stop_reason: Option<str>,
+        failure_code: Option<str>,
+        failure_message: Option<str>,
+        hold_for_review: bool,
+    },
+}
+
+@derive(Eq, Show)
+pub enum ProviderBatchUnitResult {
+    Applied {
+        last_sequence: orch.core.Sequence,
+        events: Vec<orch.core.DomainEvent>,
+        woken_lanes: Vec<orch.core.EffectLane>,
+    },
+    StaleSkipped {
+        reason: str,
+    },
+    Failed {
+        code: str,
+        message: str,
+    },
+}
+
+@derive(Eq, Show)
+pub enum EffectSettlement {
+    Completed,
+    Retry {
+        next_at_ms: orch.core.EpochMs,
+        last_error: str,
+    },
+    Failed {
+        failure_class: str,
+        code: str,
+        message: str,
+    },
+}
+
+@derive(Eq, Show)
+pub enum SettleEffectResult {
+    Settled {
+        events: Vec<orch.core.DomainEvent>,
+        woken_lanes: Vec<orch.core.EffectLane>,
+    },
+    AlreadyCancelled,
+    AlreadySettled,
+}
+
+@derive(Eq, Show)
+pub enum StoreReadReq {
+    GetThreadSnapshot {
+        thread_id: orch.core.ThreadId,
+        max_items: u32,
+    },
+    GetRun {
+        run_id: orch.core.RunId,
+    },
+    GetReceipt {
+        command_id: orch.core.CommandId,
+    },
+    EventsSince {
+        after_sequence: orch.core.Sequence,
+        limit: u32,
+    },
+    GetLogRuns,
+}
+
+@derive(Eq, Show)
+pub enum StoreReadResp {
+    ThreadSnapshot {
+        snapshot_sequence: orch.core.Sequence,
+        thread: orch.core.ThreadProjection,
+        runs: Vec<orch.core.RunProjection>,
+        attempts: Vec<orch.core.ProviderTurnAttempt>,
+        items: Vec<orch.core.TurnItem>,
+    },
+    Run(Option<orch.core.RunProjection>),
+    Receipt(Option<orch.core.CommandReceipt>),
+    Events {
+        pruned_through: orch.core.Sequence,
+        events: Vec<orch.core.DomainEvent>,
+    },
+    LogRuns {
+        runs: Vec<orch.core.LogRun>,
+        head: orch.core.Sequence,
+        pruned_through: orch.core.Sequence,
+    },
+}
+
+/// Closed request union for the single-owner `StoreWriter` task (zero capturing closures).
+pub enum WriteReq {
+    CommitCommand {
+        caller: orch.core.AuthContext,
+        cmd: orch.core.Command,
+        payload_hash: str,
+        now_ms: orch.core.EpochMs,
+        reply: std.sync.Sink<Result<CommitOutcome, StoreError>>,
+    },
+    RecordPromptDispatched {
+        claimed: ClaimedRun,
+        now_ms: orch.core.EpochMs,
+        reply: std.sync.Sink<Result<BarrierReceipt, StoreError>>,
+    },
+    CommitProviderBatch {
+        units: Vec<ProviderBatchUnit>,
+        now_ms: orch.core.EpochMs,
+        reply: std.sync.Sink<Result<Vec<ProviderBatchUnitResult>, StoreError>>,
+    },
+    ClaimEffects {
+        lane: orch.core.EffectLane,
+        admission_class: orch.core.AdmissionClass,
+        deleted_thread_cleanup: bool,
+        limit: u32,
+        claim_token: str,
+        now_ms: orch.core.EpochMs,
+        reply: std.sync.Sink<Result<Vec<orch.core.EffectOutboxEntry>, StoreError>>,
+    },
+    SettleEffect {
+        effect_id: orch.core.EffectId,
+        outcome: EffectSettlement,
+        now_ms: orch.core.EpochMs,
+        reply: std.sync.Sink<Result<SettleEffectResult, StoreError>>,
+    },
+    ReadOnWriter {
+        query: StoreReadReq,
+        reply: std.sync.Sink<Result<StoreReadResp, StoreError>>,
+    },
+}
+
+/// Narrow `StorePort` service enabling both L2 VM `StorePort.Model` and native `StorePort.Live`.
+pub shareable service StorePort {
+    fn write(move req: WriteReq)
+    fn read(query: StoreReadReq) -> StoreReadResp fails { StoreError }
+}
+
+/// Helper: drops any unsent linear `WriteReq` safely when a channel is closed during teardown.
+pub fn drop_write_req(move req: WriteReq) {
+    match move req {
+        WriteReq.CommitCommand { reply, .. } => {
+            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.RecordPromptDispatched { claimed, reply, .. } => {
+            let _ = ClaimedRun.abandon(move claimed)
+            match std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" })) {
+                .Ok(_) => (),
+                .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+                    if move item is .Ok(bar) {
+                        let d = BarrierReceipt.into_dispatched(move bar)
+                        let _ = DispatchedRun.finalize_run(move d)
+                    }
+                },
+            }
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.CommitProviderBatch { reply, .. } => {
+            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.ClaimEffects { reply, .. } => {
+            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.SettleEffect { reply, .. } => {
+            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            std.sync.Sink.release(move reply)
+        },
+        WriteReq.ReadOnWriter { reply, .. } => {
+            let _ = std.sync.Sink.send(reply, .Err(StoreError.Io { message: "writer closed" }))
+            std.sync.Sink.release(move reply)
+        },
+    }
+}
+
+/// Maximum retryable pre-prompt refusal resends before failing a starting run (`N-05`).
+pub const MAX_REFUSED_RESENDS: u32 = 3u32

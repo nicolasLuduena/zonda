@@ -1,0 +1,530 @@
+namespace orch.runtime
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([21u8, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36])
+}
+
+priv fn test_human_caller() -> orch.core.AuthContext {
+    orch.core.AuthContext.for_human(
+        orch.core.RuntimeMode.FullAccess,
+        orch.core.InteractionMode.Default,
+        .None,
+        .None,
+        0u32,
+    )
+}
+
+priv fn test_model_selection() -> orch.core.ModelSelection fails { orch.core.InvalidId } {
+    orch.core.ModelSelection {
+        provider_instance_id: orch.core.ProviderInstanceId.parse("prov_fake")?,
+        driver_kind: orch.core.DriverKind.ReplayFake,
+        model: "fake-v1",
+        options_json: "{}",
+    }
+}
+
+priv fn test_exec_modes() -> orch.core.ExecutionModes {
+    orch.core.ExecutionModes {
+        runtime_mode: orch.core.RuntimeMode.Auto,
+        interaction_mode: orch.core.InteractionMode.Default,
+    }
+}
+
+priv fn close_tmp(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try tmp.close()
+}
+
+priv fn read_linux_vm_rss_kib() -> Option<u64> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    let text_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    let .Some(text) = text_opt else { return .None }
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            let rest = "${line[6u64..]}".trim()
+            let parts = rest.split(" ")
+            if !parts.is_empty() {
+                let parsed: Option<u64> = try std.num.parse_u64(parts[0])
+                if parsed is .Some(kib) { return .Some(kib) }
+            }
+        }
+    }
+    .None
+}
+
+test "single-turn tracer bullet end-to-end on live bsqlite + WAL reader pool + ReplayFake with coalescing and RSS < 50 MB" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("orch-e2e-")?
+        defer close_tmp(move tmp)
+        let db_path = std.path.join(tmp.path(), "orch.db")
+
+        let env_id = orch.core.EnvironmentId.parse("env_local")?
+        let cfg = OrchestratorConfig {
+            db_path: .Some(db_path.clone()),
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_e2e_1",
+            strict_durability: false,
+            reader_pool_size: 4u32,
+            delta_coalesce_bytes: 16_384u64,
+        }
+        let store_cfg = orch.store.LiveStoreConfig {
+            db_path: db_path.clone(),
+            origin_host_id: env_id,
+            log_run_id: "lr_e2e_1",
+            strict_durability: false,
+            reader_pool_size: 4u32,
+        }
+        let item_id = orch.core.TurnItemId.parse("itm_asst_1")?
+        let pturn_id = orch.core.ProviderTurnId.parse("pturn_1")?
+        let fake_scripts: Vec<ReplayAttemptScript> = [ReplayAttemptScript {
+            start_behavior: ReplayStartBehavior.Started,
+            events: [
+                ProviderEvent.PromptAccepted {
+                    provider_turn_id: pturn_id,
+                    native_turn_ref: .Some("native_ref_1"),
+                },
+                ProviderEvent.TextDelta { item_id: item_id.clone(), kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "Hello, " },
+                ProviderEvent.TextDelta { item_id: item_id.clone(), kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "Blood " },
+                ProviderEvent.TextDelta { item_id: item_id.clone(), kind: orch.core.TurnItemKind.AssistantMessage, utf8_chunk: "Orchestrator!" },
+                ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+            ],
+        }]
+        let writer = orch.store.LiveWriter.open(store_cfg, test_sip_key(), orch.core.EpochMs { ms: 1_000 })?
+        let start_ch = std.sync.Channel.new<orch.store.LiveWriter>(1u64)
+        match std.sync.Channel.send(start_ch, move writer) {
+            .Ok(_) => (),
+            .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+                orch.store.LiveWriter.close(move item)
+            },
+        }
+        defer std.sync.Channel.close_drain(move start_ch, |move w| -> () { orch.store.LiveWriter.close(move w) })
+
+        let pool = orch.store.StoreReaderPool.open(db_path, 4u32, test_sip_key())?
+        let pool_shared = orch.store.StoreReaderPool.into_shared(move pool)
+
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(fake_scripts))
+        let fake_inspect = std.sync.Shared.share(fake_state)
+        defer std.sync.Shared.release_mutex(move fake_inspect)
+
+        let write_ch = std.sync.Channel.new<orch.store.WriteReq>(64u64)
+        let turns_wake = std.sync.Channel.new<()>(1u64)
+        let write_sink = std.sync.Channel.sink(write_ch)
+        defer {
+            std.sync.Channel.release(move turns_wake)
+            std.sync.Channel.close_drain(move write_ch, |move req| -> () { orch.store.drop_write_req(move req) })
+        }
+
+        // Scope 0: single-writer StoreWriter actor owning the RW bsqlite.Database handle.
+        scope {
+            let writer_task = fork {
+                if (try std.sync.Channel.recv(start_ch)) is .Ok(w) {
+                    orch.store.run_live_writer_loop(mut w, write_ch, turns_wake)
+                    orch.store.LiveWriter.close(move w)
+                }
+            }
+            defer {
+                std.sync.Channel.close(write_ch)
+                writer_task.join()
+            }
+
+            provide {
+                orch.store.StorePort.Live(move write_sink, move pool_shared),
+                ProviderAdapter.ReplayFake(move fake_state),
+            } {
+                run_with_ports(cfg, turns_wake, |rt| -> () {
+                    let caller = test_human_caller()
+                    let tid = orch.core.ThreadId.parse("thr_e2e_1")?
+                    let rid = orch.core.RunId.parse("run_e2e_1")?
+
+                    // 1. Create thread.
+                    let ct = orch.core.Command.CreateThread {
+                        command_id: orch.core.CommandId.parse("cmd_ct_e2e")?,
+                        project_id: orch.core.ProjectId.parse("proj_e2e")?,
+                        thread_id: tid.clone(),
+                        kind: orch.core.ThreadKind.Root,
+                        model_selection: test_model_selection()?,
+                        execution_modes: test_exec_modes(),
+                        workspace_root: "/workspace/e2e",
+                        title: .Some("Single-Turn Tracer Bullet"),
+                    }
+                    let ct_out = rt.create_thread(caller, ct)?
+                    assert ct_out is orch.store.CommitOutcome.Committed { .. }
+
+                    // 2. Submit user message.
+                    let sm = orch.core.Command.SubmitMessage {
+                        command_id: orch.core.CommandId.parse("cmd_sm_e2e")?,
+                        thread_id: tid.clone(),
+                        run_id: rid.clone(),
+                        queue_lane: orch.core.QueueLane.Message,
+                        intent: orch.core.FollowUpIntent.Queue,
+                        prompt: "Say hello",
+                        attachments_json: .None,
+                        requested_modes: .None,
+                        requested_model: .None,
+                        output_schema_json: .None,
+                    }
+                    let sm_out = rt.submit_message(caller, sm)?
+                    let orch.store.CommitOutcome.Committed { receipt: first_rec, .. } = sm_out else {
+                        assert false
+                        return ()
+                    }
+
+                    // 3. Duplicate submission replays exact prior result; mismatched payload hash conflicts.
+                    let sm_dup = orch.core.Command.SubmitMessage {
+                        command_id: orch.core.CommandId.parse("cmd_sm_e2e")?,
+                        thread_id: tid.clone(),
+                        run_id: orch.core.RunId.parse("run_e2e_retry_ignored")?,
+                        queue_lane: orch.core.QueueLane.Message,
+                        intent: orch.core.FollowUpIntent.Queue,
+                        prompt: "Say hello",
+                        attachments_json: .None,
+                        requested_modes: .None,
+                        requested_model: .None,
+                        output_schema_json: .None,
+                    }
+                    let dup_out = rt.submit_message(caller, sm_dup)?
+                    assert dup_out == orch.store.CommitOutcome.Duplicate { existing: first_rec }
+
+                    let sm_conflict = orch.core.Command.SubmitMessage {
+                        command_id: orch.core.CommandId.parse("cmd_sm_e2e")?,
+                        thread_id: tid.clone(),
+                        run_id: rid.clone(),
+                        queue_lane: orch.core.QueueLane.Message,
+                        intent: orch.core.FollowUpIntent.Queue,
+                        prompt: "Different message",
+                        attachments_json: .None,
+                        requested_modes: .None,
+                        requested_model: .None,
+                        output_schema_json: .None,
+                    }
+                    let conf_out = rt.submit_message(caller, sm_conflict)?
+                    assert conf_out is orch.store.CommitOutcome.Conflict { .. }
+
+                    // 4. Wait for Turns worker to dispatch via BarrierReceipt + ReplayFake and finalize Completed.
+                    let settled = rt.wait_for_run_settled(rid, 500u32)?
+                    let .Some(final_run) = settled else {
+                        assert false
+                        return ()
+                    }
+                    assert final_run.status == orch.core.RunStatus.Completed
+                    assert final_run.stop_reason == .Some("end_turn")
+
+                    // 5. Read full transcript via WAL reader pool.
+                    let snap = rt.get_thread_snapshot(tid, 50u32)?
+                    let orch.store.StoreReadResp.ThreadSnapshot { thread, runs, attempts, items, .. } = snap else {
+                        assert false
+                        return ()
+                    }
+                    assert thread.work_state == orch.core.WorkState.ResultAvailable
+                    assert thread.active_run_id.is_none()
+                    assert runs.len() == 1u64
+                    assert attempts.len() == 1u64
+                    assert attempts[0].prompt_dispatched_at.is_some()
+                    assert attempts[0].prompt_accepted
+                    assert attempts[0].status == orch.core.AttemptStatus.Completed
+                    assert items.len() == 2u64
+                    assert items[0].kind == orch.core.TurnItemKind.UserMessage
+                    assert items[0].text == .Some("Say hello")
+                    assert items[1].kind == orch.core.TurnItemKind.AssistantMessage
+                    assert items[1].status == orch.core.TurnItemStatus.Completed
+                    assert items[1].text == .Some("Hello, Blood Orchestrator!")
+
+                    // 6. Verify RSS stays strictly under 50 MB (51_200 KiB).
+                    if read_linux_vm_rss_kib() is .Some(rss_kib) {
+                        assert rss_kib < 51_200u64
+                    }
+                    rt.shutdown()
+                })
+            }
+        }
+
+        // Verify ReplayFake received exactly 1 dispatched prompt and closed its session cleanly.
+        let (dispatched_n, open_n, closed_n) = std.sync.Shared.with_mutex(fake_inspect) { mut st =>
+            (st.dispatched_count(), st.open_session_count(), st.closed_session_count())
+        }
+        assert dispatched_n == 1u64
+        assert open_n == 0u64
+        assert closed_n == 1u64
+    }
+}
+
+test "StartTurnOutcome.NotSent retries retryable refusal once and succeeds on second attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_model")?
+        let cfg = OrchestratorConfig {
+            db_path: .None,
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_refuse",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+            delta_coalesce_bytes: 16_384u64,
+        }
+        let item_id = orch.core.TurnItemId.parse("itm_retry_ok")?
+        let pturn_id = orch.core.ProviderTurnId.parse("pturn_retry_2")?
+        let scripts: Vec<ReplayAttemptScript> = [
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Refused {
+                    retryable: true,
+                    code: "provider_busy",
+                    message: "retry me",
+                },
+                events: [],
+            },
+            ReplayAttemptScript {
+                start_behavior: ReplayStartBehavior.Started,
+                events: [
+                    ProviderEvent.PromptAccepted {
+                        provider_turn_id: pturn_id,
+                        native_turn_ref: .None,
+                    },
+                    ProviderEvent.TextDelta {
+                        item_id,
+                        kind: orch.core.TurnItemKind.AssistantMessage,
+                        utf8_chunk: "Recovered after refusal",
+                    },
+                    ProviderEvent.TurnCompleted { stop_reason: .Some("end_turn") },
+                ],
+            },
+        ]
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_refuse"))
+        let turns_wake = std.sync.Channel.new<()>(1u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        defer std.sync.Channel.release(move turns_wake)
+
+        provide {
+            orch.store.StorePort.Model(move model, move wake_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(cfg, turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_refuse")?
+                let rid = orch.core.RunId.parse("run_refuse")?
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_ref")?,
+                    project_id: orch.core.ProjectId.parse("proj_ref")?,
+                    thread_id: tid.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/ref",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_ref")?,
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Try again",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let settled = rt.wait_for_run_settled(rid, 500u32)?
+                let .Some(final_run) = settled else {
+                    assert false
+                    return ()
+                }
+                assert final_run.status == orch.core.RunStatus.Completed
+                assert final_run.restart_resend_count == 1u32
+
+                let snap = rt.get_thread_snapshot(tid, 50u32)?
+                let orch.store.StoreReadResp.ThreadSnapshot { attempts, items, .. } = snap else {
+                    assert false
+                    return ()
+                }
+                assert attempts.len() == 2u64
+                assert attempts[0].status == orch.core.AttemptStatus.Refused
+                assert attempts[1].status == orch.core.AttemptStatus.Completed
+                assert items.len() == 2u64
+                assert items[1].text == .Some("Recovered after refusal")
+                rt.shutdown()
+            })
+        }
+    }
+}
+
+test "StartTurnOutcome.OutcomeUnknown holds run for review without auto-retrying" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_model")?
+        let cfg = OrchestratorConfig {
+            db_path: .None,
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_unk",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+            delta_coalesce_bytes: 16_384u64,
+        }
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_unk"))
+        let turns_wake = std.sync.Channel.new<()>(1u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        defer std.sync.Channel.release(move turns_wake)
+
+        let scripts: Vec<ReplayAttemptScript> = [ReplayAttemptScript {
+            start_behavior: ReplayStartBehavior.OutcomeUnknown {
+                code: "transport_eof",
+                message: "dropped after prompt bytes crossed",
+            },
+            events: [],
+        }]
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
+        let fake_inspect = std.sync.Shared.share(fake_state)
+        defer std.sync.Shared.release_mutex(move fake_inspect)
+
+        provide {
+            orch.store.StorePort.Model(move model, move wake_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(cfg, turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_unk")?
+                let rid = orch.core.RunId.parse("run_unk")?
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_unk")?,
+                    project_id: orch.core.ProjectId.parse("proj_unk")?,
+                    thread_id: tid.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/unk",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_unk")?,
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Did it land?",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let settled = rt.wait_for_run_settled(rid, 500u32)?
+                let .Some(held_run) = settled else {
+                    assert false
+                    return ()
+                }
+                assert held_run.status == orch.core.RunStatus.Queued
+                assert held_run.queue_held
+                assert held_run.hold_reason == .Some(orch.core.HoldReason.OutcomeUnknown)
+                rt.shutdown()
+            })
+        }
+
+        // Must never auto-retry an OutcomeUnknown attempt!
+        let dispatched_n = std.sync.Shared.with_mutex(fake_inspect) { mut st => st.dispatched_count() }
+        assert dispatched_n == 1u64
+    }
+}
+
+test "ProviderTextDeltaCoalescer merges adjacent deltas up to max_bytes and flushes on boundary" {
+    let tid = orch.core.ThreadId.parse("thr_c")?
+    let rid = orch.core.RunId.parse("run_c")?
+    let aid = orch.core.AttemptId.parse("att_c")?
+    let item1 = orch.core.TurnItemId.parse("itm_1")?
+    let item2 = orch.core.TurnItemId.parse("itm_2")?
+
+    let c = ProviderTextDeltaCoalescer.new(tid, rid, aid, 10u64)
+    assert c.push_delta(item1, orch.core.TurnItemKind.AssistantMessage, "abc").is_empty()
+    assert c.push_delta(item1, orch.core.TurnItemKind.AssistantMessage, "def").is_empty()
+    // Next delta exceeds 10 bytes -> flushes "abcdef", buffers "12345".
+    let flushed1 = c.push_delta(item1, orch.core.TurnItemKind.AssistantMessage, "12345")
+    assert flushed1.len() == 1u64
+    let orch.store.ProviderBatchUnit.AppendTextDelta { text_chunk: t1, .. } = flushed1[0] else {
+        assert false
+        return ()
+    }
+    assert t1 == "abcdef"
+    // Switching item_id flushes "12345", buffers "xy".
+    let flushed2 = c.push_delta(item2, orch.core.TurnItemKind.AssistantMessage, "xy")
+    assert flushed2.len() == 1u64
+    let orch.store.ProviderBatchUnit.AppendTextDelta { text_chunk: t2, .. } = flushed2[0] else {
+        assert false
+        return ()
+    }
+    assert t2 == "12345"
+    let tail = c.flush()
+    let .Some(orch.store.ProviderBatchUnit.AppendTextDelta { text_chunk: t3, .. }) = tail else {
+        assert false
+        return ()
+    }
+    assert t3 == "xy"
+    assert c.flush().is_none()
+}
+
+test "StartTurnOutcome.NotSent non-retryable refusal fails run cleanly without retrying" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env_id = orch.core.EnvironmentId.parse("env_model")?
+        let cfg = OrchestratorConfig {
+            db_path: .None,
+            origin_host_id: env_id.clone(),
+            log_run_id: "lr_nonretry",
+            strict_durability: true,
+            reader_pool_size: 1u32,
+            delta_coalesce_bytes: 16_384u64,
+        }
+        let scripts: Vec<ReplayAttemptScript> = [ReplayAttemptScript {
+            start_behavior: ReplayStartBehavior.Refused {
+                retryable: false,
+                code: "auth_failed",
+                message: "invalid api key",
+            },
+            events: [],
+        }]
+        let fake_state = std.sync.Shared.new_mutex(ReplayFakeState.new(scripts))
+        let fake_inspect = std.sync.Shared.share(fake_state)
+        defer std.sync.Shared.release_mutex(move fake_inspect)
+
+        let model = std.sync.Shared.new_mutex(orch.store.ModelStore.new(env_id, "lr_nonretry"))
+        let turns_wake = std.sync.Channel.new<()>(1u64)
+        let wake_sink = std.sync.Channel.sink(turns_wake)
+        defer std.sync.Channel.release(move turns_wake)
+
+        provide {
+            orch.store.StorePort.Model(move model, move wake_sink),
+            ProviderAdapter.ReplayFake(move fake_state),
+        } {
+            run_with_ports(cfg, turns_wake, |rt| -> () {
+                let caller = test_human_caller()
+                let tid = orch.core.ThreadId.parse("thr_nr")?
+                let rid = orch.core.RunId.parse("run_nr")?
+                let _ = rt.create_thread(caller, orch.core.Command.CreateThread {
+                    command_id: orch.core.CommandId.parse("cmd_ct_nr")?,
+                    project_id: orch.core.ProjectId.parse("proj_nr")?,
+                    thread_id: tid.clone(),
+                    kind: orch.core.ThreadKind.Root,
+                    model_selection: test_model_selection()?,
+                    execution_modes: test_exec_modes(),
+                    workspace_root: "/workspace/nr",
+                    title: .None,
+                })?
+                let _ = rt.submit_message(caller, orch.core.Command.SubmitMessage {
+                    command_id: orch.core.CommandId.parse("cmd_sm_nr")?,
+                    thread_id: tid.clone(),
+                    run_id: rid.clone(),
+                    queue_lane: orch.core.QueueLane.Message,
+                    intent: orch.core.FollowUpIntent.Queue,
+                    prompt: "Will fail auth",
+                    attachments_json: .None,
+                    requested_modes: .None,
+                    requested_model: .None,
+                    output_schema_json: .None,
+                })?
+                let settled = rt.wait_for_run_settled(rid, 500u32)?
+                let .Some(failed_run) = settled else {
+                    assert false
+                    return ()
+                }
+                assert failed_run.status == orch.core.RunStatus.Failed
+                assert failed_run.failure_code == .Some("auth_failed")
+                rt.shutdown()
+            })
+        }
+
+        let dispatched_n = std.sync.Shared.with_mutex(fake_inspect) { mut st => st.dispatched_count() }
+        assert dispatched_n == 1u64
+    }
+}
