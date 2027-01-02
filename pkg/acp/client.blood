@@ -80,6 +80,9 @@ pub const MAX_CONCURRENT_SESSIONS: u64 = 64
 /// Maximum distinct `sessionId`s buffered in `early_updates` while a `session/new` is in flight.
 const MAX_EARLY_SESSIONS: u64 = 16
 
+/// Maximum cumulative bytes buffered across all staged `early_updates` while `session/new` is in flight.
+const MAX_EARLY_UPDATES_BYTES: u64 = 65_536
+
 /// Drained post-turn notifications for one session, including an explicit count of any events
 /// dropped because the bounded post-turn buffer filled before being drained.
 @derive(Eq)
@@ -140,6 +143,7 @@ pub linear struct AcpSession {
     priv profile_kind: AgentProfileKind
     priv initialize: InitializeResult
     priv session_id: str
+    priv primary_assigned: bool
     priv limits: AcpLimits
     priv next_id: u64
     priv closed: bool
@@ -149,6 +153,7 @@ pub linear struct AcpSession {
     priv session_index: Map<str, u64>
     priv turn_requests: Map<u64, str>
     priv early_updates: Map<str, EarlySessionState>
+    priv early_updates_bytes: u64
     priv reopening_session_id: Option<str>
     priv reading_session_idx: Option<u64>
     priv capture_post_turn_events: bool
@@ -315,6 +320,7 @@ pub fn AcpSession.launch(
             loads_sessions: false,
         },
         session_id: "",
+        primary_assigned: false,
         limits: profile.limits,
         next_id: 1,
         closed: false,
@@ -324,6 +330,7 @@ pub fn AcpSession.launch(
         session_index: Map.new(),
         turn_requests: Map.new(),
         early_updates: Map.new(),
+        early_updates_bytes: 0,
         reopening_session_id: .None,
         reading_session_idx: .None,
         capture_post_turn_events: false,
@@ -358,8 +365,8 @@ pub fn AcpError.no_answer(method: str) -> AcpError {
 /// Sends `method` with `params_json` unless the exact same `(method, params_json)` request is
 /// already in flight, and waits for its answer for at most `timeout_ns`. `.None` means it has not
 /// arrived yet; calling again with the same `(method, params_json)` continues waiting (or returns
-/// a late reply captured meanwhile). Calling with different parameters retires the stale pending
-/// request and sends a fresh RPC so an unrelated caller never inherits a prior caller's reply.
+/// a late reply captured meanwhile). Calling with different parameters validates and sends a fresh
+/// RPC first, only retiring the prior pending request once the new RPC is successfully dispatched.
 priv fn AcpSession.ask_within(
     mut s: AcpSession,
     method: str,
@@ -379,9 +386,12 @@ priv fn AcpSession.ask_within(
             }
         }
     } else {
+        // Send and size-validate the replacement RPC before mutating pending state so a pre-send
+        // validation failure (e.g. `MessageTooLarge`) cannot corrupt an already-pending request.
+        let new_id = s.begin_rpc(method, params_json, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
         s.asked_result = .None
-        if method == "session/new" { s.early_updates.clear() }
-        s.asked_id = s.begin_rpc(method, params_json, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
+        if method == "session/new" { s.clear_early_updates() }
+        s.asked_id = new_id
         s.asked = method.clone()
         s.asked_params_hash = params_hash
     }
@@ -484,6 +494,11 @@ pub fn AcpSession.open_within(
 /// Opens an additional ACP session (`session/new`) on an already-initialized subprocess,
 /// returning the new `sessionId` when ready or `.None` on timeout. Concurrent updates and
 /// permission prompts for already-open sessions continue routing strictly by `params.sessionId`.
+///
+/// At most one `session/new` open is tracked in flight at a time: retrying with identical
+/// parameters continues waiting (or returns a late reply captured meanwhile), while calling with
+/// different parameters validates and dispatches a fresh `session/new` RPC before retiring the
+/// prior in-flight open.
 pub fn AcpSession.open_session_within(
     mut s: AcpSession,
     mcp_servers: Vec<McpServerConfig>,
@@ -520,7 +535,7 @@ priv fn AcpSession.open_session_internal(
         .Ok(.Some(val)) => val,
         .Ok(.None) => return .None,
         .Err(err) => {
-            s.early_updates.clear()
+            if !(err is .MessageTooLarge { .. }) { s.clear_early_updates() }
             if explain_startup {
                 fail s.explain_startup_failure(move err)
             }
@@ -535,13 +550,13 @@ priv fn AcpSession.open_session_internal(
         .None => .None,
     }
     let .Some(new_session_id) = sid else {
-        s.early_updates.clear()
+        s.clear_early_updates()
         fail AcpError.Protocol {
             reason: "ACP session/new response missing non-empty sessionId",
         }
     }
     let early = s.early_updates.remove(new_session_id)
-    s.early_updates.clear()
+    s.clear_early_updates()
 
     let cfg = SessionConfigState.parse_from_session_new(new_result)
     let fp: Option<str> = match initial_context {
@@ -557,8 +572,11 @@ priv fn AcpSession.open_session_internal(
             s.sessions[idx].session_config = pre.session_config
         }
     }
-    if s.session_id.is_empty() {
+    // Only assign the primary slot once so closing the primary session can never cause a later
+    // `open_session` to silently hijack legacy single-session methods (`start_prompt`, etc.).
+    if !s.primary_assigned {
         s.session_id = new_session_id.clone()
+        s.primary_assigned = true
     }
     .Some(new_session_id)
 }
@@ -576,16 +594,16 @@ pub fn AcpSession.open_session(
     }
 }
 
-/// Retires `session_id` from this subprocess, cancelling any pending permissions owned by that
-/// session and returning its slot to the concurrent session pool (`MAX_CONCURRENT_SESSIONS`).
+/// Retires an idle `session_id` from this subprocess, returning its slot to the concurrent
+/// session pool (`MAX_CONCURRENT_SESSIONS`). Refuses with [`AcpError.TurnInProgress`] while a
+/// turn is still active on `session_id` so the agent cannot keep running tools unwatched.
 pub fn AcpSession.close_session_slot(
     mut s: AcpSession,
     session_id: str,
 ) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let idx = s.require_slot_index(session_id)?
-    if s.sessions[idx].active_turn.clone() is .Some(turn) {
-        let _ = s.turn_requests.remove(turn.request_id)
-        s.sessions[idx].active_turn = .None
+    if s.sessions[idx].active_turn.is_some() {
+        fail AcpError.TurnInProgress
     }
     if !s.closed {
         s.decline_pending_permissions_at(idx)
@@ -868,6 +886,7 @@ priv fn AcpSession.reopen(mut s: AcpSession, saved: str, new_params: str) needs 
         .Ok(result) => {
             s.reopening_session_id = .None
             s.session_id = saved.clone()
+            s.primary_assigned = true
             s.sessions[slot_idx].was_reopened = true
             // An agent may also have told its settings during the replay, and leave them out here.
             s.take_config_at(slot_idx, result)
@@ -1441,7 +1460,12 @@ priv fn AcpSession.push_queued_streaming_at(mut s: AcpSession, idx: u64, move en
             .Some(r_idx) => r_idx != idx,
             .None => false,
         }
-        if reading_other || s.turn_requests.len() > 1u64 {
+        // Flag explicit overflow in any multi-session state (multiple open sessions, multiple
+        // active turns, reading another session, or while opening another session via session/new).
+        if reading_other
+            || s.turn_requests.len() > 1u64
+            || s.session_index.len() > 1u64
+            || s.asked == "session/new" {
             s.sessions[idx].concurrent_overflow = true
         }
         return ()
@@ -1510,14 +1534,56 @@ priv fn AcpSession.next_item_until_at(
             if s.sessions[idx].concurrent_overflow {
                 let dropped = s.sessions[idx].dropped_events
                 let sid = s.sessions[idx].session_id.clone()
-                s.sessions[idx].concurrent_overflow = false
+                // If the overflowed turn is still active on the agent, cancel it cleanly and
+                // drain until its `session/prompt` response arrives (within `deadline`), keeping
+                // `active_turn` live if it hasn't stopped yet so late chunks/permissions can never
+                // mix into a subsequent prompt on this session.
                 if s.sessions[idx].active_turn.clone() is .Some(turn) {
-                    let _ = s.turn_requests.remove(turn.request_id)
-                    s.sessions[idx].active_turn = .None
+                    if !turn.is_cancelled {
+                        s.sessions[idx].active_turn = .Some(ActiveTurn { is_cancelled: true, ..turn })
+                        s.decline_pending_permissions_at(idx)
+                        let cancel_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(sid)}}}"
+                        let cancel_dl = sat_add_u64(std.sys.Clock.now(), 200_000_000u64)
+                        if (try s.write_raw_line_within(cancel_msg, cancel_dl)) is .Err(err) {
+                            if is_broken_pipe_acp(err) { s.closed = true }
+                        }
+                    }
+                    // Drain this session's dying turn until its prompt response arrives or deadline hits.
+                    while s.sessions[idx].active_turn.is_some() && !s.closed {
+                        s.sessions[idx].queued_items.clear()
+                        s.sessions[idx].queue_head = 0
+                        s.sessions[idx].queued_bytes = 0
+                        if std.sys.Clock.now() >= deadline { break }
+                        match (try s.read_bounded_line_until(deadline)) {
+                            .Ok(.Line(line)) => {
+                                if line.is_empty() { continue }
+                                let value = s.parse_incoming_frame(line)?
+                                let _ = s.handle_incoming_json(value, .None)
+                            },
+                            .Ok(.TimedOut) => break,
+                            .Ok(.Eof) => {
+                                s.closed = true
+                                s.fail_active_turn(.SessionClosed)
+                                break
+                            },
+                            .Err(err) => {
+                                s.closed = true
+                                s.fail_active_turn(err)
+                                break
+                            },
+                        }
+                    }
+                    if s.sessions[idx].active_turn.is_none() {
+                        s.sessions[idx].queued_items.clear()
+                        s.sessions[idx].queue_head = 0
+                        s.sessions[idx].queued_bytes = 0
+                        s.sessions[idx].concurrent_overflow = false
+                    }
+                } else {
+                    s.sessions[idx].concurrent_overflow = false
                 }
-                s.clear_permissions_at(idx)
                 fail AcpError.Protocol {
-                    reason: "ACP session `$sid` event queue overflowed ($dropped event(s) dropped while reading another session)",
+                    reason: "ACP session `$sid` event queue overflowed ($dropped event(s) dropped)",
                 }
             }
             if s.sessions[idx].active_turn.is_none() {
@@ -1684,14 +1750,40 @@ fn AcpSession.clear_permissions_at(mut s: AcpSession, idx: u64) {
     s.sessions[idx].pending_permissions.clear()
 }
 
+priv fn AcpSession.clear_early_updates(mut s: AcpSession) {
+    s.early_updates.clear()
+    s.early_updates_bytes = 0
+}
+
+priv fn early_session_state_bytes(sid: str, st: EarlySessionState) -> u64 {
+    let bytes = sid.len() + 64u64
+    if st.sent_title is .Some(t) { bytes += t.len() }
+    if !st.session_config.options.is_empty() {
+        let buf = std.bytes.Bytes.new()
+        st.session_config.push_json(mut buf)
+        bytes += buf.len()
+    }
+    bytes
+}
+
 priv fn AcpSession.record_early_update(mut s: AcpSession, sid: str, update: std.json.Value) {
     let existing = s.early_updates.remove(sid)
+    let prev_bytes: u64 = match existing {
+        .Some(prev) => early_session_state_bytes(sid, prev),
+        .None => 0u64,
+    }
     if existing.is_none() && s.early_updates.len() >= MAX_EARLY_SESSIONS {
         return ()
     }
     let state = match move existing {
         .Some(st) => move st,
         .None => EarlySessionState {},
+    }
+    let prev_snapshot = EarlySessionState {
+        session_config: state.session_config.clone(),
+        sent_title: state.sent_title.clone(),
+        latest_usage: state.latest_usage.clone(),
+        sent_usage: state.sent_usage.clone(),
     }
     if parse_session_title(update) is .Some(title) {
         state.sent_title = .Some(title)
@@ -1715,6 +1807,15 @@ priv fn AcpSession.record_early_update(mut s: AcpSession, sid: str, update: std.
             _ => (),
         }
     }
+    let next_bytes = early_session_state_bytes(sid, state)
+    let base_bytes = if s.early_updates_bytes >= prev_bytes { s.early_updates_bytes - prev_bytes } else { 0u64 }
+    if sat_add_u64(base_bytes, next_bytes) > MAX_EARLY_UPDATES_BYTES {
+        if prev_bytes > 0u64 {
+            s.early_updates.insert(sid.clone(), move prev_snapshot)
+        }
+        return ()
+    }
+    s.early_updates_bytes = base_bytes + next_bytes
     s.early_updates.insert(sid.clone(), move state)
 }
 

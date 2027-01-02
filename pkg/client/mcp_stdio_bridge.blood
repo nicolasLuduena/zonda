@@ -10,8 +10,9 @@
 //   and zero foreign `Origin` header.
 // - Default timeouts (`headers_ms: 60_000`, `read_ms: 60_000`, `total_ms: 65_000`) exceed
 //   `zondad`'s 50 s `JOB_WAIT_MS` and 45 s `PAID_WAIT_MS` so long-running MCP calls are never cut off.
-// - Bounded concurrent worker pool (`BRIDGE_WORKERS = 8`) prevents a long MCP call from blocking
-//   subsequent calls or cancellation notifications while serializing whole-line stdout writes.
+// - Bounded 8-worker concurrent pool (`BRIDGE_WORKERS = 8`) allows up to 8 in-flight MCP HTTP
+//   requests concurrently (so a slow call does not stall independent calls up to the worker cap)
+//   while serializing whole-line stdout writes and failing fast if stdout breaks.
 namespace zonda.client
 
 /// Maximum inbound JSON-RPC request frame bytes accepted by `AcpMcpStdioBridge` on stdin.
@@ -89,19 +90,10 @@ priv fn split_loopback_http_url(url: str) -> (LoopbackEndpoint, str) fails { zon
 }
 
 priv fn validate_bridge_session_token(token: str) fails { zonda.acp.AcpError } {
-    if token.is_empty() {
+    if !zonda.acp.is_valid_bearer_token(token) {
         fail zonda.acp.AcpError.InvalidProfile {
             field: "mcp_bridge.session_token",
             reason: "session token must be non-empty without whitespace or control characters",
-        }
-    }
-    for i in 0u64..token.len() {
-        let b = token.byte(i)
-        if b <= 32u8 || b >= 127u8 {
-            fail zonda.acp.AcpError.InvalidProfile {
-                field: "mcp_bridge.session_token",
-                reason: "session token must be non-empty without whitespace or control characters",
-            }
         }
     }
 }
@@ -164,18 +156,15 @@ pub fn AcpMcpStdioBridge.with_limits(
     out
 }
 
-/// Returns the validated loopback endpoint URL (never contains credentials).
-pub fn AcpMcpStdioBridge.endpoint_url(b: AcpMcpStdioBridge) -> str { b.endpoint_url.clone() }
-
 /// Returns the configured loopback HTTP timeouts.
 pub fn AcpMcpStdioBridge.timeouts(b: AcpMcpStdioBridge) -> ClientTimeouts { b.timeouts }
 
 /// Returns the configured maximum response payload size in bytes.
 pub fn AcpMcpStdioBridge.max_response_bytes(b: AcpMcpStdioBridge) -> u64 { b.max_response_bytes }
 
-/// Runs the newline-delimited JSON-RPC 2.0 stdio proxy loop until stdin hits EOF, dispatching
-/// inbound frames concurrently across a bounded worker pool (`BRIDGE_WORKERS`) and writing whole
-/// response lines atomically to stdout. Writes nothing to disk.
+/// Runs the newline-delimited JSON-RPC 2.0 stdio proxy loop until stdin hits EOF (or stdout
+/// fails), dispatching inbound frames concurrently across a bounded worker pool (`BRIDGE_WORKERS`)
+/// and writing whole response lines atomically to stdout. Writes nothing to disk.
 pub fn AcpMcpStdioBridge.run(
     b: AcpMcpStdioBridge,
 ) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { zonda.acp.AcpError } {
@@ -188,10 +177,13 @@ pub fn AcpMcpStdioBridge.run(
         let writer = fork {
             let err_opt: Option<zonda.acp.AcpError> = .None
             while (try reply_ch.recv()) is .Ok(reply) {
-                if err_opt.is_none() {
-                    if (try write_bridge_stdout_line(reply)) is .Err(e) {
-                        err_opt = .Some(e)
-                    }
+                if (try write_bridge_stdout_line(reply)) is .Err(e) {
+                    err_opt = .Some(e)
+                    // Fail fast: close both channels so stdin reading stops and in-flight HTTP
+                    // workers abort promptly instead of draining queued requests into a broken pipe.
+                    std.sync.Channel.close(work_ch)
+                    std.sync.Channel.close(reply_ch)
+                    break
                 }
             }
             err_opt
@@ -201,7 +193,8 @@ pub fn AcpMcpStdioBridge.run(
         for _ in 0u64..BRIDGE_WORKERS {
             workers.push(fork {
                 while (try work_ch.recv()) is .Ok(line) {
-                    if b.forward_json_line(line.view_of()) is .Some(reply) {
+                    if reply_ch.is_closed() { break }
+                    if b.forward_json_line_while(line.view_of(), || !reply_ch.is_closed()) is .Some(reply) {
                         if reply_ch.send(move reply) is .Err(_) { break }
                     }
                 }
@@ -216,8 +209,8 @@ pub fn AcpMcpStdioBridge.run(
         (r_err, w_err)
     }
 
-    if read_err is .Some(e) { fail e }
     if write_err is .Some(e) { fail e }
+    if read_err is .Some(e) { fail e }
 }
 
 priv fn read_stdin_into_bridge(
@@ -230,6 +223,7 @@ priv fn read_stdin_into_bridge(
     let ended = false
 
     loop {
+        if work_ch.is_closed() || reply_ch.is_closed() { return .None }
         while take_bridge_line(mut buf, mut scanned, ended, max_request_bytes) is .Some(line_res) {
             match move line_res {
                 .Ok(line) => {
@@ -241,7 +235,7 @@ priv fn read_stdin_into_bridge(
                 },
             }
         }
-        if ended { return .None }
+        if ended || work_ch.is_closed() || reply_ch.is_closed() { return .None }
 
         if buf.len() > max_request_bytes {
             drain_until_newline_or_eof(mut buf, mut ended)
@@ -334,6 +328,14 @@ pub fn AcpMcpStdioBridge.forward_json_line(
     b: AcpMcpStdioBridge,
     line: [u8],
 ) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    b.forward_json_line_while(line, || true)
+}
+
+priv fn AcpMcpStdioBridge.forward_json_line_while(
+    b: AcpMcpStdioBridge,
+    line: [u8],
+    wanted: || -> bool,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if line.len > b.max_request_bytes {
         return .Some(bridge_rpc_error_json("null", -32600, "MCP bridge request exceeds maximum frame size"))
     }
@@ -368,7 +370,7 @@ pub fn AcpMcpStdioBridge.forward_json_line(
             .Some(text),
             b.timeouts,
             b.max_response_bytes,
-            || true,
+            wanted,
         )?)
     } catch {
         err => .Err(err),
@@ -400,15 +402,30 @@ pub fn AcpMcpStdioBridge.forward_json_line(
                 .Ok(v) => v,
                 .Err(_) => return .Some(bridge_rpc_error_json(id_json, -32603, "MCP upstream returned malformed JSON response")),
             }
-            // Compact single-line JSON encoding with zero raw line breaks, scrubbed of the token.
-            .Some(redact_token(resp_val.encode(), token))
+            // Compact single-line JSON encoding with zero raw line breaks, scrubbed of raw and
+            // JSON-escaped forms of the session token.
+            .Some(redact_bridge_token(resp_val.encode(), token))
         },
         .Err(err) => {
+            if !wanted() { return .None }
             let .Some(id_json) = id_json_opt else { return .None }
-            let safe_reason = redact_token(err.message(), token)
+            let safe_reason = redact_bridge_token(err.message(), token)
             .Some(bridge_rpc_error_json(id_json, -32603, safe_reason))
         },
     }
+}
+
+/// Redacts both raw and JSON-string-escaped forms of `token` (for tokens containing `"` or `\`).
+priv fn redact_bridge_token(text: str, token: str) -> str {
+    let scrubbed = redact_token(text, token)
+    let encoded = std.json.encode(token)
+    if encoded.len() > 2u64 {
+        let escaped = "${encoded[1u64..encoded.len() - 1u64]}"
+        if escaped != token {
+            return redact_token(scrubbed, escaped)
+        }
+    }
+    scrubbed
 }
 
 priv fn bridge_rpc_error_json(id_json: str, code: i64, message: str) -> str {

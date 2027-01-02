@@ -7,12 +7,50 @@ priv struct BridgeCapturedReq {
     body: str
 }
 
-/// Fast clock scaling `now()` by 200x so a 200 ms wall delay simulates 40 s (> 30 s, < 60 s).
-priv layer FastBridgeClock: std.sys.Clock needs { std.sys.Clock } {
-    fn now() -> u64 { std.sys.Clock.now() * 200u64 }
+/// Deterministic test clock that starts at real monotonic time (zero connect-timeout race on
+/// loaded CI) and lets a test server jump simulated time forward while the client awaits headers.
+priv layer OffsetBridgeClock(offset_ns: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        let delta = offset_ns.with { m => m.with { mut v => v } }
+        saturating_add_u64(std.sys.Clock.now(), delta)
+    }
     fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
     fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+/// Test Stdio layer that feeds lines from an in-memory buffer and fails every stdout write with
+/// `BrokenPipe` to verify fail-fast cancellation on a broken stdout pipe.
+priv layer BrokenStdoutStdio(input: std.sync.Shared<std.sync.Mutex<Vec<u8>>>): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        input.with { m => m.with { mut buf =>
+            if buf.is_empty() { return 0u64 }
+            let n = buf.len()
+            into.push_bytes(buf.view_of())
+            buf.clear()
+            n
+        } }
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        input.with { m => m.with { mut buf =>
+            if buf.is_empty() { return 0u64 }
+            let n = if buf.len() > max_bytes { max_bytes } else { buf.len() }
+            into.push_bytes(buf.view_of()[0u64..n])
+            let rem = buf.view_of()[n..].to_vec()
+            buf = move rem
+            n
+        } }
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "<broken-stdout>" }
+    }
+    fn write_out_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "<broken-stdout>" }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
 }
 
 priv fn bridge_is_complete_http_request(raw: str) -> bool {
@@ -72,9 +110,9 @@ priv fn bridge_read_http_req(conn: std.os.Fd) -> str needs { std.sys.Net } {
     raw_buf.to_str() ?? ""
 }
 
-priv fn bridge_serve_sequential(
+priv fn bridge_serve_by_request(
     listener: std.os.Fd,
-    responses: Vec<(u16, str, bool)>,
+    token: str,
 ) -> Vec<BridgeCapturedReq> needs { std.sys.Net } {
     let seen: Vec<BridgeCapturedReq> = []
     loop {
@@ -83,10 +121,19 @@ priv fn bridge_serve_sequential(
         let raw = bridge_read_http_req(conn)
         if raw.is_empty() { break }
         let body = bridge_extract_body(raw)
-        let idx = seen.len()
-        seen.push(BridgeCapturedReq { raw, body })
-        let (status, resp_body, chunked) = if idx < responses.len() {
-            responses[idx].clone()
+        seen.push(BridgeCapturedReq { raw, body: body.clone() })
+
+        // Route reply deterministically by JSON-RPC method/id so concurrent workers get exact answers.
+        let (status, resp_body, chunked): (u16, str, bool) = if body.contains("\"notifications/initialized\"") {
+            (202u16, "", false)
+        } else if body.contains("\"id\":1") {
+            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}", false)
+        } else if body.contains("\"id\":2") {
+            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"inspect_project\"}]}}", true)
+        } else if body.contains("\"id\":3") {
+            (401u16, "unauthorized token $token rejected", false)
+        } else if body.contains("\"id\":4") {
+            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"note\":\"leaked $token\"}}", false)
         } else {
             (200u16, "{}", false)
         }
@@ -94,7 +141,6 @@ priv fn bridge_serve_sequential(
             200u16 => "OK",
             202u16 => "Accepted",
             401u16 => "Unauthorized",
-            500u16 => "Internal Server Error",
             _ => "OK",
         }
         let wire = if chunked {
@@ -113,7 +159,7 @@ test "AcpMcpStdioBridge validates loopback URL, redacts Show, and sets defaults 
         "http://127.0.0.1:43210/v1/mcp",
         std.Redacted.new(BRIDGE_TEST_TOKEN.clone()),
     )?
-    // Must exceed zondad's 50 s JOB_WAIT_MS and 45 s PAID_WAIT_MS and match 8 MiB MAX_RESPONSE_BYTES.
+    // Defaults must exceed zondad's 50 s JOB_WAIT_MS and 45 s PAID_WAIT_MS and match 8 MiB MAX_RESPONSE_BYTES.
     assert bridge.timeouts().total_ms > 50_000u64
     assert bridge.timeouts().headers_ms > 50_000u64
     assert bridge.timeouts().read_ms > 50_000u64
@@ -129,30 +175,17 @@ test "AcpMcpStdioBridge validates loopback URL, redacts Show, and sets defaults 
     assert (try AcpMcpStdioBridge.new("http://127.0.0.1:43210/v1/mcp", std.Redacted.new("bad token"))).is_err()
 }
 
-test "AcpMcpStdioBridge proxies authenticated MCP requests, chunked responses, notifications, and scrubs secrets" {
+test "AcpMcpStdioBridge.run proxies authenticated MCP requests, chunked responses, notifications, and scrubs raw and JSON-escaped tokens" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
         defer { std.sys.Net.close(move listener) ?? () }
         let port = std.sys.Net.local_port(listener)?
 
-        let replies: Vec<(u16, str, bool)> = [
-            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}", false),
-            (202u16, "", false),
-            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"inspect_project\"}]}}", true),
-            (401u16, "unauthorized token $BRIDGE_TEST_TOKEN rejected", false),
-            (200u16, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"note\":\"leaked $BRIDGE_TEST_TOKEN\"}}", false),
-        ]
-
         let (out_opt, captured) = scope {
-            let server = fork { bridge_serve_sequential(listener, replies) }
+            let server = fork { bridge_serve_by_request(listener, BRIDGE_TEST_TOKEN) }
             let run_opt: Option<(str, str)> = try {
                 provide { std.sys.Stdio.Capture } {
-                    let bridge = AcpMcpStdioBridge.new(
-                        "http://127.0.0.1:$port/v1/mcp",
-                        std.Redacted.new(BRIDGE_TEST_TOKEN.clone()),
-                    )?
-                    // Forward each line via `forward_json_line` in order to verify deterministic framing.
-                    let frames: Vec<str> = [
+                    let input_lines: Vec<str> = [
                         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
                         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}",
                         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
@@ -160,13 +193,14 @@ test "AcpMcpStdioBridge proxies authenticated MCP requests, chunked responses, n
                         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_project\"}}",
                         "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_project\"}}",
                     ]
-                    let lines_out: Vec<str> = []
-                    for f in frames {
-                        if bridge.forward_json_line(std.bytes.of_str(f).view_of()) is .Some(reply) {
-                            lines_out.push(move reply)
-                        }
-                    }
-                    (std.text.join(lines_out, "\n"), std.sys.Stdio.Capture.stderr_text()?)
+                    std.sys.Stdio.Capture.feed_text("${std.text.join(input_lines, "\n")}\n")
+
+                    let bridge = AcpMcpStdioBridge.new(
+                        "http://127.0.0.1:$port/v1/mcp",
+                        std.Redacted.new(BRIDGE_TEST_TOKEN.clone()),
+                    )?
+                    bridge.run()?
+                    (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
                 }
             }
             bridge_wake_listener(port)
@@ -189,26 +223,52 @@ test "AcpMcpStdioBridge proxies authenticated MCP requests, chunked responses, n
             assert !std.text.lower(req.raw).contains("\r\norigin:")
         }
 
-        let out_lines = stdout_text.lines()
+        let out_lines: Vec<str> = []
+        for l in stdout_text.lines() { if !l.is_empty() { out_lines.push(l.clone()) } }
+        // 5 stdout responses (notification emitted 0 lines). Verify every response field regardless of worker completion order.
         assert out_lines.len() == 5
-        let r0 = std.json.Value.parse(out_lines[0])?
-        assert r0.get_view("id") is .Some(id0) && id0.as_u64() == .Some(1u64)
-        let r1 = std.json.Value.parse(out_lines[1])?
-        assert r1.get_view("id") is .Some(id1) && id1.as_u64() == .Some(2u64)
-        let r2 = std.json.Value.parse(out_lines[2])?
-        assert r2.get_view("error") is .Some(e2) && e2.get_view("code") is .Some(c2) && c2.as_i64() == .Some(-32700i64)
-        let r3 = std.json.Value.parse(out_lines[3])?
-        assert r3.get_view("error") is .Some(e3) && e3.get_view("code") is .Some(c3) && c3.as_i64() == .Some(-32000i64)
-        assert out_lines[4].contains(zonda.acp.REDACTED_VALUE)
-        assert !out_lines[4].contains(BRIDGE_TEST_TOKEN)
+        let saw_id1 = false
+        let saw_id2 = false
+        let saw_parse_err = false
+        let saw_id3 = false
+        let saw_id4 = false
+        for line in out_lines {
+            let v = std.json.Value.parse(line)?
+            let .Some(id_val) = v.get_view("id") else { assert false; return () }
+            if id_val.is_null() {
+                assert v.get_view("error") is .Some(e) && e.get_view("code") is .Some(c) && c.as_i64() == .Some(-32700i64)
+                saw_parse_err = true
+            } else if id_val.as_u64() == .Some(1u64) {
+                assert v.get_view("result") is .Some(r) && r.get_view("protocolVersion") is .Some(pv) && pv.as_str() == .Some("2025-03-26")
+                saw_id1 = true
+            } else if id_val.as_u64() == .Some(2u64) {
+                assert v.get_view("result") is .Some(r) && r.get_view("tools") is .Some(tl) && tl.is_array() && tl.len() == 1u64
+                saw_id2 = true
+            } else if id_val.as_u64() == .Some(3u64) {
+                assert v.get_view("error") is .Some(e) && e.get_view("code") is .Some(c) && c.as_i64() == .Some(-32000i64)
+                saw_id3 = true
+            } else if id_val.as_u64() == .Some(4u64) {
+                assert line.contains(zonda.acp.REDACTED_VALUE)
+                assert !line.contains(BRIDGE_TEST_TOKEN)
+                saw_id4 = true
+            }
+        }
+        assert saw_id1 && saw_id2 && saw_parse_err && saw_id3 && saw_id4
+
+        // Verify JSON-escaped token echoes (e.g. token containing backslash or quote) are also redacted.
+        let special_tok = "tok\"with\\slash-secret"
+        let escaped_tok = "tok\\\"with\\\\slash-secret"
+        let scrubbed = redact_bridge_token("{\"echo\":\"$escaped_tok\"}", special_tok)
+        assert !scrubbed.contains(special_tok) && !scrubbed.contains(escaped_tok)
+        assert scrubbed.contains(zonda.acp.REDACTED_VALUE)
     }
 }
 
-test "AcpMcpStdioBridge handles >30s delayed responses under DEFAULT_BRIDGE_TIMEOUTS and rejects 103 floods and oversized bodies" {
+test "AcpMcpStdioBridge survives >30s delayed responses under DEFAULT_BRIDGE_TIMEOUTS and rejects 103 floods and oversized bodies" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        // 1. Regression for Finding 3 + 18c: a 200 ms real delay under FastBridgeClock (x200)
-        //    simulates 40 s (> old 30 s cap, < 60 s DEFAULT_BRIDGE_TIMEOUTS). Must SUCCEED with
-        //    DEFAULT_BRIDGE_TIMEOUTS and FAIL cleanly with a 30 s cap.
+        // Connect and request send run at real time (offset = 0, zero connect-timeout race); once
+        // the server has accepted the request and the client awaits headers, simulated clock jumps
+        // +35 s (> 30 s old cap, < 60 s DEFAULT_BRIDGE_TIMEOUTS).
         let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
         defer { std.sys.Net.close(move listener) ?? () }
         let port = std.sys.Net.local_port(listener)?
@@ -227,6 +287,12 @@ test "AcpMcpStdioBridge handles >30s delayed responses under DEFAULT_BRIDGE_TIME
             total_ms: 30_000u64,
         })
 
+        let clock_offset = std.sync.Shared.new_mutex<u64>(0u64)
+        defer { std.sync.Shared.release_mutex<u64>(move clock_offset) }
+        let srv_offset = clock_offset.share()
+        defer { std.sync.Shared.release_mutex<u64>(move srv_offset) }
+        let cli_offset = clock_offset.share()
+        defer { std.sync.Shared.release_mutex<u64>(move cli_offset) }
         let (default_reply, tight_reply) = scope {
             let server = fork {
                 for i in 0u64..2u64 {
@@ -234,13 +300,17 @@ test "AcpMcpStdioBridge handles >30s delayed responses under DEFAULT_BRIDGE_TIME
                     defer { std.sys.Net.close(move conn) ?? () }
                     let raw = bridge_read_http_req(conn)
                     if raw.is_empty() { break }
-                    std.sys.Clock.sleep(std.time.millis(200))
+                    // Give the client a moment to enter header wait, then jump simulated clock +35 s.
+                    std.sys.Clock.sleep(std.time.millis(30))
+                    srv_offset.with { m => m.with { mut v => v += 35_000_000_000u64 } }
+                    // On request 2 (30 s cap), wait past WANTED_LOOK_MS (100 ms) so timeout triggers cleanly.
+                    std.sys.Clock.sleep(std.time.millis(150))
                     let body = "{\"jsonrpc\":\"2.0\",\"id\":${i + 1u64},\"result\":{\"ok\":true}}"
                     let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
                     std.sys.Net.send(conn, std.bytes.of_str(wire)) ?? ()
                 }
             }
-            let (r_def, r_tight) = provide { FastBridgeClock } {
+            let (r_def, r_tight) = provide { OffsetBridgeClock(cli_offset) } {
                 let req1 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}")
                 let req2 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{}}")
                 (default_bridge.forward_json_line(req1.view_of()), tight_bridge.forward_json_line(req2.view_of()))
@@ -255,9 +325,8 @@ test "AcpMcpStdioBridge handles >30s delayed responses under DEFAULT_BRIDGE_TIME
         assert timeout_line.contains("\"code\":-32603")
         assert !timeout_line.contains(BRIDGE_TEST_TOKEN)
 
-        // 2. Regression for Finding 19 (>1 MiB response succeeds under 8 MiB MAX_RESPONSE_BYTES),
-        //    Finding 20 (endless 103 Early Hints flood rejected by 4-interim cap), and
-        //    Finding 8 (oversized response > max_response_bytes rejected cleanly).
+        // Verify >1 MiB responses succeed under 8 MiB MAX_RESPONSE_BYTES, endless 103 Early Hints
+        // floods are rejected by the 4-interim cap, and responses over max_response_bytes fail cleanly.
         let l2 = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
         defer { std.sys.Net.close(move l2) ?? () }
         let p2 = std.sys.Net.local_port(l2)?
@@ -275,21 +344,18 @@ test "AcpMcpStdioBridge handles >30s delayed responses under DEFAULT_BRIDGE_TIME
 
         let (r_big, r_103, r_over) = scope {
             let server = fork {
-                // Conn 1: 1.4 MiB valid JSON-RPC response (> 1 MiB, < 8 MiB)
                 if (try std.sys.Net.accept(l2)) is .Ok(c1) {
                     defer { std.sys.Net.close(move c1) ?? () }
                     let _ = bridge_read_http_req(c1)
                     let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${big_body.len()}\r\nConnection: close\r\n\r\n$big_body"
                     std.sys.Net.send(c1, std.bytes.of_str(wire)) ?? ()
                 }
-                // Conn 2: endless 103 Early Hints flood (> 4 interim heads)
                 if (try std.sys.Net.accept(l2)) is .Ok(c2) {
                     defer { std.sys.Net.close(move c2) ?? () }
                     let _ = bridge_read_http_req(c2)
                     let flood = "HTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\n".repeat(10)
                     std.sys.Net.send(c2, std.bytes.of_str(flood)) ?? ()
                 }
-                // Conn 3: response exceeding small configured max_response_bytes
                 if (try std.sys.Net.accept(l2)) is .Ok(c3) {
                     defer { std.sys.Net.close(move c3) ?? () }
                     let _ = bridge_read_http_req(c3)
@@ -324,12 +390,11 @@ test "AcpMcpStdioBridge dispatches concurrent requests so a slow call does not b
         let out_opt = scope {
             let server = fork {
                 // Accept two concurrent connections without replying to id:1 until id:2 arrives and
-                // is answered FIRST. A sequential bridge would deadlock here.
+                // is answered first. A sequential bridge would deadlock here.
                 if (try std.sys.Net.accept(listener)) is .Ok(c1) {
                     defer { std.sys.Net.close(move c1) ?? () }
                     let body1 = bridge_extract_body(bridge_read_http_req(c1))
                     if body1.contains("\"id\":1") {
-                        // Hold id:1 open until id:2 arrives and receives its answer first!
                         if (try std.sys.Net.accept(listener)) is .Ok(c2) {
                             defer { std.sys.Net.close(move c2) ?? () }
                             let _ = bridge_read_http_req(c2)
@@ -377,9 +442,57 @@ test "AcpMcpStdioBridge dispatches concurrent requests so a slow call does not b
         let lines: Vec<str> = []
         for l in stdout_text.lines() { if !l.is_empty() { lines.push(l.clone()) } }
         assert lines.len() == 2
-        // Fast request (id:2) completed and wrote to stdout BEFORE slow request (id:1)!
         assert lines[0].contains("\"id\":2") && lines[0].contains("fast-first")
         assert lines[1].contains("\"id\":1") && lines[1].contains("slow-second")
+    }
+}
+
+test "AcpMcpStdioBridge fails fast on broken stdout pipe without hanging on stalled in-flight HTTP calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+
+        let bridge = AcpMcpStdioBridge.new(
+            "http://127.0.0.1:$port/v1/mcp",
+            std.Redacted.new(BRIDGE_TEST_TOKEN.clone()),
+        )?
+
+        let t0 = std.sys.Clock.now()
+        let run_res: Result<(), zonda.acp.AcpError> = scope {
+            let server = fork {
+                // Accept up to 2 requests: reply immediately to id:1 (triggering broken stdout write),
+                // and hold id:2 open for 10 s — fail-fast cancellation must abort id:2 within ~100 ms.
+                if (try std.sys.Net.accept(listener)) is .Ok(c1) {
+                    defer { std.sys.Net.close(move c1) ?? () }
+                    let _ = bridge_read_http_req(c1)
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+                    let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                    std.sys.Net.send(c1, std.bytes.of_str(wire)) ?? ()
+                }
+                if (try std.sys.Net.accept(listener)) is .Ok(c2) {
+                    defer { std.sys.Net.close(move c2) ?? () }
+                    let _ = bridge_read_http_req(c2)
+                    // Hold open without replying until the cancelled client closes the socket.
+                    let scratch = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv_upto(c2, mut scratch, 16u64) ?? 0u64
+                }
+            }
+            let input_text = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{}}\n"
+            let shared_in = std.sync.Shared.new_mutex<Vec<u8>>(std.bytes.of_str(input_text))
+            defer { std.sync.Shared.release_mutex<Vec<u8>>(move shared_in) }
+            let stdio_in = shared_in.share()
+            defer { std.sync.Shared.release_mutex<Vec<u8>>(move stdio_in) }
+            let res = provide { BrokenStdoutStdio(stdio_in) } {
+                try bridge.run()
+            }
+            bridge_wake_listener(port)
+            std.tasks.Task.join_ok(move server)
+            res
+        }
+        assert run_res is .Err(.Io { kind: "BrokenPipe", .. })
+        // Completed promptly instead of waiting 65 s for DEFAULT_BRIDGE_TIMEOUTS.
+        assert std.sys.Clock.now() - t0 < 3_000_000_000u64
     }
 }
 

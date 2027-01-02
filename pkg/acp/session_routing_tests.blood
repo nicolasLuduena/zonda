@@ -393,3 +393,219 @@ read -r _
         assert session.take_sent_usage() == .Some(ContextUsage { used_tokens: 4200, size_tokens: 100000 })
     }
 }
+
+test "opening session B while session A has the only active turn and streams >256 chunks fails A explicitly" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-open-overflow")?
+        defer tmp.close_quiet()
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-a"}}'
+read -r _ # prompt A (id=3)
+read -r _ # session/new for B (id=4)
+i=0
+while [ "$i" -lt 280 ]; do
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a%s"}}}}\n' "$i"
+    i=$((i + 1))
+done
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s-b"}}'
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let sid_a = session.session_id()
+
+        session.start_prompt_for(sid_a, "stream while opening B")?
+        let sid_b = session.open_session([], .None)?
+        assert sid_b == "s-b"
+
+        // A overflowed while open_session awaited B -> must fail explicitly rather than silently truncating.
+        assert session.dropped_events_for(sid_a) == 24u64
+        let res_a = try session.collect_events_for_within(sid_a, 5_000_000_000u64)
+        assert res_a is .Err(.Protocol { reason }) && reason.contains("overflowed") && reason.contains("24")
+    }
+}
+
+test "overflowed active turn cancels agent, declines pending permissions, and never mixes late events into next prompt" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-overflow-cancel")?
+        defer tmp.close_quiet()
+        let seen_cancel_file = tmp.join("seen_cancel.txt")?
+        let script = """
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-a"}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-b"}}'
+read -r _ # prompt A (id=4)
+read -r _ # prompt B (id=5)
+printf '%s\n' '{"jsonrpc":"2.0","id":"perm-b-old","method":"session/request_permission","params":{"sessionId":"s-b","toolCall":{"toolCallId":"tc-old","title":"Old perm","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+i=0
+while [ "$$i" -lt 270 ]; do
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old%s"}}}}\n' "$$i"
+    i=$$((i + 1))
+done
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a-done"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+# Wait for client to decline perm-b-old AND send session/cancel for s-b, then emit a late chunk and finish id=5!
+got_perm=""
+got_cancel=""
+while [ -z "$$got_perm" ] || [ -z "$$got_cancel" ]; do
+    read -r line || exit 0
+    case "$$line" in
+        *'"perm-b-old"'*) got_perm="$$line" ;;
+        *'"session/cancel"'*) got_cancel="$$line" ;;
+    esac
+done
+printf '%s\n%s\n' "$$got_perm" "$$got_cancel" > '${seen_cancel_file}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LATE-OLD-CHUNK"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"cancelled"}}'
+# Now serve a fresh prompt on s-b (id=6) cleanly.
+read -r _
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh-b-only"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}'
+read -r _
+"""
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let sid_a = session.session_id()
+        let sid_b = session.open_session([], .None)?
+
+        session.start_prompt_for(sid_a, "run A")?
+        session.start_prompt_for(sid_b, "overflow B")?
+
+        let (ev_a, stop_a) = session.collect_events_for_within(sid_a, 5_000_000_000u64)?
+        assert stop_a == .EndTurn
+        assert ev_a == [.MessageChunk { text: "a-done" }, .TurnCompleted { stop_reason: .EndTurn }]
+
+        // Reading B drains its buffered items, hits overflow while id=5 is still active,
+        // declines perm-b-old, sends session/cancel, drains late chunks until id=5 finishes, and fails Protocol.
+        let overflow_res = try session.collect_events_for_within(sid_b, 5_000_000_000u64)
+        assert overflow_res is .Err(.Protocol { reason }) && reason.contains("overflowed")
+
+        let cancel_log = std.sys.Fs.read_text(seen_cancel_file)?
+        assert cancel_log.contains("\"perm-b-old\"") && cancel_log.contains("\"cancelled\"")
+        assert cancel_log.contains("\"session/cancel\"") && cancel_log.contains("\"s-b\"")
+
+        // Next prompt on s-b receives ONLY fresh-b-only (zero late chunks or old permissions mixed in).
+        session.start_prompt_for(sid_b, "fresh B")?
+        let (ev_b2, stop_b2) = session.collect_events_for_within(sid_b, 5_000_000_000u64)?
+        assert stop_b2 == .EndTurn
+        assert ev_b2 == [.MessageChunk { text: "fresh-b-only" }, .TurnCompleted { stop_reason: .EndTurn }]
+    }
+}
+
+test "close_session_slot refuses active turns and closing primary never lets later open hijack primary" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-close-slot-rules")?
+        defer tmp.close_quiet()
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-primary"}}'
+read -r _ # prompt on s-primary (id=3)
+read -r _ # session/cancel for s-primary
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+read -r _ # session/new for s-second (id=4)
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s-second"}}'
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        let primary = session.session_id()
+        assert primary == "s-primary"
+
+        // Refuses close_session_slot while a turn is active.
+        session.start_prompt_for(primary, "busy")?
+        let busy_close = try session.close_session_slot(primary)
+        assert busy_close is .Err(.TurnInProgress)
+        assert session.has_session(primary)
+
+        // Cancel & finish the turn, then close primary cleanly.
+        session.cancel_for(primary)?
+        let (_, stop) = session.collect_events_for_within(primary, 5_000_000_000u64)?
+        assert stop == .Cancelled
+        session.close_session_slot(primary)?
+        assert !session.has_session(primary)
+        assert session.session_id().is_empty()
+
+        // Opening a subsequent session must NOT silently reassign it as the legacy primary session.
+        let second = session.open_session([], .None)?
+        assert second == "s-second"
+        assert session.has_session("s-second")
+        assert session.session_id().is_empty()
+        let legacy_call = try session.start_prompt("must not hijack s-second")
+        assert legacy_call is .Err(.Protocol { .. })
+    }
+}
+
+test "oversized open_session_within failure preserves prior pending open and stashed late reply" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-ask-preserve")?
+        defer tmp.close_quiet()
+        let script = r#"
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-base"}}'
+read -r _ # session/new for A (id=3)
+sleep 0.05
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-a-preserved"}}'
+read -r _
+"#
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+
+        let ctx_a = ClientSessionContext { fingerprint: "fp-a", rendered_markdown: "A", meta_json: "{\"k\":\"a\"}" }
+        let timed_out = session.open_session_within([], .Some(ctx_a.clone()), 1_000_000u64)?
+        assert timed_out.is_none()
+
+        // Caller B fails pre-send validation with MessageTooLarge -> must NOT clear A's pending state!
+        let huge_ctx = ClientSessionContext {
+            fingerprint: "fp-huge",
+            rendered_markdown: "",
+            meta_json: "\"${"x".repeat(1_100_000)}\"",
+        }
+        let oversized = try session.open_session_within([], .Some(huge_ctx), 1_000_000u64)
+        assert oversized is .Err(.MessageTooLarge { .. })
+
+        // Pump late reply into asked_result via poll_idle_within, then retry A -> receives s-a-preserved!
+        let _ = session.poll_idle_within(500_000_000u64)?
+        let retried = session.open_session_within([], .Some(ctx_a), 5_000_000_000u64)?
+        assert retried == .Some("s-a-preserved")
+    }
+}
+
+test "early_updates staging enforces total byte cap and poll_idle_within bounds blank-line floods" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-early-cap")?
+        defer tmp.close_quiet()
+        let big_title = "T".repeat(80_000)
+        let script = """
+read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _
+printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-cap","update":{"sessionUpdate":"session_info_update","title":"%s"}}}\n' '${big_title}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-cap","update":{"sessionUpdate":"usage_update","used":500,"size":10000}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-cap"}}'
+i=0
+while [ "$$i" -lt 200 ]; do
+    printf '\n'
+    i=$$((i + 1))
+done
+read -r _
+"""
+        let session = AcpSession.spawn(AgentProfile.custom(.Mock, "sh", ["-c", script]), tmp.path(), [])?
+        defer session.close()
+        // Oversized 80 KiB early title exceeded MAX_EARLY_UPDATES_BYTES (64 KiB) and was dropped,
+        // while the small early usage_update still fit and was preserved.
+        assert session.take_sent_title().is_none()
+        assert session.latest_usage() == .Some(ContextUsage { used_tokens: 500, size_tokens: 10000 })
+
+        // A flood of 200 blank lines must return promptly bounded by IDLE_DRAIN_MAX_LINES (64).
+        let t0 = std.sys.Clock.now()
+        let processed = session.poll_idle_within(500_000_000u64)?
+        assert processed == 0u64
+        assert std.sys.Clock.now() - t0 < 2_000_000_000u64
+    }
+}
